@@ -185,6 +185,13 @@ struct TickListPatch {
 bool patchChunkTicks(nbt::RootTag &root, const TickListPatch &patch,
                      std::string &error);
 
+// 原地替换已持有区块根节点中的 PostProcessing（按区段索引的短整型局部坐标列表），
+// 用于保留尚未进入 block-ticking 阶段的待后处理位置，或在 postProcessGeneration 执行后清空写回。
+bool patchChunkPostProcessing(
+    nbt::RootTag &root,
+    std::span<const std::vector<std::int16_t>> postProcessing,
+    std::string &error);
+
 // 用完整方块实体 NBT 列表替换 block_entities（空 span 也会精确写为空列表），其余根字段保持不变。
 // 在真正修改所持有的 root 之前会先执行完整结构与坐标校验，保证失败时不产生部分修改。
 bool patchBlockEntities(

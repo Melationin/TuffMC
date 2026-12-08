@@ -309,6 +309,8 @@ struct DecodedPoiChunk {
   Status status = Status::Corrupt;
   std::string detail;
   int dataVersion = 4786;
+  int sourceDataVersion = 4786;
+  bool upgraded = false;
   std::vector<DecodedPoiSection> sections;
 };
 
@@ -371,11 +373,21 @@ public:
   std::optional<PoiPos> take(PoiPos center, int radius, std::uint32_t typeMask,
                              const std::function<bool(PoiTypeId, PoiPos)> &filter = {});
 
-  // 用于 poi/r.x.z.mca 持久化的脏区块追踪
+  // 用于 poi/r.x.z.mca 持久化的脏区块追踪与按需磁盘加载/刷写（对齐 26.1 SectionStorage）。
   using DirtyObserver = std::function<void(int chunkX, int chunkZ)>;
+  using ChunkLoader = std::function<DecodedPoiChunk(int chunkX, int chunkZ)>;
+  using ChunkSaver = std::function<bool(int chunkX, int chunkZ,
+                                        std::span<const std::uint8_t> nbtBytes)>;
   void setDirtyObserver(DirtyObserver observer) {
     dirtyObserver_ = std::move(observer);
   }
+  void setChunkLoader(ChunkLoader loader) {
+    chunkLoader_ = std::move(loader);
+    diskLoadedChunks_.clear();
+  }
+  void setChunkSaver(ChunkSaver saver) { chunkSaver_ = std::move(saver); }
+  bool flushChunk(int chunkX, int chunkZ);
+  std::size_t flushDirty();
   bool hasDirtyChunks() const noexcept;
   std::vector<std::pair<int, int>> dirtyChunks() const;
   void clearChunkDirty(int chunkX, int chunkZ) noexcept;
@@ -474,6 +486,8 @@ private:
   }
 
   PoiChunkColumn &getOrCreateColumn(int chunkX, int chunkZ);
+  const PoiChunkColumn *ensureChunkLoaded(int chunkX,
+                                          int chunkZ) const noexcept;
   void markColumnDirty(int chunkX, int chunkZ, PoiChunkColumn &col);
   void refreshColumnSectionMasks(PoiChunkColumn &col, int sectionIndex);
   PoiSection &getOrCreateSection(PoiChunkColumn &col, int sectionIndex,
@@ -486,8 +500,11 @@ private:
   int minY_ = -64;
   int maxY_ = 320;
   int sectionCount_ = 24;
-  FlatHashMap<std::uint64_t, PoiChunkColumn, ChunkKeyHash> columns_;
+  mutable FlatHashMap<std::uint64_t, PoiChunkColumn, ChunkKeyHash> columns_;
+  mutable phmap::flat_hash_set<std::uint64_t, ChunkKeyHash> diskLoadedChunks_;
   DirtyObserver dirtyObserver_;
+  ChunkLoader chunkLoader_;
+  ChunkSaver chunkSaver_;
   mutable std::vector<QueuedSection> scratchSections_;
   mutable std::vector<PoiMatch> scratchMatches_;
   mutable bool villageDistanceDirty_ = true;

@@ -1,3 +1,4 @@
+#include "tuff/core/tick_rate.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/piston.hpp"
@@ -10,6 +11,7 @@
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/entity/vehicle/minecart.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
@@ -18,7 +20,9 @@
 #include "tuff/world/level/poi.hpp"
 #include "tuff/world/level/portal.hpp"
 #include "tuff/world/level/raid.hpp"
+#include "tuff/world/level/server_worlds.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_chunk_manager.hpp"
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/levelgen/chunk_generator.hpp"
@@ -1655,6 +1659,302 @@ void testAuditWave2WardenCrossDimRaidAndItemAttributes() {
   }
 }
 
+void testBatch2BSubsystem4ParityFixes(const std::filesystem::path &scratch) {
+  // 1) S4C-P1-5: WorldBorder uses collision for movement (no pull-back clamp)
+  //    and damages only players outside safe zone (mobs take no border damage).
+  {
+    World world(-64, 320);
+    world.loadChunk(0, 0);
+    world.loadChunk(1, 0);
+    for (int x = 0; x < 32; ++x)
+      for (int z = 0; z < 16; ++z)
+        world.setBlock(Pos{x, 63, z}, Blocks::STONE.defaultState(), 0);
+    world.worldBorder().setCenter(0.0, 0.0);
+    world.worldBorder().setSize(20.0); // [-10, 10]
+    world.worldBorder().setSafeZone(2.0);
+    world.worldBorder().setDamagePerBlock(1.0);
+
+    auto outsideMob = createMob(world, "minecraft:cow");
+    require(outsideMob != nullptr, "cow created");
+    outsideMob->setPos(15.5, 64.0, 0.5);
+    outsideMob->setNoAi(true);
+    world.addEntity(outsideMob);
+
+    auto movingMob = createMob(world, "minecraft:zombie");
+    require(movingMob != nullptr, "zombie created");
+    movingMob->setPos(9.5, 64.0, 0.5);
+    movingMob->setNoAi(true);
+    world.addEntity(movingMob);
+
+    auto surv = std::make_shared<ServerPlayer>(world, Vec3{15.5, 64.0, 0.5},
+                                               "BorderSurv");
+    surv->creative = false;
+    surv->spectator = false;
+    world.addEntity(surv);
+
+    auto crea = std::make_shared<ServerPlayer>(world, Vec3{15.5, 64.0, 0.5},
+                                               "BorderCrea");
+    crea->creative = true;
+    world.addEntity(crea);
+
+    movingMob->deltaMovement = {3.0, 0.0, 0.0};
+    world.tick();
+
+    require(outsideMob->position.x >= 15.0,
+            "outside mob is not pulled back inside border");
+    require(std::abs(outsideMob->health() - outsideMob->maxHealth()) < 1.0e-4f,
+            "mobs outside border take no OutOfBorder damage");
+    require(surv->position.x >= 15.0,
+            "outside survival player is not pulled back inside border");
+    require(std::abs(surv->health() - 17.0f) < 1.0e-4f,
+            "survival player outside safeZone takes OutOfBorder damage");
+    require(std::abs(crea->health() - 20.0f) < 1.0e-4f,
+            "creative player outside safeZone takes no OutOfBorder damage");
+    require(movingMob->position.x <= 10.0,
+            "mob moving into border is blocked by collision shape");
+  }
+
+  // 2) S4C-P1-6 & S4C-P1-7: Shared weather flags/timers across dimensions with
+  //    local rain/thunder ramp, and night skip resets weather only when isRaining().
+  {
+    const auto dir = scratch / "s4c_weather_shared";
+    std::filesystem::remove_all(dir);
+    require(ensureWorldDirectory(dir, 26106), "ensureWorldDirectory weather");
+    ServerWorldOptions opts;
+    opts.withChunkManagers = false;
+    ServerWorldSet worlds = ServerWorldSet::open(dir, opts);
+
+    auto extra = std::make_unique<DimensionLevel>();
+    extra->stem = {"custom:sky", "custom:sky", overworldDimensionType()};
+    extra->stem.type.id = "custom:sky";
+    extra->world =
+        std::make_unique<World>(extra->stem.type, 1000000, "custom:sky");
+    World *skyWorld = extra->world.get();
+    worlds.levels().push_back(std::move(extra));
+    worlds.bindNightSkippedObservers();
+
+    DimensionLevel *ow = worlds.overworld();
+    require(ow && ow->world, "overworld present");
+    worlds.setWeatherParameters(0, 10, true, false);
+    ow->world->setRainLevel(0.5f);
+    skyWorld->setRainLevel(0.0f);
+
+    worlds.tick(true, true);
+    require(worlds.sharedWeather().rainTime == 9,
+            "shared weather timer decrements once per server tick across skylight dims");
+    require(ow->world->weather().rainTime == 9 &&
+                skyWorld->weather().rainTime == 9,
+            "both dimensions observe shared weather countdown");
+    require(std::abs(ow->world->getRainLevel(1.0f) - 0.51f) < 1.0e-4f &&
+                std::abs(skyWorld->getRainLevel(1.0f) - 0.01f) < 1.0e-4f,
+            "rain strength ramps locally per dimension");
+
+    // S4C-P1-7: Sleeping night skip does NOT reset weather when rainLevel <= 0.2f.
+    WorldClockState night;
+    night.totalTicks = 14000;
+    worlds.metadata().worldClocks.setClock(BuiltinWorldClock::Overworld, night);
+    worlds.setWeatherParameters(0, 6000, true, true);
+    ow->world->setRainLevel(0.05f);
+    require(!ow->world->isRaining(),
+            "rainLevel 0.05f is below isRaining() threshold 0.2");
+    ow->world->observers().nightSkippedObserver();
+    require(worlds.sharedWeather().raining && worlds.sharedWeather().thundering &&
+                worlds.sharedWeather().rainTime == 6000,
+            "night skip keeps weather flags when rainLevel <= 0.2f");
+
+    // Once rainLevel exceeds 0.2f, night skip clears shared weather cycle.
+    worlds.metadata().worldClocks.setClock(BuiltinWorldClock::Overworld, night);
+    ow->world->setRainLevel(0.25f);
+    require(ow->world->isRaining(), "rainLevel 0.25f crosses isRaining() > 0.2");
+    ow->world->observers().nightSkippedObserver();
+    require(!worlds.sharedWeather().raining && !worlds.sharedWeather().thundering &&
+                worlds.sharedWeather().rainTime == 0 &&
+                worlds.sharedWeather().thunderTime == 0,
+            "night skip resets shared weather once isRaining() is true");
+    require(!skyWorld->weather().raining,
+            "shared weather reset propagates to sibling dimensions");
+  }
+
+  // 3) S4D-P1-4 & S4D-P1-5: ServerWorldOptions::saveOnlyOnUnload defaults to
+  //    false and ServerWorldSet::setAutoSaveEnabled toggles all chunk managers.
+  {
+    ServerWorldOptions defaultOpts;
+    require(!defaultOpts.saveOnlyOnUnload,
+            "ServerWorldOptions::saveOnlyOnUnload defaults to false");
+    const auto dir = scratch / "s4d_autosave_toggle";
+    std::filesystem::remove_all(dir);
+    require(ensureWorldDirectory(dir, 26107), "ensureWorldDirectory autosave");
+    ServerWorldSet worlds = ServerWorldSet::open(dir, defaultOpts);
+    DimensionLevel *ow = worlds.overworld();
+    require(ow && ow->chunkManager, "overworld chunkManager opened");
+    require(!ow->chunkManager->saveOnlyOnUnload(),
+            "chunkManager inherits saveOnlyOnUnload=false");
+    require(worlds.autoSaveEnabled(), "autosave starts enabled");
+    require(worlds.setAutoSaveEnabled(false), "setAutoSaveEnabled(false) changes state");
+    require(!worlds.autoSaveEnabled() && !ow->chunkManager->autoSaveEnabled(),
+            "autosave disabled across dimensions");
+    require(!worlds.setAutoSaveEnabled(false),
+            "second setAutoSaveEnabled(false) returns false (already off)");
+    require(worlds.setAutoSaveEnabled(true), "setAutoSaveEnabled(true) re-enables");
+    require(worlds.autoSaveEnabled() && ow->chunkManager->autoSaveEnabled(),
+            "autosave re-enabled across dimensions");
+
+    // S4D-P1-2: Spectator passed to setPlayer does not add tickets when
+    // spectatorsGenerateChunks is false, and restores tickets when leaving spectator.
+    ow->world->rules.spectatorsGenerateChunks = false;
+    (void)ow->chunkManager->setPlayer(901, true, ChunkTicketPos{4, 4}, true);
+    require(ow->chunkManager->ticketSources().players().find(901) ==
+                ow->chunkManager->ticketSources().players().end(),
+            "spectator with spectatorsGenerateChunks=false holds no loading tickets");
+    (void)ow->chunkManager->setPlayer(901, true, ChunkTicketPos{4, 4}, false);
+    require(ow->chunkManager->ticketSources().players().find(901) !=
+                ow->chunkManager->ticketSources().players().end(),
+            "non-spectator player holds loading tickets");
+    (void)ow->chunkManager->removePlayer(901);
+
+    worlds.flushAndSaveOnShutdown();
+  }
+
+  // 4) S4D-P1-6: Lightning only rolls in chunks whose center is within 128
+  //    horizontal blocks (distSq < 16384.0) of a non-spectator player.
+  {
+    std::int64_t winningSeed = -1;
+    for (std::int64_t s = 1; s < 2000000; ++s) {
+      Random probe(s);
+      if (probe.nextInt(100000) == 0) {
+        winningSeed = s;
+        break;
+      }
+    }
+    require(winningSeed > 0, "found deterministic lightning RNG seed");
+
+    World world(-64, 320);
+    world.rules.randomTickSpeed = 0;
+    world.rules.advanceWeather = false;
+    world.rules.spawnMobs = false;
+    world.customSpawnersEnabled = false;
+    world.loadChunk(0, 0); // center (8, 8)
+    for (int x = 0; x < 16; ++x)
+      for (int z = 0; z < 16; ++z)
+        world.setBlock(Pos{x, 63, z}, Blocks::STONE.defaultState(), 0);
+    world.setWeatherParameters(0, 6000, true, true);
+    world.prepareWeather();
+    require(world.isRaining() && world.isThundering(), "thunderstorm active");
+
+    auto countBolts = [&]() {
+      int n = 0;
+      for (const auto &e : world.entities)
+        if (dynamic_cast<LightningBolt *>(e.get()))
+          ++n;
+      return n;
+    };
+
+    // No players: must not roll lightning.
+    world.random.setSeed(winningSeed);
+    world.tick();
+    require(countBolts() == 0, "no lightning without nearby players");
+
+    // Non-spectator player at exact distance 128.0 (x=136.0, z=8.0 -> distSq == 16384.0):
+    // strict '< 16384.0' excludes it.
+    auto player = std::make_shared<ServerPlayer>(
+        world, Vec3{136.0, 64.0, 8.0}, "LightningTester");
+    player->creative = false;
+    player->spectator = false;
+    world.addEntity(player);
+    world.random.setSeed(winningSeed);
+    world.tick();
+    require(countBolts() == 0, "no lightning at exact horizontal distance 128.0");
+
+    // Spectator right at chunk center (8, 8): must not trigger lightning.
+    player->setPos(8.0, 64.0, 8.0);
+    player->spectator = true;
+    world.random.setSeed(winningSeed);
+    world.tick();
+    require(countBolts() == 0, "spectator player does not trigger lightning");
+
+    // Non-spectator inside 128.0 blocks (x=135.5, z=8.0 -> distSq < 16384.0): strikes!
+    player->spectator = false;
+    player->setPos(135.5, 64.0, 8.0);
+    world.random.setSeed(winningSeed);
+    world.tick();
+    require(countBolts() == 1,
+            "non-spectator within 128 horizontal blocks triggers lightning");
+  }
+
+  // 5) S4D-P1-9: End villages can start raids via dimension_.canStartRaid,
+  //    while Nether and custom canStartRaid=false dimensions reject raids.
+  {
+    World endWorld(endDimensionType(), 1000000, "minecraft:the_end");
+    endWorld.loadChunk(0, 0);
+    endWorld.setDifficulty(Difficulty::Normal);
+    endWorld.pois().addWithTickets(PoiPos{0, 64, 0}, PoiTypeId::Home, 0);
+    auto endPlayer = std::make_shared<ServerPlayer>(
+        endWorld, Vec3{0.5, 64.0, 0.5}, "EndRaider");
+    endPlayer->spectator = false;
+    endPlayer->creative = false;
+    endWorld.addEntity(endPlayer);
+    require(endWorld.canStartRaidAt(Pos{0, 64, 0}),
+            "End dimension permits raids (canStartRaid=true)");
+    Raid *endRaid = endWorld.raids().createOrExtendRaid(endWorld, *endPlayer,
+                                                        Pos{0, 64, 0});
+    require(endRaid != nullptr, "End village can start a raid");
+
+    World netherWorld(netherDimensionType(), 1000000, "minecraft:the_nether");
+    netherWorld.loadChunk(0, 0);
+    netherWorld.setDifficulty(Difficulty::Normal);
+    netherWorld.pois().addWithTickets(PoiPos{0, 64, 0}, PoiTypeId::Home, 0);
+    auto netherPlayer = std::make_shared<ServerPlayer>(
+        netherWorld, Vec3{0.5, 64.0, 0.5}, "NetherRaider");
+    netherPlayer->spectator = false;
+    netherWorld.addEntity(netherPlayer);
+    require(!netherWorld.canStartRaidAt(Pos{0, 64, 0}),
+            "Nether dimension rejects raids (canStartRaid=false)");
+    require(netherWorld.raids().createOrExtendRaid(netherWorld, *netherPlayer,
+                                                   Pos{0, 64, 0}) == nullptr,
+            "Nether createOrExtendRaid returns nullptr");
+  }
+
+  // 6) S4D-P1-12: /tick sprint from frozen game runs 1 normal-rate game tick
+  //    before starting the sprint countdown (ServerTickRateManager.java:70-103).
+  {
+    TickRateManager ticks;
+    ticks.setFrozen(true);
+    ticks.tick();
+    require(ticks.isFrozen() && !ticks.runsNormally(),
+            "frozen game tick sets runGameElements=false");
+
+    require(!ticks.requestGameToSprint(5),
+            "fresh sprint from frozen does not report interruption");
+    require(ticks.isSprinting() && !ticks.isFrozen() && !ticks.runsNormally(),
+            "requestGameToSprint unfreezes without prematurely setting runGameElements");
+    require(ticks.remainingSprintTicks() == 5, "initial sprint budget is 5");
+
+    // Iteration 1: checkShouldSprintThisTick returns false because runGameElements
+    // is still false -> 1 normal-rate game tick executes and flips runGameElements=true.
+    require(!ticks.checkShouldSprintThisTick(),
+            "first iteration after sprint-from-frozen runs at normal rate");
+    require(ticks.remainingSprintTicks() == 5,
+            "normal-rate tick does not consume sprint budget");
+    ticks.tick();
+    require(ticks.runsNormally(),
+            "normal-rate tick runs game elements and enables sprint next tick");
+
+    // Iterations 2..6: sprint countdown consumes all 5 sprint ticks.
+    int sprinted = 0;
+    while (ticks.isSprinting() && ticks.checkShouldSprintThisTick()) {
+      ticks.tick();
+      require(ticks.runsNormally(), "sprint tick runs game elements");
+      ticks.endTickWork();
+      ++sprinted;
+    }
+    require(sprinted == 5, "exact 5 sprint ticks run after the 1 normal-rate tick");
+    require(!ticks.isSprinting() && ticks.isFrozen(),
+            "sprint completion restores prior frozen state");
+    require(ticks.takeSprintReport().has_value(),
+            "sprint completion produces report");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1689,6 +1989,9 @@ int main(int argc, char **argv) {
              testAuditWave2CrossChunkRidingAndSectionRelocation);
     runTimed("wave2_warden_raid_attr",
              testAuditWave2WardenCrossDimRaidAndItemAttributes);
+    runTimed("batch2b_subsystem4_parity", [&] {
+      testBatch2BSubsystem4ParityFixes(scratch);
+    });
 
     std::cout << "audit fixes world tests passed\n";
     return 0;

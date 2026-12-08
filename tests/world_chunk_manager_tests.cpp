@@ -1166,14 +1166,14 @@ void testRealTickDiskCycle(const std::filesystem::path &sourceRegion,
               return world.isChunkLoaded(position.x, position.z);
             }),
             "real Java tick fixture reaches World Resident");
-    ChunkTickSnapshot ticks = world.snapshotChunkTicks(position.x, position.z);
-    require(ticks.blockTicks.size() == 3 && ticks.fluidTicks.size() == 1,
-            "real Java block/fluid tick lists load");
-    require(ticks.blockTicks[0].order == -3 &&
-                ticks.blockTicks[1].order == -2 &&
-                ticks.blockTicks[2].order == -1 &&
-                ticks.fluidTicks[0].first.order == -1,
-            "real Java lists unpack independent duplicate ordering");
+    // Only r.-1.-1.mca is present so neighbors (0,-1)/(-1,0)/(0,0) are missing:
+    // chunk is Full (not block-ticking), so saved ticks remain relative/pending
+    // per 26.1 LevelChunkTicks until startTickingChunk.
+    require(!manager.tickReadiness(position).blockTicking,
+            "single-region real tick fixture is not block-ticking");
+    require(world.snapshotChunkTicks(position.x, position.z).blockTicks.empty() &&
+                world.snapshotChunkTicks(position.x, position.z).fluidTicks.empty(),
+            "non-ticking chunk keeps saved ticks pending until startTickingChunk");
     const Pos edit{-13, 0, -16};
     require(manager.setBlock(edit, Blocks::GLASS.defaultState()),
             "real tick fixture terrain edit succeeds");
@@ -1184,6 +1184,17 @@ void testRealTickDiskCycle(const std::filesystem::path &sourceRegion,
             "real tick chunk actually unloads after tick save");
   }
 
+  // Verify saved region file preserved exact relative delays without unpacking.
+  {
+    const DecodedChunk onDisk = decodeChunkAt(region, position.x, position.z);
+    require(onDisk.status == DecodeStatus::Ok &&
+                onDisk.blockTicks.size() == 3 &&
+                onDisk.fluidTicks.size() == 1 &&
+                onDisk.blockTicks[0].delay == 5 &&
+                onDisk.fluidTicks[0].delay == 7,
+            "real Java tick delays survive save/reload untouched while non-ticking");
+  }
+
   {
     WorldChunkManager manager(world, region);
     manager.setForced(position, true);
@@ -1191,11 +1202,6 @@ void testRealTickDiskCycle(const std::filesystem::path &sourceRegion,
               return world.isChunkLoaded(position.x, position.z);
             }),
             "real tick chunk reloads after save");
-    ChunkTickSnapshot ticks = world.snapshotChunkTicks(position.x, position.z);
-    require(ticks.blockTicks.size() == 3 && ticks.fluidTicks.size() == 1 &&
-                ticks.blockTicks[0].trigger == 5 &&
-                ticks.fluidTicks[0].first.trigger == 7,
-            "reloaded Java tick delays and priorities remain stable");
     require(world.getBlock({-13, 0, -16}).name() == "minecraft:glass",
             "reloaded tick chunk preserves its terrain edit");
     ChunkShutdownResult shutdown = manager.close();
@@ -1442,9 +1448,9 @@ void testDueTicksWaitForReadinessAndResumeOrder() {
             "due-tick fixture starts resident but not block-ticking");
     world.setGameTime(5);
     manager.serverTick(true, true);
-    require(world.snapshotChunkTicks(center.x, center.z).blockTicks.size() == 3 &&
-                world.snapshotChunkTicks(center.x, center.z).fluidTicks.size() == 1,
-            "due ticks remain queued while neighborhood is not ready");
+    require(world.snapshotChunkTicks(center.x, center.z).blockTicks.empty() &&
+                world.snapshotChunkTicks(center.x, center.z).fluidTicks.empty(),
+            "saved ticks stay relative/pending while neighborhood is not ready");
     require(manager.close().complete,
             "paused due-tick shutdown saves and completes");
   }
@@ -1458,12 +1464,17 @@ void testDueTicksWaitForReadinessAndResumeOrder() {
             }),
             "tick resumes only after the +1 FULL ring installs");
     ChunkTickSnapshot before = world.snapshotChunkTicks(center.x, center.z);
+    const std::int64_t unpackTime = world.gameTime();
     require(before.blockTicks.size() == 3 &&
+                before.fluidTicks.size() == 1 &&
+                before.blockTicks[0].trigger == unpackTime + 5 &&
+                before.fluidTicks[0].first.trigger == unpackTime + 7 &&
                 before.blockTicks[0].order == -3 &&
                 before.blockTicks[1].order == -2 &&
                 before.blockTicks[2].order == -1,
-            "paused ticks retain original same-trigger order");
+            "paused ticks unpack relative to startTickingChunk gameTime with original sub-tick order");
     world.log.clear();
+    world.setGameTime(unpackTime + 7);
     manager.serverTick(true, true);
     require(world.snapshotChunkTicks(center.x, center.z).blockTicks.empty() &&
                 world.snapshotChunkTicks(center.x, center.z).fluidTicks.empty(),
@@ -2038,7 +2049,8 @@ void testSavedTicksPauseDirtyAndOrder() {
     world.setGameTime(122);
     manager.setForced(position, true);
     require(waitManager(manager, [&] {
-              return world.isChunkLoaded(position.x, position.z);
+              return world.isChunkLoaded(position.x, position.z) &&
+                     manager.tickReadiness(position).blockTicking;
             }),
             "tick fixture reloads after unloaded time");
     ChunkTickSnapshot resumed =
@@ -2069,7 +2081,8 @@ void testSavedTicksPauseDirtyAndOrder() {
     world.setGameTime(172);
     manager.setForced(position, true);
     require(waitManager(manager, [&] {
-              return world.isChunkLoaded(position.x, position.z);
+              return world.isChunkLoaded(position.x, position.z) &&
+                     manager.tickReadiness(position).blockTicking;
             }),
             "tick fixture reloads for execution test");
     const auto beforeExecution = manager.lifecycleStatus(position)->savedDirtyVersion;
@@ -5746,6 +5759,339 @@ void testAsyncGeneratedChunkWriteFailureSurfacedOnClose() {
           "shutdown unsavedChunks includes failed async generated-chunk coordinate");
 }
 
+void testPostProcessingDeferredUntilBlockTickingAndClearedOnSave() {
+  // Part A (S4C-P1-2 + S4A-P1-8): Disk-loaded chunk carries PostProcessing
+  // offsets (water source + border oak_fence). While missing a neighbor
+  // (!blockTicking), PostProcessing must NOT run and must persist intact on save.
+  // Once the 3x3 ring becomes Full & blockTicking, postProcessGeneration runs
+  // immediately (fluidTick spreads water, updateFromNeighbourShapes connects
+  // border fence east=true) and clears PostProcessing before saving.
+  auto store = std::make_shared<FakeStore>();
+  const ChunkTicketPos center{0, 0};
+  const ChunkTicketPos east{1, 0};
+  const ChunkTicketPos missing{-1, -1};
+  seedNeighborhood(store, center, 1);
+
+  // Build center chunk (0, 0) with stone floor at y=0, water source at (8, 1, 8),
+  // and border oak_fence at (15, 1, 5) with PostProcessing marks for both.
+  {
+    nbt::RootTag root;
+    root.name = "Level";
+    root.value = nbt::Tag::makeCompound();
+    add(root.value, "DataVersion", number(3, 4786));
+    add(root.value, "xPos", number(3, center.x));
+    add(root.value, "zPos", number(3, center.z));
+    add(root.value, "Status", string("minecraft:full"));
+    add(root.value, "isLightOn", number(1, 1));
+
+    nbt::Tag airP = nbt::Tag::makeCompound();
+    add(airP, "Name", string("minecraft:air"));
+    nbt::Tag stoneP = nbt::Tag::makeCompound();
+    add(stoneP, "Name", string("minecraft:stone"));
+    nbt::Tag waterP = nbt::Tag::makeCompound();
+    add(waterP, "Name", string("minecraft:water"));
+    nbt::Tag fenceP = nbt::Tag::makeCompound();
+    add(fenceP, "Name", string("minecraft:oak_fence"));
+
+    std::vector<std::uint16_t> cells(4096, 0);
+    for (int z = 0; z < 16; ++z)
+      for (int x = 0; x < 16; ++x)
+        cells[(0 << 8) | (z << 4) | x] = 1; // stone floor at y=0
+    cells[(1 << 8) | (8 << 4) | 8] = 2;     // water source at (8, 1, 8)
+    cells[(1 << 8) | (5 << 4) | 15] = 3;    // oak_fence at (15, 1, 5)
+
+    nbt::Tag states = nbt::Tag::makeCompound();
+    add(states, "palette",
+        list(10, {std::move(airP), std::move(stoneP), std::move(waterP),
+                  std::move(fenceP)}));
+    add(states, "data", nbt::Tag::makeLongArray(packedCells(cells, 4)));
+    nbt::Tag section = nbt::Tag::makeCompound();
+    add(section, "Y", number(1, 0));
+    add(section, "block_states", std::move(states));
+    add(root.value, "sections", list(10, {std::move(section)}));
+
+    // Section index 4 corresponds to sectionY=0 in (-64..320).
+    std::vector<nbt::Tag> postOuter;
+    for (int s = 0; s < 24; ++s) {
+      if (s == 4) {
+        postOuter.push_back(list(
+            2, {nbt::Tag::makeShort(
+                    worldgen::ProtoChunk::packOffsetCoordinates(8, 1, 8)),
+                nbt::Tag::makeShort(
+                    worldgen::ProtoChunk::packOffsetCoordinates(15, 1, 5))}));
+      } else {
+        postOuter.push_back(nbt::Tag::makeList(0));
+      }
+    }
+    add(root.value, "PostProcessing", list(9, std::move(postOuter)));
+    store->setPayload(center, nbt::writeRoot(root));
+  }
+  // East chunk (1, 0) has solid stone at (16, 1, 5) to connect the fence.
+  store->setPayload(east, makeChunkNbt(east));
+  store->erasePayload(missing);
+
+  // Phase 1: Without full 3x3 ring, PostProcessing does NOT run and survives save.
+  {
+    World world(-64, 320);
+    WorldChunkManager manager(world, store, 3, 10, knownEmptyEntityData);
+    manager.setForced(center, true);
+    require(waitManager(manager, [&] {
+              return world.isChunkLoaded(center.x, center.z) &&
+                     world.isChunkLoaded(east.x, east.z);
+            }),
+            "post-process phase 1 loads center and east");
+    require(!manager.tickReadiness(center).blockTicking,
+            "center is not block-ticking while (-1,-1) is missing");
+    require(world.getBlock({15, 1, 5}).getView("east") == "false",
+            "border fence does not post-process before block-ticking");
+    require(world.getBlock({9, 1, 8}).isAir(),
+            "water does not spread via postProcessGeneration before block-ticking");
+    // Touch an unrelated block so close() writes center back to store.
+    require(manager.setBlock({0, 1, 0}, Blocks::GLASS.defaultState()),
+            "phase 1 edit succeeds");
+    require(manager.close().complete, "phase 1 close succeeds");
+
+    const auto persisted = store->latestPayload(center);
+    require(persisted.has_value(), "phase 1 saved center chunk");
+    const DecodedChunk decoded = decodeChunkNbt(*persisted);
+    require(decoded.status == DecodeStatus::Ok &&
+                decoded.postProcessing.size() == 24 &&
+                decoded.postProcessing[4].size() == 2,
+            "unprocessed PostProcessing offsets are preserved when saved before block-ticking");
+  }
+
+  // Phase 2: Add missing neighbor (-1,-1) so 3x3 ring completes and center
+  // transitions to block-ticking -> postProcessGeneration runs & clears!
+  store->setPayload(missing, makeChunkNbt(missing));
+  {
+    World world(-64, 320);
+    WorldChunkManager manager(world, store, 3, 10, knownEmptyEntityData);
+    manager.setForced(center, true);
+    require(waitManager(manager, [&] {
+              return manager.tickReadiness(center).blockTicking;
+            }),
+            "phase 2 center reaches block-ticking once 3x3 ring is Full");
+    require(world.getBlock({15, 1, 5}).getView("east") == "true",
+            "postProcessGeneration connects border oak_fence to east stone");
+    require(world.getBlock({9, 1, 8}).is(Blocks::WATER) &&
+                world.getBlock({7, 1, 8}).is(Blocks::WATER),
+            "postProcessGeneration immediately runs fluidTick spreading water");
+    require(manager.close().complete, "phase 2 close succeeds");
+
+    const auto persisted = store->latestPayload(center);
+    require(persisted.has_value(), "phase 2 saved center chunk");
+    const DecodedChunk decoded = decodeChunkNbt(*persisted);
+    require(decoded.status == DecodeStatus::Ok &&
+                decoded.postProcessing.size() == 24,
+            "phase 2 saved chunk has PostProcessing slots");
+    for (const auto &sec : decoded.postProcessing)
+      require(sec.empty(),
+              "postProcessGeneration clears PostProcessing before save");
+  }
+}
+
+void testDiskLoadedChunkPreservesValidHeightmapsAndRebuildsOnlyMissing() {
+  auto store = std::make_shared<FakeStore>();
+  const ChunkTicketPos pos{21, -3};
+
+  // Build chunk with stone at y=0..15 in section Y=0 (so block-scanned height is 15),
+  // but saved WORLD_SURFACE encodes height 42 at (3, 5) and OCEAN_FLOOR encodes 30.
+  // MOTION_BLOCKING has invalid word count (3 != 37), MOTION_BLOCKING_NO_LEAVES is omitted.
+  nbt::RootTag root = nbt::parseRoot(makeChunkNbt(pos));
+  Heightmap savedSurface(HeightmapType::WorldSurface, -64, 384);
+  Heightmap savedOcean(HeightmapType::OceanFloor, -64, 384);
+  (void)savedSurface.raiseHeight(3, 5, 43); // highestTaken = 42
+  (void)savedOcean.raiseHeight(3, 5, 31);   // highestTaken = 30
+  auto toLongs = [](std::span<const std::uint64_t> raw) {
+    std::vector<std::int64_t> out;
+    out.reserve(raw.size());
+    for (std::uint64_t w : raw)
+      out.push_back(static_cast<std::int64_t>(w));
+    return out;
+  };
+  nbt::Tag hmTag = nbt::Tag::makeCompound();
+  add(hmTag, "WORLD_SURFACE",
+      nbt::Tag::makeLongArray(toLongs(savedSurface.rawData())));
+  add(hmTag, "OCEAN_FLOOR",
+      nbt::Tag::makeLongArray(toLongs(savedOcean.rawData())));
+  add(hmTag, "MOTION_BLOCKING", nbt::Tag::makeLongArray({1, 2, 3})); // invalid length
+  add(root.value, "Heightmaps", std::move(hmTag));
+  store->setPayload(pos, nbt::writeRoot(root));
+
+  World world(-64, 320);
+  WorldChunkManager manager(world, store, 2, 10, knownEmptyEntityData);
+  manager.setForced(pos, true);
+  require(waitManager(manager, [&] { return world.isChunkLoaded(pos.x, pos.z); }),
+          "heightmap preservation fixture loads");
+
+  const int wx = pos.x * 16 + 3;
+  const int wz = pos.z * 16 + 5;
+  require(world.height(HeightmapType::WorldSurface, wx, wz) == 42,
+          "valid saved WORLD_SURFACE heightmap is preserved without block rebuild");
+  require(world.height(HeightmapType::OceanFloor, wx, wz) == 30,
+          "valid saved OCEAN_FLOOR heightmap is preserved without block rebuild");
+  require(world.height(HeightmapType::MotionBlocking, wx, wz) == 15,
+          "invalid-length MOTION_BLOCKING heightmap is rebuilt from blocks");
+  require(world.height(HeightmapType::MotionBlockingNoLeaves, wx, wz) == 15,
+          "missing MOTION_BLOCKING_NO_LEAVES heightmap is rebuilt from blocks");
+  require(manager.close().complete, "heightmap fixture closes cleanly");
+}
+
+void testSavedTickDelaysStayRelativeUntilFirstBlockTicking() {
+  auto store = std::make_shared<FakeStore>();
+  const ChunkTicketPos center{25, 4};
+  const ChunkTicketPos missing{center.x + 1, center.z + 1};
+  seedNeighborhood(store, center, 1);
+  store->setPayload(center, makeSavedTickChunkNbt(center));
+  store->erasePayload(missing);
+
+  // Load at gameTime=100 while missing neighbor keeps chunk non-block-ticking.
+  // Advance gameTime to 200 and save: relative delays (5 and 7) must NOT have elapsed!
+  {
+    World world(-64, 320);
+    world.setGameTime(100);
+    WorldChunkManager manager(world, store, 3, 10, knownEmptyEntityData);
+    manager.setForced(center, true);
+    require(waitManager(manager, [&] {
+              return world.isChunkLoaded(center.x, center.z) &&
+                     !manager.tickReadiness(center).blockTicking;
+            }),
+            "relative-tick chunk loads at Full without block-ticking");
+    world.setGameTime(200);
+    manager.serverTick(true, true);
+    require(manager.setBlock({center.x * 16, 1, center.z * 16},
+                             Blocks::GLASS.defaultState()),
+            "dirty edit forces save of pending relative ticks");
+    require(manager.close().complete, "relative-tick phase 1 closes cleanly");
+
+    const DecodedChunk saved = decodeChunkNbt(*store->latestPayload(center));
+    require(saved.blockTicks.size() == 3 && saved.fluidTicks.size() == 1 &&
+                saved.blockTicks[0].delay == 5 &&
+                saved.fluidTicks[0].delay == 7,
+            "unpacked-deferred ticks persist original relative delays across elapsed gameTime");
+  }
+
+  // Reload at gameTime=250 with full 3x3 ring -> unpacks at gameTime=250!
+  store->setPayload(missing, makeChunkNbt(missing));
+  {
+    World world(-64, 320);
+    world.setGameTime(250);
+    WorldChunkManager manager(world, store, 3, 10, knownEmptyEntityData);
+    manager.setForced(center, true);
+    require(waitManager(manager, [&] {
+              return manager.tickReadiness(center).blockTicking;
+            }),
+            "relative-tick phase 2 reaches block-ticking");
+    const ChunkTickSnapshot snap = world.snapshotChunkTicks(center.x, center.z);
+    require(snap.blockTicks.size() == 3 && snap.fluidTicks.size() == 1 &&
+                snap.blockTicks[0].trigger == 255 &&
+                snap.fluidTicks[0].first.trigger == 257,
+            "ticks unpack relative to gameTime when chunk first reaches block-ticking");
+    require(manager.close().complete, "relative-tick phase 2 closes cleanly");
+  }
+}
+
+void testAutoSaveOffPausesNormalSavesAndUnloadsWhileAllowingForcedSave() {
+  // 1) Verify S4D-P1-5 default: saveOnlyOnUnload() defaults to false and
+  //    newly generated resident chunks autosave on normal serverTick!
+  {
+    class FastGen final : public worldgen::ChunkGenerator {
+    public:
+      int minY() const noexcept override { return -64; }
+      int height() const noexcept override { return 384; }
+      void fillFromNoise(worldgen::WorldGenRegion &,
+                         worldgen::ProtoChunk &chunk,
+                         std::int64_t) override {
+        const int bx = chunk.pos().x << 4;
+        const int bz = chunk.pos().z << 4;
+        chunk.setBlockState(bx, 0, bz, Blocks::STONE.defaultState(), 3);
+      }
+    };
+    auto store = std::make_shared<FakeStore>();
+    auto gen = std::make_shared<FastGen>();
+    World world(-64, 320);
+    WorldChunkManager manager(world, store, 2, 4, knownEmptyEntityData, {},
+                              gen);
+    require(!manager.saveOnlyOnUnload(),
+            "S4D-P1-5: saveOnlyOnUnload defaults to false");
+    require(manager.autoSaveEnabled(),
+            "S4D-P1-4: autoSaveEnabled defaults to true");
+    AutosaveLimits immediate;
+    immediate.cooldown = std::chrono::milliseconds(0);
+    manager.setAutosaveLimitsForTest(immediate);
+
+    manager.setForced({0, 0}, true);
+    require(waitManager(manager, [&] { return world.isChunkLoaded(0, 0); }),
+            "generated chunk installs");
+    for (int i = 0; i < 40 && !store->latestPayload({0, 0}).has_value(); ++i) {
+      manager.serverTick(true, true);
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    require(store->latestPayload({0, 0}).has_value(),
+            "S4D-P1-5: newly generated dirty resident chunk autosaves by default");
+    require(manager.close().complete, "S4D-P1-5 generator manager closes");
+  }
+
+  // 2) Verify S4D-P1-4: setAutoSaveEnabled(false) suspends BOTH held autosaves
+  //    AND unload saves/unloads, while saveAllDirtyChunks(true) still forces
+  //    persistence and setAutoSaveEnabled(true) resumes deferred unloads!
+  {
+    auto store = std::make_shared<FakeStore>();
+    const ChunkTicketPos pos{31, 0};
+    store->setPayload(pos, makeChunkNbt(pos));
+    World world(-64, 320);
+    WorldChunkManager manager(world, store, 2, 10, knownEmptyEntityData);
+    AutosaveLimits immediate;
+    immediate.cooldown = std::chrono::milliseconds(0);
+    manager.setAutosaveLimitsForTest(immediate);
+
+    manager.setForced(pos, true);
+    require(waitManager(manager, [&] { return world.isChunkLoaded(pos.x, pos.z); }),
+            "save-off fixture loads");
+
+    manager.setAutoSaveEnabled(false);
+    require(!manager.autoSaveEnabled(), "autoSaveEnabled reflects false");
+    require(manager.setBlock({pos.x * 16, 0, pos.z * 16},
+                             Blocks::DIAMOND_BLOCK.defaultState()),
+            "save-off edit succeeds");
+    for (int i = 0; i < 10; ++i)
+      manager.serverTick(true, true);
+    require(store->writeCallCount() == 0,
+            "save-off suspends normal held dirty autosaves");
+
+    // Drop demand while save-off is active: must neither write nor unload!
+    manager.setForced(pos, false);
+    for (int i = 0; i < 10; ++i) {
+      manager.pump();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    require(store->writeCallCount() == 0,
+            "save-off suspends unload terrain writes");
+    require(world.isChunkLoaded(pos.x, pos.z),
+            "save-off defers chunk unloads");
+
+    // Explicit forced save (/save-all flush) still writes while save-off is active!
+    require(manager.saveAllDirtyChunks(/*flush=*/true) >= 1,
+            "explicit saveAllDirtyChunks persists dirty chunk during save-off");
+    require(store->writeCallCount() == 1,
+            "forced save wrote dirty chunk during save-off");
+    require(world.isChunkLoaded(pos.x, pos.z),
+            "forced save during save-off still does not unload deferred chunk");
+    const DecodedChunk forcedSaved = decodeChunkNbt(store->writes().back());
+    require(forcedSaved.status == DecodeStatus::Ok &&
+                forcedSaved.sections[0].blockStates->palette
+                    [forcedSaved.sections[0].blockStates->cell(0)]
+                        .name == "minecraft:diamond_block",
+            "forced save wrote latest diamond_block edit");
+
+    // Re-enable autosave (/save-on): deferred unload now completes cleanly!
+    manager.setAutoSaveEnabled(true);
+    require(waitManager(manager, [&] { return !world.isChunkLoaded(pos.x, pos.z); }),
+            "save-on resumes deferred chunk eviction");
+    require(manager.close().complete, "save-off/save-on fixture closes cleanly");
+  }
+}
+
 } // namespace
 
 
@@ -5977,8 +6323,16 @@ void testNoDemandUnloadSkipsHeldCooldownAndTickTimeLoop() {
               return world.isChunkLoaded(position.x, position.z);
             }),
             "no-demand tick-time fixture reaches Resident");
+    // S4D-P1-3 keeps disk-loaded ticks relative until blockTicking; schedule a
+    // live tick in the Full chunk so observeTickTime sees live pending ticks
+    // during unload save.
+    require(world.scheduleTick(
+                ScheduledTick{{position.x * 16 + 2, 0, 0},
+                              Blocks::STONE.defaultState().block(),
+                              world.gameTime() + 9, 0, 50}),
+            "no-demand tick-time fixture schedules live pending tick");
     require(world.chunkTickCount(position.x, position.z) > 0,
-            "no-demand tick-time fixture loaded pending ticks");
+            "no-demand tick-time fixture has live pending ticks");
     world.setGameTime(102);
     manager.pump();
     store->setBlockWrites(true);
@@ -6447,6 +6801,10 @@ int main(int argc, char **argv) {
     testGenerationPinPreventsTransientEviction();
     testPlayerMoveDoesNotBlockChunkSaves();
     testAsyncGeneratedChunkWriteFailureSurfacedOnClose();
+    testPostProcessingDeferredUntilBlockTickingAndClearedOnSave();
+    testDiskLoadedChunkPreservesValidHeightmapsAndRebuildsOnlyMissing();
+    testSavedTickDelaysStayRelativeUntilFirstBlockTicking();
+    testAutoSaveOffPausesNormalSavesAndUnloadsWhileAllowingForcedSave();
     if (argc >= 5)
       testRealMovingPistonLifecycle(argv[4], scratch);
     if (argc == 6) {

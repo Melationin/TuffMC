@@ -80,9 +80,26 @@ struct WorldChunk : public BaseChunk {
   std::optional<PersistedChunkLight> persistedLight;
   std::array<std::int16_t, kSectionCapacity> persistedLightSectionIndex{};
   ChunkHeightmaps heightmaps;
+  // 对齐 26.1 LevelChunk.postProcessing：按区段索引存储待后处理的打包局部坐标，
+  // 首次进入 block-ticking（neighbors Full）时执行 postProcessGeneration 并清空。
+  std::vector<std::vector<std::int16_t>> postProcessing;
+  // 对齐 26.1 LevelChunkTicks.pendingTicks：非 block-ticking 状态下载入的相对延迟计划刻，
+  // 直到首次进入 block-ticking（startTickingChunk）时按当前 gameTime 解包。
+  std::vector<terrain::SavedTick> pendingSavedBlockTicks;
+  std::vector<terrain::SavedTick> pendingSavedFluidTicks;
   // 按世界方块坐标索引的区块级方块实体所有权表（零虚表 shared_ptr<BlockEntity>）。
   PosMap<std::shared_ptr<BlockEntity>> blockEntities;
 
+  bool hasPendingPostProcessing() const noexcept {
+    for (const auto &sec : postProcessing) {
+      if (!sec.empty())
+        return true;
+    }
+    return false;
+  }
+  bool hasPendingSavedTicks() const noexcept {
+    return !pendingSavedBlockTicks.empty() || !pendingSavedFluidTicks.empty();
+  }
   void refreshRandomTickMask(int count);
   void refreshPersistedLightIndex(int minSectionY, int numSections);
   int getHeight(HeightmapType type, int x, int z) const;

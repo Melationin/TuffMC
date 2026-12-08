@@ -469,7 +469,8 @@ void World::tickChunks() {
   // forEachBlockTickingChunk（随机刻）之前执行。因此它也在下面的
   // 提前返回之前：无随机刻区块（或 randomTickSpeed == 0）时仍然会刷怪。
   tickNaturalSpawning();
-  const bool checkThunder = canHaveWeather() && isRaining() && isThundering();
+  const bool checkThunder = canHaveWeather() && isRaining() && isThundering() &&
+                            playerGrid_.hasNonSpectatorPlayers();
   if (rules.randomTickSpeed > 0 || checkThunder) {
     const std::uint64_t worldIndexRev = chunkMap_->worldIndexRevision();
     if (cachedWorldIndexRevision_ != worldIndexRev) {
@@ -507,6 +508,26 @@ void World::tickChunks() {
               !observers_->entityTickPositionReady(chunkOrigin))
             continue;
         }
+        // Matches 26.1 ServerChunkCache.tickChunks -> ChunkMap.collectSpawningChunks
+        // (ServerChunkCache.java:389-422, ChunkMap.java:931-1025): lightning only
+        // rolls in chunks whose center (cx*16 + 8, cz*16 + 8) is within 128 horizontal
+        // blocks (distSq < 16384.0) of at least one non-spectator player.
+        const double chunkCenterX = static_cast<double>(entry.x * 16 + 8);
+        const double chunkCenterZ = static_cast<double>(entry.z * 16 + 8);
+        bool playerCloseEnough = false;
+        playerGrid_.forEachNonSpectatorPlayerInBoxXZ(
+            chunkCenterX - 128.0, chunkCenterX + 128.0, chunkCenterZ - 128.0,
+            chunkCenterZ + 128.0, [&](Entity &player) -> bool {
+              const double dx = chunkCenterX - player.position.x;
+              const double dz = chunkCenterZ - player.position.z;
+              if (dx * dx + dz * dz < 16384.0) {
+                playerCloseEnough = true;
+                return false;
+              }
+              return true;
+            });
+        if (!playerCloseEnough)
+          continue;
         if (random.nextInt(100000) == 0) {
           tickThunderAtChunk(entry.x, entry.z);
         }
@@ -532,7 +553,8 @@ void World::syncSkyAndMoonFromTime(bool updateSky) noexcept {
   if (skyDarken != weather_.lastUpdatedSkyDarken)
     skyDarkenOverride_ = true;
   if (!skyDarkenOverride_ && !dimension_.hasFixedTime &&
-      dimension_.defaultClock == "minecraft:overworld") {
+      dimension_.hasSkyLight && !dimension_.defaultClock.empty() &&
+      dimension_.defaultClock != "minecraft:the_end") {
     weather_.baseSkyLightLevel = computeOverworldBaseSkyLightLevel(dayTime());
   }
   if (updateSky)
@@ -595,9 +617,12 @@ void World::tick(bool runsNormally) {
   syncSkyAndMoonFromTime(true);
   if (runsNormally) {
     ++time_;
-    if (dayTime_.has_value())
+    if (!clockTimeReader_ && dayTime_.has_value() && rules.advanceTime) {
       ++(*dayTime_);
-    syncSkyAndMoonFromTime(true);
+      syncSkyAndMoonFromTime(true);
+    } else if (!clockTimeReader_ && !dayTime_.has_value()) {
+      syncSkyAndMoonFromTime(true);
+    }
     if (worldBorder_)
       worldBorder_->tick();
     // 对应 ServerLevel.tickTime -> server.getScheduledEvents().tick(server, time)
@@ -762,51 +787,11 @@ void World::tick(bool runsNormally) {
   if (!emptyPaused) {
     if (runsNormally && dragonFight_)
       dragonFight_->tick(*this);
-    phmap::flat_hash_set<int> withinBorderBefore;
-    if (runsNormally && worldBorder_) {
-      withinBorderBefore.reserve(entities.size());
-      for (const auto &e : entities) {
-        if (e && !e->isRemoved() && worldBorder_->isWithinBounds(e->position))
-          withinBorderBefore.insert(e->id);
-      }
-    }
+    // Matches 26.1 ServerLevel.tickNonPassenger / LivingEntity.baseTick:
+    // world border movement blocking is enforced via WorldBorder collision shapes
+    // during Entity::move (no post-tick pull-back clamp), and OutOfBorder damage is
+    // applied exclusively to players inside LivingEntity::baseTick.
     tickEntities();
-    if (runsNormally && worldBorder_) {
-      const std::vector<std::shared_ptr<Entity>> borderSnapshot = entities;
-      for (const auto &e : borderSnapshot) {
-        if (!e || e->isRemoved())
-          continue;
-        if (withinBorderBefore.contains(e->id) &&
-            !worldBorder_->isWithinBounds(e->position)) {
-          e->setPos(worldBorder_->clampVec3ToBound(e->position));
-          e->setOldPosAndRot();
-          if (entityManager_)
-            entityManager_->updateEntity(*e);
-        }
-        if (!e->isLiving() || !e->isAlive())
-          continue;
-        auto *living = static_cast<LivingEntity *>(e.get());
-        if (auto *sp = dynamic_cast<ServerPlayer *>(living);
-            sp && (sp->creative || sp->isSpectator())) {
-          continue;
-        }
-        if (!worldBorder_->isWithinBounds(living->boundingBox())) {
-          const double dist =
-              worldBorder_->getDistanceToBorder(living->position) +
-              worldBorder_->safeZone();
-          if (dist < 0.0) {
-            const double dpb = worldBorder_->damagePerBlock();
-            if (dpb > 0.0) {
-              const float dmg = static_cast<float>(
-                  std::max(1, static_cast<int>(std::floor(-dist * dpb))));
-              living->hurtServer(*this,
-                                 DamageSource::fromKind(DamageKind::OutOfBorder),
-                                 dmg);
-            }
-          }
-        }
-      }
-    }
     if (runsNormally) {
       if (traceUpdates)
         log.push_back({"block_entities", {}, ""});

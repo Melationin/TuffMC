@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <iostream>
 #include <random>
 #include <span>
 #include <string>
@@ -137,13 +138,6 @@ void renameOver(const std::filesystem::path &from,
     throw nbt::Error("cannot replace " + to.string() + ": " + ec.message());
 }
 
-std::int64_t integerField(const nbt::Tag &compound, const char *key) {
-  const nbt::Tag *tag = compound.get(key);
-  if (!tag || !tag->isInt())
-    throw nbt::Error(std::string("missing or invalid ") + key);
-  return tag->asNumber();
-}
-
 } // namespace
 
 bool SavedData::loadFile(const std::filesystem::path &path) {
@@ -156,9 +150,20 @@ bool SavedData::loadFile(const std::filesystem::path &path) {
   auto parsed = saved_data::readGzipNbt(path);
   if (!parsed)
     return false;
-  // SavedDataStorage 的 DataVersion 校验：允许旧版本经由 DataFixer 升级至 26.1，
-  // 仍拒绝缺失/非整数/负数或未来更高版本。
-  const std::int64_t version = integerField(parsed->value, "DataVersion");
+  if (!parsed->value.isCompound())
+    throw nbt::Error("SavedData root is not a compound: " + path.string());
+  // Java 26.1 SavedDataStorage.readTagFromDisk:
+  // `int version = NbtUtils.getDataVersion(tag, 1343);`
+  // Missing DataVersion defaults to 1343 and is upgraded via DataFixer.
+  std::int64_t version = kDefaultMissingDataVersion;
+  if (const nbt::Tag *dvTag = parsed->value.get("DataVersion")) {
+    if (!dvTag->isInt())
+      throw nbt::Error("missing or invalid DataVersion");
+    version = dvTag->asNumber();
+  } else {
+    parsed->value.put("DataVersion",
+                      nbt::Tag::makeInt(kDefaultMissingDataVersion));
+  }
   const std::int32_t expected = expectedDataVersion();
   if (version < 0 || version > expected)
     throw nbt::Error("unsupported SavedData DataVersion " +
@@ -182,6 +187,20 @@ bool SavedData::loadFile(const std::filesystem::path &path) {
   document_ = *parsed;
   dirty_ = false;
   return true;
+}
+
+bool SavedData::loadFileOrDefault(const std::filesystem::path &path,
+                                  std::string *outError) {
+  try {
+    return loadFile(path);
+  } catch (const std::exception &ex) {
+    if (outError)
+      *outError = ex.what();
+    std::cerr << "Error loading saved data " << path << ": " << ex.what()
+              << '\n';
+    dirty_ = false;
+    return false;
+  }
 }
 
 bool SavedData::saveIfDirty(const std::filesystem::path &path) {

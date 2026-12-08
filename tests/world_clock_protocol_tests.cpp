@@ -1,6 +1,8 @@
 #include "tuff/commands/command.hpp"
 #include "tuff/network/session.hpp"
 #include "tuff/world/chunk/storage.hpp"
+#include "tuff/world/level/server_worlds.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #include <array>
 #include <chrono>
 #include <cassert>
@@ -352,6 +354,96 @@ int main(int argc, char **argv) {
   }
   assert(rejectedMarker);
   std::filesystem::remove_all(markerDirectory);
+
+  // S4C-P1-1 / S4D-P1-10 / S4D-P2-2: ServerWorldSet dimensions read the shared
+  // WorldClocks directly during World::tick (no +1/restore drift) and all
+  // dimensions compute regional difficulty from the shared Overworld clock.
+  {
+    const auto stamp =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto worldDir = std::filesystem::temp_directory_path() /
+                          ("tuff-s4c-p1-1-clocks-" + std::to_string(stamp));
+    std::filesystem::remove_all(worldDir);
+    assert(ensureWorldDirectory(worldDir, 26101));
+
+    ServerWorldOptions opts;
+    opts.withChunkManagers = false;
+    ServerWorldSet worlds = ServerWorldSet::open(worldDir, opts);
+    DimensionLevel *ow = worlds.overworld();
+    DimensionLevel *nether = worlds.find("minecraft:the_nether");
+    DimensionLevel *end = worlds.find("minecraft:the_end");
+    assert(ow && ow->world && nether && nether->world && end && end->world);
+    ow->world->loadChunk(0, 0);
+    nether->world->loadChunk(0, 0);
+    end->world->loadChunk(0, 0);
+
+    // 1. Paused Overworld clock must NOT appear +1 ahead during World::tick.
+    WorldClockState pausedOw;
+    pausedOw.totalTicks = 12000;
+    pausedOw.paused = true;
+    worlds.metadata().worldClocks.setClock(BuiltinWorldClock::Overworld,
+                                           pausedOw);
+    worlds.syncSkyDarken();
+
+    std::int64_t observedDuringTick = -1;
+    ow->world->observers().blockUpdatesBroadcastObserver = [&]() {
+      observedDuringTick = ow->world->dayTime();
+    };
+    worlds.tick(true, true);
+    assert(observedDuringTick == 12000);
+    assert(ow->world->dayTime() == 12000);
+
+    // 2. Unpaused Overworld clock advances once in ServerWorldSet::tick and
+    //    World::tick observes that exact value (12001), never 12002.
+    WorldClockState runningOw = pausedOw;
+    runningOw.paused = false;
+    worlds.metadata().worldClocks.setClock(BuiltinWorldClock::Overworld,
+                                           runningOw);
+    observedDuringTick = -1;
+    worlds.tick(true, true);
+    assert(observedDuringTick == 12001);
+    assert(ow->world->dayTime() == 12001);
+
+    // 3. Regional difficulty in Overworld, Nether, and End uses Overworld clock
+    //    time rather than elapsed gameTime.
+    WorldClockState zeroPaused;
+    zeroPaused.totalTicks = 0;
+    zeroPaused.paused = true;
+    worlds.metadata().worldClocks.setClock(BuiltinWorldClock::Overworld,
+                                           zeroPaused);
+    worlds.metadata().gameTime = 2000000;
+    worlds.setDifficulty(Difficulty::Normal);
+    worlds.tick(true, true);
+    assert(ow->world->overworldClockTime() == 0);
+    assert(nether->world->overworldClockTime() == 0);
+    assert(end->world->overworldClockTime() == 0);
+    const float owDiffZero =
+        ow->world->currentDifficultyAt({0, 64, 0}).getEffectiveDifficulty();
+    const float netherDiffZero =
+        nether->world->currentDifficultyAt({0, 64, 0}).getEffectiveDifficulty();
+    const float endDiffZero =
+        end->world->currentDifficultyAt({0, 64, 0}).getEffectiveDifficulty();
+    // Normal (id=2), globalScale=0, localTime=0, moon clamped by globalScale=0 => 2 * 0.75 = 1.5.
+    assert(std::abs(owDiffZero - 1.5f) < 1.0e-4f);
+    assert(std::abs(netherDiffZero - 1.5f) < 1.0e-4f);
+    assert(std::abs(endDiffZero - 1.5f) < 1.0e-4f);
+
+    WorldClockState highPaused;
+    highPaused.totalTicks = 1512000; // max globalScale = 0.25
+    highPaused.paused = true;
+    worlds.metadata().worldClocks.setClock(BuiltinWorldClock::Overworld,
+                                           highPaused);
+    worlds.syncSkyDarken();
+    assert(nether->world->overworldClockTime() == 1512000);
+    assert(end->world->overworldClockTime() == 1512000);
+    const float netherDiffHigh =
+        nether->world->currentDifficultyAt({0, 64, 0}).getEffectiveDifficulty();
+    const float endDiffHigh =
+        end->world->currentDifficultyAt({0, 64, 0}).getEffectiveDifficulty();
+    assert(netherDiffHigh > 2.0f && endDiffHigh > 2.0f);
+
+    std::filesystem::remove_all(worldDir);
+  }
 
   std::cout << "world clock protocol tests passed ids="
             << data.worldClockIds[0] << ',' << data.worldClockIds[1]

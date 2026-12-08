@@ -1672,21 +1672,15 @@ int SkyLightPropagator::computeSource(std::uint64_t key, int x, int z) const {
     const std::optional<LightSectionView> direct =
         owner.directSectionView(key, sectionY);
     const int baseY = sectionY * 16;
-    bool uniformEmpty = false;
-    if (direct && direct->empty && direct->bits == 0) {
-      const auto &properties = owner.propertiesForState(direct->single);
-      uniformEmpty = properties.supported && properties.dampening == 0 &&
-                     !hasLightFaceRect(properties, 0) &&
-                     !hasLightFaceRect(properties, 1);
-    }
-    if (uniformEmpty) {
-      if (isSourceEdgeOccluded(*top, empty))
-        return baseY + 16;
+    if (!direct)
+      return baseY + 16;
+    // Java 26.1 ChunkSkyLightSources.findLowestSourceY:
+    // if (section.hasOnlyAir()) { topState = AIR; skip section; }
+    // Do NOT test isEdgeOccluded(topState, AIR) before skipping an all-air section.
+    if (direct->empty) {
       top = &empty;
       continue;
     }
-    if (!direct)
-      return baseY + 16;
     for (int localY = 15; localY >= 0; --localY) {
       const BlockLightProperties &bottom = owner.propertiesForState(
           direct->atomicStateAt(lightIndex(x, baseY + localY, z)));
@@ -1729,30 +1723,23 @@ SkyLightPropagator::computeSources(std::uint64_t key) const {
       break;
     }
 
-    if (direct->bits == 0) {
-      const auto &props = owner.propertiesForState(direct->single);
-      const bool uniformEmpty =
-          direct->empty && props.supported && props.dampening == 0 &&
-          !hasLightFaceRect(props, 0) && !hasLightFaceRect(props, 1);
-      if (uniformEmpty) {
-        if (nonEmptyTopCount == 0)
-          continue;
+    // Java 26.1 ChunkSkyLightSources.findLowestSourceY:
+    // when section.hasOnlyAir() (direct->empty), skip the section and reset
+    // remembered topState to AIR without testing isEdgeOccluded(topState, AIR).
+    if (direct->empty) {
+      if (nonEmptyTopCount != 0) {
         for (int col = 0; col < 256; ++col) {
-          if (done[col])
-            continue;
-          if (tops[col] != &empty) {
-            if (isSourceEdgeOccluded(*tops[col], empty)) {
-              result[col] = baseY + 16;
-              done[col] = true;
-              --remainingOpen;
-            } else {
-              tops[col] = &empty;
-            }
-            --nonEmptyTopCount;
+          if (!done[col] && tops[col] != &empty) {
+            tops[col] = &empty;
           }
         }
-        continue;
+        nonEmptyTopCount = 0;
       }
+      continue;
+    }
+
+    if (direct->bits == 0) {
+      const auto &props = owner.propertiesForState(direct->single);
       const bool selfOccludes = isSourceEdgeOccluded(props, props);
       for (int col = 0; col < 256; ++col) {
         if (done[col])
@@ -1776,37 +1763,6 @@ SkyLightPropagator::computeSources(std::uint64_t key) const {
         }
       }
       continue;
-    }
-
-    if (direct->empty && !direct->isDirect()) {
-      bool allUniformEmpty = true;
-      for (BlockState::Id sid : direct->palette) {
-        const auto &props = owner.propertiesForState(sid);
-        if (!props.supported || props.dampening != 0 ||
-            hasLightFaceRect(props, 0) || hasLightFaceRect(props, 1)) {
-          allUniformEmpty = false;
-          break;
-        }
-      }
-      if (allUniformEmpty) {
-        if (nonEmptyTopCount == 0)
-          continue;
-        for (int col = 0; col < 256; ++col) {
-          if (done[col])
-            continue;
-          if (tops[col] != &empty) {
-            if (isSourceEdgeOccluded(*tops[col], empty)) {
-              result[col] = baseY + 16;
-              done[col] = true;
-              --remainingOpen;
-            } else {
-              tops[col] = &empty;
-            }
-            --nonEmptyTopCount;
-          }
-        }
-        continue;
-      }
     }
 
     const std::size_t palCount =

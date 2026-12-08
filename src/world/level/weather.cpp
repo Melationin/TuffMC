@@ -240,6 +240,34 @@ void World::setThunderLevel(float value) noexcept {
   weather_.thunderLevel = clamped;
 }
 
+void World::bindSharedWeather(std::shared_ptr<SharedWeatherData> shared,
+                              bool ownsCycle) noexcept {
+  weather_.sharedData = std::move(shared);
+  weather_.ownsSharedWeatherCycle =
+      weather_.sharedData ? ownsCycle : true;
+  syncWeatherFromShared();
+}
+
+void World::syncWeatherFromShared() noexcept {
+  if (!weather_.sharedData)
+    return;
+  weather_.clearWeatherTime = weather_.sharedData->clearWeatherTime;
+  weather_.raining = weather_.sharedData->raining;
+  weather_.rainTime = weather_.sharedData->rainTime;
+  weather_.thundering = weather_.sharedData->thundering;
+  weather_.thunderTime = weather_.sharedData->thunderTime;
+}
+
+void World::syncSharedFromWeather() noexcept {
+  if (!weather_.sharedData)
+    return;
+  weather_.sharedData->clearWeatherTime = weather_.clearWeatherTime;
+  weather_.sharedData->raining = weather_.raining;
+  weather_.sharedData->rainTime = weather_.rainTime;
+  weather_.sharedData->thundering = weather_.thundering;
+  weather_.sharedData->thunderTime = weather_.thunderTime;
+}
+
 void World::setWeatherParameters(int clearTime, int rainTimeVal,
                                  bool isRainingVal,
                                  bool isThunderingVal) noexcept {
@@ -248,9 +276,11 @@ void World::setWeatherParameters(int clearTime, int rainTimeVal,
   weather_.thunderTime = rainTimeVal; // MinecraftServer.setWeatherParameters sets both.
   weather_.raining = isRainingVal;
   weather_.thundering = isThunderingVal;
+  syncSharedFromWeather();
 }
 
 void World::prepareWeather() noexcept {
+  syncWeatherFromShared();
   if (!canHaveWeather()) {
     weather_.oRainLevel = 0.0f;
     weather_.rainLevel = 0.0f;
@@ -277,16 +307,20 @@ void World::prepareWeather() noexcept {
 }
 
 void World::resetWeatherCycle() noexcept {
+  syncWeatherFromShared();
   weather_.rainTime = 0;
   weather_.raining = false;
   weather_.thunderTime = 0;
   weather_.thundering = false;
+  syncSharedFromWeather();
 }
 
 void World::advanceWeatherCycle() {
+  syncWeatherFromShared();
   const bool wasRaining = isRaining();
   if (canHaveWeather()) {
-    if (rules.advanceWeather) {
+    if (rules.advanceWeather &&
+        (!weather_.sharedData || weather_.ownsSharedWeatherCycle)) {
       int clearTime = weather_.clearWeatherTime;
       int tTime = weather_.thunderTime;
       int rTime = weather_.rainTime;
@@ -322,6 +356,7 @@ void World::advanceWeatherCycle() {
       weather_.clearWeatherTime = clearTime;
       weather_.thundering = isThunderingFlag;
       weather_.raining = isRainingFlag;
+      syncSharedFromWeather();
     }
 
     weather_.oThunderLevel = weather_.thunderLevel;
@@ -481,7 +516,8 @@ DifficultyInstance World::currentDifficultyAt(Pos pos) const noexcept {
     localTime = chunk->inhabitedTime;
     moon = moonBrightness(pos);
   }
-  return DifficultyInstance::create(difficulty, dayTime(), localTime, moon);
+  return DifficultyInstance::create(difficulty, overworldClockTime(), localTime,
+                                    moon);
 }
 
 Pos World::findLightningTargetAround(Pos pos) {

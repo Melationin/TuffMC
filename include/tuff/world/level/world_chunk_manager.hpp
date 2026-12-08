@@ -269,6 +269,11 @@ public:
     saveOnlyOnUnload_ = enabled;
   }
   bool saveOnlyOnUnload() const noexcept { return saveOnlyOnUnload_; }
+  void setAutoSaveEnabled(bool enabled) noexcept { autoSaveEnabled_ = enabled; }
+  bool autoSaveEnabled() const noexcept { return autoSaveEnabled_; }
+  // 显式强制保存全部脏受管区块及脱载脏 POI（对齐 26.1 ChunkMap.saveAllChunks，
+  // 不受 autoSaveEnabled_ / saveOnlyOnUnload_ / 冷却期限制；flush=true 时等待落盘并 syncAll）。
+  std::size_t saveAllDirtyChunks(bool flush = false);
 
   // 显式关服流程可等待已接收的 I/O 完成。会先拒绝新需求与迟到的加载安装，随后
   // 保存所有脏的受管区块（包括仍持有加载票的区块）。存在保存失败或阻塞的区块会
@@ -336,6 +341,7 @@ private:
     bool needsLightSave = false;
     bool generated = false;
     bool directEncode = false;
+    bool hadPostProcessing = false;
     std::uint64_t savedBlockLightRevision = 0;
     std::uint64_t savedSkyLightRevision = 0;
   };
@@ -392,6 +398,15 @@ private:
   void refreshReadinessAround(const ChunkTicketPos &position);
   void refreshReadinessForChanges(std::span<const ChunkLevelChange> loading,
                                   std::span<const ChunkLevelChange> simulation);
+  // 对齐 26.1 ChunkMap.prepareTickingChunk：区块首次进入 block-ticking（neighbors Full）时
+  // 顺序执行 LevelChunk.postProcessGeneration 与 ServerLevel.startTickingChunk（解包相对延迟计划刻）。
+  void prepareTickingChunk(const ChunkTicketPos &position);
+  void postProcessChunkGeneration(const ChunkTicketPos &position,
+                                  World::Chunk &worldChunk,
+                                  ManagedChunk &managed);
+  void startTickingChunk(const ChunkTicketPos &position,
+                         World::Chunk &worldChunk, ManagedChunk &managed);
+  void flushOffTerrainPois();
 
   // 在线世界生成：主线程非阻塞向 WorldGenScheduler 提交/取消需求与优先中心，
   // 并在 pump() 阶段排空完成结果后经 ChunkLifecycleController 安装。
@@ -460,7 +475,10 @@ private:
   int lastKeepRadius_ = 15;
   bool keepCentersSyncedWithScheduler_ = false;
   std::atomic<int> generationThreads_{0};
-  bool saveOnlyOnUnload_ = true;
+  bool saveOnlyOnUnload_ = false;
+  bool autoSaveEnabled_ = true;
+  bool unpackingSavedTicks_ = false;
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> dirtyOffTerrainPois_;
   ChunkGenerationStats lastGenerationStats_;
   phmap::flat_hash_set<PlayerTicketId> ignoredSpectators_;
 };

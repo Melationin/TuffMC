@@ -7,9 +7,11 @@
 /// and must NEVER modify disk bytes during assessment.
 
 #include "tuff/core/asset_locator.hpp"
+#include "tuff/core/nbt.hpp"
 #include "tuff/world/storage/world_layout.hpp"
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -96,6 +98,31 @@ struct WorldCompatReport {
   std::string formatText() const;
   std::string formatJson() const;
 };
+
+struct LevelDatReadResult {
+  std::optional<nbt::RootTag> root;
+  bool usedFallback = false;
+  bool restoredPrimary = false;
+  std::filesystem::path usedPath;
+  std::string primaryError;
+  std::string fallbackError;
+};
+
+/// Safely restores `level.dat` from `level.dat_old`, moving any existing
+/// corrupt `level.dat` aside to `level.dat_corrupted_<timestamp>` first
+/// (mirrors Java 26.1 `LevelStorageAccess.restoreLevelDataFromOld`).
+/// Returns true if `level.dat` was restored.
+bool restoreLevelDataFromOld(const WorldLayout &layout,
+                             std::string *outError = nullptr);
+
+/// Unified `level.dat` -> `level.dat_old` reader shared across compatibility
+/// checks, metadata loading, and world upgrading (mirrors Java 26.1
+/// `LevelStorageAccess.getUnfixedDataTagWithFallback`).
+/// Strictly read-only when `restorePrimaryFromBackup` is false.
+/// When `restorePrimaryFromBackup` is true and fallback succeeds, safely
+/// restores `level.dat` from `level.dat_old`.
+LevelDatReadResult readLevelDatWithFallback(const WorldLayout &layout,
+                                            bool restorePrimaryFromBackup = false);
 
 /// Pure read-only compatibility assessment of a world directory.
 /// Never creates, writes, or modifies any files or directories.

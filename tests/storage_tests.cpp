@@ -1,6 +1,9 @@
 #include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/chunk/region.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/chunk/storage.hpp"
+#include "tuff/world/storage/world_compat.hpp"
+#include "tuff/world/storage/world_upgrader.hpp"
 #include <algorithm>
 #include <cassert>
 #include <bit>
@@ -1119,6 +1122,244 @@ int main() try {
     assert(migrated.playersNetherPortalCreativeDelay == 5);
 
     std::filesystem::remove_all(rulesDir, ec);
+  }
+
+  // S4C-P1-4: Unified level.dat_old fallback across assessWorld,
+  // loadWorldMetadata (read-only vs restore), and WorldUpgrader::run.
+  {
+    const auto dir =
+        std::filesystem::temp_directory_path() / "redstone-s4c-p1-4-fallback";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    assert(ensureWorldDirectory(dir, 12345LL));
+    WorldMetadata meta = loadWorldMetadata(dir);
+    setWorldMetadataTime(meta, 321);
+    saveWorldMetadata(dir, meta); // writes level.dat (and level.dat_old)
+    // Save again so level.dat_old also has gameTime == 321.
+    saveWorldMetadata(dir, meta);
+
+    const Bytes corruptPayload{'b', 'a', 'd', '_', 'l', 'e', 'v', 'e', 'l'};
+    write(dir / "level.dat", corruptPayload);
+
+    auto readFileBytes = [](const std::filesystem::path &p) {
+      std::ifstream in(p, std::ios::binary);
+      assert(static_cast<bool>(in));
+      return Bytes(std::istreambuf_iterator<char>(in),
+                   std::istreambuf_iterator<char>());
+    };
+
+    // 1) assessWorld falls back purely read-only.
+    const auto rep = storage::assessWorld(
+        storage::WorldLayout::detect(dir), nullptr,
+        storage::AccessIntent::CheckOnly);
+    assert(rep.tier == storage::CompatTier::A_ReadWrite);
+    assert(rep.usedLevelDatOld);
+    assert(readFileBytes(dir / "level.dat") == corruptPayload);
+
+    // 2) loadWorldMetadata default is strictly read-only and falls back.
+    const WorldMetadata roMeta = loadWorldMetadata(dir);
+    assert(roMeta.gameTime == 321);
+    assert(roMeta.usedLevelDatOld);
+    assert(!roMeta.restoredLevelDatFromOld);
+    assert(readFileBytes(dir / "level.dat") == corruptPayload);
+
+    // 3) loadWorldMetadata(..., restoreLevelDatFromOld=true) restores level.dat
+    // and moves corrupt level.dat to level.dat_corrupted_*.
+    const WorldMetadata rwMeta = loadWorldMetadata(dir, true);
+    assert(rwMeta.gameTime == 321);
+    assert(rwMeta.usedLevelDatOld);
+    assert(rwMeta.restoredLevelDatFromOld);
+    assert(readFileBytes(dir / "level.dat") != corruptPayload);
+    bool foundCorruptedBackup = false;
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+      if (entry.path().filename().string().starts_with("level.dat_corrupted_"))
+        foundCorruptedBackup = true;
+    }
+    assert(foundCorruptedBackup);
+    const WorldMetadata afterRestore = loadWorldMetadata(dir);
+    assert(afterRestore.gameTime == 321);
+    assert(!afterRestore.usedLevelDatOld);
+
+    // 4) WorldUpgrader::run on already-26.1 world with corrupt level.dat restores it.
+    write(dir / "level.dat", corruptPayload);
+    {
+      storage::WorldUpgradeOptions opts;
+      opts.worldRoot = dir;
+      opts.createBackup = false;
+      const auto upRes = storage::WorldUpgrader::run(opts);
+      assert(upRes.ok && !upRes.rolledBack);
+      const WorldMetadata healed = loadWorldMetadata(dir);
+      assert(healed.gameTime == 321);
+      assert(!healed.usedLevelDatOld);
+    }
+
+    // 5) WorldUpgrader::run on legacy world with corrupt level.dat + valid legacy level.dat_old
+    // must not abort when reading level.dat throws and must preserve valid level.dat_old.
+    const auto legacyDir = std::filesystem::temp_directory_path() /
+                           "redstone-s4c-p1-4-legacy-upgrader";
+    std::filesystem::remove_all(legacyDir, ec);
+    std::filesystem::create_directories(legacyDir / "region");
+    {
+      nbt::RootTag oldLevel;
+      oldLevel.value = nbt::Tag::makeCompound();
+      nbt::Tag data = nbt::Tag::makeCompound();
+      data.put("DataVersion", nbt::Tag::makeInt(2230));
+      data.put("version", nbt::Tag::makeInt(19133));
+      data.put("Time", nbt::Tag::makeLong(777));
+      data.put("LevelName", nbt::Tag::makeString("LegacyFallback"));
+      oldLevel.value.put("Data", std::move(data));
+      saved_data::writeGzipNbtAtomic(legacyDir / "level.dat_old", oldLevel,
+                                     false);
+      write(legacyDir / "level.dat", corruptPayload);
+    }
+    {
+      storage::WorldUpgradeOptions opts;
+      opts.worldRoot = legacyDir;
+      opts.createBackup = false;
+      const auto upRes = storage::WorldUpgrader::run(opts);
+      assert(upRes.ok && !upRes.rolledBack);
+      const WorldMetadata upgraded = loadWorldMetadata(legacyDir);
+      assert(upgraded.gameTime == 777);
+      assert(!upgraded.usedLevelDatOld);
+      // level.dat_old must remain valid NBT (not overwritten with corruptPayload).
+      const auto oldDoc = saved_data::readGzipNbt(legacyDir / "level.dat_old");
+      assert(oldDoc.has_value() && oldDoc->value.isCompound());
+    }
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::remove_all(legacyDir, ec);
+  }
+
+  // S4C-P1-8: WorldUpgrader eraseCache strips Heightmaps, isLightOn,
+  // section BlockLight & SkyLight and rewrites already-current-DV chunks.
+  {
+    const auto dir =
+        std::filesystem::temp_directory_path() / "redstone-s4c-p1-8-erase-cache";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    assert(ensureWorldDirectory(dir, 42LL));
+    const auto regDir =
+        storage::WorldLayout(dir).regionDir("minecraft:overworld");
+    std::filesystem::create_directories(regDir);
+
+    nbt::RootTag chunkDoc;
+    chunkDoc.value = nbt::Tag::makeCompound();
+    chunkDoc.value.put("DataVersion", nbt::Tag::makeInt(4786));
+    chunkDoc.value.put("xPos", nbt::Tag::makeInt(0));
+    chunkDoc.value.put("zPos", nbt::Tag::makeInt(0));
+    chunkDoc.value.put("yPos", nbt::Tag::makeInt(-4));
+    chunkDoc.value.put("Status", nbt::Tag::makeString("minecraft:full"));
+    chunkDoc.value.put("isLightOn", nbt::Tag::makeByte(1));
+    nbt::Tag hm = nbt::Tag::makeCompound();
+    hm.put("WORLD_SURFACE", nbt::Tag::makeLongArray({1, 2, 3}));
+    chunkDoc.value.put("Heightmaps", std::move(hm));
+    nbt::Tag sec = nbt::Tag::makeCompound();
+    sec.put("Y", nbt::Tag::makeByte(0));
+    sec.put("BlockLight", nbt::Tag::makeByteArray(std::vector<std::int8_t>(2048, 0x11)));
+    sec.put("SkyLight", nbt::Tag::makeByteArray(std::vector<std::int8_t>(2048, 0x77)));
+    std::vector<nbt::Tag> secList;
+    secList.push_back(std::move(sec));
+    chunkDoc.value.put("sections", nbt::Tag::makeList(10, std::move(secList)));
+    assert(region::writeChunkNbt(regDir, 0, 0, nbt::writeRoot(chunkDoc)).wrote);
+
+    storage::WorldUpgradeOptions opts;
+    opts.worldRoot = dir;
+    opts.createBackup = false;
+    opts.eraseCache = true;
+    const auto res1 = storage::WorldUpgrader::run(opts);
+    assert(res1.ok && !res1.rolledBack);
+    assert(res1.upgradedChunks == 1);
+    assert(res1.skippedChunks == 0);
+
+    const auto rr = region::readChunkNbt(regDir, 0, 0);
+    assert(rr.status == region::ReadStatus::Found);
+    const nbt::RootTag stripped = nbt::parseRoot(rr.nbt);
+    assert(!stripped.value.contains("Heightmaps"));
+    assert(!stripped.value.contains("isLightOn"));
+    const nbt::Tag *sections = stripped.value.get("sections");
+    assert(sections && sections->isList() && sections->asList().size() == 1);
+    const nbt::Tag &sec0 = sections->asList()[0];
+    assert(!sec0.contains("BlockLight"));
+    assert(!sec0.contains("SkyLight"));
+
+    // Second pass with eraseCache=true on already-erased DV 4786 chunk skips rewrite.
+    const auto res2 = storage::WorldUpgrader::run(opts);
+    assert(res2.ok && !res2.rolledBack);
+    assert(res2.upgradedChunks == 0);
+    assert(res2.skippedChunks == 1);
+
+    std::filesystem::remove_all(dir, ec);
+  }
+
+  // S4C-P1-9: SavedData missing DataVersion defaults to 1343, and corrupt
+  // SavedData files recover to defaults without stopping world load.
+  {
+    const auto dir =
+        std::filesystem::temp_directory_path() / "redstone-s4c-p1-9-saveddata";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    assert(ensureWorldDirectory(dir, 9999LL));
+
+    // 1) world_clocks.dat missing DataVersion defaults to 1343 and upgrades cleanly.
+    const auto clocksPath = dir / "data" / "minecraft" / "world_clocks.dat";
+    {
+      nbt::RootTag doc;
+      doc.value = nbt::Tag::makeCompound();
+      nbt::Tag data = nbt::Tag::makeCompound();
+      nbt::Tag ow = nbt::Tag::makeCompound();
+      ow.put("total_ticks", nbt::Tag::makeLong(9876));
+      ow.put("paused", nbt::Tag::makeByte(0));
+      data.put("minecraft:overworld", std::move(ow));
+      doc.value.put("data", std::move(data));
+      saved_data::writeGzipNbtAtomic(clocksPath, doc, false);
+    }
+    const WorldClocks clocksNoDv = WorldClocks::load(clocksPath);
+    assert(clocksNoDv.state(BuiltinWorldClock::Overworld).totalTicks == 9876);
+
+    // 2) game_rules.dat missing DataVersion defaults to 1343 and upgrades cleanly.
+    const auto rulesPath = gameRulesPath(dir);
+    {
+      nbt::RootTag doc;
+      doc.value = nbt::Tag::makeCompound();
+      nbt::Tag data = nbt::Tag::makeCompound();
+      data.put("minecraft:random_tick_speed", nbt::Tag::makeInt(9));
+      doc.value.put("data", std::move(data));
+      saved_data::writeGzipNbtAtomic(rulesPath, doc, false);
+    }
+    const WorldGameRules rulesNoDv = loadWorldGameRules(rulesPath);
+    assert(rulesNoDv.randomTickSpeed == 9);
+
+    // 3) Corrupt world_clocks.dat, weather.dat, game_rules.dat recover to
+    // defaults during loadWorldMetadata without stopping world load or
+    // overwriting the corrupt files.
+    const Bytes garbage{'c', 'o', 'r', 'r', 'u', 'p', 't', '!'};
+    const auto weatherPath = dir / "data" / "minecraft" / "weather.dat";
+    write(clocksPath, garbage);
+    write(weatherPath, garbage);
+    write(rulesPath, garbage);
+
+    std::string clockErr;
+    const WorldClocks recoveredClocks =
+        WorldClocks::loadOrDefault(clocksPath, &clockErr);
+    assert(!clockErr.empty());
+    assert(recoveredClocks.state(BuiltinWorldClock::Overworld).totalTicks == 0);
+
+    const WorldMetadata meta = loadWorldMetadata(dir);
+    assert(meta.seed == 9999LL);
+    assert(meta.worldClocks.state(BuiltinWorldClock::Overworld).totalTicks == 0);
+    assert(!meta.raining && !meta.thundering);
+    assert(meta.gameRules.randomTickSpeed == 3);
+
+    auto readFileBytes = [](const std::filesystem::path &p) {
+      std::ifstream in(p, std::ios::binary);
+      assert(static_cast<bool>(in));
+      return Bytes(std::istreambuf_iterator<char>(in),
+                   std::istreambuf_iterator<char>());
+    };
+    assert(readFileBytes(clocksPath) == garbage);
+    assert(readFileBytes(weatherPath) == garbage);
+    assert(readFileBytes(rulesPath) == garbage);
+
+    std::filesystem::remove_all(dir, ec);
   }
   return 0;
 } catch (const std::exception &failure) {

@@ -1269,6 +1269,34 @@ bool patchChunkTicks(nbt::RootTag &root, const TickListPatch &patch,
   return true;
 }
 
+bool patchChunkPostProcessing(
+    nbt::RootTag &root,
+    std::span<const std::vector<std::int16_t>> postProcessing,
+    std::string &error) {
+  error.clear();
+  if (!root.value.isCompound()) {
+    error = "chunk root is not a compound";
+    return false;
+  }
+  nbt::Tag postProcTag =
+      nbt::Tag::makeList(postProcessing.empty() ? 0 : 9);
+  auto &outer = postProcTag.asList();
+  outer.reserve(postProcessing.size());
+  for (const auto &sectionOffsets : postProcessing) {
+    if (sectionOffsets.empty()) {
+      outer.push_back(nbt::Tag::makeList(0));
+      continue;
+    }
+    std::vector<nbt::Tag> shorts;
+    shorts.reserve(sectionOffsets.size());
+    for (std::int16_t packed : sectionOffsets)
+      shorts.push_back(nbt::Tag::makeShort(packed));
+    outer.push_back(nbt::Tag::makeList(2, std::move(shorts)));
+  }
+  setCompoundField(root.value, "PostProcessing", std::move(postProcTag));
+  return true;
+}
+
 bool patchBlockEntities(nbt::RootTag &root,
                         std::span<const nbt::Tag> blockEntities,
                         std::string &error) {

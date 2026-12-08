@@ -23,6 +23,7 @@
 #include <ctime>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -675,6 +676,69 @@ stopwatchStoreMap() {
   return map;
 }
 
+bool eraseSectionListLightCaches(nbt::Tag &container, const char *listKey) {
+  bool changed = false;
+  if (nbt::Tag *sections = container.get(listKey);
+      sections && sections->isList()) {
+    for (nbt::Tag &section : sections->asList()) {
+      if (!section.isCompound())
+        continue;
+      if (section.erase("BlockLight"))
+        changed = true;
+      if (section.erase("SkyLight"))
+        changed = true;
+    }
+  }
+  return changed;
+}
+
+// Mirrors Java 26.1 `WorldUpgrader.verifyChunkPos` + `verifyChunkPosAndEraseCache`.
+void verifyChunkPos(const nbt::Tag &chunkRoot, int cx, int cz) {
+  const nbt::Tag *posContainer = &chunkRoot;
+  if (!chunkRoot.contains("xPos") && !chunkRoot.contains("zPos")) {
+    if (const nbt::Tag *level = chunkRoot.get("Level");
+        level && level->isCompound()) {
+      posContainer = level;
+    }
+  }
+  const nbt::Tag *xTag = posContainer->get("xPos");
+  const nbt::Tag *zTag = posContainer->get("zPos");
+  const int storedX =
+      (xTag && xTag->isInteger()) ? static_cast<int>(xTag->asNumber()) : 0;
+  const int storedZ =
+      (zTag && zTag->isInteger()) ? static_cast<int>(zTag->asNumber()) : 0;
+  if (storedX != cx || storedZ != cz) {
+    std::cerr << "Warning: Chunk (" << cx << "," << cz
+              << ") has invalid position (" << storedX << "," << storedZ
+              << ")\n";
+  }
+}
+
+bool eraseChunkCacheFields(nbt::Tag &chunkRoot) {
+  if (!chunkRoot.isCompound())
+    return false;
+  bool changed = false;
+  if (chunkRoot.erase("Heightmaps"))
+    changed = true;
+  if (chunkRoot.erase("isLightOn"))
+    changed = true;
+  if (eraseSectionListLightCaches(chunkRoot, "sections"))
+    changed = true;
+  if (eraseSectionListLightCaches(chunkRoot, "Sections"))
+    changed = true;
+  if (nbt::Tag *level = chunkRoot.get("Level"); level && level->isCompound()) {
+    if (level->erase("Heightmaps"))
+      changed = true;
+    if (level->erase("isLightOn"))
+      changed = true;
+    if (eraseSectionListLightCaches(*level, "Sections"))
+      changed = true;
+    if (eraseSectionListLightCaches(*level, "sections"))
+      changed = true;
+  }
+  return changed;
+}
+
 } // namespace
 
 void normalizeWorldGenSettingsDocument(nbt::RootTag &document,
@@ -758,9 +822,16 @@ bool loadWeatherSavedData(const WorldLayout &layout, WeatherState &out,
   if (!doc->value.isCompound())
     throw nbt::Error("weather.dat root must be a compound");
   const nbt::Tag *dvTag = doc->value.get("DataVersion");
-  const std::int64_t dv =
-      (dvTag && dvTag->isInteger()) ? dvTag->asNumber() : 0;
-  if (dv > kCurrentWorldDataVersion) {
+  std::int64_t dv = SavedData::kDefaultMissingDataVersion;
+  if (dvTag) {
+    if (!dvTag->isInteger())
+      throw nbt::Error("invalid weather DataVersion");
+    dv = dvTag->asNumber();
+  } else {
+    doc->value.put("DataVersion",
+                   nbt::Tag::makeInt(SavedData::kDefaultMissingDataVersion));
+  }
+  if (dv < 0 || dv > kCurrentWorldDataVersion) {
     throw nbt::Error("unsupported future weather DataVersion: " +
                      std::to_string(dv));
   }
@@ -859,9 +930,16 @@ bool loadCustomBossEventsSavedData(const WorldLayout &layout,
   if (!doc->value.isCompound())
     throw nbt::Error("custom_boss_events.dat root must be a compound");
   const nbt::Tag *dvTag = doc->value.get("DataVersion");
-  const std::int64_t dv =
-      (dvTag && dvTag->isInteger()) ? dvTag->asNumber() : 0;
-  if (dv > kCurrentWorldDataVersion) {
+  std::int64_t dv = SavedData::kDefaultMissingDataVersion;
+  if (dvTag) {
+    if (!dvTag->isInteger())
+      throw nbt::Error("invalid custom_boss_events DataVersion");
+    dv = dvTag->asNumber();
+  } else {
+    doc->value.put("DataVersion",
+                   nbt::Tag::makeInt(SavedData::kDefaultMissingDataVersion));
+  }
+  if (dv < 0 || dv > kCurrentWorldDataVersion) {
     throw nbt::Error("unsupported future custom_boss_events DataVersion: " +
                      std::to_string(dv));
   }
@@ -1010,9 +1088,16 @@ bool loadStopwatchesSavedData(const WorldLayout &layout,
   if (!doc->value.isCompound())
     throw nbt::Error("stopwatches.dat root must be a compound");
   const nbt::Tag *dvTag = doc->value.get("DataVersion");
-  const std::int64_t dv =
-      (dvTag && dvTag->isInteger()) ? dvTag->asNumber() : 0;
-  if (dv > kCurrentWorldDataVersion) {
+  std::int64_t dv = SavedData::kDefaultMissingDataVersion;
+  if (dvTag) {
+    if (!dvTag->isInteger())
+      throw nbt::Error("invalid stopwatches DataVersion");
+    dv = dvTag->asNumber();
+  } else {
+    doc->value.put("DataVersion",
+                   nbt::Tag::makeInt(SavedData::kDefaultMissingDataVersion));
+  }
+  if (dv < 0 || dv > kCurrentWorldDataVersion) {
     throw nbt::Error("unsupported future stopwatches DataVersion: " +
                      std::to_string(dv));
   }
@@ -1110,32 +1195,36 @@ WorldUpgradeResult WorldUpgrader::run(const WorldUpgradeOptions &options) {
 
   if (compat.tier == CompatTier::A_ReadWrite &&
       !options.recreateRegionFiles && !options.eraseCache) {
+    if (compat.usedLevelDatOld) {
+      std::string restoreErr;
+      if (!restoreLevelDataFromOld(layout, &restoreErr)) {
+        result.errorMessage =
+            "failed restoring level.dat from level.dat_old: " + restoreErr;
+        return result;
+      }
+    }
     result.ok = true;
     return result;
   }
 
-  // Load level.dat (or fallback level.dat_old) before making any changes.
-  nbt::RootTag levelRoot;
-  std::string levelName = options.worldRoot.filename().string();
-  try {
-    auto doc = saved_data::readGzipNbt(layout.levelDat());
-    if (!doc.has_value() || !doc->value.isCompound())
-      doc = saved_data::readGzipNbt(layout.levelDatOld());
-    if (!doc.has_value() || !doc->value.isCompound()) {
-      result.errorMessage = "cannot read level.dat or level.dat_old";
-      return result;
-    }
-    levelRoot = std::move(*doc);
-    if (const nbt::Tag *data = levelRoot.value.get("Data");
-        data && data->isCompound()) {
-      if (const nbt::Tag *ln = data->get("LevelName");
-          ln && ln->isString() && !ln->asStringView().empty()) {
-        levelName = ln->asString();
-      }
-    }
-  } catch (const std::exception &ex) {
-    result.errorMessage = std::string("failed reading level.dat: ") + ex.what();
+  // Load level.dat (or fallback level.dat_old) before making any changes,
+  // using the same non-throwing fallback helper as assessWorld/loadWorldMetadata.
+  const LevelDatReadResult levelRead =
+      readLevelDatWithFallback(layout, /*restorePrimaryFromBackup=*/false);
+  if (!levelRead.root.has_value() || !levelRead.root->value.isCompound()) {
+    result.errorMessage = "cannot read level.dat (" + levelRead.primaryError +
+                          ") or level.dat_old (" + levelRead.fallbackError +
+                          ")";
     return result;
+  }
+  nbt::RootTag levelRoot = *levelRead.root;
+  std::string levelName = options.worldRoot.filename().string();
+  if (const nbt::Tag *data = levelRoot.value.get("Data");
+      data && data->isCompound()) {
+    if (const nbt::Tag *ln = data->get("LevelName");
+        ln && ln->isString() && !ln->asStringView().empty()) {
+      levelName = ln->asString();
+    }
   }
 
   const auto reportProgress = [&](std::string phase, std::string dimId,
@@ -1675,7 +1764,23 @@ WorldUpgradeResult WorldUpgrader::run(const WorldUpgradeOptions &options) {
               chunkDoc.value, isEntities ? FixDomain::Entity : FixDomain::Chunk);
           const bool needsFix =
               !dv.has_value() || *dv < kCurrentWorldDataVersion;
-          if (needsFix || options.recreateRegionFiles) {
+          if (needsFix) {
+            if (isEntities) {
+              (void)DataFixer::upgradeEntityChunkNbt(chunkDoc);
+              chunkDoc.value.put("DataVersion",
+                                 nbt::Tag::makeInt(kCurrentWorldDataVersion));
+            } else {
+              (void)DataFixer::upgradeChunkNbt(chunkDoc, dimId);
+            }
+          }
+          bool cacheErased = false;
+          if (!isEntities) {
+            verifyChunkPos(chunkDoc.value, cx, cz);
+            if (options.eraseCache) {
+              cacheErased = eraseChunkCacheFields(chunkDoc.value);
+            }
+          }
+          if (needsFix || cacheErased || options.recreateRegionFiles) {
             if (!mcaBackedUp) {
               rollback.backupFileForInPlaceEdit(mcaPath);
               mcaBackedUp = true;
@@ -1685,15 +1790,6 @@ WorldUpgradeResult WorldUpgrader::run(const WorldUpgradeOptions &options) {
             if (std::filesystem::exists(mccPath, ec))
               rollback.backupFileForInPlaceEdit(mccPath);
 
-            if (needsFix) {
-              if (isEntities) {
-                (void)DataFixer::upgradeEntityChunkNbt(chunkDoc);
-                chunkDoc.value.put("DataVersion",
-                                   nbt::Tag::makeInt(kCurrentWorldDataVersion));
-              } else {
-                (void)DataFixer::upgradeChunkNbt(chunkDoc, dimId);
-              }
-            }
             const auto outBytes = nbt::writeRoot(chunkDoc);
             (void)region::writeChunkNbt(dir, cx, cz, outBytes);
             ++result.upgradedChunks;
@@ -1741,8 +1837,13 @@ WorldUpgradeResult WorldUpgrader::run(const WorldUpgradeOptions &options) {
     verTag.put("Snapshot", nbt::Tag::makeByte(0));
     finalData->put("Version", std::move(verTag));
 
+    if (levelRead.usedFallback) {
+      // Preserve any corrupt level.dat as level.dat_corrupted_<timestamp>
+      // and avoid overwriting the valid level.dat_old with corrupt bytes.
+      (void)restoreLevelDataFromOld(layout);
+    }
     saved_data::writeGzipNbtAtomic(layout.levelDat(), levelRoot,
-                                   /*keepOldBackup=*/true);
+                                   /*keepOldBackup=*/!levelRead.usedFallback);
     rollback.cleanup();
     result.ok = true;
     return result;

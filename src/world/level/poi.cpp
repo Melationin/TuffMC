@@ -469,6 +469,8 @@ PoiChunkColumn::candidateSections(std::uint32_t queryTypeMask) const noexcept {
 DecodedPoiChunk decodePoiChunk(std::span<const std::uint8_t> nbtBytes,
                                int minSectionY, int maxSectionYInclusive) {
   DecodedPoiChunk out;
+  constexpr int kMinSupportedPoiDataVersion = 1945;
+  constexpr int kCurrentPoiDataVersion = 4786;
   try {
     const nbt::RootTag root = nbt::parseRoot(nbtBytes);
     if (!root.value.isCompound()) {
@@ -476,22 +478,110 @@ DecodedPoiChunk decodePoiChunk(std::span<const std::uint8_t> nbtBytes,
       out.detail = "poi chunk root is not a compound";
       return out;
     }
-    const nbt::Tag *dv = root.value.get("DataVersion");
-    if (!dv || !dv->isInt()) {
-      out.status = DecodedPoiChunk::Status::Corrupt;
-      out.detail = "poi chunk missing integer DataVersion";
-      return out;
+    int sourceVersion = kMinSupportedPoiDataVersion;
+    bool missingDataVersion = false;
+    if (const nbt::Tag *dv = root.value.get("DataVersion")) {
+      if (!dv->isInt()) {
+        out.status = DecodedPoiChunk::Status::Corrupt;
+        out.detail = "poi chunk DataVersion is not an integer";
+        return out;
+      }
+      sourceVersion = static_cast<int>(dv->asNumber());
+    } else {
+      missingDataVersion = true;
     }
-    out.dataVersion = static_cast<int>(dv->asNumber());
-    if (out.dataVersion != 4786) {
+    out.sourceDataVersion = sourceVersion;
+    if (sourceVersion < kMinSupportedPoiDataVersion ||
+        sourceVersion > kCurrentPoiDataVersion) {
       out.status = DecodedPoiChunk::Status::Unsupported;
       out.detail =
-          "unsupported poi chunk DataVersion: " + std::to_string(out.dataVersion);
+          "unsupported poi chunk DataVersion: " + std::to_string(sourceVersion);
       return out;
     }
+    out.upgraded = missingDataVersion || sourceVersion < kCurrentPoiDataVersion;
+    out.dataVersion = kCurrentPoiDataVersion;
+
+    auto parseRecordsList = [&](const std::vector<nbt::Tag> &recordsList,
+                                DecodedPoiSection &decodedSec) -> bool {
+      decodedSec.entries.reserve(recordsList.size());
+      for (const nbt::Tag &recTag : recordsList) {
+        if (!recTag.isCompound()) {
+          out.status = DecodedPoiChunk::Status::Corrupt;
+          out.detail = "poi record entry is not a compound";
+          return false;
+        }
+        const nbt::Tag *posTag = recTag.get("pos");
+        const nbt::Tag *typeTag = recTag.get("type");
+        if (!posTag || !posTag->isIntArray() || posTag->asInts().size() != 3 ||
+            !typeTag || !typeTag->isString()) {
+          out.status = DecodedPoiChunk::Status::Corrupt;
+          out.detail = "poi record malformed pos or type";
+          return false;
+        }
+        std::string_view typeName = typeTag->asStringView();
+        // 26.1 PoiTypeRemoveFix (v3097): strip obsolete unemployed/nitwit records.
+        if (sourceVersion < 3097 &&
+            (typeName == "minecraft:unemployed" || typeName == "unemployed" ||
+             typeName == "minecraft:nitwit" || typeName == "nitwit")) {
+          continue;
+        }
+        // 26.1 PoiTypeRenameFix (v2209): rename bee_hive -> beehive.
+        if (sourceVersion < 2209 &&
+            (typeName == "minecraft:bee_hive" || typeName == "bee_hive")) {
+          typeName = "minecraft:beehive";
+        }
+        const PoiTypeId poiType = poiTypeFromName(typeName);
+        if (poiType == PoiTypeId::None) {
+          out.status = DecodedPoiChunk::Status::Unsupported;
+          out.detail = "unsupported poi type: " + std::string(typeName);
+          return false;
+        }
+        int freeTickets = 0;
+        if (const nbt::Tag *ftTag = recTag.get("free_tickets")) {
+          if (!ftTag->isInt()) {
+            out.status = DecodedPoiChunk::Status::Corrupt;
+            out.detail = "poi record free_tickets is not an integer";
+            return false;
+          }
+          freeTickets = static_cast<int>(ftTag->asNumber());
+        }
+        freeTickets = std::clamp(freeTickets, 0, 63);
+        const auto &posInts = posTag->asInts();
+        const int x = posInts[0];
+        const int y = posInts[1];
+        const int z = posInts[2];
+        const std::uint16_t localPos = static_cast<std::uint16_t>(
+            ((y & 15) << 8) | ((z & 15) << 4) | (x & 15));
+        decodedSec.entries.push_back(PackedPoiEntry::make(
+            localPos, poiType, static_cast<std::uint8_t>(freeTickets)));
+      }
+      return true;
+    };
 
     const nbt::Tag *sectionsTag = root.value.get("Sections");
     if (!sectionsTag) {
+      // 26.1 ReorganizePoi (v1946): pre-1946 saves stored section record lists
+      // directly under top-level keys "0".."15" without a "Sections" compound.
+      if (sourceVersion < 1946) {
+        for (int secY = 0; secY < 16; ++secY) {
+          if (secY < minSectionY || secY > maxSectionYInclusive)
+            continue;
+          const nbt::Tag *legacySec = root.value.get(std::to_string(secY));
+          if (!legacySec)
+            continue;
+          if (!legacySec->isList()) {
+            out.status = DecodedPoiChunk::Status::Corrupt;
+            out.detail = "legacy poi section entry is not a list";
+            return out;
+          }
+          DecodedPoiSection decodedSec;
+          decodedSec.sectionY = secY;
+          decodedSec.valid = false; // ForcePoiRebuild (v2218) applies
+          if (!parseRecordsList(legacySec->asList(), decodedSec))
+            return out;
+          out.sections.push_back(std::move(decodedSec));
+        }
+      }
       out.status = DecodedPoiChunk::Status::Ok;
       return out;
     }
@@ -515,13 +605,15 @@ DecodedPoiChunk decodePoiChunk(std::span<const std::uint8_t> nbtBytes,
 
       DecodedPoiSection decodedSec;
       decodedSec.sectionY = secY;
+      // 26.1 ForcePoiRebuild (v2218): strips Valid so terrain reconciliation
+      // runs while retaining existing records' free_tickets occupancy counts.
       if (const nbt::Tag *validTag = secTag.get("Valid")) {
         if (!validTag->isByte()) {
           out.status = DecodedPoiChunk::Status::Corrupt;
           out.detail = "poi section Valid tag is not a byte";
           return out;
         }
-        decodedSec.valid = validTag->asNumber() != 0;
+        decodedSec.valid = (sourceVersion >= 2218) && (validTag->asNumber() != 0);
       }
 
       const nbt::Tag *recordsTag = secTag.get("Records");
@@ -530,47 +622,8 @@ DecodedPoiChunk decodePoiChunk(std::span<const std::uint8_t> nbtBytes,
         out.detail = "poi section missing Records list";
         return out;
       }
-      const auto &recordsList = recordsTag->asList();
-      decodedSec.entries.reserve(recordsList.size());
-      for (const nbt::Tag &recTag : recordsList) {
-        if (!recTag.isCompound()) {
-          out.status = DecodedPoiChunk::Status::Corrupt;
-          out.detail = "poi record entry is not a compound";
-          return out;
-        }
-        const nbt::Tag *posTag = recTag.get("pos");
-        const nbt::Tag *typeTag = recTag.get("type");
-        if (!posTag || !posTag->isIntArray() || posTag->asInts().size() != 3 ||
-            !typeTag || !typeTag->isString()) {
-          out.status = DecodedPoiChunk::Status::Corrupt;
-          out.detail = "poi record malformed pos or type";
-          return out;
-        }
-        const PoiTypeId poiType = poiTypeFromName(typeTag->asStringView());
-        if (poiType == PoiTypeId::None) {
-          out.status = DecodedPoiChunk::Status::Unsupported;
-          out.detail = "unsupported poi type: " + typeTag->asString();
-          return out;
-        }
-        int freeTickets = 0;
-        if (const nbt::Tag *ftTag = recTag.get("free_tickets")) {
-          if (!ftTag->isInt()) {
-            out.status = DecodedPoiChunk::Status::Corrupt;
-            out.detail = "poi record free_tickets is not an integer";
-            return out;
-          }
-          freeTickets = static_cast<int>(ftTag->asNumber());
-        }
-        freeTickets = std::clamp(freeTickets, 0, 63);
-        const auto &posInts = posTag->asInts();
-        const int x = posInts[0];
-        const int y = posInts[1];
-        const int z = posInts[2];
-        const std::uint16_t localPos = static_cast<std::uint16_t>(
-            ((y & 15) << 8) | ((z & 15) << 4) | (x & 15));
-        decodedSec.entries.push_back(PackedPoiEntry::make(
-            localPos, poiType, static_cast<std::uint8_t>(freeTickets)));
-      }
+      if (!parseRecordsList(recordsTag->asList(), decodedSec))
+        return out;
       out.sections.push_back(std::move(decodedSec));
     }
     out.status = DecodedPoiChunk::Status::Ok;
@@ -670,9 +723,59 @@ PoiStorage::PoiStorage(int minY, int maxY)
 }
 
 PoiChunkColumn &PoiStorage::getOrCreateColumn(int chunkX, int chunkZ) {
-  PoiChunkColumn &col = columns_[chunkKey(chunkX, chunkZ)];
+  const std::uint64_t key = chunkKey(chunkX, chunkZ);
+  diskLoadedChunks_.insert(key);
+  PoiChunkColumn &col = columns_[key];
   col.ensureSectionCapacity(sectionCount_);
   return col;
+}
+
+const PoiChunkColumn *PoiStorage::ensureChunkLoaded(int chunkX,
+                                                    int chunkZ) const noexcept {
+  const std::uint64_t key = chunkKey(chunkX, chunkZ);
+  if (const auto it = columns_.find(key); it != columns_.end())
+    return &it->second;
+  if (!chunkLoader_)
+    return nullptr;
+  try {
+    if (!diskLoadedChunks_.insert(key).second)
+      return nullptr;
+    DecodedPoiChunk decoded = chunkLoader_(chunkX, chunkZ);
+    if (decoded.status != DecodedPoiChunk::Status::Ok)
+      return nullptr;
+    auto &self = const_cast<PoiStorage &>(*this);
+    if (!decoded.sections.empty() || decoded.upgraded)
+      self.applyDecodedChunk(chunkX, chunkZ, decoded);
+    const auto it = columns_.find(key);
+    return it != columns_.end() ? &it->second : nullptr;
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+bool PoiStorage::flushChunk(int chunkX, int chunkZ) {
+  if (!chunkSaver_)
+    return false;
+  const auto it = columns_.find(chunkKey(chunkX, chunkZ));
+  if (it == columns_.end() || !it->second.dirty)
+    return true;
+  const std::vector<std::uint8_t> bytes =
+      encodePoiChunk(chunkX, chunkZ, minSectionY(), sectionCount_, it->second);
+  if (!chunkSaver_(chunkX, chunkZ, bytes))
+    return false;
+  it->second.dirty = false;
+  return true;
+}
+
+std::size_t PoiStorage::flushDirty() {
+  if (!chunkSaver_)
+    return 0;
+  std::size_t flushed = 0;
+  for (const auto &[cx, cz] : dirtyChunks()) {
+    if (flushChunk(cx, cz))
+      ++flushed;
+  }
+  return flushed;
 }
 
 void PoiStorage::markColumnDirty(int chunkX, int chunkZ, PoiChunkColumn &col) {
@@ -748,6 +851,7 @@ bool PoiStorage::addWithTickets(PoiPos pos, PoiTypeId type,
   const int si = sectionIndexForY(pos.y);
   if (si < 0 || si >= sectionCount_)
     return false;
+  (void)ensureChunkLoaded(cx, cz);
   PoiChunkColumn &col = getOrCreateColumn(cx, cz);
   PoiSection &sec = getOrCreateSection(col, si, true);
   const std::uint16_t lp = localPosFor(pos, si);
@@ -768,6 +872,7 @@ bool PoiStorage::remove(PoiPos pos) {
   const int si = sectionIndexForY(pos.y);
   if (si < 0 || si >= sectionCount_)
     return false;
+  (void)ensureChunkLoaded(cx, cz);
   auto colIt = columns_.find(chunkKey(cx, cz));
   if (colIt == columns_.end())
     return false;
@@ -862,7 +967,8 @@ void PoiStorage::reconcileSectionFromScan(
 
 void PoiStorage::applyDecodedChunk(int chunkX, int chunkZ,
                                    const DecodedPoiChunk &decoded) {
-  if (decoded.status != DecodedPoiChunk::Status::Ok || decoded.sections.empty())
+  if (decoded.status != DecodedPoiChunk::Status::Ok ||
+      (decoded.sections.empty() && !decoded.upgraded))
     return;
   PoiChunkColumn &col = getOrCreateColumn(chunkX, chunkZ);
   const int minSecY = minSectionY();
@@ -880,15 +986,24 @@ void PoiStorage::applyDecodedChunk(int chunkX, int chunkZ,
   }
   col.dirty = false;
   villageDistanceDirty_ = true;
+  if (decoded.upgraded)
+    markColumnDirty(chunkX, chunkZ, col);
 }
 
 void PoiStorage::removeChunk(int chunkX, int chunkZ) {
-  columns_.erase(chunkKey(chunkX, chunkZ));
+  const std::uint64_t key = chunkKey(chunkX, chunkZ);
+  if (chunkSaver_) {
+    if (auto it = columns_.find(key); it != columns_.end() && it->second.dirty)
+      (void)flushChunk(chunkX, chunkZ);
+  }
+  columns_.erase(key);
+  diskLoadedChunks_.erase(key);
   villageDistanceDirty_ = true;
 }
 
 void PoiStorage::clear() {
   columns_.clear();
+  diskLoadedChunks_.clear();
   villageDistances_.clear();
   villageDistanceDirty_ = true;
 }
@@ -911,7 +1026,7 @@ bool PoiStorage::existsAtPosition(PoiTypeId type, PoiPos pos) const noexcept {
 PoiTypeId PoiStorage::getType(PoiPos pos) const noexcept {
   if (pos.y < minY_ || pos.y >= maxY_)
     return PoiTypeId::None;
-  const PoiChunkColumn *col = findColumn(pos.x >> 4, pos.z >> 4);
+  const PoiChunkColumn *col = ensureChunkLoaded(pos.x >> 4, pos.z >> 4);
   if (!col)
     return PoiTypeId::None;
   const int si = sectionIndexForY(pos.y);
@@ -928,7 +1043,7 @@ PoiTypeId PoiStorage::getType(PoiPos pos) const noexcept {
 std::uint8_t PoiStorage::freeTickets(PoiPos pos) const noexcept {
   if (pos.y < minY_ || pos.y >= maxY_)
     return 0;
-  const PoiChunkColumn *col = findColumn(pos.x >> 4, pos.z >> 4);
+  const PoiChunkColumn *col = ensureChunkLoaded(pos.x >> 4, pos.z >> 4);
   if (!col)
     return 0;
   const int si = sectionIndexForY(pos.y);
@@ -945,6 +1060,7 @@ std::uint8_t PoiStorage::freeTickets(PoiPos pos) const noexcept {
 bool PoiStorage::acquireTicket(PoiPos pos) {
   if (pos.y < minY_ || pos.y >= maxY_)
     return false;
+  (void)ensureChunkLoaded(pos.x >> 4, pos.z >> 4);
   auto colIt = columns_.find(chunkKey(pos.x >> 4, pos.z >> 4));
   if (colIt == columns_.end())
     return false;
@@ -972,6 +1088,7 @@ bool PoiStorage::acquireTicket(PoiPos pos) {
 bool PoiStorage::releaseTicket(PoiPos pos) {
   if (pos.y < minY_ || pos.y >= maxY_)
     return false;
+  (void)ensureChunkLoaded(pos.x >> 4, pos.z >> 4);
   auto colIt = columns_.find(chunkKey(pos.x >> 4, pos.z >> 4));
   if (colIt == columns_.end())
     return false;
@@ -1041,7 +1158,7 @@ void PoiStorage::clearChunkDirty(int chunkX, int chunkZ) noexcept {
 void PoiStorage::collectInChunk(int chunkX, int chunkZ, std::uint32_t typeMask,
                                 PoiOccupancy occupancy,
                                 std::vector<PoiMatch> &out) const {
-  const PoiChunkColumn *col = findColumn(chunkX, chunkZ);
+  const PoiChunkColumn *col = ensureChunkLoaded(chunkX, chunkZ);
   if (!col)
     return;
   col->candidateSectionMask(typeMask).forEachSetBit([&](int si) {
@@ -1082,7 +1199,7 @@ void PoiStorage::collectInSquare(PoiPos center, int radius,
                                  PoiOccupancy occupancy,
                                  std::vector<PoiMatch> &out) const {
   out.clear();
-  if (radius < 0 || columns_.empty() || typeMask == 0)
+  if (radius < 0 || (columns_.empty() && !chunkLoader_) || typeMask == 0)
     return;
   const int minCx = (center.x - radius) >> 4;
   const int maxCx = (center.x + radius) >> 4;
@@ -1090,7 +1207,7 @@ void PoiStorage::collectInSquare(PoiPos center, int radius,
   const int maxCz = (center.z + radius) >> 4;
   for (int cz = minCz; cz <= maxCz; ++cz) {
     for (int cx = minCx; cx <= maxCx; ++cx) {
-      const PoiChunkColumn *col = findColumn(cx, cz);
+      const PoiChunkColumn *col = ensureChunkLoaded(cx, cz);
       if (!col)
         continue;
       col->candidateSectionMask(typeMask).forEachSetBit([&](int si) {
@@ -1117,7 +1234,7 @@ void PoiStorage::collectInRange(PoiPos center, int radius,
                                 PoiOccupancy occupancy,
                                 std::vector<PoiMatch> &out) const {
   out.clear();
-  if (radius < 0 || columns_.empty() || typeMask == 0)
+  if (radius < 0 || (columns_.empty() && !chunkLoader_) || typeMask == 0)
     return;
   const std::int64_t rSq =
       static_cast<std::int64_t>(radius) * static_cast<std::int64_t>(radius);
@@ -1129,7 +1246,7 @@ void PoiStorage::collectInRange(PoiPos center, int radius,
     for (int cx = minCx; cx <= maxCx; ++cx) {
       if (minChunkHorizDistSq(center, cx, cz) > rSq)
         continue;
-      const PoiChunkColumn *col = findColumn(cx, cz);
+      const PoiChunkColumn *col = ensureChunkLoaded(cx, cz);
       if (!col)
         continue;
       col->candidateSectionMask(typeMask).forEachSetBit([&](int si) {
@@ -1154,7 +1271,7 @@ void PoiStorage::collectInRange(PoiPos center, int radius,
 std::size_t PoiStorage::countInRange(PoiPos center, int radius,
                                      std::uint32_t typeMask,
                                      PoiOccupancy occupancy) const {
-  if (radius < 0 || columns_.empty() || typeMask == 0)
+  if (radius < 0 || (columns_.empty() && !chunkLoader_) || typeMask == 0)
     return 0;
   std::size_t count = 0;
   const std::int64_t rSq =
@@ -1167,7 +1284,7 @@ std::size_t PoiStorage::countInRange(PoiPos center, int radius,
     for (int cx = minCx; cx <= maxCx; ++cx) {
       if (minChunkHorizDistSq(center, cx, cz) > rSq)
         continue;
-      const PoiChunkColumn *col = findColumn(cx, cz);
+      const PoiChunkColumn *col = ensureChunkLoaded(cx, cz);
       if (!col)
         continue;
       col->candidateSectionMask(typeMask).forEachSetBit([&](int si) {
@@ -1194,7 +1311,7 @@ std::optional<PoiPos> PoiStorage::findFirst(PoiPos center, int radius,
                                             std::uint32_t typeMask,
                                             PoiOccupancy occupancy,
                                             const PosFilter &filter) const {
-  if (radius < 0 || columns_.empty() || typeMask == 0)
+  if (radius < 0 || (columns_.empty() && !chunkLoader_) || typeMask == 0)
     return std::nullopt;
   const std::int64_t rSq =
       static_cast<std::int64_t>(radius) * static_cast<std::int64_t>(radius);
@@ -1206,7 +1323,7 @@ std::optional<PoiPos> PoiStorage::findFirst(PoiPos center, int radius,
     for (int cx = minCx; cx <= maxCx; ++cx) {
       if (minChunkHorizDistSq(center, cx, cz) > rSq)
         continue;
-      const PoiChunkColumn *col = findColumn(cx, cz);
+      const PoiChunkColumn *col = ensureChunkLoaded(cx, cz);
       if (!col)
         continue;
       const PoiSectionBitset secMask = col->candidateSectionMask(typeMask);
@@ -1240,7 +1357,7 @@ std::optional<PoiMatch>
 PoiStorage::findClosestWithType(PoiPos center, int radius,
                                 std::uint32_t typeMask, PoiOccupancy occupancy,
                                 const PosFilter &filter) const {
-  if (radius < 0 || columns_.empty() || typeMask == 0)
+  if (radius < 0 || (columns_.empty() && !chunkLoader_) || typeMask == 0)
     return std::nullopt;
   const std::int64_t rSq =
       static_cast<std::int64_t>(radius) * static_cast<std::int64_t>(radius);
@@ -1316,7 +1433,7 @@ PoiStorage::findClosestWithType(PoiPos center, int radius,
               minChunkHorizDistSq(center, cx, cz) + minWorldYDistSq;
           if (cMin > rSq || (hasBest && cMin > best.distSq))
             return;
-          const PoiChunkColumn *col = findColumn(cx, cz);
+          const PoiChunkColumn *col = ensureChunkLoaded(cx, cz);
           if (!col)
             return;
           col->candidateSectionMask(typeMask).forEachSetBit([&](int si) {
@@ -1354,7 +1471,8 @@ std::vector<PoiMatch> PoiStorage::findClosestN(PoiPos center, int radius,
                                                PoiOccupancy occupancy,
                                                std::size_t limit,
                                                const PosFilter &filter) const {
-  if (limit == 0 || radius < 0 || columns_.empty() || typeMask == 0)
+  if (limit == 0 || radius < 0 || (columns_.empty() && !chunkLoader_) ||
+      typeMask == 0)
     return {};
   collectInRange(center, radius, typeMask, occupancy, scratchMatches_);
   std::vector<SphereCandidate> candidates;
@@ -1382,7 +1500,7 @@ std::optional<PoiPos>
 PoiStorage::findClosestPortal(PoiPos center, int radius,
                               const PortalFilter &filter) const {
   constexpr std::uint32_t kPortalMask = poiTypeMask(PoiTypeId::NetherPortal);
-  if (radius < 0 || columns_.empty())
+  if (radius < 0 || (columns_.empty() && !chunkLoader_))
     return std::nullopt;
   const int minCx = (center.x - radius) >> 4;
   const int maxCx = (center.x + radius) >> 4;
@@ -1448,7 +1566,7 @@ PoiStorage::findClosestPortal(PoiPos center, int radius,
                 minChunkHorizDistSq(center, cx, cz) + minWorldYDistSq >
                     best.distSq)
               return;
-            const PoiChunkColumn *col = findColumn(cx, cz);
+            const PoiChunkColumn *col = ensureChunkLoaded(cx, cz);
             if (!col)
               return;
             col->candidateSectionMask(kPortalMask).forEachSetBit([&](int si) {
@@ -1520,7 +1638,7 @@ PoiStorage::findClosestPortal(PoiPos center, int radius,
     forEachChunkInRing(
         originCx, originCz, ring, minCx, maxCx, minCz, maxCz,
         [&](int cx, int cz) {
-          const PoiChunkColumn *col = findColumn(cx, cz);
+          const PoiChunkColumn *col = ensureChunkLoaded(cx, cz);
           if (!col)
             return;
           col->candidateSectionMask(kPortalMask).forEachSetBit([&](int si) {

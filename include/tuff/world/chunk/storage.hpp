@@ -53,8 +53,13 @@ struct ClockTimeMarkerSpec {
 class WorldClocks : public SavedData {
 public:
   WorldClocks();
-  // 文件不存在时返回默认时钟；文件畸形或 DataVersion != 4786 时抛 `nbt::Error`。
+  // 文件不存在时返回默认时钟；缺失 DataVersion 默认按 1343 升级；
+  // 文件畸形或未来 DataVersion 时抛 `nbt::Error`。
   static WorldClocks load(const std::filesystem::path &path);
+  // 对齐 Java 26.1 `SavedDataStorage.computeIfAbsent` / `readSavedData`：
+  // 缺失、损坏或解析失败时记录错误日志并回退默认时钟，不中断世界加载。
+  static WorldClocks loadOrDefault(const std::filesystem::path &path,
+                                   std::string *outError = nullptr);
   static std::string_view builtinClockId(BuiltinWorldClock clock) noexcept;
 
   const WorldClockState &state(BuiltinWorldClock clock) const;
@@ -121,6 +126,9 @@ struct WorldMetadata {
   // 已解析的 level.dat 根节点始终作为唯一的可写元数据模板（以保留未建模的原版字段）；
   // 读取路径在返回前会校验 DataVersion 与 Data.Time。
   nbt::RootTag levelRoot;
+  // 读取元数据期间是否回退到了 `level.dat_old`（以及是否已写回恢复 `level.dat`）。
+  bool usedLevelDatOld = false;
+  bool restoredLevelDatFromOld = false;
 
   const DimensionStem *findDimension(std::string_view id) const;
 };
@@ -180,9 +188,12 @@ struct LoadedWorld {
 // 26.1 命名空间化的主世界路径（dimensions/minecraft/overworld/region）优先于旧版 world/region。
 std::filesystem::path defaultRegionDirectory(const std::filesystem::path &worldDir);
 // regionDir 为所选维度的 region 目录；读取其同级 entities 目录时不会触发额外地形区块生成或加载。
-// worldDir 包含 level.dat 及命名空间化的 data/minecraft 持久化数据。
-// 仅读取 level.dat 与命名空间内的种子、规则及世界时钟元数据，不扫描地形区块。
-WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir);
+// worldDir 包含 level.dat（缺失或损坏时自动回退 level.dat_old）及命名空间化的
+// data/minecraft 持久化数据。默认保持严格只读；当 restoreLevelDatFromOld=true 且
+// 触发了 level.dat_old 回退时，会安全恢复 level.dat（将损坏的 level.dat 移至
+// level.dat_corrupted_<timestamp>）。不扫描地形区块。
+WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir,
+                                bool restoreLevelDatFromOld = false);
 // 按 level.dat 中启用的顺序（从低优先级到高优先级）解析文件数据包路径，供方块标签等数据叠加加载。
 struct WorldDataPackSelection {
   std::vector<std::filesystem::path> paths;

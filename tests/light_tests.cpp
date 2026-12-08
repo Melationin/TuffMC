@@ -3504,6 +3504,65 @@ void netherRawBrightnessUsesLiveBlockLightAndMushroomSurvival() {
           "S4D-P0-1: mushroom at Nether block light 12 survives");
 }
 
+void initialSkylightSkipsAllAirSectionBelowBottomSlab() {
+  // S4D-P1-1 (Java 26.1 ChunkSkyLightSources.findLowestSourceY:47-74):
+  // On initial skylight computation, when a section hasOnlyAir(), Java resets
+  // topState to AIR and skips the section without testing isEdgeOccluded at
+  // the section boundary. Thus a dry bottom stone slab at localY=0 (y=16) of
+  // section 1 above an all-air section 0 (y=0..15) carries direct skylight 15
+  // into section 0 below; whereas if section 0 is non-empty (e.g. a single
+  // distant block at (0,0,0)), section 0 is not skipped and the bottom slab's
+  // downward occlusion face stops direct skylight at y=16.
+  const BlockState bottomSlab = BlockState("minecraft:stone_slab")
+                                    .with("type", "bottom")
+                                    .with("waterlogged", "false");
+  const BlockState stone = Blocks::STONE.defaultState();
+
+  auto setupWorld = [&](World &world, bool makeSection0NonEmpty) {
+    world.loadChunk(0, 0);
+    // Solid stone floor in section -1 (y = -1) so light stops at y = 0.
+    for (int x = 0; x < 16; ++x)
+      for (int z = 0; z < 16; ++z)
+        world.rawSetBlock({x, -1, z}, stone);
+    // Full 16x16 dry bottom stone slab roof at y = 16 (localY = 0 of section 1).
+    for (int x = 0; x < 16; ++x)
+      for (int z = 0; z < 16; ++z)
+        world.rawSetBlock({x, 16, z}, bottomSlab);
+    // Leave section 0 (y = 0..15) all-air unless makeSection0NonEmpty is true.
+    if (makeSection0NonEmpty)
+      world.rawSetBlock({0, 0, 0}, stone);
+
+    LightWorkerOptions opts;
+    opts.batchWindowMs = 0;
+    world.enableLighting(opts);
+    require(world.lightService() != nullptr &&
+                world.lightService()->waitIdleForTesting(),
+            "S4D-P1-1: initial lighting settles");
+    world.drainLightPublications();
+  };
+
+  {
+    World world;
+    setupWorld(world, /*makeSection0NonEmpty=*/false);
+    require(world.skyBrightness({8, 16, 8}) == std::optional<int>{15},
+            "S4D-P1-1: skylight inside dry bottom slab at y=16 is 15");
+    require(world.skyBrightness({8, 15, 8}) == std::optional<int>{15},
+            "S4D-P1-1: all-air section 0 below dry bottom slab gets direct skylight 15");
+    require(world.skyBrightness({8, 0, 8}) == std::optional<int>{15},
+            "S4D-P1-1: direct skylight 15 extends through all-air section 0 to y=0");
+  }
+
+  {
+    World world;
+    setupWorld(world, /*makeSection0NonEmpty=*/true);
+    require(world.skyBrightness({8, 16, 8}) == std::optional<int>{15},
+            "S4D-P1-1: skylight inside dry bottom slab at y=16 is still 15");
+    const auto below = world.skyBrightness({8, 15, 8});
+    require(below.has_value() && *below < 15,
+            "S4D-P1-1: non-empty section 0 is not skipped so bottom slab stops direct skylight at y=16");
+  }
+}
+
 int main(int argc, char **argv) {
   try {
     require(argc == 2, "light_tests needs assets/light26_1");
@@ -3554,6 +3613,7 @@ int main(int argc, char **argv) {
     runTest(skyLightLateNeighborExpandsRoofedStorageOrderParity);
     runTest(mpscSpscOrderingEpochUnloadIncompleteAndReentrySafety);
     runTest(netherRawBrightnessUsesLiveBlockLightAndMushroomSurvival);
+    runTest(initialSkylightSkipsAllAirSectionBelowBottomSlab);
     std::cout << "light tests passed\n";
     return 0;
   } catch (const std::exception &error) {

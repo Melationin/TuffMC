@@ -457,7 +457,34 @@ public:
     time_ = value;
     lastInhabitedUpdate_ = value;
   }
-  std::int64_t dayTime() const { return dayTime_.value_or(time_); }
+  using ClockTimeReader =
+      std::function<std::optional<std::int64_t>(std::string_view clockId)>;
+  void setClockTimeReader(ClockTimeReader reader) noexcept {
+    clockTimeReader_ = std::move(reader);
+  }
+  bool hasBoundWorldClock() const noexcept {
+    return static_cast<bool>(clockTimeReader_);
+  }
+  std::int64_t dayTime() const {
+    if (clockTimeReader_) {
+      if (!dimension_.defaultClock.empty()) {
+        if (const auto ticks = clockTimeReader_(dimension_.defaultClock))
+          return *ticks;
+      }
+      return 0;
+    }
+    return dayTime_.value_or(time_);
+  }
+  // 对应 26.1 `Level.getOverworldClockTime()`（`Level.java:893-895`）：
+  // 区域难度在所有维度均读取共享的 `minecraft:overworld` 时钟，独立 World 下回退到 `dayTime()`。
+  std::int64_t overworldClockTime() const {
+    if (clockTimeReader_) {
+      if (const auto ticks = clockTimeReader_("minecraft:overworld"))
+        return *ticks;
+      return 0;
+    }
+    return dayTime();
+  }
   void setDayTime(std::int64_t value) {
     dayTime_ = value;
     syncSkyAndMoonFromTime(true);
@@ -853,12 +880,20 @@ public:
   bool isThundering() const noexcept {
     return canHaveWeather() && static_cast<double>(getThunderLevel(1.0f)) > 0.9;
   }
+  void bindSharedWeather(std::shared_ptr<SharedWeatherData> shared,
+                         bool ownsCycle) noexcept;
+  void syncWeatherFromShared() noexcept;
+  void syncSharedFromWeather() noexcept;
   void setWeatherParameters(int clearTime, int rainTimeVal, bool isRainingVal,
                             bool isThunderingVal) noexcept;
   void prepareWeather() noexcept;
   void resetWeatherCycle() noexcept;
   void advanceWeatherCycle();
-  void setThundering(bool value) noexcept { weather_.thundering = value; }
+  void setThundering(bool value) noexcept {
+    weather_.thundering = value;
+    if (weather_.sharedData)
+      weather_.sharedData->thundering = value;
+  }
   void setBaseSkyLightLevel(float value) noexcept {
     weather_.baseSkyLightLevel =
         value < 0.0f ? 0.0f : (value > 15.0f ? 15.0f : value);
@@ -934,8 +969,10 @@ public:
   bool isCloseToVillage(Pos pos, int sectionDistance) const;
   bool canStartRaidAt(Pos pos) const noexcept {
     (void)pos;
-    return dimension_.bedWorks && !dimension_.waterEvaporates &&
-           !dimension_.hasEnderDragonFight;
+    // Matches 26.1 Raids.createOrExtendRaid -> EnvironmentAttributes.CAN_START_RAID
+    // (Raids.java:111, DimensionTypes.java:84-95, 101-129): true in Overworld and End,
+    // false in Nether unless overridden by dimension type attributes.
+    return dimension_.canStartRaid;
   }
   // 对应 Level.getMoonBrightness(BlockPos) / DimensionType.MOON_BRIGHTNESS_PER_PHASE。
   int moonPhase() const noexcept {
@@ -1370,6 +1407,7 @@ private:
   bool hadPlayersForEmptyTime_ = false;
   std::vector<std::pair<const void *, AdminBroadcastCallback>>
       adminBroadcastListeners_;
+  ClockTimeReader clockTimeReader_;
   std::shared_ptr<const bool> aliveToken_ = std::make_shared<bool>(true);
 };
 } // namespace tuff

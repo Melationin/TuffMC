@@ -1778,6 +1778,69 @@ void testConcurrentRegionFileCacheAndMultiWorkerIo(
   }
 }
 
+void testPostProcessingAndHeightmapsRoundTrip() {
+  auto store = std::make_shared<BlockingStore>();
+  const ChunkTicketPos pos{9, -2};
+  nbt::RootTag root = nbt::parseRoot(makeChunkNbt(pos));
+  std::vector<nbt::Tag> postOuter;
+  for (int i = 0; i < 24; ++i) {
+    if (i == 4) {
+      postOuter.push_back(list(2, {nbt::Tag::makeShort(0x123)}));
+    } else {
+      postOuter.push_back(nbt::Tag::makeList(0));
+    }
+  }
+  add(root.value, "PostProcessing", list(9, std::move(postOuter)));
+  nbt::Tag hm = nbt::Tag::makeCompound();
+  add(hm, "WORLD_SURFACE", nbt::Tag::makeLongArray(std::vector<std::int64_t>(37, 42)));
+  add(root.value, "Heightmaps", std::move(hm));
+  store->customPayloads[pos] = nbt::writeRoot(root);
+
+  std::vector<std::vector<std::int16_t>> loadedPP;
+  std::map<HeightmapType, std::vector<std::uint64_t>> loadedHM;
+  ChunkResidentCallbacks callbacks;
+  callbacks.install = [&](LifecycleLoadedChunk &&loaded) {
+    loadedPP = std::move(loaded.postProcessing);
+    loadedHM = std::move(loaded.heightmaps);
+    return true;
+  };
+  callbacks.evict = [](const ChunkTicketPos &, std::uint64_t) { return true; };
+
+  ChunkLifecycleController controller(store, std::move(callbacks));
+  require(controller.updateDemand(pos, LoadLevel), "post-process demand");
+  require(waitUntil(controller, [&] {
+            auto st = controller.status(pos);
+            return st && st->state == ChunkResidencyState::Resident;
+          }),
+          "chunk with PostProcessing and Heightmaps reaches Resident");
+  require(loadedPP.size() == 24 && loadedPP[4].size() == 1 &&
+              loadedPP[4][0] == 0x123,
+          "processLoad forwards decoded PostProcessing offsets");
+  require(loadedHM.contains(HeightmapType::WorldSurface) &&
+              loadedHM.at(HeightmapType::WorldSurface).size() == 37 &&
+              loadedHM.at(HeightmapType::WorldSurface)[0] == 42,
+          "processLoad forwards decoded Heightmaps");
+
+  // Save with cleared PostProcessing and verify disk NBT has empty lists.
+  ChunkLifecycleController::ChunkSavePayload payload;
+  payload.postProcessing = std::vector<std::vector<std::int16_t>>(24);
+  require(controller.requestSavePayload(pos, 1, std::move(payload)),
+          "save payload with cleared PostProcessing accepted");
+  require(waitUntil(controller, [&] {
+            auto st = controller.status(pos);
+            return st && st->savedDirtyVersion == 1;
+          }),
+          "cleared PostProcessing save completes");
+  const auto writes = store->writes();
+  require(!writes.empty(), "save produced terrain bytes");
+  const DecodedChunk saved = decodeChunkNbt(writes.back());
+  require(saved.status == DecodeStatus::Ok && saved.postProcessing.size() == 24,
+          "saved chunk preserves 24 PostProcessing section slots");
+  for (const auto &sec : saved.postProcessing)
+    require(sec.empty(), "cleared PostProcessing writes empty section lists");
+  require(controller.close(), "post-process lifecycle controller closes cleanly");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1807,6 +1870,7 @@ int main(int argc, char **argv) {
     testConcurrentRegionFileCacheAndMultiWorkerIo(scratch);
     testSerializedChunkStoreRetainedQueueAndPartialLoad();
     testSerializedChunkStoreFailureTrackingAndVersioning();
+    testPostProcessingAndHeightmapsRoundTrip();
     if (argc == 3)
       testRealDiskFixture(argv[2], scratch);
     std::cout << "chunk lifecycle tests passed"

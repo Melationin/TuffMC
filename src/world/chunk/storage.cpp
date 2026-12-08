@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <optional>
 #include <lz4.h>
@@ -650,10 +651,25 @@ std::string_view WorldClocks::builtinClockId(BuiltinWorldClock clock) noexcept {
 
 WorldClocks WorldClocks::load(const std::filesystem::path &path) {
   WorldClocks result;
-  // 文件不存在时返回默认时钟；DataVersion 校验、gzip/裸 NBT 兼容与畸形输入报错
-  // 由 SavedData::loadFile 统一承担（错误语义与迁移前完全一致）。
+  // 文件不存在时返回默认时钟；缺失 DataVersion 默认按 1343 升级；
+  // gzip/裸 NBT 兼容与畸形输入报错由 SavedData::loadFile 统一承担。
   (void)result.loadFile(path);
   return result;
+}
+
+WorldClocks WorldClocks::loadOrDefault(const std::filesystem::path &path,
+                                       std::string *outError) {
+  WorldClocks candidate;
+  try {
+    (void)candidate.loadFile(path);
+    return candidate;
+  } catch (const std::exception &ex) {
+    if (outError)
+      *outError = ex.what();
+    std::cerr << "Error loading saved data " << path << ": " << ex.what()
+              << '\n';
+    return WorldClocks{};
+  }
 }
 
 void WorldClocks::loadFromDocument(const nbt::RootTag &root) {
@@ -1421,14 +1437,36 @@ WorldGameRules loadWorldGameRules(const std::filesystem::path &path,
   return loadWorldGameRulesFromLevel(legacyLevelRoot);
 }
 
+namespace {
+void normalizeSavedDataVersion(Tag &root, std::string_view dataId,
+                               const char *label) {
+  if (!root.isCompound())
+    throw nbt::Error(std::string(label) + " root must be a compound");
+  std::int64_t dv = SavedData::kDefaultMissingDataVersion;
+  if (const Tag *dvTag = root.get("DataVersion")) {
+    if (!dvTag->isInt())
+      throw nbt::Error(std::string("invalid ") + label + " DataVersion");
+    dv = dvTag->asNumber();
+  } else {
+    root.put("DataVersion",
+             Tag::makeInt(SavedData::kDefaultMissingDataVersion));
+  }
+  if (dv < 0 || dv > kCurrentDataVersion)
+    throw nbt::Error(std::string("unsupported ") + label +
+                     " DataVersion (expected <= 26.1: 4786)");
+  if (dv < kCurrentDataVersion)
+    (void)DataFixer::upgradeSavedDataNbt(root, dataId);
+}
+} // namespace
+
 WorldGameRules loadWorldGameRules(const std::filesystem::path &path) {
   WorldGameRules result;
   if (!std::filesystem::exists(path))
     return result;
-  auto root = nbt::parse(nbt::decompress(file(path), 31));
-  if (integer(root, "DataVersion") != 4786)
-    throw nbt::Error(
-        "unsupported game_rules DataVersion (expected 26.1: 4786)");
+  const auto bytes = file(path);
+  const bool gzip = bytes.size() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
+  auto root = nbt::parse(gzip ? nbt::decompress(bytes, 31) : bytes);
+  normalizeSavedDataVersion(root, "game_rules", "game_rules");
   const Tag &data = required(root, "data", 10);
   const auto readBool = [&](const char *name, bool &value) {
     const Tag *tag = data.get(name);
@@ -1462,10 +1500,19 @@ WorldGameRules loadWorldGameRules(const std::filesystem::path &path) {
   return result;
 }
 
-WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir) {
+WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir,
+                                bool restoreLevelDatFromOld) {
   WorldMetadata result;
-  auto level = file(worldDir / "level.dat");
-  result.levelRoot = nbt::parseRoot(nbt::decompress(level, 15 + 16));
+  const storage::WorldLayout layout(worldDir);
+  const storage::LevelDatReadResult levelRead =
+      storage::readLevelDatWithFallback(layout, restoreLevelDatFromOld);
+  if (!levelRead.root.has_value()) {
+    throw nbt::Error("cannot read level.dat (" + levelRead.primaryError +
+                     ") or level.dat_old (" + levelRead.fallbackError + ")");
+  }
+  result.levelRoot = *levelRead.root;
+  result.usedLevelDatOld = levelRead.usedFallback;
+  result.restoredLevelDatFromOld = levelRead.restoredPrimary;
   if (const auto dv = DataFixer::extractDataVersion(result.levelRoot.value,
                                                     FixDomain::LevelDat);
       dv && *dv < kCurrentDataVersion) {
@@ -1530,10 +1577,11 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir) {
                                                      "world_gen_settings");
   worldgen::WorldGenSettingsSpec worldGenSpec;
   if (std::filesystem::exists(settingsPath)) {
-    auto settings = nbt::parse(nbt::decompress(file(settingsPath), 31));
-    if (integer(settings, "DataVersion") != 4786)
-      throw nbt::Error(
-          "unsupported world generation DataVersion (expected 26.1: 4786)");
+    const auto bytes = file(settingsPath);
+    const bool gzip = bytes.size() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
+    auto settings = nbt::parse(gzip ? nbt::decompress(bytes, 31) : bytes);
+    normalizeSavedDataVersion(settings, "world_gen_settings",
+                              "world generation");
     const Tag &settingsData = required(settings, "data", 10);
     result.seed = required(settingsData, "seed", 4).asNumber();
     if (settingsData.get("generate_structures")) {
@@ -1561,18 +1609,28 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir) {
   const auto weatherPath =
       storage::WorldLayout(worldDir).globalSavedData("minecraft", "weather");
   if (std::filesystem::exists(weatherPath)) {
-    const auto bytes = file(weatherPath);
-    const bool gzip = bytes.size() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
-    auto weatherRoot =
-        nbt::parseRoot(gzip ? nbt::decompress(bytes, 31) : bytes);
-    if (integer(weatherRoot.value, "DataVersion") != 4786)
-      throw nbt::Error("unsupported weather DataVersion (expected 26.1: 4786)");
-    const Tag &wData = required(weatherRoot.value, "data", 10);
-    result.clearWeatherTime = intOr(wData, "clear_weather_time", 0);
-    result.rainTime = intOr(wData, "rain_time", 0);
-    result.thunderTime = intOr(wData, "thunder_time", 0);
-    result.raining = boolOr(wData, "raining", false);
-    result.thundering = boolOr(wData, "thundering", false);
+    try {
+      const auto bytes = file(weatherPath);
+      const bool gzip =
+          bytes.size() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
+      auto weatherRoot =
+          nbt::parseRoot(gzip ? nbt::decompress(bytes, 31) : bytes);
+      normalizeSavedDataVersion(weatherRoot.value, "weather", "weather");
+      const Tag &wData = required(weatherRoot.value, "data", 10);
+      result.clearWeatherTime = intOr(wData, "clear_weather_time", 0);
+      result.rainTime = intOr(wData, "rain_time", 0);
+      result.thunderTime = intOr(wData, "thunder_time", 0);
+      result.raining = boolOr(wData, "raining", false);
+      result.thundering = boolOr(wData, "thundering", false);
+    } catch (const std::exception &ex) {
+      std::cerr << "Error loading saved data " << weatherPath << ": "
+                << ex.what() << '\n';
+      result.clearWeatherTime = 0;
+      result.rainTime = 0;
+      result.thunderTime = 0;
+      result.raining = false;
+      result.thundering = false;
+    }
   } else {
     result.clearWeatherTime = intOr(dataTag, "clearWeatherTime", 0);
     result.rainTime = intOr(dataTag, "rainTime", 0);
@@ -1594,10 +1652,21 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir) {
     wb.loadFromLevelData(dataTag);
     result.worldBorder = wb.saveNbt();
   }
-  result.gameRules = loadWorldGameRules(gameRulesPath(worldDir), root);
+  const auto grPath = gameRulesPath(worldDir);
+  if (std::filesystem::exists(grPath)) {
+    try {
+      result.gameRules = loadWorldGameRules(grPath);
+    } catch (const std::exception &ex) {
+      std::cerr << "Error loading saved data " << grPath << ": " << ex.what()
+                << '\n';
+      result.gameRules = WorldGameRules{};
+    }
+  } else {
+    result.gameRules = loadWorldGameRulesFromLevel(root);
+  }
   const auto clocksPath = worldDir / "data" / "minecraft" / "world_clocks.dat";
   if (std::filesystem::exists(clocksPath)) {
-    result.worldClocks = WorldClocks::load(clocksPath);
+    result.worldClocks = WorldClocks::loadOrDefault(clocksPath);
   } else if (const Tag *wc = dataTag.get("world_clocks");
              wc && wc->isCompound()) {
     nbt::RootTag inlineDoc;
@@ -1619,7 +1688,7 @@ WorldMetadata loadWorldMetadata(const std::filesystem::path &worldDir) {
     inlineDoc.value.put("data", std::move(clocks));
     result.worldClocks.loadFromDocument(inlineDoc);
   } else {
-    result.worldClocks = WorldClocks::load(clocksPath);
+    result.worldClocks = WorldClocks::loadOrDefault(clocksPath);
   }
   return result;
 }
@@ -1781,8 +1850,14 @@ struct AnvilLevelHeader {
 };
 AnvilLevelHeader readAnvilLevelHeader(const std::filesystem::path &worldDir) {
   AnvilLevelHeader header;
-  auto level = file(worldDir / "level.dat");
-  auto root = nbt::parse(nbt::decompress(level, 15 + 16));
+  const storage::WorldLayout layout(worldDir);
+  const storage::LevelDatReadResult levelRead =
+      storage::readLevelDatWithFallback(layout, false);
+  if (!levelRead.root.has_value()) {
+    throw nbt::Error("cannot read level.dat (" + levelRead.primaryError +
+                     ") or level.dat_old (" + levelRead.fallbackError + ")");
+  }
+  Tag root = levelRead.root->value;
   if (const auto dv =
           DataFixer::extractDataVersion(root, FixDomain::LevelDat);
       dv && *dv < kCurrentDataVersion) {
@@ -2222,13 +2297,23 @@ void savePersistentTickets(const std::filesystem::path &path,
 
 void saveWorldMetadata(const std::filesystem::path &worldDir,
                        const WorldMetadata &metadata) {
+  const storage::WorldLayout layout(worldDir);
+  if (metadata.usedLevelDatOld) {
+    // If level.dat on disk is still missing or corrupt, restore from
+    // level.dat_old first so keepOldBackup never overwrites level.dat_old
+    // with corrupt bytes.
+    const auto probe = storage::readLevelDatWithFallback(layout, false);
+    if (probe.usedFallback) {
+      (void)storage::restoreLevelDataFromOld(layout);
+    }
+  }
   nbt::RootTag rootToSave = metadata.levelRoot;
   if (Tag *data = rootToSave.value.get("Data"); data && data->isCompound()) {
     data->put("version", Tag::makeInt(storage::kRegionFormatAnvil));
   }
   // 先写同目录临时文件，再原子替换，并把替换前的 level.dat 保留为 level.dat_old。
-  saved_data::writeGzipNbtAtomic(storage::WorldLayout(worldDir).levelDat(),
-                                 rootToSave, /*keepOldBackup=*/true);
+  saved_data::writeGzipNbtAtomic(layout.levelDat(), rootToSave,
+                                 /*keepOldBackup=*/true);
 }
 
 namespace {
@@ -2296,7 +2381,8 @@ bool ensureWorldDirectory(const std::filesystem::path &worldDir,
                           std::int64_t seed) {
   const storage::WorldLayout layout(worldDir);
   const auto levelPath = layout.levelDat();
-  if (std::filesystem::exists(levelPath))
+  if (std::filesystem::exists(levelPath) ||
+      std::filesystem::exists(layout.levelDatOld()))
     return false;
 
   std::filesystem::create_directories(worldDir / "data" / "minecraft");

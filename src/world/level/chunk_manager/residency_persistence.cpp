@@ -2,6 +2,7 @@
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/block/entity/piston.hpp"
+#include "tuff/world/fluid/fluid_flow.hpp"
 #include "tuff/world/levelgen/noise_chunk_generator.hpp"
 #include "tuff/world/levelgen/proto_chunk.hpp"
 #include "tuff/world/levelgen/structure.hpp"
@@ -147,18 +148,10 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
   const auto inChunk = [&](const terrain::SavedTick &tick) {
     return (tick.x >> 4) == position.x && (tick.z >> 4) == position.z;
   };
-  std::size_t blockCount = 0;
-  std::size_t fluidCount = 0;
-  for (const terrain::SavedTick &tick : loaded.blockTicks)
-    blockCount += inChunk(tick) ? 1 : 0;
-  for (const terrain::SavedTick &tick : loaded.fluidTicks)
-    fluidCount += inChunk(tick) ? 1 : 0;
-  std::int64_t blockOrder = -static_cast<std::int64_t>(blockCount);
-  std::int64_t fluidOrder = -static_cast<std::int64_t>(fluidCount);
-  std::vector<ScheduledTick> restoredBlockTicks;
-  std::vector<std::pair<ScheduledTick, FluidRef>> restoredFluidTicks;
-  restoredBlockTicks.reserve(blockCount);
-  restoredFluidTicks.reserve(fluidCount);
+  std::vector<terrain::SavedTick> pendingBlockTicks;
+  std::vector<terrain::SavedTick> pendingFluidTicks;
+  pendingBlockTicks.reserve(loaded.blockTicks.size());
+  pendingFluidTicks.reserve(loaded.fluidTicks.size());
   for (const terrain::SavedTick &tick : loaded.blockTicks) {
     if (!inChunk(tick))
       continue;
@@ -174,10 +167,9 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
       errors_[position] = "unknown saved block tick type: " + tick.id;
       return false;
     }
-    restoredBlockTicks.push_back(
-        {{tick.x, tick.y, tick.z}, block,
-         wrappingAdd(world_.gameTime(), tick.delay),
-         std::clamp(tick.priority, -3, 3), blockOrder++});
+    terrain::SavedTick normalized = tick;
+    normalized.priority = std::clamp(tick.priority, -3, 3);
+    pendingBlockTicks.push_back(std::move(normalized));
   }
   for (const terrain::SavedTick &tick : loaded.fluidTicks) {
     if (!inChunk(tick))
@@ -187,11 +179,9 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
       errors_[position] = "unknown saved fluid tick type: " + tick.id;
       return false;
     }
-    restoredFluidTicks.push_back(
-        {{ScheduledTick{{tick.x, tick.y, tick.z}, BlockRef{},
-                        wrappingAdd(world_.gameTime(), tick.delay),
-                        std::clamp(tick.priority, -3, 3), fluidOrder++}},
-         fluid});
+    terrain::SavedTick normalized = tick;
+    normalized.priority = std::clamp(tick.priority, -3, 3);
+    pendingFluidTicks.push_back(std::move(normalized));
   }
 
   World::Chunk chunk;
@@ -439,24 +429,87 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
   chunk.refreshRandomTickMask(world_.sectionCount());
 
   if (!chunk.heightmaps.initialized()) {
-    chunk.heightmaps.init(world_.minY(), world_.sectionCount() * 16);
-    int highestSectionPosition = world_.minY();
-    for (int section = world_.sectionCount(); section-- > 0;) {
-      if (!chunk.sections[section].hasOnlyAir()) {
-        highestSectionPosition =
-            (world_.minY() >> 4) * 16 + section * 16 + 16;
-        break;
+    const int totalHeight = world_.sectionCount() * 16;
+    static constexpr std::array<HeightmapType, 4> kFinalTypes = {
+        HeightmapType::WorldSurface,
+        HeightmapType::OceanFloor,
+        HeightmapType::MotionBlocking,
+        HeightmapType::MotionBlockingNoLeaves,
+    };
+    std::array<Heightmap, 4> maps = {
+        Heightmap(HeightmapType::WorldSurface, world_.minY(), totalHeight),
+        Heightmap(HeightmapType::OceanFloor, world_.minY(), totalHeight),
+        Heightmap(HeightmapType::MotionBlocking, world_.minY(), totalHeight),
+        Heightmap(HeightmapType::MotionBlockingNoLeaves, world_.minY(),
+                  totalHeight),
+    };
+    std::array<bool, 4> needsRebuild{false, false, false, false};
+    bool anyRebuild = false;
+    for (std::size_t i = 0; i < kFinalTypes.size(); ++i) {
+      const auto it = loaded.heightmaps.find(kFinalTypes[i]);
+      if (it != loaded.heightmaps.end() &&
+          it->second.size() == maps[i].rawData().size()) {
+        (void)maps[i].setRawData(it->second, world_.maxY(),
+                                 [](int, int, int) { return airState(); });
+      } else {
+        needsRebuild[i] = true;
+        anyRebuild = true;
       }
     }
-    chunk.heightmaps.prime(
-        highestSectionPosition, [&chunk, this](int x, int y, int z) {
-          const int section = world_.sectionIndex(y);
-          if (section < 0 || section >= world_.sectionCount())
-            return airState();
-          const int index = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15);
-          return BlockState::fromId(chunk.sections[section].get(index));
-        });
+    if (anyRebuild) {
+      int highestSectionPosition = world_.minY();
+      for (int section = world_.sectionCount(); section-- > 0;) {
+        if (!chunk.sections[section].hasOnlyAir()) {
+          highestSectionPosition =
+              (world_.minY() >> 4) * 16 + section * 16 + 16;
+          break;
+        }
+      }
+      const auto getBlock = [&chunk, this](int x, int y, int z) {
+        const int section = world_.sectionIndex(y);
+        if (section < 0 || section >= world_.sectionCount())
+          return airState();
+        const int index = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15);
+        return BlockState::fromId(chunk.sections[section].get(index));
+      };
+      for (std::size_t i = 0; i < kFinalTypes.size(); ++i) {
+        if (needsRebuild[i])
+          (void)maps[i].setRawData({}, highestSectionPosition, getBlock);
+      }
+    }
+    chunk.heightmaps.assign(std::move(maps));
   }
+
+  chunk.postProcessing.assign(static_cast<std::size_t>(worldSecCount), {});
+  if (loaded.generatedProto) {
+    const auto &protoPP = loaded.generatedProto->postProcessing();
+    for (std::size_t s = 0;
+         s < protoPP.size() && s < chunk.postProcessing.size(); ++s) {
+      chunk.postProcessing[s] = protoPP[s];
+    }
+  } else if (!loaded.postProcessing.empty()) {
+    for (std::size_t s = 0; s < loaded.postProcessing.size() &&
+                            s < chunk.postProcessing.size();
+         ++s) {
+      chunk.postProcessing[s] = loaded.postProcessing[s];
+    }
+  } else if (!loaded.postProcessingPositions.empty()) {
+    for (const Pos &post : loaded.postProcessingPositions) {
+      if (post.y < world_.minY() || post.y >= world_.maxY())
+        continue;
+      if ((post.x >> 4) != position.x || (post.z >> 4) != position.z)
+        continue;
+      const int secIdx = world_.sectionIndex(post.y);
+      if (secIdx >= 0 && secIdx < worldSecCount) {
+        chunk.postProcessing[static_cast<std::size_t>(secIdx)].push_back(
+            worldgen::ProtoChunk::packOffsetCoordinates(post.x, post.y,
+                                                        post.z));
+      }
+    }
+  }
+  const bool hadPostProcessing = chunk.hasPendingPostProcessing();
+  chunk.pendingSavedBlockTicks = std::move(pendingBlockTicks);
+  chunk.pendingSavedFluidTicks = std::move(pendingFluidTicks);
 
   std::vector<std::shared_ptr<PistonMovingBlockEntity>> movingPistons;
   if (loaded.blockEntities.empty()) {
@@ -643,9 +696,11 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     chunk.persistedLight = std::move(persisted);
   }
   try {
+    const std::vector<ScheduledTick> emptyBlockTicks;
+    const std::vector<std::pair<ScheduledTick, FluidRef>> emptyFluidTicks;
     if (!world_.installManagedChunk(position.x, position.z,
-                                    std::move(chunk), restoredBlockTicks,
-                                    restoredFluidTicks, movingPistons,
+                                    std::move(chunk), emptyBlockTicks,
+                                    emptyFluidTicks, movingPistons,
                                     storedEntities, {},
                                     loaded.blockEntities, loaded.poiData)) {
       errors_[position] = "World already has a chunk node at this position";
@@ -655,27 +710,6 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     errors_[position] = error.what();
     return false;
   }
-  // 原版 postLoadProtoChunk：生成期标记的待后处理位置（例如特征放置的水源/岩浆源）
-  // 在区块已经进入 World 之后重新请求流体刻，使它们从这里开始自然流动。
-  for (const Pos &post : loaded.postProcessingPositions) {
-    if (post.y < world_.minY() || post.y >= world_.maxY())
-      continue;
-    const BlockState current = world_.getBlock(post);
-    if (current.isAir())
-      continue;
-    if (blockStateHasFluid(current.id())) {
-      const FluidState fluid = fluidStateOf(current);
-      if (!fluid.isEmpty())
-        world_.scheduleFluidTick(post, fluid.getType(), 1);
-    }
-    if (worldgen::needsShapePostProcess(current)) {
-      const BlockState updated = world_.updateFromNeighbourShapes(post, current);
-      if (!(updated == current))
-        world_.setBlock(post, updated, 276);
-    }
-  }
-  if (!loaded.postProcessingPositions.empty())
-    world_.flushPendingLightCells();
   for (const auto &[uuid, position] : entityPositions)
     entityLastPositions_[uuid] = position;
 
@@ -695,8 +729,10 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
   managed.needsLightSave = world_.lightingEnabled() && !loaded.isLightOn;
   managed.generated = loaded.generated;
   managed.directEncode = loaded.directEncode;
+  managed.hadPostProcessing = hadPostProcessing;
   if (managed.needsLightSave)
     pendingLightSave_.insert(position);
+  dirtyOffTerrainPois_.erase(position);
   managed_.emplace(position, std::move(managed));
   const bool deferGeneratedLightDirty =
       loaded.generated && world_.lightingEnabled() && !loaded.isLightOn;
@@ -729,8 +765,6 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
       }
     }
   }
-  if (blockCount != 0 || fluidCount != 0)
-    tickTimeSensitive_.insert(position);
   errors_.erase(position);
   refreshReadinessAround(position);
   if (managedChunkInstalled)
@@ -742,6 +776,8 @@ bool WorldChunkManager::evictLoaded(const ChunkTicketPos &position,
                                     std::uint64_t epoch) {
   auto found = managed_.find(position);
   if (found == managed_.end() || found->second.epoch != epoch)
+    return false;
+  if (!autoSaveEnabled_ && !closing_.load(std::memory_order_acquire))
     return false;
   std::string reason;
   if (persistenceBlocker(position, reason)) {
@@ -884,7 +920,7 @@ void WorldChunkManager::recordBlockMutation(Pos pos,
 }
 
 void WorldChunkManager::recordTickMutation(Pos pos) {
-  if (!accepting())
+  if (!accepting() || unpackingSavedTicks_)
     return;
   const ChunkTicketPos position{pos.x >> 4, pos.z >> 4};
   auto found = managed_.find(position);
@@ -1039,8 +1075,12 @@ void WorldChunkManager::recordPoiMutation(int chunkX, int chunkZ) {
     return;
   const ChunkTicketPos position{chunkX, chunkZ};
   auto found = managed_.find(position);
-  if (found == managed_.end())
+  if (found == managed_.end()) {
+    // 脱载区块上的 POI 变更（例如村民在地形已卸载后释放床/工作站认领）：
+    // 记录到脱载脏集合，在 pump/saveAll/close 时独立刷回 poi/r.x.z.mca。
+    dirtyOffTerrainPois_.insert(position);
     return;
+  }
   ManagedChunk &chunk = found->second;
   const PoiChunkColumn *col = world_.pois().findColumn(chunkX, chunkZ);
   chunk.poiDirty = true;
@@ -1171,8 +1211,13 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
     const std::int64_t snapshotTime = world_.gameTime();
     chunk.lastObservedGameTime = snapshotTime;
     const World::Chunk *worldChunk = world_.chunkAt(position.x, position.z);
-    if (worldChunk)
+    if (worldChunk) {
       payload.inhabitedTime = worldChunk->inhabitedTime;
+      if (chunk.hadPostProcessing || worldChunk->hasPendingPostProcessing() ||
+          chunk.directEncode) {
+        payload.postProcessing = worldChunk->postProcessing;
+      }
+    }
 
     if (chunk.directEncode) {
       if (!worldChunk) {
@@ -1243,13 +1288,31 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
     tickSave.snapshotTime = snapshotTime;
     tickSave.ticks.blockTicks.emplace();
     tickSave.ticks.fluidTicks.emplace();
-    tickSave.ticks.blockTicks->reserve(tickSnapshot.blockTicks.size());
+    const std::size_t pendingBlockCount =
+        worldChunk ? worldChunk->pendingSavedBlockTicks.size() : 0;
+    const std::size_t pendingFluidCount =
+        worldChunk ? worldChunk->pendingSavedFluidTicks.size() : 0;
+    tickSave.ticks.blockTicks->reserve(pendingBlockCount +
+                                       tickSnapshot.blockTicks.size());
+    if (worldChunk) {
+      for (const terrain::SavedTick &pending :
+           worldChunk->pendingSavedBlockTicks) {
+        tickSave.ticks.blockTicks->push_back(pending);
+      }
+    }
     for (const ScheduledTick &tick : tickSnapshot.blockTicks) {
       tickSave.ticks.blockTicks->push_back(
           {tick.block.str(), tick.pos.x, tick.pos.y, tick.pos.z,
            savedDelay(tick.trigger, snapshotTime), tick.priority});
     }
-    tickSave.ticks.fluidTicks->reserve(tickSnapshot.fluidTicks.size());
+    tickSave.ticks.fluidTicks->reserve(pendingFluidCount +
+                                       tickSnapshot.fluidTicks.size());
+    if (worldChunk) {
+      for (const terrain::SavedTick &pending :
+           worldChunk->pendingSavedFluidTicks) {
+        tickSave.ticks.fluidTicks->push_back(pending);
+      }
+    }
     for (const auto &[tick, fluid] : tickSnapshot.fluidTicks) {
       tickSave.ticks.fluidTicks->push_back(
           {fluid.str(), tick.pos.x, tick.pos.y, tick.pos.z,
@@ -1474,17 +1537,140 @@ ChunkTickReadiness WorldChunkManager::computeReadiness(
   return result;
 }
 
+void WorldChunkManager::postProcessChunkGeneration(
+    const ChunkTicketPos &position, World::Chunk &worldChunk,
+    ManagedChunk &managed) {
+  bool processedAny = false;
+  const int minSecY = world_.minY() >> 4;
+  for (std::size_t s = 0; s < worldChunk.postProcessing.size(); ++s) {
+    if (worldChunk.postProcessing[s].empty())
+      continue;
+    processedAny = true;
+    std::vector<std::int16_t> offsets =
+        std::move(worldChunk.postProcessing[s]);
+    worldChunk.postProcessing[s].clear();
+    const int secY = minSecY + static_cast<int>(s);
+    for (std::int16_t packed : offsets) {
+      const Pos blockPos = worldgen::ProtoChunk::unpackOffsetCoordinates(
+          packed, position, secY);
+      if (blockPos.y < world_.minY() || blockPos.y >= world_.maxY())
+        continue;
+      const BlockState blockState = world_.getBlock(blockPos);
+      const FluidState fluidState = fluidStateOf(blockState);
+      if (!fluidState.isEmpty())
+        fluidTick(world_, blockPos, blockState, fluidState);
+      if (isLiquidBlock(blockState)) {
+        blockState.block().tick(world_, blockPos, blockState, world_.random);
+      } else {
+        const BlockState blockStateNew =
+            world_.updateFromNeighbourShapes(blockPos, blockState);
+        if (!(blockStateNew == blockState))
+          world_.setBlock(blockPos, blockStateNew, 276);
+      }
+    }
+  }
+  if (processedAny) {
+    world_.flushPendingLightCells();
+    managed.terrainDirtyVersion = ++managed.dirtyVersion;
+    const bool deferGeneratedLightDirty =
+        managed.generated && world_.lightingEnabled() &&
+        !managed.initialLightComplete;
+    if (!deferGeneratedLightDirty) {
+      (void)controller_->markDirty(position, managed.dirtyVersion);
+      if (!saveOnlyOnUnload_ || !managed.generated)
+        enqueueAutosaveCandidate(position);
+    }
+  }
+}
+
+void WorldChunkManager::startTickingChunk(const ChunkTicketPos &position,
+                                          World::Chunk &worldChunk,
+                                          ManagedChunk &managed) {
+  std::vector<terrain::SavedTick> pendingBlocks =
+      std::move(worldChunk.pendingSavedBlockTicks);
+  worldChunk.pendingSavedBlockTicks.clear();
+  std::vector<terrain::SavedTick> pendingFluids =
+      std::move(worldChunk.pendingSavedFluidTicks);
+  worldChunk.pendingSavedFluidTicks.clear();
+  if (pendingBlocks.empty() && pendingFluids.empty())
+    return;
+
+  struct UnpackGuard {
+    bool &flag;
+    explicit UnpackGuard(bool &f) : flag(f) { flag = true; }
+    ~UnpackGuard() { flag = false; }
+  } guard(unpackingSavedTicks_);
+
+  const std::int64_t now = world_.gameTime();
+  std::int64_t blockOrder = -static_cast<std::int64_t>(pendingBlocks.size());
+  for (const terrain::SavedTick &tick : pendingBlocks) {
+    const BlockRef block(tick.id);
+    if (block.empty())
+      continue;
+    (void)world_.restoreScheduledTick(
+        ScheduledTick{{tick.x, tick.y, tick.z},
+                      block,
+                      wrappingAdd(now, tick.delay),
+                      std::clamp(tick.priority, -3, 3),
+                      blockOrder++});
+  }
+  std::int64_t fluidOrder = -static_cast<std::int64_t>(pendingFluids.size());
+  for (const terrain::SavedTick &tick : pendingFluids) {
+    const FluidRef fluid(tick.id);
+    if (fluid.empty())
+      continue;
+    (void)world_.restoreFluidTick(
+        ScheduledTick{{tick.x, tick.y, tick.z},
+                      BlockRef{},
+                      wrappingAdd(now, tick.delay),
+                      std::clamp(tick.priority, -3, 3),
+                      fluidOrder++},
+        fluid);
+  }
+  managed.lastObservedGameTime = now;
+  if (world_.chunkTickCount(position.x, position.z) != 0)
+    tickTimeSensitive_.insert(position);
+}
+
+void WorldChunkManager::prepareTickingChunk(const ChunkTicketPos &position) {
+  auto managedIt = managed_.find(position);
+  if (managedIt == managed_.end())
+    return;
+  World::Chunk *worldChunk = world_.chunkAt(position.x, position.z);
+  if (!worldChunk)
+    return;
+  if (worldChunk->hasPendingPostProcessing())
+    postProcessChunkGeneration(position, *worldChunk, managedIt->second);
+  // Re-fetch managed iterator in case callbacks rehashed managed_.
+  managedIt = managed_.find(position);
+  if (managedIt == managed_.end())
+    return;
+  worldChunk = world_.chunkAt(position.x, position.z);
+  if (!worldChunk)
+    return;
+  if (worldChunk->hasPendingSavedTicks())
+    startTickingChunk(position, *worldChunk, managedIt->second);
+}
+
 void WorldChunkManager::refreshReadinessAround(
     const ChunkTicketPos &position) {
+  std::vector<ChunkTicketPos> newlyReady;
   for (int dx = -2; dx <= 2; ++dx) {
     for (int dz = -2; dz <= 2; ++dz) {
       const ChunkTicketPos nearby{position.x + dx, position.z + dz};
-      if (managed_.contains(nearby))
-        readiness_[nearby] = computeReadiness(nearby);
-      else
+      if (managed_.contains(nearby)) {
+        const ChunkTickReadiness next = computeReadiness(nearby);
+        readiness_[nearby] = next;
+        if (next.blockTicking)
+          newlyReady.push_back(nearby);
+      } else {
         readiness_.erase(nearby);
+      }
     }
   }
+  std::sort(newlyReady.begin(), newlyReady.end());
+  for (const ChunkTicketPos &readyPos : newlyReady)
+    prepareTickingChunk(readyPos);
 }
 
 void WorldChunkManager::refreshReadinessForChanges(
@@ -1499,12 +1685,20 @@ void WorldChunkManager::refreshReadinessForChanges(
   }
   for (const ChunkLevelChange &change : simulation)
     affected.insert(change.position);
+  std::vector<ChunkTicketPos> newlyReady;
   for (const ChunkTicketPos &position : affected) {
-    if (managed_.contains(position))
-      readiness_[position] = computeReadiness(position);
-    else
+    if (managed_.contains(position)) {
+      const ChunkTickReadiness next = computeReadiness(position);
+      readiness_[position] = next;
+      if (next.blockTicking)
+        newlyReady.push_back(position);
+    } else {
       readiness_.erase(position);
+    }
   }
+  std::sort(newlyReady.begin(), newlyReady.end());
+  for (const ChunkTicketPos &readyPos : newlyReady)
+    prepareTickingChunk(readyPos);
 }
 
 bool WorldChunkManager::persistenceBlocker(

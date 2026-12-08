@@ -51,7 +51,7 @@ struct ServerWorldOptions {
   std::filesystem::path worldgenDirectory;
   // 世界生成工作线程数；0 = 自动（hardware_concurrency/2 夹在 1..8）。
   int worldgenThreads = 0;
-  bool saveOnlyOnUnload = true;
+  bool saveOnlyOnUnload = false;
 };
 
 // 统一持有共享的服务端元数据（level.dat 中的 Time、GameRules、WorldClocks）以及多维度 26.1 世界目录下的所有活跃 DimensionLevel。
@@ -102,6 +102,16 @@ public:
   void syncSkyDarken();
   void setDifficulty(Difficulty difficulty);
   void setWorldSpawn(Pos pos, std::string_view dimensionId = "minecraft:overworld");
+  // 对应 26.1 `MinecraftServer.setWeatherParameters` / `getWeatherData`：
+  // 统一更新跨维度共享持久化天气标记与计时器，并同步各维度镜像与元数据。
+  void setWeatherParameters(int clearTime, int rainTime, bool isRaining,
+                            bool isThundering);
+  SharedWeatherData &sharedWeather() noexcept { return *sharedWeather_; }
+  const SharedWeatherData &sharedWeather() const noexcept {
+    return *sharedWeather_;
+  }
+  bool setAutoSaveEnabled(bool enabled);
+  bool autoSaveEnabled() const noexcept;
   // 排空所有维度区块管理器的异步完成队列与光照发布队列，确保加载/光照结果及时生效。
   void pumpAll();
   // 关服存盘流程：关闭并刷盘所有维度区块管理器，随后保存全局元数据、世界时钟与加载票。
@@ -116,6 +126,9 @@ public:
   }
   // 为所有活跃维度绑定夜间睡眠跳过联动回调（`open()` 会自动调用；手动拼装维度时可显式调用）。
   void bindNightSkippedObservers();
+  // 为所有活跃维度绑定共享 WorldClocks 直读回调与跨维度共享天气状态。
+  void bindClockReaders();
+  void bindSharedWeather();
   // 为所有活跃维度绑定服务端共享 `/schedule` 事件队列（主世界持有排空权，匹配 26.1 `ServerLevel.tickTime`）。
   void bindScheduledFunctions();
   ScheduledFunctionQueue &scheduledFunctions() noexcept {
@@ -134,8 +147,10 @@ public:
   const LootTableRegistry &lootTables() const;
 
 private:
+  void bindClockReader(World &world);
   void bindNightSkippedObserver(World &world);
   void handleNightSkipped(World &world);
+  void syncMetadataFromSharedWeather();
 
   std::filesystem::path worldDir_;
   WorldMetadata metadata_;
@@ -147,6 +162,7 @@ private:
   std::shared_ptr<const worldgen::WorldgenRegistries> worldgenRegistries_;
   std::shared_ptr<RandomSequences> randomSequences_;
   std::shared_ptr<ScheduledFunctionQueue> scheduledFunctions_;
+  std::shared_ptr<SharedWeatherData> sharedWeather_;
   std::shared_ptr<const LootTableRegistry> lootTables_;
   std::vector<std::unique_ptr<DimensionLevel>> levels_;
   PlayerPortalTransferHandler playerPortalTransferHandler_;

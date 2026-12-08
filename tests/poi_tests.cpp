@@ -426,11 +426,14 @@ void testWorldIntegrationAndDimensionIsolation(
     (void)manager.setForced(ChunkTicketPos{2, 0}, false);
     for (int i = 0; i < 500; ++i) {
       manager.pump();
-      if (overworld.pois().getType(PoiPos{36, 64, 3}) == PoiTypeId::None)
+      if (!overworld.isChunkLoaded(2, 0))
         break;
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    assert(overworld.pois().getType(PoiPos{36, 64, 3}) == PoiTypeId::None);
+    assert(!overworld.isChunkLoaded(2, 0));
+    // S4D-P1-7: Unloading terrain persists POIs to poi/ and allows on-demand
+    // POI lookups without reloading terrain.
+    assert(overworld.pois().getType(PoiPos{36, 64, 3}) == PoiTypeId::Farmer);
   }
   std::filesystem::remove_all(managedDir, ec);
 
@@ -839,6 +842,194 @@ void testMultiDimensionAndMissingPoiDirInteraction(
   std::filesystem::remove_all(dir, ec);
 }
 
+void testPoiOlderDataVersionUpgradesAndOccupancyPreservation(
+    const std::filesystem::path &baseDir) {
+  std::error_code ec;
+  std::filesystem::remove_all(baseDir, ec);
+  const std::filesystem::path dir = baseDir / "poi-upgrade";
+  const std::filesystem::path regionDir = dir / "region";
+  const std::filesystem::path poiDir = dir / "poi";
+  std::filesystem::create_directories(regionDir);
+  std::filesystem::create_directories(poiDir);
+
+  // 1) Pre-ReorganizePoi (v1945 / missing DataVersion): top-level "4" list.
+  {
+    nbt::RootTag root{"", nbt::Tag::makeCompound()};
+    nbt::Tag rec = nbt::Tag::makeCompound();
+    rec.put("pos", nbt::Tag::makeIntArray({4, 64, 3}));
+    rec.put("type", makeStringTag("minecraft:bee_hive"));
+    rec.put("free_tickets", makeIntTag(1));
+    nbt::Tag recList = nbt::Tag::makeList(10);
+    recList.asList().push_back(std::move(rec));
+    root.value.put("4", std::move(recList));
+    const DecodedPoiChunk decoded =
+        decodePoiChunk(nbt::writeRoot(root), -4, 19);
+    assert(decoded.status == DecodedPoiChunk::Status::Ok);
+    assert(decoded.upgraded);
+    assert(decoded.sourceDataVersion == 1945);
+    assert(decoded.dataVersion == 4786);
+    assert(decoded.sections.size() == 1);
+    assert(decoded.sections[0].sectionY == 4);
+    assert(!decoded.sections[0].valid);
+    assert(decoded.sections[0].entries.size() == 1);
+    assert(decoded.sections[0].entries[0].type() == PoiTypeId::Beehive);
+    assert(decoded.sections[0].entries[0].freeTickets() == 1);
+  }
+
+  // 2) v2975 (between 2218 and 3097): drops unemployed/nitwit, keeps Valid=1 and
+  //    free_tickets for surviving records, and upgrades cleanly to 4786 on save.
+  {
+    const std::vector<std::uint8_t> chunkNbt = makePortalChunkNbt(0, 0);
+    region::writeChunkNbt(regionDir, 0, 0, chunkNbt);
+
+    nbt::RootTag poiRoot{"", nbt::Tag::makeCompound()};
+    poiRoot.value.put("DataVersion", makeIntTag(2975));
+    nbt::Tag sec4 = nbt::Tag::makeCompound();
+    sec4.put("Valid", makeByteTag(1));
+    nbt::Tag recs = nbt::Tag::makeList(10);
+    {
+      nbt::Tag composter = nbt::Tag::makeCompound();
+      composter.put("pos", nbt::Tag::makeIntArray({4, 64, 3}));
+      composter.put("type", makeStringTag("minecraft:farmer"));
+      composter.put("free_tickets", makeIntTag(0)); // claimed by a villager!
+      recs.asList().push_back(std::move(composter));
+    }
+    {
+      nbt::Tag nitwit = nbt::Tag::makeCompound();
+      nitwit.put("pos", nbt::Tag::makeIntArray({5, 64, 3}));
+      nitwit.put("type", makeStringTag("minecraft:nitwit"));
+      nitwit.put("free_tickets", makeIntTag(1));
+      recs.asList().push_back(std::move(nitwit));
+    }
+    sec4.put("Records", std::move(recs));
+    nbt::Tag sections = nbt::Tag::makeCompound();
+    sections.put("4", std::move(sec4));
+    poiRoot.value.put("Sections", std::move(sections));
+    region::writeChunkNbt(poiDir, 0, 0, nbt::writeRoot(poiRoot));
+
+    World world(-64, 320);
+    WorldChunkManager manager(world, regionDir, 2);
+    (void)manager.setForced(ChunkTicketPos{0, 0}, true);
+    assert(waitForChunkLoaded(manager, world, 0, 0));
+
+    // Occupancy preserved (free_tickets == 0, NOT reset to maxTickets == 1)!
+    assert(world.pois().getType({4, 64, 3}) == PoiTypeId::Farmer);
+    assert(world.pois().freeTickets({4, 64, 3}) == 0);
+    assert(!world.pois().exists({5, 64, 3}));
+    assert(manager.close().complete);
+
+    // Saved POI file is now upgraded to DataVersion 4786 with occupancy intact.
+    const DecodedPoiChunk upgraded = loadPoiChunkFromRegion(poiDir, 0, 0, -4, 19);
+    assert(upgraded.status == DecodedPoiChunk::Status::Ok);
+    assert(!upgraded.upgraded);
+    assert(upgraded.sourceDataVersion == 4786);
+    assert(upgraded.sections.size() == 1);
+    assert(upgraded.sections[0].entries.size() == 1);
+    assert(upgraded.sections[0].entries[0].type() == PoiTypeId::Farmer);
+    assert(upgraded.sections[0].entries[0].freeTickets() == 0);
+  }
+
+  // 3) v2200 (< 2218 ForcePoiRebuild): Valid=1 forced to Valid=0, reconciliation
+  //    runs against terrain blocks and STILL preserves free_tickets!
+  {
+    nbt::RootTag poiRoot{"", nbt::Tag::makeCompound()};
+    poiRoot.value.put("DataVersion", makeIntTag(2200));
+    nbt::Tag sec4 = nbt::Tag::makeCompound();
+    sec4.put("Valid", makeByteTag(1));
+    nbt::Tag recs = nbt::Tag::makeList(10);
+    {
+      nbt::Tag composter = nbt::Tag::makeCompound();
+      composter.put("pos", nbt::Tag::makeIntArray({4, 64, 3}));
+      composter.put("type", makeStringTag("minecraft:farmer"));
+      composter.put("free_tickets", makeIntTag(0));
+      recs.asList().push_back(std::move(composter));
+    }
+    sec4.put("Records", std::move(recs));
+    nbt::Tag sections = nbt::Tag::makeCompound();
+    sections.put("4", std::move(sec4));
+    poiRoot.value.put("Sections", std::move(sections));
+    region::writeChunkNbt(poiDir, 0, 0, nbt::writeRoot(poiRoot));
+
+    World world(-64, 320);
+    WorldChunkManager manager(world, regionDir, 2);
+    (void)manager.setForced(ChunkTicketPos{0, 0}, true);
+    assert(waitForChunkLoaded(manager, world, 0, 0));
+    assert(world.pois().getType({4, 64, 3}) == PoiTypeId::Farmer);
+    assert(world.pois().freeTickets({4, 64, 3}) == 0);
+    assert(world.pois().isSectionValid(0, 0, (64 - (-64)) >> 4));
+    assert(manager.close().complete);
+  }
+
+  std::filesystem::remove_all(baseDir, ec);
+}
+
+void testPoiOnDemandDiskQueriesAndReleaseAcrossUnloadedTerrain(
+    const std::filesystem::path &baseDir) {
+  std::error_code ec;
+  std::filesystem::remove_all(baseDir, ec);
+  const std::filesystem::path dir = baseDir / "poi-off-terrain";
+  const std::filesystem::path regionDir = dir / "region";
+  std::filesystem::create_directories(regionDir);
+
+  region::writeChunkNbt(regionDir, 0, 0, makePortalChunkNbt(0, 0));
+  const PoiPos jobPos{4, 64, 3};
+
+  // Phase 1: Load chunk (0, 0), claim the farmer composter POI, then unload
+  // terrain completely while keeping WorldChunkManager alive.
+  {
+    World world(-64, 320);
+    WorldChunkManager manager(world, regionDir, 2);
+    (void)manager.setForced(ChunkTicketPos{0, 0}, true);
+    assert(waitForChunkLoaded(manager, world, 0, 0));
+    assert(world.pois().getType(jobPos) == PoiTypeId::Farmer);
+    assert(world.pois().acquireTicket(jobPos));
+    assert(world.pois().freeTickets(jobPos) == 0);
+
+    // Unload terrain chunk (0, 0) completely.
+    (void)manager.setForced(ChunkTicketPos{0, 0}, false);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline &&
+           world.isChunkLoaded(0, 0)) {
+      manager.pump();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    assert(!world.isChunkLoaded(0, 0));
+    assert(world.pois().findColumn(0, 0) == nullptr);
+
+    // While terrain is unloaded, range query & lookup load POI from disk.
+    std::vector<PoiMatch> found;
+    world.pois().collectInRange(PoiPos{8, 64, 8}, 16,
+                                poiTypeMask(PoiTypeId::Farmer),
+                                PoiOccupancy::IsOccupied, found);
+    assert(found.size() == 1);
+    assert(found[0].pos == jobPos);
+    assert(found[0].freeTickets == 0);
+    assert(world.pois().findClosest(PoiPos{8, 64, 8}, 16,
+                                    poiTypeMask(PoiTypeId::Farmer),
+                                    PoiOccupancy::Any) == jobPos);
+
+    // Villager releases claimed POI while its terrain chunk is unloaded!
+    assert(world.pois().releaseTicket(jobPos));
+    assert(world.pois().freeTickets(jobPos) == 1);
+    manager.pump();
+    assert(manager.close().complete);
+  }
+
+  // Phase 2: Fresh World verifies off-terrain releaseTicket persisted to poi/.
+  {
+    World world2(-64, 320);
+    WorldChunkManager manager2(world2, regionDir, 2);
+    (void)manager2.setForced(ChunkTicketPos{0, 0}, true);
+    assert(waitForChunkLoaded(manager2, world2, 0, 0));
+    assert(world2.pois().getType(jobPos) == PoiTypeId::Farmer);
+    assert(world2.pois().freeTickets(jobPos) == 1);
+    assert(manager2.close().complete);
+  }
+
+  std::filesystem::remove_all(baseDir, ec);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -857,6 +1048,9 @@ int main(int argc, char **argv) {
   testTicketOnlyMutationSavesAndSurvivesReload(scratch / "ticket-only");
   testValidFalseReconciliationOnAsyncLoad(scratch / "reconcile-valid-false");
   testMultiDimensionAndMissingPoiDirInteraction(scratch / "multi-dim");
+  testPoiOlderDataVersionUpgradesAndOccupancyPreservation(scratch / "upgrade");
+  testPoiOnDemandDiskQueriesAndReleaseAcrossUnloadedTerrain(
+      scratch / "off-terrain");
 
   std::cout << "poi tests passed\n";
   return 0;

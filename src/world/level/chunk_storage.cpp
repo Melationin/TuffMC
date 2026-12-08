@@ -957,9 +957,14 @@ bool World::installManagedChunk(
     // 唯一光照入口：所有区块都在进入 World 时由 loadChunk 统一登记进 LightService。
     loadChunk(x, z, /*registerLight=*/true);
     if (poiStorage_) {
-      poiStorage_->removeChunk(x, z);
-      if (decodedPoi.has_value())
-        poiStorage_->applyDecodedChunk(x, z, *decodedPoi);
+      // Preserve an in-memory dirty off-terrain POI column (e.g. a villager
+      // released a ticket while terrain was unloaded and before disk flush).
+      const PoiChunkColumn *existingPoi = poiStorage_->findColumn(x, z);
+      if (!existingPoi || !existingPoi->dirty) {
+        poiStorage_->removeChunk(x, z);
+        if (decodedPoi.has_value())
+          poiStorage_->applyDecodedChunk(x, z, *decodedPoi);
+      }
     }
     reconcilePoiFromChunk(x, z, *chunk, /*markDirtyOnChange=*/true);
   } catch (...) {
@@ -1144,23 +1149,62 @@ bool World::installGeneratedProtoChunk(
   }
   reconcilePoiFromChunk(pos.x, pos.z, *chunk);
 
-  for (const Pos &post : postProcessingPositions) {
-    if (post.y < minY_ || post.y >= maxY_)
-      continue;
-    const BlockState current =
-        chunk->getBlockState(post.x, post.y, post.z);
-    if (current.isAir())
-      continue;
-    if (blockStateHasFluid(current.id())) {
-      const FluidState fs = fluidStateOf(current);
-      if (!fs.isEmpty())
-        scheduleFluidTick(post, fs.getType(), 1);
+  bool allNeighborsLoaded = true;
+  for (int dx = -1; dx <= 1 && allNeighborsLoaded; ++dx) {
+    for (int dz = -1; dz <= 1; ++dz) {
+      if (!isChunkLoaded(pos.x + dx, pos.z + dz)) {
+        allNeighborsLoaded = false;
+        break;
+      }
     }
-    if (worldgen::needsShapePostProcess(current)) {
-      const BlockState updated = updateFromNeighbourShapes(post, current);
-      if (!(updated == current))
-        setBlock(post, updated, 276);
+  }
+  if (allNeighborsLoaded) {
+    const int minSecY = minY_ >> 4;
+    for (std::size_t s = 0; s < chunk->postProcessing.size(); ++s) {
+      if (chunk->postProcessing[s].empty())
+        continue;
+      std::vector<std::int16_t> offsets = std::move(chunk->postProcessing[s]);
+      chunk->postProcessing[s].clear();
+      const int secY = minSecY + static_cast<int>(s);
+      for (std::int16_t packed : offsets) {
+        const Pos post =
+            worldgen::ProtoChunk::unpackOffsetCoordinates(packed, pos, secY);
+        if (post.y < minY_ || post.y >= maxY_)
+          continue;
+        const BlockState current = getBlock(post);
+        const FluidState fs = fluidStateOf(current);
+        if (!fs.isEmpty())
+          fluidTick(*this, post, current, fs);
+        if (isLiquidBlock(current)) {
+          current.block().tick(*this, post, current, random);
+        } else {
+          const BlockState updated = updateFromNeighbourShapes(post, current);
+          if (!(updated == current))
+            setBlock(post, updated, 276);
+        }
+      }
     }
+  } else {
+    for (const Pos &post : postProcessingPositions) {
+      if (post.y < minY_ || post.y >= maxY_)
+        continue;
+      const BlockState current =
+          chunk->getBlockState(post.x, post.y, post.z);
+      if (current.isAir())
+        continue;
+      if (blockStateHasFluid(current.id())) {
+        const FluidState fs = fluidStateOf(current);
+        if (!fs.isEmpty())
+          scheduleFluidTick(post, fs.getType(), 1);
+      }
+      if (worldgen::needsShapePostProcess(current)) {
+        const BlockState updated = updateFromNeighbourShapes(post, current);
+        if (!(updated == current))
+          setBlock(post, updated, 276);
+      }
+    }
+    for (auto &sec : chunk->postProcessing)
+      sec.clear();
   }
   return true;
 }

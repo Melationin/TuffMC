@@ -8,8 +8,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
+#include <iomanip>
+#include <iostream>
 #include <set>
 #include <sstream>
 
@@ -335,7 +342,175 @@ void addUnique(std::vector<std::string> &vec, std::string val) {
     vec.push_back(std::move(val));
 }
 
+std::filesystem::path chooseCorruptedLevelDatPath(
+    const std::filesystem::path &worldRoot) {
+  const auto now = std::chrono::system_clock::now();
+  const std::time_t t = std::chrono::system_clock::to_time_t(now);
+  std::tm tmBuf{};
+#if defined(_WIN32)
+  localtime_s(&tmBuf, &t);
+#else
+  localtime_r(&t, &tmBuf);
+#endif
+  std::ostringstream oss;
+  oss << "level.dat_corrupted_" << std::put_time(&tmBuf, "%Y-%m-%d_%H-%M-%S");
+  const std::string base = oss.str();
+  std::error_code ec;
+  std::filesystem::path candidate = worldRoot / base;
+  if (!std::filesystem::exists(candidate, ec) && !ec)
+    return candidate;
+  for (int suffix = 1; suffix < 10000; ++suffix) {
+    candidate = worldRoot / (base + "_" + std::to_string(suffix));
+    ec.clear();
+    if (!std::filesystem::exists(candidate, ec) && !ec)
+      return candidate;
+  }
+  return worldRoot / (base + "_overflow");
+}
+
 } // namespace
+
+bool restoreLevelDataFromOld(const WorldLayout &layout,
+                             std::string *outError) {
+  const auto oldPath = layout.levelDatOld();
+  const auto mainPath = layout.levelDat();
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(oldPath, ec) || ec) {
+    if (outError)
+      *outError = "level.dat_old does not exist";
+    return false;
+  }
+  const auto fsize = std::filesystem::file_size(oldPath, ec);
+  if (ec || fsize == 0 || fsize > kMaxNbtReadBytes) {
+    if (outError)
+      *outError = ec ? ec.message() : "level.dat_old is empty or oversized";
+    return false;
+  }
+  std::ifstream in(oldPath, std::ios::binary);
+  if (!in) {
+    if (outError)
+      *outError = "failed to open level.dat_old";
+    return false;
+  }
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(fsize));
+  if (!in.read(reinterpret_cast<char *>(bytes.data()),
+               static_cast<std::streamsize>(bytes.size()))) {
+    if (outError)
+      *outError = "failed to read level.dat_old";
+    return false;
+  }
+  in.close();
+
+  // Create exclusive temp file in world root before touching existing level.dat.
+  static std::atomic<std::uint64_t> serial{0};
+  const auto parent = mainPath.parent_path();
+  std::filesystem::path tempPath;
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    const auto seq = serial.fetch_add(1);
+    const auto stamp = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto candidate =
+        parent / ("level.dat.restore.tmp." + std::to_string(seq) + "." +
+                  std::to_string(stamp));
+    std::FILE *out = std::fopen(candidate.string().c_str(), "wbx");
+    if (!out) {
+      if (errno == EEXIST)
+        continue;
+      if (outError)
+        *outError = "failed to create temp file for level.dat restore";
+      return false;
+    }
+    const std::size_t written =
+        std::fwrite(bytes.data(), 1, bytes.size(), out);
+    const bool flushed = std::fflush(out) == 0;
+    const bool closed = std::fclose(out) == 0;
+    if (written != bytes.size() || !flushed || !closed) {
+      std::error_code ignored;
+      std::filesystem::remove(candidate, ignored);
+      if (outError)
+        *outError = "failed to write temp file for level.dat restore";
+      return false;
+    }
+    tempPath = candidate;
+    break;
+  }
+  if (tempPath.empty()) {
+    if (outError)
+      *outError = "failed to allocate exclusive temp file for level.dat restore";
+    return false;
+  }
+
+  auto cleanupTemp = [&]() {
+    if (!tempPath.empty()) {
+      std::error_code ignored;
+      std::filesystem::remove(tempPath, ignored);
+    }
+  };
+
+  // Move any existing corrupt level.dat aside to level.dat_corrupted_<timestamp>.
+  ec.clear();
+  if (std::filesystem::exists(mainPath, ec) && !ec) {
+    const auto corruptedPath = chooseCorruptedLevelDatPath(parent);
+    std::filesystem::rename(mainPath, corruptedPath, ec);
+    if (ec) {
+      cleanupTemp();
+      if (outError)
+        *outError = "failed moving corrupt level.dat aside: " + ec.message();
+      return false;
+    }
+  }
+
+  ec.clear();
+  std::filesystem::rename(tempPath, mainPath, ec);
+  if (ec) {
+    cleanupTemp();
+    if (outError)
+      *outError = "failed installing restored level.dat: " + ec.message();
+    return false;
+  }
+  return true;
+}
+
+LevelDatReadResult readLevelDatWithFallback(const WorldLayout &layout,
+                                            bool restorePrimaryFromBackup) {
+  LevelDatReadResult result;
+  result.usedPath = layout.levelDat();
+
+  auto mainRoot = tryReadNbtFile(layout.levelDat(), &result.primaryError);
+  if (mainRoot.has_value() && !mainRoot->value.isCompound()) {
+    result.primaryError = "root tag is not a compound";
+    mainRoot.reset();
+  }
+  if (mainRoot.has_value()) {
+    result.root = std::move(mainRoot);
+    return result;
+  }
+
+  auto oldRoot = tryReadNbtFile(layout.levelDatOld(), &result.fallbackError);
+  if (oldRoot.has_value() && !oldRoot->value.isCompound()) {
+    result.fallbackError = "root tag is not a compound";
+    oldRoot.reset();
+  }
+  if (!oldRoot.has_value()) {
+    return result;
+  }
+
+  result.root = std::move(oldRoot);
+  result.usedFallback = true;
+  result.usedPath = layout.levelDatOld();
+
+  if (restorePrimaryFromBackup) {
+    std::string restoreErr;
+    if (restoreLevelDataFromOld(layout, &restoreErr)) {
+      result.restoredPrimary = true;
+    } else {
+      std::cerr << "Warning: fell back to " << layout.levelDatOld()
+                << " but could not restore " << layout.levelDat() << ": "
+                << restoreErr << '\n';
+    }
+  }
+  return result;
+}
 
 std::string_view compatTierName(CompatTier tier) noexcept {
   switch (tier) {
@@ -542,26 +717,21 @@ WorldCompatReport assessWorld(const WorldLayout &layout,
   }
 
   // Parse level.dat (with fallback to level.dat_old) purely read-only.
-  std::string mainErr;
-  std::optional<nbt::RootTag> levelRoot =
-      tryReadNbtFile(layout.levelDat(), &mainErr);
-  std::filesystem::path usedLevelPath = layout.levelDat();
-  if (!levelRoot.has_value()) {
-    std::string oldErr;
-    auto oldRoot = tryReadNbtFile(layout.levelDatOld(), &oldErr);
-    if (oldRoot.has_value()) {
-      levelRoot = std::move(oldRoot);
-      report.usedLevelDatOld = true;
-      usedLevelPath = layout.levelDatOld();
-      report.warnings.push_back(
-          "level.dat missing or unreadable (" + mainErr +
-          "); fell back to level.dat_old");
-    } else {
-      mustRefuse = true;
-      report.reasons.push_back("cannot read level.dat (" + mainErr +
-                               ") or level.dat_old (" + oldErr + ")");
-      report.evidencePaths.push_back(layout.levelDat().generic_string());
-    }
+  const LevelDatReadResult levelRead =
+      readLevelDatWithFallback(layout, /*restorePrimaryFromBackup=*/false);
+  std::optional<nbt::RootTag> levelRoot = levelRead.root;
+  std::filesystem::path usedLevelPath = levelRead.usedPath;
+  if (levelRead.usedFallback) {
+    report.usedLevelDatOld = true;
+    report.warnings.push_back(
+        "level.dat missing or unreadable (" + levelRead.primaryError +
+        "); fell back to level.dat_old");
+  } else if (!levelRoot.has_value()) {
+    mustRefuse = true;
+    report.reasons.push_back("cannot read level.dat (" +
+                             levelRead.primaryError + ") or level.dat_old (" +
+                             levelRead.fallbackError + ")");
+    report.evidencePaths.push_back(layout.levelDat().generic_string());
   }
 
   const nbt::Tag *dataTag = nullptr;

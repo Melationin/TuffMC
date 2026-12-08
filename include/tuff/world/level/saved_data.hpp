@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <string>
 
 namespace tuff {
 
@@ -23,6 +24,9 @@ namespace tuff {
 class SavedData {
 public:
   static constexpr std::int32_t kDefaultDataVersion = 4786;
+  /// Java 26.1 `SavedDataStorage.readTagFromDisk`: missing `DataVersion`
+  /// defaults to `1343` (`NbtUtils.getDataVersion(tag, 1343)`).
+  static constexpr std::int32_t kDefaultMissingDataVersion = 1343;
 
   virtual ~SavedData() = default;
 
@@ -43,13 +47,20 @@ public:
 
   /// 从磁盘读取 gzip NBT 并填充当前对象；文件不存在时返回 false（保持默认状态，不抛异常）。
   ///
-  /// 语义与迁移前各子类的 `load()` 完全一致：
+  /// 对齐 Java 26.1 `SavedDataStorage.readTagFromDisk`：
   /// - 文件不存在：返回 false，对象保持构造后的默认状态；
   /// - gzip 与未压缩 NBT 均可读（`SavedDataStorage` 兼容两种封包，新写入一律 gzip）；
-  /// - `DataVersion` 不等于 `expectedDataVersion()` 时抛 `nbt::Error`；
+  /// - 缺失 `DataVersion` 时默认按 `1343` 经 DataFixer 升级至 `expectedDataVersion()`；
+  /// - 非整数/负数或大于 `expectedDataVersion()` 的 `DataVersion` 抛 `nbt::Error`；
   /// - I/O 或 NBT 解析失败抛 `nbt::Error`。
   /// 成功读取时 `document_` 保留磁盘原始根文档（含未知顶层字段），并清除 `dirty_`。
   bool loadFile(const std::filesystem::path &path);
+
+  /// 对齐 Java 26.1 `SavedDataStorage.readSavedData` / `computeIfAbsent`：
+  /// 读取成功返回 true；文件不存在或损坏/解析失败时记录错误日志、清除脏标记并返回 false，
+  /// 不中断世界加载且不覆写磁盘上的原文件。
+  bool loadFileOrDefault(const std::filesystem::path &path,
+                         std::string *outError = nullptr);
 
   /// 仅当 `dirty()` 为真时，更新 `document_` 并原子写盘；成功写入后清除 `dirty_` 并返回 true。
   /// 写入失败抛 `nbt::Error` 并保持 `dirty_` 不变，磁盘上的原文件不会被破坏。

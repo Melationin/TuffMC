@@ -95,6 +95,7 @@ int overworldSkyDarkenForTicks(std::int64_t totalTicks) noexcept {
 ServerWorldSet::ServerWorldSet()
     : randomSequences_(std::make_shared<RandomSequences>()),
       scheduledFunctions_(std::make_shared<ScheduledFunctionQueue>()),
+      sharedWeather_(std::make_shared<SharedWeatherData>()),
       selfHandle_(std::make_shared<ServerWorldSet *>(this)) {
   randomSequences_->setDirty();
 }
@@ -119,6 +120,7 @@ ServerWorldSet::ServerWorldSet(ServerWorldSet &&other) noexcept
       worldgenRegistries_(std::move(other.worldgenRegistries_)),
       randomSequences_(std::move(other.randomSequences_)),
       scheduledFunctions_(std::move(other.scheduledFunctions_)),
+      sharedWeather_(std::move(other.sharedWeather_)),
       lootTables_(std::move(other.lootTables_)),
       levels_(std::move(other.levels_)),
       playerPortalTransferHandler_(
@@ -142,6 +144,7 @@ ServerWorldSet &ServerWorldSet::operator=(ServerWorldSet &&other) noexcept {
   worldgenRegistries_ = std::move(other.worldgenRegistries_);
   randomSequences_ = std::move(other.randomSequences_);
   scheduledFunctions_ = std::move(other.scheduledFunctions_);
+  sharedWeather_ = std::move(other.sharedWeather_);
   lootTables_ = std::move(other.lootTables_);
   levels_ = std::move(other.levels_);
   playerPortalTransferHandler_ =
@@ -197,6 +200,58 @@ void loadLootStructureChunk(World &world, ChunkTicketPos position,
   }
 }
 
+void ServerWorldSet::bindClockReader(World &world) {
+  std::weak_ptr<ServerWorldSet *> weakSelf = selfHandle_;
+  world.setClockTimeReader(
+      [weakSelf](std::string_view clockId) -> std::optional<std::int64_t> {
+        const auto owner = weakSelf.lock();
+        if (!owner || !*owner)
+          return std::nullopt;
+        if (const WorldClockState *clock =
+                (*owner)->metadata_.worldClocks.findClock(clockId)) {
+          return clock->totalTicks;
+        }
+        return std::nullopt;
+      });
+}
+
+void ServerWorldSet::bindClockReaders() {
+  for (const auto &level : levels_) {
+    if (level && level->world)
+      bindClockReader(*level->world);
+  }
+}
+
+void ServerWorldSet::bindSharedWeather() {
+  if (!sharedWeather_)
+    sharedWeather_ = std::make_shared<SharedWeatherData>();
+  DimensionLevel *driver = overworld();
+  if (!driver || !driver->world || !driver->world->canHaveWeather()) {
+    driver = nullptr;
+    for (const auto &level : levels_) {
+      if (level && level->world && level->world->canHaveWeather()) {
+        driver = level.get();
+        break;
+      }
+    }
+  }
+  for (const auto &level : levels_) {
+    if (level && level->world) {
+      level->world->bindSharedWeather(sharedWeather_, level.get() == driver);
+    }
+  }
+}
+
+void ServerWorldSet::syncMetadataFromSharedWeather() {
+  if (!sharedWeather_)
+    return;
+  metadata_.clearWeatherTime = sharedWeather_->clearWeatherTime;
+  metadata_.rainTime = sharedWeather_->rainTime;
+  metadata_.thunderTime = sharedWeather_->thunderTime;
+  metadata_.raining = sharedWeather_->raining;
+  metadata_.thundering = sharedWeather_->thundering;
+}
+
 void ServerWorldSet::bindNightSkippedObserver(World &world) {
   world.observers().nightSkippedObserver =
       ServerWorldClockBinding{selfHandle_, &world, &ServerWorldSet::handleNightSkipped};
@@ -207,6 +262,8 @@ void ServerWorldSet::bindNightSkippedObservers() {
     if (level && level->world)
       bindNightSkippedObserver(*level->world);
   }
+  bindClockReaders();
+  bindSharedWeather();
 }
 
 void ServerWorldSet::handleNightSkipped(World &world) {
@@ -223,19 +280,16 @@ void ServerWorldSet::handleNightSkipped(World &world) {
       }
     }
   }
-  if (world.rules.advanceWeather &&
-      (world.isRaining() || world.weather().raining ||
-       world.weather().thundering)) {
+  // Matches 26.1 ServerLevel.tick (ServerLevel.java:366-368, Level.java:954-956):
+  // sleeping resets weather only when ADVANCE_WEATHER is enabled AND active rain
+  // strength exceeds the isRaining() threshold (rainLevel > 0.2f).
+  if (world.rules.advanceWeather && world.isRaining()) {
     world.resetWeatherCycle();
-    if (const DimensionLevel *ow = overworld();
-        ow && ow->world.get() == &world) {
-      const auto &w = world.weather();
-      metadata_.clearWeatherTime = w.clearWeatherTime;
-      metadata_.rainTime = w.rainTime;
-      metadata_.thunderTime = w.thunderTime;
-      metadata_.raining = w.raining;
-      metadata_.thundering = w.thundering;
+    for (const auto &level : levels_) {
+      if (level && level->world)
+        level->world->syncWeatherFromShared();
     }
+    syncMetadataFromSharedWeather();
   }
 }
 
@@ -244,6 +298,11 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
   ServerWorldSet set;
   set.worldDir_ = worldDir;
   set.metadata_ = loadWorldMetadata(worldDir);
+  set.sharedWeather_->clearWeatherTime = set.metadata_.clearWeatherTime;
+  set.sharedWeather_->rainTime = set.metadata_.rainTime;
+  set.sharedWeather_->thunderTime = set.metadata_.thunderTime;
+  set.sharedWeather_->raining = set.metadata_.raining;
+  set.sharedWeather_->thundering = set.metadata_.thundering;
   const auto sequencesPath = randomSequencesPath(worldDir);
   try {
     *set.randomSequences_ = RandomSequences::load(sequencesPath);
@@ -374,13 +433,9 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
     level->world->setSeaLevel(level->generator ? level->generator->seaLevel()
                                                : stem.type.defaultSeaLevel);
     level->world->applyGameRules(set.metadata_.gameRules);
+    set.bindClockReader(*level->world);
+    level->world->bindSharedWeather(set.sharedWeather_, false);
     if (level->world->canHaveWeather()) {
-      auto &w = level->world->weather();
-      w.clearWeatherTime = set.metadata_.clearWeatherTime;
-      w.rainTime = set.metadata_.rainTime;
-      w.thunderTime = set.metadata_.thunderTime;
-      w.raining = set.metadata_.raining;
-      w.thundering = set.metadata_.thundering;
       level->world->prepareWeather();
     }
     // S-4：群系 spawners / spawn_costs 与结构 spawn_overrides 的只读来源。
@@ -459,6 +514,7 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
       std::cerr << "Cannot load scheduled_events.dat: " << schedErr << '\n';
     }
   }
+  set.bindSharedWeather();
   set.bindScheduledFunctions();
   set.syncSkyDarken();
   return set;
@@ -520,14 +576,13 @@ void ServerWorldSet::syncSkyDarken() {
   for (const auto &level : levels_) {
     if (!level || !level->world)
       continue;
+    if (!level->world->hasBoundWorldClock())
+      bindClockReader(*level->world);
     const DimensionTypeSpec &dimType = level->world->dimension();
     const WorldClockState *dimClock =
         (!dimType.hasFixedTime && !dimType.defaultClock.empty())
             ? metadata_.worldClocks.findClock(dimType.defaultClock)
             : nullptr;
-    if (dimClock != nullptr) {
-      level->world->setDayTime(dimClock->totalTicks);
-    }
     const bool usesDayNightCycle =
         dimClock != nullptr && dimType.hasSkyLight &&
         dimType.defaultClock != "minecraft:the_end";
@@ -537,7 +592,45 @@ void ServerWorldSet::syncSkyDarken() {
             : dimType.defaultBaseSkyLightLevel;
     level->world->setBaseSkyLightLevel(baseSkyLight);
     level->world->updateSkyBrightness();
+    level->world->syncSkyAndMoonFromTime(false);
   }
+}
+
+void ServerWorldSet::setWeatherParameters(int clearTime, int rainTime,
+                                          bool isRaining, bool isThundering) {
+  if (!sharedWeather_)
+    sharedWeather_ = std::make_shared<SharedWeatherData>();
+  sharedWeather_->clearWeatherTime = clearTime;
+  sharedWeather_->rainTime = rainTime;
+  sharedWeather_->thunderTime = rainTime;
+  sharedWeather_->raining = isRaining;
+  sharedWeather_->thundering = isThundering;
+  for (const auto &level : levels_) {
+    if (level && level->world)
+      level->world->syncWeatherFromShared();
+  }
+  setWorldMetadataWeather(metadata_, clearTime, rainTime, rainTime, isRaining,
+                          isThundering);
+}
+
+bool ServerWorldSet::setAutoSaveEnabled(bool enabled) {
+  bool changed = false;
+  for (const auto &level : levels_) {
+    if (level && level->chunkManager &&
+        level->chunkManager->autoSaveEnabled() != enabled) {
+      level->chunkManager->setAutoSaveEnabled(enabled);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+bool ServerWorldSet::autoSaveEnabled() const noexcept {
+  for (const auto &level : levels_) {
+    if (level && level->chunkManager && level->chunkManager->autoSaveEnabled())
+      return true;
+  }
+  return false;
 }
 
 void ServerWorldSet::setDifficulty(Difficulty difficulty) {
@@ -560,6 +653,17 @@ void ServerWorldSet::setWorldSpawn(Pos pos, std::string_view dimensionId) {
 
 void ServerWorldSet::tick(bool runsNormally, bool tickChunks) {
   const auto tickStart = std::chrono::steady_clock::now();
+  bool needsWeatherBind = false;
+  for (const auto &level : levels_) {
+    if (!level || !level->world)
+      continue;
+    if (!level->world->hasBoundWorldClock())
+      bindClockReader(*level->world);
+    if (level->world->weather().sharedData.get() != sharedWeather_.get())
+      needsWeatherBind = true;
+  }
+  if (needsWeatherBind)
+    bindSharedWeather();
   // Vanilla MinecraftServer.tickChildren advances WorldClocks once per server
   // tick rather than once per ServerLevel.
   metadata_.worldClocks.tick(runsNormally, metadata_.gameRules.advanceTime);
@@ -583,17 +687,14 @@ void ServerWorldSet::tick(bool runsNormally, bool tickChunks) {
     }
     level->world->setGameTime(nextTime);
   }
+  for (const auto &level : levels_) {
+    if (level && level->world)
+      level->world->syncWeatherFromShared();
+  }
   syncSkyDarken();
   processPendingPortalTransfers(*this, {}, playerPortalTransferHandler_);
   metadata_.gameTime = nextTime;
-  if (const DimensionLevel *ow = overworld(); ow && ow->world) {
-    const auto &w = ow->world->weather();
-    metadata_.clearWeatherTime = w.clearWeatherTime;
-    metadata_.rainTime = w.rainTime;
-    metadata_.thunderTime = w.thunderTime;
-    metadata_.raining = w.raining;
-    metadata_.thundering = w.thundering;
-  }
+  syncMetadataFromSharedWeather();
   if (runsNormally && tickChunks && cleanupManager_) {
     const double elapsedMs =
         std::chrono::duration<double, std::milli>(
@@ -618,14 +719,15 @@ void ServerWorldSet::saveMetadataAndTickets() {
   if (worldDir_.empty())
     return;
   const storage::WorldLayout layout(worldDir_);
-  if (const DimensionLevel *ow = overworld(); ow && ow->world) {
-    const auto &w = ow->world->weather();
-    metadata_.clearWeatherTime = w.clearWeatherTime;
-    metadata_.rainTime = w.rainTime;
-    metadata_.thunderTime = w.thunderTime;
-    metadata_.raining = w.raining;
-    metadata_.thundering = w.thundering;
-    (void)storage::saveWeatherSavedData(layout, w);
+  if (sharedWeather_) {
+    syncMetadataFromSharedWeather();
+    WeatherState weatherSnap;
+    weatherSnap.clearWeatherTime = sharedWeather_->clearWeatherTime;
+    weatherSnap.rainTime = sharedWeather_->rainTime;
+    weatherSnap.thunderTime = sharedWeather_->thunderTime;
+    weatherSnap.raining = sharedWeather_->raining;
+    weatherSnap.thundering = sharedWeather_->thundering;
+    (void)storage::saveWeatherSavedData(layout, weatherSnap);
   }
   for (const auto &level : levels_) {
     if (!level || !level->world || !level->world->dragonFight())

@@ -85,9 +85,13 @@ public:
     remainingSprintTicks_ = ticks;
     previousIsFrozen_ = isFrozen();
     setFrozen(false);
-    // 冲刺开始时立即解除游戏元素冻结标志，防止第一次冲刺迭代读到上一次冻结 tick
-    // 遗留的 `runGameElements_ == false` 而空转或消耗额外未计入预算的 tick。
-    runGameElements_ = true;
+    // Matches 26.1 ServerTickRateManager.requestGameToSprint /
+    // checkShouldSprintThisTick (ServerTickRateManager.java:70-103) and
+    // MinecraftServer.runServer/tickServer (MinecraftServer.java:766-771, 1011-1013):
+    // do not flip runGameElements_ here; when starting from a frozen game,
+    // checkShouldSprintThisTick() returns false on the first iteration so 1
+    // normal-rate game tick executes (during which tick() sets runGameElements_
+    // = true) before the sprint countdown begins.
     return interrupted;
   }
 

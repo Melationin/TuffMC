@@ -211,12 +211,16 @@ std::shared_ptr<WorldChunk> ChunkHolder::promoteProtoToWorld(
   const int protoSections = proto->sectionCount();
   const int minSecY = proto->minSectionY();
 
+  const auto &protoPP = proto->postProcessing();
+  worldChunk->postProcessing.assign(static_cast<std::size_t>(count), {});
+  for (std::size_t s = 0; s < protoPP.size() && s < worldChunk->postProcessing.size(); ++s) {
+    worldChunk->postProcessing[s] = protoPP[s];
+  }
   if (outPostProcessing != nullptr) {
     outPostProcessing->clear();
-    const auto &pp = proto->postProcessing();
-    for (std::size_t s = 0; s < pp.size(); ++s) {
+    for (std::size_t s = 0; s < protoPP.size(); ++s) {
       const int secY = minSecY + static_cast<int>(s);
-      for (std::int16_t packed : pp[s]) {
+      for (std::int16_t packed : protoPP[s]) {
         outPostProcessing->push_back(
             worldgen::ProtoChunk::unpackOffsetCoordinates(packed, pos_, secY));
       }

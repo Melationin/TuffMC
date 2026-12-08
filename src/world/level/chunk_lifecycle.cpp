@@ -897,6 +897,7 @@ public:
     command.light = std::move(payload.light);
     command.poiBytes = std::move(payload.poiBytes);
     command.inhabitedTime = payload.inhabitedTime;
+    command.postProcessing = std::move(payload.postProcessing);
     command.directTerrain = std::move(payload.directTerrain);
     command.writeTerrain = payload.writeTerrain;
     if (!enqueue(std::move(command)))
@@ -1230,6 +1231,7 @@ private:
     std::optional<terrain::ChunkLightPatch> light;
     std::optional<std::vector<std::uint8_t>> poiBytes;
     std::optional<std::int64_t> inhabitedTime;
+    std::optional<std::vector<std::vector<std::int16_t>>> postProcessing;
     std::shared_ptr<const DirectChunkTerrainSnapshot> directTerrain;
     bool writeTerrain = true;
 
@@ -1766,6 +1768,8 @@ private:
     result.loaded.inhabitedTime = decoded.inhabitedTime;
     result.loaded.isLightOn = decoded.isLightOn;
     result.loaded.sections = std::move(decoded.sections);
+    result.loaded.postProcessing = std::move(decoded.postProcessing);
+    result.loaded.heightmaps = std::move(decoded.heightmaps);
     result.loaded.blockTicks = std::move(decoded.blockTicks);
     result.loaded.fluidTicks = std::move(decoded.fluidTicks);
     result.loaded.movingPistons = std::move(decoded.movingPistons);
@@ -2034,6 +2038,20 @@ private:
         if (command.inhabitedTime.has_value()) {
           workingRoot.value.put("InhabitedTime",
                                 nbt::Tag::makeLong(*command.inhabitedTime));
+        }
+        if (command.postProcessing.has_value()) {
+          std::string postProcError;
+          if (!terrain::patchChunkPostProcessing(
+                  workingRoot, *command.postProcessing, postProcError)) {
+            Result result;
+            result.kind = ResultKind::SaveDone;
+            result.position = command.position;
+            result.epoch = command.epoch;
+            result.dirtyVersion = command.dirtyVersion;
+            result.detail = std::move(postProcError);
+            post(std::move(result));
+            return false;
+          }
         }
 
         terrainBytes = terrain::encodeChunkNbt(workingRoot);

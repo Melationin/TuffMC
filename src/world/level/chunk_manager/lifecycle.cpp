@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <ctime>
 #include <iostream>
 #include <stdexcept>
 #include <thread>
@@ -253,6 +254,32 @@ void WorldChunkManager::installWorldCallbacks() {
   world_.pois().setDirtyObserver([this](int chunkX, int chunkZ) {
     recordPoiMutation(chunkX, chunkZ);
   });
+  if (poiStore_) {
+    const int minPoiSecY = world_.pois().minSectionY();
+    const int maxPoiSecY = minPoiSecY + world_.pois().sectionCount() - 1;
+    world_.pois().setChunkLoader(
+        [store = poiStore_, minPoiSecY, maxPoiSecY](int cx, int cz) -> DecodedPoiChunk {
+          const StoreReadResult raw = store->readChunk(ChunkTicketPos{cx, cz});
+          if (raw.status == StoreReadStatus::Missing) {
+            DecodedPoiChunk res;
+            res.status = DecodedPoiChunk::Status::Missing;
+            return res;
+          }
+          if (raw.status != StoreReadStatus::Found) {
+            DecodedPoiChunk res;
+            res.status = DecodedPoiChunk::Status::Corrupt;
+            res.detail = raw.detail;
+            return res;
+          }
+          return decodePoiChunk(raw.nbt, minPoiSecY, maxPoiSecY);
+        });
+    world_.pois().setChunkSaver(
+        [store = poiStore_](int cx, int cz,
+                            std::span<const std::uint8_t> bytes) -> bool {
+          const int ts = static_cast<int>(std::time(nullptr));
+          return store->writeChunk(ChunkTicketPos{cx, cz}, bytes, ts).wrote;
+        });
+  }
 }
 
 void WorldChunkManager::detachWorldCallbacks() {
@@ -270,6 +297,8 @@ void WorldChunkManager::detachWorldCallbacks() {
   world_.observers().dragonTicketObserver = {};
   world_.observers().hasActiveTickets = {};
   world_.pois().setDirtyObserver({});
+  world_.pois().setChunkLoader({});
+  world_.pois().setChunkSaver({});
 }
 
 void WorldChunkManager::initializeCallbacks() {
@@ -594,9 +623,12 @@ void WorldChunkManager::pump() {
                ? (limit - pumpSaveStats_.candidateChecks)
                : 0;
   };
-  processNoDemandSaveBudget(limit);
-  processDemandSaveCandidates(remainingChecks());
-  processEvictionRetries(remainingChecks());
+  if (autoSaveEnabled_) {
+    flushOffTerrainPois();
+    processNoDemandSaveBudget(limit);
+    processDemandSaveCandidates(remainingChecks());
+    processEvictionRetries(remainingChecks());
+  }
   pumpSaveStats_.inFlight = savingInFlight_.size();
   world_.drainLightPublications();
   processLightSaveCompletions();
@@ -631,7 +663,7 @@ void WorldChunkManager::serverTick(bool tickChunks, bool runsNormally) {
   if (tickChunks)
     world_.tick(runsNormally);
   pump();
-  if (runsNormally && tickChunks)
+  if (runsNormally && tickChunks && autoSaveEnabled_)
     processAutosaveBudget();
 }
 
@@ -997,14 +1029,16 @@ bool WorldChunkManager::processAutosaveCandidate(
 
 void WorldChunkManager::processAutosaveBudget() {
   autosaveStats_ = {};
-  const bool hasTimeBudget =
-      autosaveLimits_.candidateTimeBudget > std::chrono::milliseconds{0};
-  const auto deadline = std::chrono::steady_clock::now() +
-                        autosaveLimits_.candidateTimeBudget;
   autosaveStats_.inFlight = savingInFlight_.size();
   autosaveStats_.queued = autosaveCandidates_.size() +
                           heldSaveCooldowns_.size() +
                           heldDynamicRetries_.size();
+  if (!autoSaveEnabled_)
+    return;
+  const bool hasTimeBudget =
+      autosaveLimits_.candidateTimeBudget > std::chrono::milliseconds{0};
+  const auto deadline = std::chrono::steady_clock::now() +
+                        autosaveLimits_.candidateTimeBudget;
   if (autosaveLimits_.maxInFlightSaves == 0 ||
       savingInFlight_.size() >= autosaveLimits_.maxInFlightSaves)
     return;
@@ -1134,6 +1168,102 @@ bool WorldChunkManager::retrySave(const ChunkTicketPos &position) {
   return queued;
 }
 
+void WorldChunkManager::flushOffTerrainPois() {
+  if (!poiStore_ || dirtyOffTerrainPois_.empty())
+    return;
+  std::vector<ChunkTicketPos> positions(dirtyOffTerrainPois_.begin(),
+                                        dirtyOffTerrainPois_.end());
+  dirtyOffTerrainPois_.clear();
+  for (const ChunkTicketPos &pos : positions) {
+    if (managed_.contains(pos))
+      continue;
+    if (!world_.pois().flushChunk(pos.x, pos.z))
+      dirtyOffTerrainPois_.insert(pos);
+  }
+}
+
+std::size_t WorldChunkManager::saveAllDirtyChunks(bool flush) {
+  if (!accepting())
+    return 0;
+  observeTickTime();
+  world_.drainLightPublications();
+  processLightSaveCompletions();
+  flushOffTerrainPois();
+  if (poiStore_) {
+    for (auto &[position, chunk] : managed_) {
+      if (const PoiChunkColumn *poiCol =
+              world_.pois().findColumn(position.x, position.z);
+          poiCol != nullptr && poiCol->dirty && !chunk.poiDirty) {
+        chunk.poiDirty = true;
+        chunk.poiDirtyRevision = poiCol->revision;
+        ++chunk.dirtyVersion;
+        (void)controller_->markDirty(position, chunk.dirtyVersion);
+      }
+    }
+  }
+  std::size_t submitted = 0;
+  for (auto &[position, chunk] : managed_) {
+    auto status = controller_->status(position);
+    if (!status)
+      continue;
+    if (!chunk.blocker.empty())
+      continue;
+    if (chunk.dirtyVersion > status->dirtyVersion) {
+      (void)controller_->markDirty(position, chunk.dirtyVersion);
+      status = controller_->status(position);
+      if (!status)
+        continue;
+    }
+    if (chunk.inFlightVersion == 0 &&
+        status->dirtyVersion > status->savedDirtyVersion) {
+      if (scheduleSave(position, chunk, /*forceRetry=*/true))
+        ++submitted;
+    }
+  }
+  if (flush) {
+    for (int pass = 0; pass < 2000; ++pass) {
+      controller_->drain();
+      processSaveCompletions();
+      world_.drainLightPublications();
+      processLightSaveCompletions();
+      flushOffTerrainPois();
+      bool anyInFlight = !savingInFlight_.empty();
+      bool newlyQueued = false;
+      for (auto &[position, chunk] : managed_) {
+        if (!chunk.blocker.empty() || chunk.inFlightVersion != 0)
+          continue;
+        auto status = controller_->status(position);
+        if (!status)
+          continue;
+        if (chunk.dirtyVersion > status->dirtyVersion) {
+          (void)controller_->markDirty(position, chunk.dirtyVersion);
+          status = controller_->status(position);
+          if (!status)
+            continue;
+        }
+        if (status->dirtyVersion > status->savedDirtyVersion &&
+            chunk.failedVersion != status->dirtyVersion) {
+          if (scheduleSave(position, chunk, /*forceRetry=*/true)) {
+            ++submitted;
+            newlyQueued = true;
+          }
+        }
+      }
+      if (!anyInFlight && !newlyQueued)
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    (void)world_.pois().flushDirty();
+    if (terrainStore_)
+      (void)terrainStore_->syncAll();
+    if (entityStore_)
+      (void)entityStore_->syncAll();
+    if (poiStore_)
+      (void)poiStore_->syncAll();
+  }
+  return submitted;
+}
+
 std::optional<ManagedChunkInfo>
 WorldChunkManager::managedStatus(const ChunkTicketPos &position) const {
   if (!managed_.contains(position) && !errors_.contains(position))
@@ -1205,6 +1335,7 @@ ChunkShutdownResult WorldChunkManager::close() {
     }
     drain();
     if (poiStore_) {
+      flushOffTerrainPois();
       for (auto &[position, chunk] : managed_) {
         if (const PoiChunkColumn *poiCol =
                 world_.pois().findColumn(position.x, position.z);
@@ -1375,6 +1506,10 @@ ChunkShutdownResult WorldChunkManager::close() {
       }
     }
 
+    if (poiStore_) {
+      flushOffTerrainPois();
+      (void)world_.pois().flushDirty();
+    }
     std::string closeSyncError;
     const bool closeSyncOk = controller_->close(&closeSyncError);
     result.workerStopped = true;

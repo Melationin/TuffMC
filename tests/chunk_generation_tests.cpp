@@ -267,13 +267,6 @@ void testGeneratedChunkBecomesSimulatable() {
           "generated feature visible in World");
   require(world.getBlock({2, 65, 2}).name() == "minecraft:water",
           "generated fluid visible in World");
-  const ChunkTickSnapshot generatedTicks = world.snapshotChunkTicks(0, 0);
-  require(generatedTicks.blockTicks.size() == 1,
-          "generated block tick installed with the chunk");
-  require(generatedTicks.fluidTicks.size() == 1,
-          "post-processing fluid tick rescheduled on install");
-  require(world.fluidTickCount() >= 1,
-          "fluid tick visible to the world queue");
   require(manager.tickReadiness({0, 0}).entityDataReady,
           "generated chunk reports empty entity data");
   require(pumpUntil(manager, [&] {
@@ -286,6 +279,17 @@ void testGeneratedChunkBecomesSimulatable() {
             return manager.tickReadiness({0, 0}).blockTicking;
           }),
           "generated 3x3 neighborhood is block ticking");
+  // S4A-P1-8 & S4D-P1-3: Generated block ticks unpack and postProcessGeneration
+  // runs immediately once the chunk first reaches blockTicking with Full neighbors.
+  const ChunkTickSnapshot generatedTicks = world.snapshotChunkTicks(0, 0);
+  require(generatedTicks.blockTicks.size() == 1,
+          "generated block tick unpacked once chunk reaches blockTicking");
+  const bool fluidPostProcessed =
+      world.fluidTickCount() >= 1 ||
+      world.getBlock({2, 64, 2}).name() == "minecraft:water" ||
+      world.getBlock({3, 65, 2}).name() == "minecraft:water";
+  require(fluidPostProcessed,
+          "post-processing fluid update ran on blockTicking readiness");
   const ChunkGenerationStats stats = manager.generationStats();
   require(stats.requested >= 1, "generation requested through miss");
   require(stats.completed >= 9, "resident generation completed");
@@ -740,7 +744,11 @@ void testAsyncWorldGenLightAndSaveOnlyOnUnload() {
   auto generator = std::make_shared<TestGenerator>(false);
   WorldChunkManager manager(world, store, 2, 4, emptyEntityProbe, {},
                             generator);
-  require(manager.saveOnlyOnUnload(), "saveOnlyOnUnload defaults to true");
+  // S4D-P1-5: Vanilla default includes dirty resident generated chunks in autosaves;
+  // explicitly opt into saveOnlyOnUnload here to test the deferred-unload mode.
+  require(!manager.saveOnlyOnUnload(),
+          "saveOnlyOnUnload defaults to false for vanilla autosave");
+  manager.setSaveOnlyOnUnload(true);
   manager.setAutosaveLimitsForTest({64, 8, 32,
                                     std::chrono::milliseconds{5},
                                     std::chrono::milliseconds{20},

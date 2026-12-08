@@ -912,7 +912,7 @@ int runServer(int argc, char **argv) {
     std::string bindHost = "127.0.0.1";
     bool worldgenDisabled = false;
     bool lightingDisabled = false;
-    bool saveOnlyOnUnload = true;
+    bool saveOnlyOnUnload = false;
     std::string requestedDimension;
     std::vector<std::filesystem::path> blockTagPacks;
     int port = 25565, maxTicks = 0, forceMargin = 2;
@@ -2755,13 +2755,16 @@ int runServer(int argc, char **argv) {
               }
             }
           }
-          if (wp->rules.advanceWeather &&
-              (wp->isRaining() || wp->weather().raining ||
-               wp->weather().thundering)) {
+          if (wp->rules.advanceWeather && wp->isRaining()) {
             wp->resetWeatherCycle();
           }
         };
       }
+    };
+    const auto sessionIsSpectator = [](const net::Session &session) -> bool {
+      if (auto pe = session.playerEntity())
+        return pe->isSpectator() || session.gameMode() == 3;
+      return session.gameMode() == 3;
     };
     if (worldSet) {
       teardown.trackWorldSet(&*worldSet);
@@ -2804,6 +2807,7 @@ int runServer(int argc, char **argv) {
 
             const auto pid =
                 static_cast<std::uint64_t>(owner->session->playerId());
+            const bool spectator = sessionIsSpectator(*owner->session);
             if (&req.sourceWorld == &req.targetWorld) {
               if (req.targetChunkManager) {
                 const Pos ticketBlockPos = req.transition.exitPortalPos;
@@ -2813,7 +2817,8 @@ int runServer(int argc, char **argv) {
                 const ChunkTicketPos targetCenter{
                     static_cast<int>(std::floor(req.transition.position.x)) >> 4,
                     static_cast<int>(std::floor(req.transition.position.z)) >> 4};
-                (void)req.targetChunkManager->setPlayer(pid, true, targetCenter);
+                (void)req.targetChunkManager->setPlayer(pid, true, targetCenter,
+                                                        spectator);
                 (void)req.targetChunkManager->pump();
               }
               owner->session->teleportPlayer(req.transition.position, newYaw,
@@ -2844,7 +2849,8 @@ int runServer(int argc, char **argv) {
               const ChunkTicketPos targetCenter{
                   static_cast<int>(std::floor(req.transition.position.x)) >> 4,
                   static_cast<int>(std::floor(req.transition.position.z)) >> 4};
-              (void)req.targetChunkManager->setPlayer(pid, true, targetCenter);
+              (void)req.targetChunkManager->setPlayer(pid, true, targetCenter,
+                                                      spectator);
               (void)req.targetChunkManager->pump();
               auto *targetMgr = req.targetChunkManager;
               owner->session->setManagedResidencyProvider(
@@ -2910,14 +2916,12 @@ int runServer(int argc, char **argv) {
     Difficulty initialDifficulty = Difficulty::Normal;
     if (worldSet) {
       initialDifficulty = worldSet->metadata().difficulty;
-      if (const auto *ow = worldSet->overworld(); ow && ow->world) {
-        const auto &w = ow->world->weather();
-        initialClearWeatherTime = w.clearWeatherTime;
-        initialRainTime = w.rainTime;
-        initialThunderTime = w.thunderTime;
-        initialRain = w.raining;
-        initialThunder = w.thundering;
-      }
+      const auto &w = worldSet->sharedWeather();
+      initialClearWeatherTime = w.clearWeatherTime;
+      initialRainTime = w.rainTime;
+      initialThunderTime = w.thunderTime;
+      initialRain = w.raining;
+      initialThunder = w.thundering;
     }
     world.commandBlockExecutor = &executeCommandBlockCommand;
     if (worldSet) {
@@ -2957,8 +2961,9 @@ int runServer(int argc, char **argv) {
               const ChunkTicketPos targetCenter{
                   static_cast<int>(std::floor(pos.x)) >> 4,
                   static_cast<int>(std::floor(pos.z)) >> 4};
-              (void)targetLevel->chunkManager->setPlayer(pid, true,
-                                                         targetCenter);
+              (void)targetLevel->chunkManager->setPlayer(
+                  pid, true, targetCenter,
+                  sessionIsSpectator(*owner->session));
               (void)targetLevel->chunkManager->pump();
               auto *targetMgr = targetLevel->chunkManager.get();
               owner->session->setManagedResidencyProvider(
@@ -3045,15 +3050,9 @@ int runServer(int argc, char **argv) {
     commandContext.weatherChanged = [&](int clearTime, int rainTime,
                                         bool isRaining, bool isThundering) {
       if (worldSet) {
-        if (auto *ow = worldSet->overworld(); ow && ow->world) {
-          ow->world->setWeatherParameters(clearTime, rainTime, isRaining,
-                                          isThundering);
-          setWorldMetadataWeather(worldSet->metadata(),
-                                  ow->world->weather().clearWeatherTime,
-                                  ow->world->weather().rainTime, ow->world->weather().thunderTime,
-                                  ow->world->weather().raining, ow->world->weather().thundering);
-          metadataDirty = true;
-        }
+        worldSet->setWeatherParameters(clearTime, rainTime, isRaining,
+                                       isThundering);
+        metadataDirty = true;
       } else {
         world.setWeatherParameters(clearTime, rainTime, isRaining,
                                    isThundering);
@@ -3082,6 +3081,25 @@ int runServer(int argc, char **argv) {
           continue;
         if (c->session->username() == target) {
           c->session->setGameMode(mode);
+          const auto pid = static_cast<std::uint64_t>(c->session->playerId());
+          const auto position = c->session->playerPosition();
+          const ChunkTicketPos center{
+              static_cast<int>(std::floor(position.x)) >> 4,
+              static_cast<int>(std::floor(position.z)) >> 4};
+          const bool spectator = sessionIsSpectator(*c->session);
+          if (worldSet) {
+            for (const auto &level : worldSet->levels()) {
+              if (!level || !level->chunkManager)
+                continue;
+              if (level->world.get() == &c->session->world())
+                (void)level->chunkManager->setPlayer(pid, true, center,
+                                                     spectator);
+            }
+          } else {
+            const bool active =
+                !(spectator && !world.rules.spectatorsGenerateChunks);
+            (void)ticketSources.setPlayer(pid, active, center);
+          }
           flushConnection(c);
           ++updated;
         }
@@ -3537,7 +3555,8 @@ int runServer(int argc, char **argv) {
               const ChunkTicketPos center{
                   static_cast<int>(std::floor(player->position.x)) >> 4,
                   static_cast<int>(std::floor(player->position.z)) >> 4};
-              (void)targetMgr->setPlayer(pid, true, center);
+              (void)targetMgr->setPlayer(pid, true, center,
+                                         loaded->gameMode == 3);
               (void)targetMgr->pump();
               c.session->setManagedResidencyProvider(
                   [targetMgr](int x, int z) {
@@ -3594,27 +3613,40 @@ int runServer(int argc, char **argv) {
       sendProgressionFrames(
           c, c.progression.buildInitialSyncFrames(data, showAdvancementsRule()));
     };
-    const auto saveAllWorldAndPlayerData = [&](bool flush) {
+    const auto saveAllWorldAndPlayerData = [&](bool flush, bool force = false) {
       retryPendingDisconnectSaves();
       for (auto &c : connections) {
         if (c && isConnectionActive(*c))
           saveConnectionPlayerData(*c);
       }
       if (worldSet) {
-        if (flush) {
+        if (flush || force || autosaveEnabled) {
           for (const auto &level : worldSet->levels()) {
             if (level && level->chunkManager) {
               const bool prevOnlyOnUnload = level->chunkManager->saveOnlyOnUnload();
-              level->chunkManager->setSaveOnlyOnUnload(false);
-              (void)level->chunkManager->pump();
+              const bool prevAutoSave = level->chunkManager->autoSaveEnabled();
+              if (force || flush) {
+                level->chunkManager->setAutoSaveEnabled(true);
+                level->chunkManager->setSaveOnlyOnUnload(false);
+              } else {
+                // Periodic autosave includes dirty resident generated chunks
+                // while still respecting per-dimension autoSaveEnabled.
+                level->chunkManager->setSaveOnlyOnUnload(false);
+              }
+              if (force || flush || level->chunkManager->autoSaveEnabled()) {
+                (void)level->chunkManager->pump();
+              }
               level->chunkManager->setSaveOnlyOnUnload(prevOnlyOnUnload);
+              level->chunkManager->setAutoSaveEnabled(prevAutoSave);
             }
           }
         }
-        worldSet->saveMetadataAndTickets();
-        if (gameRulesDirty && !ticketedWorldPath.empty()) {
-          saveWorldGameRules(ticketedWorldPath, worldSet->metadata().gameRules);
-          gameRulesDirty = false;
+        if (force || flush || autosaveEnabled) {
+          worldSet->saveMetadataAndTickets();
+          if (gameRulesDirty && !ticketedWorldPath.empty()) {
+            saveWorldGameRules(ticketedWorldPath, worldSet->metadata().gameRules);
+            gameRulesDirty = false;
+          }
         }
       }
     };
@@ -4019,14 +4051,14 @@ int runServer(int argc, char **argv) {
               .executes([&](const Context &, Source &src,
                             const CommandContext &) -> int {
                 src.success("commands.save.saving");
-                saveAllWorldAndPlayerData(false);
+                saveAllWorldAndPlayerData(false, true);
                 src.success("commands.save.success", {}, true);
                 return 1;
               })
               .then(literal("flush").executes(
                   [&](const Context &, Source &src, const CommandContext &) {
                     src.success("commands.save.saving");
-                    saveAllWorldAndPlayerData(true);
+                    saveAllWorldAndPlayerData(true, true);
                     src.success("commands.save.success", {}, true);
                     return 1;
                   })));
@@ -4040,12 +4072,8 @@ int runServer(int argc, char **argv) {
                   return 0;
                 }
                 autosaveEnabled = false;
-                if (worldSet) {
-                  for (const auto &level : worldSet->levels()) {
-                    if (level && level->chunkManager)
-                      level->chunkManager->setSaveOnlyOnUnload(true);
-                  }
-                }
+                if (worldSet)
+                  (void)worldSet->setAutoSaveEnabled(false);
                 src.success("commands.save.disabled", {}, true);
                 return 1;
               }));
@@ -4059,12 +4087,8 @@ int runServer(int argc, char **argv) {
                   return 0;
                 }
                 autosaveEnabled = true;
-                if (worldSet) {
-                  for (const auto &level : worldSet->levels()) {
-                    if (level && level->chunkManager)
-                      level->chunkManager->setSaveOnlyOnUnload(saveOnlyOnUnload);
-                  }
-                }
+                if (worldSet)
+                  (void)worldSet->setAutoSaveEnabled(true);
                 src.success("commands.save.enabled", {}, true);
                 return 1;
               }));
@@ -4376,7 +4400,7 @@ int runServer(int argc, char **argv) {
                   return net::Session::RespawnDimensionTarget{
                       targetLevel->world.get(),
                       &targetLevel->stem,
-                      [srcMgr, dstMgr, session](Vec3 targetPos) {
+                      [srcMgr, dstMgr, session, sessionIsSpectator](Vec3 targetPos) {
                         const auto pid =
                             static_cast<std::uint64_t>(session->playerId());
                         if (srcMgr)
@@ -4385,7 +4409,8 @@ int runServer(int argc, char **argv) {
                           const ChunkTicketPos center{
                               static_cast<int>(std::floor(targetPos.x)) >> 4,
                               static_cast<int>(std::floor(targetPos.z)) >> 4};
-                          (void)dstMgr->setPlayer(pid, true, center);
+                          (void)dstMgr->setPlayer(pid, true, center,
+                                                  sessionIsSpectator(*session));
                           (void)dstMgr->pump();
                           session->setManagedResidencyProvider(
                               [dstMgr](int x, int z) {
@@ -4452,12 +4477,14 @@ int runServer(int argc, char **argv) {
             static_cast<int>(std::floor(position.x)) >> 4,
             static_cast<int>(std::floor(position.z)) >> 4};
         const auto pid = static_cast<std::uint64_t>(connection->session->playerId());
+        const bool spectator = sessionIsSpectator(*connection->session);
         if (worldSet) {
           for (const auto &level : worldSet->levels()) {
             if (!level->chunkManager)
               continue;
             if (level->world.get() == &connection->session->world())
-              (void)level->chunkManager->setPlayer(pid, present, center);
+              (void)level->chunkManager->setPlayer(pid, present, center,
+                                                   spectator);
             else
               (void)level->chunkManager->removePlayer(pid);
           }
@@ -4468,7 +4495,9 @@ int runServer(int argc, char **argv) {
             prewarmTickets.clear();
           }
         } else {
-          (void)ticketSources.setPlayer(pid, present, center);
+          const bool active =
+              present && !(spectator && !world.rules.spectatorsGenerateChunks);
+          (void)ticketSources.setPlayer(pid, active, center);
         }
       }
       // One bounded pump per socket iteration keeps completed I/O and
@@ -4618,7 +4647,7 @@ int runServer(int argc, char **argv) {
             flushIfBurst(c);
           }
         if (autosaveEnabled && ticks > 0 && (ticks % 6000) == 0) {
-          saveAllWorldAndPlayerData(false);
+          saveAllWorldAndPlayerData(false, false);
         }
         if (tickRate.runsNormally()) {
           if (worldSet) {
@@ -4677,10 +4706,12 @@ int runServer(int argc, char **argv) {
                     << tickRate.tickrate()
                     << (tickRate.isFrozen() ? " frozen" : "")
                     << std::endl;
-        nextTick += std::chrono::nanoseconds(tickRate.nanosecondsPerTick());
-        if (tickEnd - nextTick > std::chrono::seconds(1))
-          nextTick =
-              tickEnd + std::chrono::nanoseconds(tickRate.nanosecondsPerTick());
+        if (!sprintingThisIteration) {
+          nextTick += std::chrono::nanoseconds(tickRate.nanosecondsPerTick());
+          if (tickEnd - nextTick > std::chrono::seconds(1))
+            nextTick =
+                tickEnd + std::chrono::nanoseconds(tickRate.nanosecondsPerTick());
+        }
       }
       // ServerTickRateManager.updateStateToClients / updateStepTicks: also flush
       // state changes triggered at sprint completion (e.g. restoring frozen).
@@ -4789,8 +4820,8 @@ int runServer(int argc, char **argv) {
         setWorldMetadataTime(meta, meta.gameTime);
         metadataDirty = true;
       }
-      if (const auto *ow = worldSet->overworld(); ow && ow->world) {
-        const auto &w = ow->world->weather();
+      {
+        const auto &w = worldSet->sharedWeather();
         if (w.clearWeatherTime != initialClearWeatherTime ||
             w.rainTime != initialRainTime ||
             w.thunderTime != initialThunderTime ||

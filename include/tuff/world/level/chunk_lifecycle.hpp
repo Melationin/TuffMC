@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -211,6 +212,8 @@ struct LifecycleLoadedChunk {
   std::int64_t inhabitedTime = 0;
   bool isLightOn = false;
   std::vector<terrain::Section> sections;
+  std::vector<std::vector<std::int16_t>> postProcessing;
+  std::map<HeightmapType, std::vector<std::uint64_t>> heightmaps;
   std::vector<terrain::SavedTick> blockTicks;
   std::vector<terrain::SavedTick> fluidTicks;
   std::vector<terrain::MovingPistonEntity> movingPistons;
@@ -367,6 +370,8 @@ public:
     std::optional<std::vector<std::uint8_t>> poiBytes;
     // 有值时更新地形 NBT 根节点上的 InhabitedTime。
     std::optional<std::int64_t> inhabitedTime;
+    // 有值时替换地形 NBT 根节点上的 PostProcessing 列表（未执行则保留原打包坐标，执行后为空列表）。
+    std::optional<std::vector<std::vector<std::int16_t>>> postProcessing;
     // 有值时表示本次地形写盘跳过 worker 模板缓存，直接在 I/O 线程从此快照即时编码 Anvil NBT。
     std::shared_ptr<const DirectChunkTerrainSnapshot> directTerrain;
     // 为 false 时表示本次仅刷写附属存储（例如仅 POI 票据变更），跳过地形重编码与写盘。

@@ -338,6 +338,31 @@ void testRaidOmen30SecondCountdown() {
           "RaidOmen removed after triggering raid");
   require(!player->raidOmenPosition().has_value(),
           "raidOmenPosition cleared after triggering raid");
+
+  // Also verify End villages can trigger raids via RaidOmen (S4D-P1-9).
+  {
+    World endWorld(endDimensionType(), 1000000, "minecraft:the_end");
+    endWorld.rules.spawnMobs = false;
+    endWorld.setDifficulty(Difficulty::Easy);
+    buildFloor(endWorld, -1, 1, -1, 1, Blocks::STONE.defaultState());
+    endWorld.pois().addWithTickets(PoiPos{0, 64, 0}, PoiTypeId::Home, 0);
+    require(endWorld.isVillage(Pos{0, 64, 0}), "End village POI active");
+
+    auto endPlayer = std::make_shared<ServerPlayer>(
+        endWorld, Vec3{0.5, 64.0, 0.5}, "EndOmenTester");
+    endPlayer->spectator = false;
+    endPlayer->creative = false;
+    endWorld.addEntity(endPlayer);
+
+    endPlayer->addEffect(MobEffectInstance{MobEffectId::BadOmen, 200, 0});
+    endWorld.tick();
+    require(endPlayer->hasEffect(MobEffectId::RaidOmen),
+            "BadOmen converts to RaidOmen in End village");
+    for (int t = 0; t < 600; ++t)
+      endWorld.tick();
+    require(endWorld.raids().activeRaidCount() == 1,
+            "End village triggers raid when RaidOmen expires");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -425,13 +450,18 @@ void testBlockTickingVsEntityTickingBoundary() {
   require(rtWorld.diagnostics().randomTickStats.chunksVisited == 4,
           "EntityTicking chunk (1,0) executes random block ticks");
 
-  // 3c. Thunder still requires EntityTicking (level <= 31), skipped on BlockTicking-only chunk (1,0).
+  // 3c. Thunder still requires EntityTicking (level <= 31) and a non-spectator
+  //     player within 128 horizontal blocks (S4D-P1-6); skipped on BlockTicking-only chunk (1,0).
   World thunderWorld;
   buildFloor(thunderWorld, 1, 2, 0, 0, Blocks::STONE.defaultState());
   thunderWorld.setWeatherParameters(0, 6000, true, true);
   thunderWorld.setRainLevel(1.0f);
   thunderWorld.setThunderLevel(1.0f);
   thunderWorld.rules.randomTickSpeed = 0;
+  auto nearbyPlayer = std::make_shared<ServerPlayer>(
+      thunderWorld, Vec3{32.0, 65.0, 8.0}, "ThunderTester");
+  nearbyPlayer->spectator = false;
+  thunderWorld.addEntity(nearbyPlayer);
   thunderWorld.observers().blockTickPositionReady = [](Pos p) {
     const int cx = p.x >> 4;
     return (cx == 1 || cx == 2) && (p.z >> 4) == 0;
