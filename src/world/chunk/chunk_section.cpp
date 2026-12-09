@@ -13,44 +13,6 @@ unsigned biomeBitsForPaletteSize(std::size_t size) noexcept {
   return static_cast<unsigned>(std::bit_width(size - 1));
 }
 
-void updateSectionCounters(
-    std::uint16_t &nonEmpty, std::uint16_t &tickingBlockCount,
-    std::uint16_t &fluidCount,
-    std::array<std::uint8_t, kRandomTickMinisectionCount> &minisections,
-    int index, BlockState::Id previous, BlockState::Id state) {
-  const std::uint8_t prevF = blockStateFastFlags(previous);
-  const std::uint8_t nextF = blockStateFastFlags(state);
-  const std::uint8_t diff = static_cast<std::uint8_t>(
-      (prevF ^ nextF) & detail::kStateFlagSectionCounterMask);
-  if (diff == 0)
-    return;
-  if (diff & detail::kStateFlagNonAir) {
-    const std::uint16_t nextNonEmpty =
-        (nextF & detail::kStateFlagNonAir)
-            ? static_cast<std::uint16_t>(nonEmpty + 1)
-            : static_cast<std::uint16_t>(nonEmpty - 1);
-    std::atomic_ref<std::uint16_t>(nonEmpty).store(nextNonEmpty,
-                                                   std::memory_order_relaxed);
-  }
-  if (diff & detail::kStateFlagRandomTick) {
-    const std::size_t mini =
-        static_cast<std::size_t>(index) / kRandomTickMinisectionSize;
-    if (nextF & detail::kStateFlagRandomTick) {
-      ++tickingBlockCount;
-      ++minisections[mini];
-    } else {
-      --tickingBlockCount;
-      --minisections[mini];
-    }
-  }
-  if (diff & detail::kStateFlagHasFluid) {
-    if (nextF & detail::kStateFlagHasFluid)
-      ++fluidCount;
-    else
-      --fluidCount;
-  }
-}
-
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -200,27 +162,191 @@ bool BiomePaletteContainer::unpack(std::span<const std::string> palette,
 // ---------------------------------------------------------------------------
 // Section
 // ---------------------------------------------------------------------------
-bool BlockSection::tryGetRandomlyTicking(int index, BlockState::Id &outId) const {
+bool BlockSection::hasTickingInBucket32(int bucketBase) const {
+  const SectionStorage *base = blocks.storage();
+  if (!base)
+    return stateIsRandomlyTickingId(blocks.singleValue());
+  const std::size_t start = static_cast<std::size_t>(bucketBase);
+  const std::size_t end = start + 32u;
+  if (base->isDirect()) {
+    for (std::size_t i = start; i < end; ++i) {
+      if (stateIsRandomlyTickingId(base->valueAt(i)))
+        return true;
+    }
+    return false;
+  }
+  for (std::size_t i = start; i < end; ++i) {
+    if (base->extra.isTickingIndex(base->indexAt(i)))
+      return true;
+  }
+  return false;
+}
+
+void BlockSection::onRandomTickCellChanged(int index, bool becameTicking) {
+  const std::size_t mini =
+      static_cast<std::size_t>(index) / kRandomTickMinisectionSize;
+  const std::uint16_t prevCount = tickingBlockCount;
+  if (becameTicking) {
+    const std::uint16_t nextCount = static_cast<std::uint16_t>(prevCount + 1);
+    tickingBlockCount = nextCount;
+    ++randomTickByMinisection.counts[mini];
+    if (!randomTickByMinisection.filterValid) {
+      if (prevCount == 0) {
+        randomTickFilter.exactCells[0] = static_cast<std::uint16_t>(index);
+        randomTickByMinisection.filterValid = true;
+      }
+      return;
+    }
+    if (nextCount <= kRandomTickExactLimit) {
+      randomTickFilter.exactCells[prevCount] =
+          static_cast<std::uint16_t>(index);
+    } else if (prevCount == kRandomTickExactLimit) {
+      const auto prev = randomTickFilter.exactCells;
+      std::array<std::uint64_t, 2> bits{0, 0};
+      for (const std::uint16_t c : prev) {
+        const unsigned b = static_cast<unsigned>(c) >> 5u;
+        bits[b >> 6u] |= std::uint64_t{1} << (b & 63u);
+      }
+      const unsigned b = static_cast<unsigned>(index) >> 5u;
+      bits[b >> 6u] |= std::uint64_t{1} << (b & 63u);
+      randomTickFilter.occupancyBits = bits;
+    } else {
+      const unsigned b = static_cast<unsigned>(index) >> 5u;
+      randomTickFilter.occupancyBits[b >> 6u] |= std::uint64_t{1} << (b & 63u);
+    }
+  } else {
+    const std::uint16_t nextCount = static_cast<std::uint16_t>(prevCount - 1);
+    tickingBlockCount = nextCount;
+    --randomTickByMinisection.counts[mini];
+    if (!randomTickByMinisection.filterValid) {
+      if (nextCount == 0) {
+        randomTickFilter.occupancyBits = {0, 0};
+        randomTickByMinisection.filterValid = true;
+      }
+      return;
+    }
+    if (nextCount == 0) {
+      randomTickFilter.occupancyBits = {0, 0};
+    } else if (prevCount <= kRandomTickExactLimit) {
+      const auto target = static_cast<std::uint16_t>(index);
+      for (std::uint16_t i = 0; i < prevCount; ++i) {
+        if (randomTickFilter.exactCells[i] == target) {
+          randomTickFilter.exactCells[i] =
+              randomTickFilter.exactCells[nextCount];
+          break;
+        }
+      }
+    } else if (nextCount == kRandomTickExactLimit) {
+      randomTickByMinisection.filterValid = false;
+    } else {
+      const int bucketBase = index & ~31;
+      if (!hasTickingInBucket32(bucketBase)) {
+        const unsigned b = static_cast<unsigned>(index) >> 5u;
+        randomTickFilter.occupancyBits[b >> 6u] &=
+            ~(std::uint64_t{1} << (b & 63u));
+      }
+    }
+  }
+}
+
+void BlockSection::updateCounters(int index, BlockState::Id previous,
+                                  BlockState::Id state) {
+  const std::uint8_t prevF = blockStateFastFlags(previous);
+  const std::uint8_t nextF = blockStateFastFlags(state);
+  const std::uint8_t diff = static_cast<std::uint8_t>(
+      (prevF ^ nextF) & detail::kStateFlagSectionCounterMask);
+  if (diff == 0)
+    return;
+  if (diff & detail::kStateFlagNonAir) {
+    const std::uint16_t nextNonEmpty =
+        (nextF & detail::kStateFlagNonAir)
+            ? static_cast<std::uint16_t>(nonEmpty + 1)
+            : static_cast<std::uint16_t>(nonEmpty - 1);
+    std::atomic_ref<std::uint16_t>(nonEmpty).store(nextNonEmpty,
+                                                   std::memory_order_relaxed);
+  }
+  if (diff & detail::kStateFlagRandomTick) {
+    onRandomTickCellChanged(index, (nextF & detail::kStateFlagRandomTick) != 0);
+  }
+  if (diff & detail::kStateFlagHasFluid) {
+    if (nextF & detail::kStateFlagHasFluid)
+      ++fluidCount;
+    else
+      --fluidCount;
+  }
+}
+
+void BlockSection::rebuildRandomTickFilter() {
+  const std::uint16_t count = tickingBlockCount;
+  if (count == 0) {
+    randomTickFilter.occupancyBits = {0, 0};
+    randomTickByMinisection.filterValid = true;
+    return;
+  }
   const SectionStorage *base = blocks.storage();
   if (!base) {
-    const BlockState::Id sid = blocks.singleValue();
-    if (!stateIsRandomlyTickingId(sid))
-      return false;
-    outId = sid;
-    return true;
+    if (stateIsRandomlyTickingId(blocks.singleValue())) {
+      randomTickFilter.occupancyBits = {~std::uint64_t{0}, ~std::uint64_t{0}};
+    } else {
+      randomTickFilter.occupancyBits = {0, 0};
+    }
+    randomTickByMinisection.filterValid = true;
+    return;
   }
-  if (base->isDirect()) {
-    const BlockState::Id sid = base->valueAt(static_cast<std::size_t>(index));
-    if (!stateIsRandomlyTickingId(sid))
-      return false;
-    outId = sid;
-    return true;
+  if (count <= kRandomTickExactLimit) {
+    std::array<std::uint16_t, kRandomTickExactLimit> exact{};
+    std::uint16_t found = 0;
+    visitSectionStorage(base, [&](const auto *typed) {
+      using BlockT = std::remove_pointer_t<decltype(typed)>;
+      if constexpr (BlockT::kIsDirect) {
+        for (std::size_t i = 0; i < kLightVolume; ++i) {
+          if (stateIsRandomlyTickingId(typed->valueAt(i))) {
+            exact[found++] = static_cast<std::uint16_t>(i);
+            if (found == count)
+              return;
+          }
+        }
+      } else {
+        for (std::size_t i = 0; i < kLightVolume; ++i) {
+          if (typed->extra.isTickingIndex(typed->indexAt(i))) {
+            exact[found++] = static_cast<std::uint16_t>(i);
+            if (found == count)
+              return;
+          }
+        }
+      }
+    });
+    randomTickFilter.exactCells = exact;
+    randomTickByMinisection.filterValid = true;
+    return;
   }
-  const std::uint16_t idx = base->indexAt(static_cast<std::size_t>(index));
-  if (!base->extra.isTickingIndex(idx))
-    return false;
-  outId = base->palettePtr[idx];
-  return true;
+  std::array<std::uint64_t, 2> bits{0, 0};
+  visitSectionStorage(base, [&](const auto *typed) {
+    using BlockT = std::remove_pointer_t<decltype(typed)>;
+    if constexpr (BlockT::kIsDirect) {
+      for (std::size_t bucket = 0; bucket < 128u; ++bucket) {
+        const std::size_t start = bucket << 5u;
+        for (std::size_t i = start; i < start + 32u; ++i) {
+          if (stateIsRandomlyTickingId(typed->valueAt(i))) {
+            bits[bucket >> 6u] |= std::uint64_t{1} << (bucket & 63u);
+            break;
+          }
+        }
+      }
+    } else {
+      for (std::size_t bucket = 0; bucket < 128u; ++bucket) {
+        const std::size_t start = bucket << 5u;
+        for (std::size_t i = start; i < start + 32u; ++i) {
+          if (typed->extra.isTickingIndex(typed->indexAt(i))) {
+            bits[bucket >> 6u] |= std::uint64_t{1} << (bucket & 63u);
+            break;
+          }
+        }
+      }
+    }
+  });
+  randomTickFilter.occupancyBits = bits;
+  randomTickByMinisection.filterValid = true;
 }
 
 BlockSection BlockSection::share() const {
@@ -230,6 +356,7 @@ BlockSection BlockSection::share() const {
   out.fluidCount = fluidCount;
   out.setSectionY(sectionY_);
   out.randomTickByMinisection = randomTickByMinisection;
+  out.randomTickFilter = randomTickFilter;
   out.lastPaletteState = lastPaletteState;
   out.lastPaletteIndex = lastPaletteIndex;
   out.lastPaletteValid = lastPaletteValid;
@@ -243,13 +370,16 @@ void BlockSection::initSingleRandomTick(BlockState::Id state) {
   fluidCount =
       blockStateHasFluid(state) ? static_cast<std::uint16_t>(kLightVolume) : 0;
   if (ticking) {
-    randomTickByMinisection.fill(
+    randomTickByMinisection.counts.fill(
         static_cast<std::uint8_t>(kRandomTickMinisectionSize));
-    randomTickByMinisection.back() =
+    randomTickByMinisection.counts.back() =
         static_cast<std::uint8_t>(kRandomTickLastMinisectionSize);
+    randomTickFilter.occupancyBits = {~std::uint64_t{0}, ~std::uint64_t{0}};
   } else {
-    randomTickByMinisection.fill(0);
+    randomTickByMinisection.counts.fill(0);
+    randomTickFilter.occupancyBits = {0, 0};
   }
+  randomTickByMinisection.filterValid = true;
 }
 
 BlockState::Id BlockSection::set(int index, BlockState::Id state, bool compact,
@@ -315,14 +445,8 @@ BlockState::Id BlockSection::set(int index, BlockState::Id state, bool compact,
                 nextNonEmpty, std::memory_order_relaxed);
           }
           if (diff & detail::kStateFlagRandomTick) {
-            const std::size_t mini = cell / kRandomTickMinisectionSize;
-            if (nextF & detail::kStateFlagRandomTick) {
-              ++tickingBlockCount;
-              ++randomTickByMinisection[mini];
-            } else {
-              --tickingBlockCount;
-              --randomTickByMinisection[mini];
-            }
+            onRandomTickCellChanged(
+                index, (nextF & detail::kStateFlagRandomTick) != 0);
           }
           if (diff & detail::kStateFlagHasFluid) {
             if (nextF & detail::kStateFlagHasFluid)
@@ -340,8 +464,7 @@ BlockState::Id BlockSection::set(int index, BlockState::Id state, bool compact,
         if (previous == state)
           return previous;
         s8->setIndexAt(cell, targetIdx);
-        updateSectionCounters(nonEmpty, tickingBlockCount, fluidCount,
-                              randomTickByMinisection, index, previous, state);
+        updateCounters(index, previous, state);
         return previous;
       }
     }
@@ -351,8 +474,7 @@ BlockState::Id BlockSection::set(int index, BlockState::Id state, bool compact,
   if (previous == state)
     return previous;
   lastPaletteValid = false;
-  updateSectionCounters(nonEmpty, tickingBlockCount, fluidCount,
-                        randomTickByMinisection, index, previous, state);
+  updateCounters(index, previous, state);
   return previous;
 }
 

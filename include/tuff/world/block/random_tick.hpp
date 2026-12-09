@@ -21,6 +21,11 @@ public:
   // 计算从 `from` 向上传播到 `above` 位置时的光照衰减量。
   virtual std::optional<int> lightBlockIntoUp(BlockState from, Pos above) const = 0;
   virtual std::optional<int> maxLocalRawBrightness(Pos pos) const = 0;
+  // 对应 `LevelReader.getMaxLocalRawBrightness(pos)`（含当前 `skyDarken` 天空变暗），
+  // 供草方块/树苗等随机刻方块零 `dynamic_cast` 单次查表读取。
+  virtual std::optional<int> darkenedMaxLocalRawBrightness(Pos pos) const {
+    return maxLocalRawBrightness(pos);
+  }
   virtual std::optional<bool> isSnowySetting(Pos above) const = 0;
   // 草方块/菌丝向目标位置蔓延的判定结果：区分未支持、不可蔓延、普通蔓延与带雪蔓延。
   enum class SpreadTargetResult {
@@ -57,6 +62,8 @@ public:
     return std::nullopt;
   }
   virtual bool isFaceSturdy(Pos, BlockState, Direction) const { return false; }
+  // 对应 `MultifaceBlock.canAttachTo(level, dirToNeighbour, neighbourPos, neighbourState)`：
+  // 检查 `neighbourPos` 在 `opposite(dirToNeighbour)` 面上的支撑形状或碰撞形状是否为完整面。
   virtual bool isFaceFullBlockSupportOrCollision(Pos, BlockState,
                                                  Direction) const {
     return false;

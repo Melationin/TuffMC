@@ -940,6 +940,10 @@ int main(int argc, char **argv) {
       std::size_t lightIncompleteBorder = 0;
       std::size_t installMismatch = 0;
       std::size_t installSamples = 0;
+      // Pass 1: Pre-install light refresh, checksum, verification, and optional
+      // serialization while LightService is completely quiescent (before
+      // installGeneratedProtoChunk runs postProcessing -> setBlock -> async
+      // reportBlockCell, which would otherwise mark neighbor chunks pending).
       for (const ChunkBatchRequest &request : requests) {
         const ChunkTicketPos pos = request.pos;
         auto baseShared = scheduler.findChunkShared(pos);
@@ -1037,7 +1041,20 @@ int main(int argc, char **argv) {
                              .count();
           ++serialized;
         }
-        if (withInstall) {
+      }
+      // Pass 2: Install generated ProtoChunks into World cleanly after pre-install
+      // light verification (postProcessing may trigger setBlock -> reportBlockCell).
+      if (withInstall) {
+        for (const ChunkBatchRequest &request : requests) {
+          const ChunkTicketPos pos = request.pos;
+          auto baseShared = scheduler.findChunkShared(pos);
+          auto protoShared =
+              (baseShared && baseShared->isProtoChunk())
+                  ? std::static_pointer_cast<ProtoChunk>(baseShared)
+                  : nullptr;
+          if (!protoShared)
+            continue;
+          ProtoChunk *proto = protoShared.get();
           // 晋升前采样少量格子，用于校验 ProtoChunk -> World 的方块内容一致。
           struct Sample {
             Pos pos;

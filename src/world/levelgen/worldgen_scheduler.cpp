@@ -100,8 +100,13 @@ std::uint64_t elapsedUsSince(std::uint64_t startNs) noexcept {
   return endNs > startNs ? ((endNs - startNs) / 1000ULL) : 0ULL;
 }
 
-std::shared_ptr<BaseChunk> resolveDepChunk(const ChunkHolder::GenTaskState::PinnedDep &dep) {
-  return (dep.chunk && !dep.chunk->isInvalidated()) ? dep.chunk : (dep.holder ? dep.holder->chunkShared() : nullptr);
+void releasePinnedDepsVec(
+    std::vector<ChunkHolder::GenTaskState::PinnedDep> &pinned) noexcept {
+  for (const auto &dep : pinned) {
+    if (dep.chunk) dep.chunk->releaseGenerationUser();
+    if (dep.holder) dep.holder->generationRefCount.fetch_sub(1, std::memory_order_acq_rel);
+  }
+  pinned.clear();
 }
 
 void setReadyGenStateLocked(ChunkHolder::GenTaskState &gen, std::uint8_t stage, bool fromLoaded, std::uint8_t distBucket) noexcept {
@@ -395,7 +400,7 @@ WorldGenScheduler::resolveLightService(bool &outOwnedFallback) {
     LightWorkerOptions opts{};
     opts.hasSkyLight = skyEnabled;
     opts.batchWindowMs = 0;
-    opts.deferUntilNeighborsReady = false;
+    opts.deferUntilNeighborsReady = true;
     opts.directWorld = {this,
                         &WorldGenScheduler::directReadSectionForOwnedLight};
     ownedLightService_ =
@@ -529,7 +534,9 @@ void WorldGenScheduler::ensureHolderInitialized(
 std::shared_ptr<ChunkHolder> WorldGenScheduler::getOrCreateHolder(
     ChunkTicketPos pos, std::uint8_t distBucket, bool knownMissingOnDisk) {
   for (;;) {
-    auto holder = chunkMap_->getOrCreateHolder(pos);
+    auto holder = chunkMap_->findHolder(pos);
+    if (!holder || holder->evicted())
+      holder = chunkMap_->getOrCreateHolder(pos);
     if (!holder->evicted()) {
       ensureHolderInitialized(holder, distBucket, knownMissingOnDisk);
       if (!holder->evicted()) return holder;
@@ -620,6 +627,15 @@ void WorldGenScheduler::ensureStatusBatch(std::span<const ChunkBatchRequest> req
   bool hasDemands = false;
   { std::lock_guard<std::mutex> dlock(demandMutex_); hasDemands = !demands_.empty(); }
   if (!hasDemands) waitUntilIdle();
+  {
+    std::shared_ptr<LightService> ownedLight;
+    {
+      std::lock_guard<std::mutex> lock(ownedLightMutex_);
+      ownedLight = ownedLightService_;
+    }
+    if (ownedLight)
+      ownedLight->drainPublished();
+  }
   std::string failure = lastError();
   if (!failure.empty()) throw std::runtime_error(failure);
 }
@@ -682,7 +698,9 @@ WorldGenScheduler::recordStageFailure(ChunkHolder &holder, std::string detail) {
   }
   for (const auto &w : waiters) {
     if (!w.holder) continue;
-    auto &wGen = w.holder->ensureGenState();
+    auto *wGenPtr = w.holder->genState();
+    if (!wGenPtr) continue;
+    auto &wGen = *wGenPtr;
     std::lock_guard<std::mutex> wlock(wGen.mtx);
     if (wGen.execState == ChunkHolder::ExecState::WaitingDeps && wGen.armSeq == w.armSeq) wGen.dependencyFailed = true;
   }
@@ -840,18 +858,49 @@ void WorldGenScheduler::armHoldersIterative(std::vector<std::shared_ptr<ChunkHol
     std::string neighborAssemblyError;
     if (spec.hasWait && spec.waitRadius > 0) {
       const auto reqStage = static_cast<std::uint8_t>(spec.waitStatus);
+      const bool allowAtomicFastPath =
+          reqStage <= static_cast<std::uint8_t>(ChunkStatusId::InitializeLight);
       pinnedForStage.reserve(static_cast<std::size_t>((spec.waitRadius * 2 + 1) * (spec.waitRadius * 2 + 1) - 1));
       try {
         for (int dz = -spec.waitRadius; dz <= spec.waitRadius; ++dz) {
           for (int dx = -spec.waitRadius; dx <= spec.waitRadius; ++dx) {
             if (dx == 0 && dz == 0) continue;
             const ChunkTicketPos nPos{holder->pos().x + dx, holder->pos().z + dz};
+            if (allowAtomicFastPath) {
+              if (auto fastNeighbor = chunkMap_->findHolder(nPos);
+                  fastNeighbor && !fastNeighbor->evicted()) {
+                fastNeighbor->generationRefCount.fetch_add(
+                    1, std::memory_order_seq_cst);
+                if (!fastNeighbor->evicted() &&
+                    !fastNeighbor->writeRegionLockedAtomic.load(
+                        std::memory_order_seq_cst)) {
+                  if (auto fastChunk = fastNeighbor->chunkShared();
+                      fastChunk && !fastChunk->isInvalidated() &&
+                      static_cast<std::uint8_t>(
+                          chunkPersistedStatus(*fastChunk)) >= reqStage) {
+                    fastChunk->addGenerationUser();
+                    if (!fastNeighbor->evicted() &&
+                        !fastChunk->isInvalidated()) {
+                      pinnedForStage.push_back(
+                          {std::move(fastNeighbor), std::move(fastChunk),
+                           std::uint8_t{0}, static_cast<std::int8_t>(dx),
+                           static_cast<std::int8_t>(dz)});
+                      continue;
+                    }
+                    fastChunk->releaseGenerationUser();
+                  }
+                }
+                fastNeighbor->generationRefCount.fetch_sub(
+                    1, std::memory_order_acq_rel);
+              }
+            }
             for (;;) {
               auto neighbor = getOrCreateHolder(nPos, distBucket);
               neighbor->generationRefCount.fetch_add(1, std::memory_order_acq_rel);
               auto nChunk = neighbor->chunkShared();
               if (nChunk) nChunk->addGenerationUser();
-              auto &nGen = neighbor->ensureGenState();
+              auto &nGen = neighbor->genState() ? *neighbor->genState()
+                                                : neighbor->ensureGenState();
               bool evictedRace = false, registered = false, armNeighbor = false;
               {
                 std::lock_guard<std::mutex> nlock(nGen.mtx);
@@ -1058,8 +1107,14 @@ void WorldGenScheduler::executeHolder(const std::shared_ptr<ChunkHolder> &holder
         std::size_t validCount = 0;
         for (const auto &dep : gen.stagePinnedDeps) {
           if (std::abs(dep.dx) > spec.waitRadius || std::abs(dep.dz) > spec.waitRadius || (dep.dx == 0 && dep.dz == 0)) continue;
-          auto nc = resolveDepChunk(dep);
-          if (!nc || static_cast<int>(chunkPersistedStatus(*nc)) < static_cast<int>(spec.waitStatus)) { depsMissing = true; break; }
+          const BaseChunk *rawChunk =
+              (dep.chunk && !dep.chunk->isInvalidated()) ? dep.chunk.get() : nullptr;
+          std::shared_ptr<BaseChunk> fallbackChunk;
+          if (!rawChunk && dep.holder) {
+            fallbackChunk = dep.holder->chunkShared();
+            rawChunk = fallbackChunk.get();
+          }
+          if (!rawChunk || static_cast<int>(chunkPersistedStatus(*rawChunk)) < static_cast<int>(spec.waitStatus)) { depsMissing = true; break; }
           ++validCount;
         }
         depsMissing = depsMissing || validCount < expected;
@@ -1104,22 +1159,6 @@ void WorldGenScheduler::executeHolder(const std::shared_ptr<ChunkHolder> &holder
              proto->sectionCount() == ownedLightSectionCount_);
         if (proto != nullptr && sectionBoundsMatch) {
           proto->flushDirtyHeightmaps();
-          std::vector<std::shared_ptr<BaseChunk>> ownedLightNeighbors;
-          if (ownedFallback) {
-            std::lock_guard<std::mutex> lock(gen.mtx);
-            for (const auto &dep : gen.stagePinnedDeps) {
-              if (std::abs(dep.dx) > 1 || std::abs(dep.dz) > 1 ||
-                  (dep.dx == 0 && dep.dz == 0)) {
-                continue;
-              }
-              if (auto nc = resolveDepChunk(dep)) {
-                if (nc->minSectionY() == ownedLightMinSection_ &&
-                    nc->sectionCount() == ownedLightSectionCount_) {
-                  ownedLightNeighbors.push_back(std::move(nc));
-                }
-              }
-            }
-          }
           std::optional<PersistedChunkLight> persistedOpt;
           if (proto->isLightCorrect()) {
             PersistedChunkLight persisted;
@@ -1136,19 +1175,14 @@ void WorldGenScheduler::executeHolder(const std::shared_ptr<ChunkHolder> &holder
             }
             persistedOpt = std::move(persisted);
           }
+          // Both World LightService and standalone ownedLightService_ use directWorld
+          // callbacks reading live ChunkHolder sections — NEVER submitChunk() on 3x3
+          // neighbors (which would collide on the same epoch when neighbors reach Light
+          // and trigger prepared.replaced / clearIncomingFrom BFS cascades).
           LightChunkInput lightInput = buildLightChunkInput(
               *proto, std::move(persistedOpt),
-              ownedFallback ? std::shared_ptr<const BaseChunk>(centerShared)
-                            : std::shared_ptr<const BaseChunk>{});
+              std::shared_ptr<const BaseChunk>{});
           spatialGuard.release();
-
-          if (ownedFallback) {
-            for (auto &nb : ownedLightNeighbors) {
-              if (light->chunkEpoch(nb->pos().x, nb->pos().z) == 0) {
-                light->submitChunk(buildLightChunkInput(*nb, std::nullopt, nb));
-              }
-            }
-          }
 
           // 在整个 WaitingLight 状态切换 + enqueueChunkLight 窗口内 pin 住 holder，
           // 防止取消后立刻被逐出导致迟到的 enqueueChunkLight 留下孤儿坐标。
@@ -1183,18 +1217,24 @@ void WorldGenScheduler::executeHolder(const std::shared_ptr<ChunkHolder> &holder
 
           auto gate = callbackGate_;
           const ProtoChunk *expectedProto = proto;
+          std::weak_ptr<LightService> ownedLightToDrain =
+              ownedFallback ? std::weak_ptr<LightService>(light)
+                            : std::weak_ptr<LightService>{};
           std::uint64_t enqueuedEpoch = 0;
           const std::uint64_t genSeq = light->enqueueChunkLight(
               std::move(lightInput),
               [this, gate = std::move(gate), holder, expectedProto, lightGenId,
-               serviceId](LightService::LightCompletionResult res) mutable {
+               serviceId,
+               ownedLightToDrain = std::move(ownedLightToDrain)](
+                  LightService::LightCompletionResult res) mutable {
                 std::shared_lock gateLock(gate->rwMtx);
                 if (!gate->alive)
                   return;
                 onLightStageDone(holder, expectedProto, lightGenId, serviceId,
-                                  res.lifecycleEpoch, res.generation,
-                                  res.ok, res.complete,
-                                 std::move(res.block), std::move(res.sky));
+                                 std::move(ownedLightToDrain),
+                                 res.lifecycleEpoch, res.generation, res.ok,
+                                 res.complete, std::move(res.block),
+                                 std::move(res.sky));
               },
               &enqueuedEpoch);
 
@@ -1249,7 +1289,9 @@ void WorldGenScheduler::executeHolder(const std::shared_ptr<ChunkHolder> &holder
     stepsExecuted_.fetch_add(1, std::memory_order_relaxed);
 
     std::vector<ChunkHolder::GenTaskState::WaiterRef> waiters;
-    bool inlineNext = false, needScheduleNext = false; std::uint64_t armedNs = 0;
+    std::vector<ChunkHolder::GenTaskState::PinnedDep> pinsToRelease;
+    bool inlineNext = false, needScheduleNext = false, releaseActive = false;
+    std::uint64_t armedNs = 0;
     {
       std::lock_guard<std::mutex> lock(gen.mtx);
       gen.currentStage = nextStage;
@@ -1257,13 +1299,29 @@ void WorldGenScheduler::executeHolder(const std::shared_ptr<ChunkHolder> &holder
       gen.depTargetCounts[nextStage] = 0; gen.recomputeDependentTargetLocked();
       if (nextStage < gen.effectiveTarget()) {
         const StageScheduleSpec nextSpec = scheduleSpecForStage(static_cast<ChunkStatusId>(nextStage + 1), loadingPath);
-        if (canChainInlineWithCurrentPins(spec, nextSpec)) { inlineNext = true; cur = nextStage; if (!nextSpec.hasWait) gen.clearPinnedDeps(); }
-        else { armedNs = gen.firstArmedNs; gen.clearPinnedDeps(); gen.execState = ChunkHolder::ExecState::WaitingDeps; needScheduleNext = true; }
+        if (canChainInlineWithCurrentPins(spec, nextSpec)) {
+          inlineNext = true; cur = nextStage;
+          if (!nextSpec.hasWait) {
+            pinsToRelease = std::move(gen.stagePinnedDeps);
+            gen.stagePinnedDeps.clear();
+          }
+        } else {
+          armedNs = gen.firstArmedNs;
+          pinsToRelease = std::move(gen.stagePinnedDeps);
+          gen.stagePinnedDeps.clear();
+          gen.execState = ChunkHolder::ExecState::WaitingDeps;
+          needScheduleNext = true;
+        }
       } else {
-        armedNs = gen.firstArmedNs; gen.firstArmedNs = 0; gen.clearPinnedDeps();
-        gen.execState = ChunkHolder::ExecState::Idle; markInactiveLocked(gen);
+        armedNs = gen.firstArmedNs; gen.firstArmedNs = 0;
+        pinsToRelease = std::move(gen.stagePinnedDeps);
+        gen.stagePinnedDeps.clear();
+        gen.execState = ChunkHolder::ExecState::Idle;
+        if (gen.isActive) { gen.isActive = false; releaseActive = true; }
       }
     }
+    if (!pinsToRelease.empty()) releasePinnedDepsVec(pinsToRelease);
+    if (releaseActive) releaseActiveHolder();
     if (!waiters.empty()) notifyWaiters(waiters);
     if (inlineNext) { inlineSteps_.fetch_add(1, std::memory_order_relaxed); continue; }
     onHolderProgressedOrIdle(holder, nextStage, armedNs);
@@ -1275,10 +1333,18 @@ void WorldGenScheduler::executeHolder(const std::shared_ptr<ChunkHolder> &holder
 void WorldGenScheduler::onLightStageDone(
     const std::shared_ptr<ChunkHolder> &holder,
     const ProtoChunk *expectedProto, std::uint32_t lightGenId,
-    std::uint64_t serviceId, std::uint64_t lifecycleEpoch,
-    std::uint64_t lightGen, bool ok,
+    std::uint64_t serviceId, std::weak_ptr<LightService> ownedLightToDrain,
+    std::uint64_t lifecycleEpoch, std::uint64_t lightGen, bool ok,
     bool complete, std::shared_ptr<const LightChunkSnapshot> blockSnap,
     std::shared_ptr<const LightChunkSnapshot> skySnap) {
+  struct OwnedLightDrainGuard {
+    std::weak_ptr<LightService> weakLight;
+    ~OwnedLightDrainGuard() {
+      if (auto owned = weakLight.lock())
+        owned->drainPublished();
+    }
+  } ownedDrainGuard{std::move(ownedLightToDrain)};
+
   auto &gen = *holder->genState();
   auto propagateWaiterFailure =
       [this](std::vector<ChunkHolder::GenTaskState::WaiterRef> &failedWaiters,
@@ -1506,23 +1572,32 @@ void WorldGenScheduler::runSingleStage(ChunkHolder &holder, ChunkStatusId nextSt
   squareCache[centerIdx] = proto;
   if (chunkPersistedStatus(*proto) == ChunkStatusId::Full)
     markReadOnly(centerIdx);
+  const bool trackReadOnly = (nextStage != ChunkStatusId::StructureReferences);
   if (populateRadius > 0) {
-    auto &gen = holder.ensureGenState();
-    std::vector<ChunkHolder::GenTaskState::PinnedDep> stagePinnedDeps;
-    {
-      std::lock_guard<std::mutex> lock(gen.mtx);
-      stagePinnedDeps = gen.stagePinnedDeps;
-    }
-    for (const auto &dep : stagePinnedDeps) {
-      if (std::abs(dep.dx) > populateRadius || std::abs(dep.dz) > populateRadius || (dep.dx == 0 && dep.dz == 0)) continue;
-      if (auto nc = resolveDepChunk(dep)) {
-        const std::size_t idx =
-            static_cast<std::size_t>(dep.dz + radius) * stride +
-            static_cast<std::size_t>(dep.dx + radius);
-        squareCache[idx] = nc.get();
-        if (!nc->isProtoChunk() || chunkPersistedStatus(*nc) == ChunkStatusId::Full)
-          markReadOnly(idx);
-        pinned.push_back(std::move(nc));
+    if (auto *gen = holder.genState()) {
+      // `holder` is in ExecState::Running, which has exclusive ownership of
+      // `gen->stagePinnedDeps` until `executeHolder` releases it after `runSingleStage`.
+      for (const auto &dep : gen->stagePinnedDeps) {
+        if (std::abs(dep.dx) > populateRadius || std::abs(dep.dz) > populateRadius || (dep.dx == 0 && dep.dz == 0)) continue;
+        BaseChunk *rawChunk =
+            (dep.chunk && !dep.chunk->isInvalidated()) ? dep.chunk.get() : nullptr;
+        std::shared_ptr<BaseChunk> fallback;
+        if (!rawChunk && dep.holder) {
+          fallback = dep.holder->chunkShared();
+          rawChunk = fallback.get();
+        }
+        if (rawChunk) {
+          const std::size_t idx =
+              static_cast<std::size_t>(dep.dz + radius) * stride +
+              static_cast<std::size_t>(dep.dx + radius);
+          squareCache[idx] = rawChunk;
+          if (trackReadOnly &&
+              (!rawChunk->isProtoChunk() ||
+               chunkPersistedStatus(*rawChunk) == ChunkStatusId::Full))
+            markReadOnly(idx);
+          if (fallback)
+            pinned.push_back(std::move(fallback));
+        }
       }
     }
   }
@@ -1654,7 +1729,9 @@ void WorldGenScheduler::notifyWaiters(std::vector<ChunkHolder::GenTaskState::Wai
   std::vector<ChunkHolder::GenTaskState::WaiterRef> cascadeFailed;
   for (auto &ref : waiters) {
     if (!ref.holder) continue;
-    auto &wGen = ref.holder->ensureGenState();
+    auto *wGenPtr = ref.holder->genState();
+    if (!wGenPtr) continue;
+    auto &wGen = *wGenPtr;
     WaitOutcome outcome;
     {
       std::lock_guard<std::mutex> wlock(wGen.mtx);
@@ -2108,7 +2185,7 @@ std::size_t WorldGenScheduler::evictIdleOutsideRadius(
     auto *gen = holder->genState();
     auto isIdleForEvict = [&](std::uint32_t expectedRefs) {
       return !holder->evicted() && holder->heldKind() == HeldChunkKind::Proto &&
-             holder->generationRefCount.load(std::memory_order_acquire) == expectedRefs &&
+             holder->generationRefCount.load(std::memory_order_seq_cst) == expectedRefs &&
              (!gen || (gen->execState == ChunkHolder::ExecState::Idle && !gen->isActive && !gen->arming &&
                        gen->initState != ChunkHolder::GenTaskState::InitState::Initializing &&
                        gen->pendingDeps.load(std::memory_order_acquire) == 0 && gen->currentStage >= gen->effectiveTarget()));
@@ -2125,8 +2202,8 @@ std::size_t WorldGenScheduler::evictIdleOutsideRadius(
       std::unique_lock<std::mutex> hlock; if (gen) hlock = std::unique_lock<std::mutex>(gen->mtx);
       if (isIdleForEvict(0) && (!(proto = holder->protoShared()) || proto->generationUserCount() == 0)) {
         std::lock_guard<std::mutex> slock(spatialMutex_);
-        if (!holder->writeRegionLocked && holder->generationRefCount.load(std::memory_order_acquire) == 0) {
-          holder->writeRegionLocked = true; holder->writeRegionLockedAtomic.store(true, std::memory_order_release);
+        if (!holder->writeRegionLocked && holder->generationRefCount.load(std::memory_order_seq_cst) == 0) {
+          holder->writeRegionLocked = true; holder->writeRegionLockedAtomic.store(true, std::memory_order_seq_cst);
           pinGuard.sg.armSingle(holder); holder->generationRefCount.fetch_add(1, std::memory_order_acq_rel); pinGuard.h = holder.get();
         }
       }
@@ -2196,6 +2273,25 @@ std::size_t WorldGenScheduler::heldChunkCount() const {
 
 void WorldGenScheduler::forEachHeldChunk(const std::function<void(const BaseChunk &)> &visitor) const {
   chunkMap_->holders().for_each([&](const ChunkMap::HolderMap::value_type &e) { if (e.second) if (auto chunk = e.second->chunkShared()) visitor(*chunk); });
+}
+
+WorldGenScheduler::OwnedLightDiagnostics
+WorldGenScheduler::ownedLightDiagnosticsForTesting() const {
+  OwnedLightDiagnostics out;
+  std::shared_ptr<LightService> owned;
+  {
+    std::lock_guard<std::mutex> lock(ownedLightMutex_);
+    owned = ownedLightService_;
+  }
+  if (!owned)
+    return out;
+  const LightService::Stats ls = owned->stats();
+  out.active = true;
+  out.submitted = ls.submitted;
+  out.processedBatches = ls.processedBatches;
+  out.pendingPublications = ls.pendingPublications;
+  out.lightQueueEntries = ls.lightQueueEntries;
+  return out;
 }
 
 WorldGenSchedulerStats WorldGenScheduler::stats() const {

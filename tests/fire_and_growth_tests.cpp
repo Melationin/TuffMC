@@ -547,6 +547,43 @@ void testFirePrimedTntSoundAndGameEvent() {
   require(sawPrimeFuse, "S3B-P1-24: fire-primed TNT emits source-less PrimeFuse");
 }
 
+void testVineAndMultifaceAttachToLeaves() {
+  // Vanilla 26.1 MultifaceBlock.canAttachTo / VineBlock.isAcceptableNeighbour:
+  // Leaves have empty block support shape but full-cube collision shape, so
+  // vines and multiface blocks (e.g. glow_lichen) MUST survive on leaves and
+  // detach once the leaf is removed.
+  World w;
+  w.loadChunk(0, 0);
+  const Pos leafPos{5, 65, 5};
+  const Pos vinePos{6, 65, 5};
+  const Pos lichenPos{4, 65, 5};
+  w.rawSetBlock(leafPos, Blocks::OAK_LEAVES.defaultState());
+  const BlockState vineWest =
+      Blocks::VINE.defaultState().with("west", "true");
+  const BlockState lichenEast =
+      Blocks::GLOW_LICHEN.defaultState().with("east", "true");
+  w.rawSetBlock(vinePos, vineWest);
+  w.rawSetBlock(lichenPos, lichenEast);
+
+  require(Blocks::VINE.canSurvive(w, vinePos, vineWest),
+          "Vine attached to oak_leaves must survive canSurvive");
+  require(Blocks::GLOW_LICHEN.canSurvive(w, lichenPos, lichenEast),
+          "Glow lichen attached to oak_leaves must survive canSurvive");
+
+  // Trigger shape update on the vine by placing a neighbor block next to it.
+  w.setBlock({6, 65, 6}, Blocks::STONE.defaultState(), 3);
+  require(w.getBlock(vinePos).is(Blocks::VINE) &&
+              w.getBlock(vinePos).get("west") == "true",
+          "Vine attached to oak_leaves must survive shape update");
+
+  // Removing the supporting oak_leaves detaches both vine and glow_lichen.
+  w.setBlock(leafPos, Blocks::AIR.defaultState(), 3);
+  require(w.getBlock(vinePos).isAir(),
+          "Vine detaches when supporting oak_leaves is removed");
+  require(w.getBlock(lichenPos).isAir(),
+          "Glow lichen detaches when supporting oak_leaves is removed");
+}
+
 } // namespace
 
 int main() {
@@ -557,6 +594,7 @@ int main() {
   testLeavesAndSnowDrops();
   testFireSpreadDistanceParity();
   testFirePrimedTntSoundAndGameEvent();
+  testVineAndMultifaceAttachToLeaves();
   std::cout << "fire_and_growth_tests passed\n";
   return 0;
 }

@@ -125,6 +125,15 @@ public:
       std::span<const ChunkTicketPos> keepCenters, int keepRadius = 12,
       std::vector<ChunkTicketPos> *evictedOut = nullptr);
 
+  struct OwnedLightDiagnostics {
+    bool active = false;
+    std::uint64_t submitted = 0;
+    std::uint64_t processedBatches = 0;
+    std::uint64_t pendingPublications = 0;
+    std::uint64_t lightQueueEntries = 0;
+  };
+  OwnedLightDiagnostics ownedLightDiagnosticsForTesting() const;
+
   WorldGenSchedulerStats stats() const;
   std::string lastError() const;
 
@@ -198,8 +207,9 @@ private:
   void onLightStageDone(const std::shared_ptr<ChunkHolder> &holder,
                         const ProtoChunk *expectedProto,
                         std::uint32_t lightGenId, std::uint64_t serviceId,
-                         std::uint64_t lifecycleEpoch, std::uint64_t lightGen,
-                         bool ok, bool complete,
+                        std::weak_ptr<LightService> ownedLightToDrain,
+                        std::uint64_t lifecycleEpoch, std::uint64_t lightGen,
+                        bool ok, bool complete,
                         std::shared_ptr<const LightChunkSnapshot> blockSnap,
                         std::shared_ptr<const LightChunkSnapshot> skySnap);
   void runSingleStage(ChunkHolder &holder, ChunkStatusId nextStage,

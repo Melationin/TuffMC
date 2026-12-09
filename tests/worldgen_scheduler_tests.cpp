@@ -1919,6 +1919,87 @@ void testEmptyHolderDiskProbeAndRelightSpawnNoReplay(const WorldgenRegistries &r
   }
 }
 
+void testStandaloneMultiChunkLightNoExplosionOrLeak() {
+  struct LitFloorGen final : ChunkGenerator {
+    int minY() const noexcept override { return -64; }
+    int height() const noexcept override { return 384; }
+    void fillFromNoise(WorldGenRegion &, ProtoChunk &chunk,
+                       std::int64_t) override {
+      const int bx = chunk.pos().x << 4;
+      const int bz = chunk.pos().z << 4;
+      const BlockState stone = Blocks::STONE.defaultState();
+      for (int z = 0; z < 16; ++z) {
+        for (int x = 0; x < 16; ++x)
+          chunk.setBlockState(bx + x, 60, bz + z, stone, 0);
+      }
+      chunk.setBlockState(bx + 8, 61, bz + 8, Blocks::GLOWSTONE.defaultState(),
+                          0);
+    }
+  };
+
+  LitFloorGen gen;
+  WorldGenSchedulerConfig cfg;
+  cfg.threadCount = 4;
+  WorldGenScheduler sched(gen, 246810LL, nullptr, nullptr, cfg);
+
+  std::vector<ChunkBatchRequest> batch;
+  batch.reserve(16);
+  for (int dz = 0; dz < 4; ++dz) {
+    for (int dx = 0; dx < 4; ++dx)
+      batch.push_back(ChunkBatchRequest{{dx, dz}, ChunkStatusId::Full});
+  }
+  sched.ensureStatusBatch(batch, {1, 1});
+
+  for (const ChunkBatchRequest &req : batch) {
+    BaseChunk *c = sched.findChunk(req.pos);
+    assert(c != nullptr && c->isProtoChunk());
+    auto *proto = static_cast<ProtoChunk *>(c);
+    assert(proto->persistedStatus() == ChunkStatusId::Full);
+    assert(proto->isLightCorrect());
+
+    const int secIdx = proto->sectionIndex(61);
+    const auto &blk = proto->section(secIdx).blockLight;
+    assert(blk.has_value());
+    const std::size_t srcIdx = lightIndex(8, 61 & 15, 8);
+    const int srcLight =
+        static_cast<int>(((*blk)[srcIdx >> 1] >> ((srcIdx & 1u) * 4u)) & 15u);
+    assert(srcLight == 15);
+    const std::size_t adjIdx = lightIndex(9, 61 & 15, 8);
+    const int adjLight =
+        static_cast<int>(((*blk)[adjIdx >> 1] >> ((adjIdx & 1u) * 4u)) & 15u);
+    assert(adjLight == 14);
+
+    const int skySecIdx = proto->sectionIndex(65);
+    const auto &sky = proto->section(skySecIdx).skyLight;
+    assert(sky.has_value());
+    const std::size_t skyIdx = lightIndex(8, 65 & 15, 8);
+    const int skyVal =
+        static_cast<int>(((*sky)[skyIdx >> 1] >> ((skyIdx & 1u) * 4u)) & 15u);
+    assert(skyVal == 15);
+  }
+
+  // Standalone ownedLightService_ must submit exactly once per Light chunk (no
+  // neighbor submitChunk collisions triggering prepared.replaced cascades) and
+  // drain resultQueue so published snapshots do not accumulate unboundedly.
+  const auto diag = sched.ownedLightDiagnosticsForTesting();
+  assert(diag.active);
+  assert(diag.submitted == batch.size());
+  assert(diag.pendingPublications == 0);
+
+  // Outer-ring StructureStarts-only neighbor chunks keep heightmap and
+  // postProcessing storage unallocated (0 heap bytes).
+  BaseChunk *outer = sched.findChunk(ChunkTicketPos{11, 11});
+  assert(outer != nullptr && outer->isProtoChunk());
+  auto *outerProto = static_cast<ProtoChunk *>(outer);
+  assert(outerProto->persistedStatus() == ChunkStatusId::StructureStarts);
+  assert(!outerProto->hasDirtyHeightmaps());
+  assert(outerProto->findHeightmap(HeightmapType::WorldSurface) == nullptr);
+  const ProtoChunkMemoryUsage outerMem = outerProto->memoryUsage();
+  assert(outerMem.heightmapObjects == 0);
+  assert(outerMem.heightmapData == 0);
+  assert(outerMem.postProcessing == 0);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1943,6 +2024,7 @@ int main(int argc, char **argv) {
   testConcurrentFeaturesInitializeLightHeightmapParity(reg);
   testWaitingLightLiveNeighborAndCancelRollback();
   testEmptyHolderDiskProbeAndRelightSpawnNoReplay(reg);
+  testStandaloneMultiChunkLightNoExplosionOrLeak();
 
   std::cout << "worldgen_scheduler_tests passed\n";
   return 0;

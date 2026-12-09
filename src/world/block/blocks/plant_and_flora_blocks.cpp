@@ -595,7 +595,7 @@ RandomTickResult spreadingSnowyRandomTick(RandomTickAccess &level, Pos pos,
     level.setBlockAndUpdate(pos, Blocks::DIRT.defaultState());
     return RandomTickResult::Applied;
   }
-  const auto brightness = detail::darkenedMaxLocalRawBrightness(level, above);
+  const auto brightness = level.darkenedMaxLocalRawBrightness(above);
   if (!brightness)
     return RandomTickResult::Unsupported;
   if (*brightness < 9)
@@ -687,8 +687,8 @@ RandomTickResult advanceTree(RandomTickAccess &level, Pos pos,
 
 RandomTickResult saplingRandomTick(RandomTickAccess &level, Pos pos,
                                    const BlockState &state, Random &random) {
-  const auto brightness = detail::darkenedMaxLocalRawBrightness(
-      level, pos.relative(Direction::Up));
+  const auto brightness =
+      level.darkenedMaxLocalRawBrightness(pos.relative(Direction::Up));
   if (!brightness)
     return RandomTickResult::Unsupported;
   if (*brightness < 9 || random.nextInt(7) != 0)
@@ -1418,8 +1418,12 @@ bool netherrackBonemeal(World &world, Pos pos, const BlockState &) {
 // ---------------------------------------------------------------------------
 bool multifaceCanAttachTo(World &world, Direction dirToNeighbour,
                           Pos neighbourPos, const BlockState &neighbourState) {
+  // Matches 26.1 MultifaceBlock.canAttachTo (MultifaceBlock.java:259-264):
+  // full support shape OR full collision shape (leaves have empty support
+  // shape but full-cube collision shape).
   return faceSturdy(world, neighbourPos, neighbourState,
-                    opposite(dirToNeighbour), SupportType::Full);
+                    opposite(dirToNeighbour), SupportType::Full) ||
+         neighbourState.block().isLeaves();
 }
 
 bool multifaceCanAttachTo(World &world, Pos pos, Direction dirToNeighbour) {

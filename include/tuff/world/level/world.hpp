@@ -1110,8 +1110,9 @@ public:
   advancements() const;
 
   bool anyPlayerCloseEnoughForFireSpread(Pos pos) const;
-  // 从已发布的 `LightService` 快照或持久化区块光照数据中读取局部原始总亮度 `max(block, sky)` 与方块光 `LightLayer::BLOCK`。
+  // 从已发布的 `LightService` 快照或持久化区块光照数据中读取局部原始总亮度 `max(block, max(0, sky - skyDarkening))` 与方块光 `LightLayer::BLOCK`。
   std::optional<int> rawBrightness(Pos pos) const;
+  std::optional<int> rawBrightness(Pos pos, int skyDarkening) const;
   // 独立的单层读取（对应 `Level.getBrightness(LightLayer, BlockPos)`）：
   // `blockBrightness` 只读方块光，`skyBrightness` 只读天空光。二者绝不返回合成值，
   // 缺失光照数据时返回 `std::nullopt`（`rawBrightness` 才是 `max(block, sky)` 的合成查询）。

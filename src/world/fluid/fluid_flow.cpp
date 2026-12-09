@@ -278,10 +278,15 @@ class SpreadContext {
 public:
   SpreadContext(World &world, Pos origin, const Fluid &self)
       : world_(world), origin_(origin), self_(self),
-        radius_(slopeFindDistance(world, self) + 1) {
+        flowing_(*familyOf(self).flowing),
+        slopeDist_(slopeFindDistance(world, self)),
+        radius_(slopeDist_ + 1) {
     knownStates_.fill(false);
     knownHoles_.fill(false);
   }
+
+  const Fluid &flowing() const noexcept { return flowing_; }
+  int slopeDistance() const noexcept { return slopeDist_; }
 
   // Return by value. Out-of-table coordinates are a correctness fallback for a
   // future fluid with a larger radius; a shared mutable scratch reference would
@@ -333,6 +338,8 @@ private:
   World &world_;
   Pos origin_;
   const Fluid &self_;
+  const Fluid &flowing_;
+  int slopeDist_;
   int radius_;
   std::array<BlockState, kSpreadCacheCells> states_{};
   std::array<bool, kSpreadCacheCells> knownStates_{};
@@ -366,8 +373,8 @@ bool canMaybePassThrough(World &world, const Fluid &self, Pos sourcePos,
 }
 
 // FlowingFluid.isWaterHole.
-bool isWaterHoleImpl(World &world, const Fluid &self, Pos topPos,
-                     const BlockState &topState, Pos bottomPos,
+bool isWaterHoleImpl(World &world, const Fluid &self, const Fluid &flowing,
+                     Pos topPos, const BlockState &topState, Pos bottomPos,
                      const BlockState &bottomState) {
   if (!fluidCanPassThroughWall(world, Direction::Down, topPos, topState,
                                bottomPos, bottomState))
@@ -378,13 +385,20 @@ bool isWaterHoleImpl(World &world, const Fluid &self, Pos topPos,
   // FlowingFluid.java:313-319 tests canHoldFluid(level, bottomPos,
   // bottomState, this.getFlowing()), i.e. canHoldAnyFluid followed by the
   // container's own canPlaceLiquid for the FLOWING variant of this family.
-  const FluidPair pair = familyOf(self);
-  return canHoldFluid(world, bottomPos, bottomState, *pair.flowing);
+  return canHoldFluid(world, bottomPos, bottomState, flowing);
+}
+
+bool isWaterHoleImpl(World &world, const Fluid &self, Pos topPos,
+                     const BlockState &topState, Pos bottomPos,
+                     const BlockState &bottomState) {
+  return isWaterHoleImpl(world, self, *familyOf(self).flowing, topPos, topState,
+                         bottomPos, bottomState);
 }
 
 bool SpreadContext::isWaterHole(Pos topPos, const BlockState &topState,
                                 Pos bottomPos, const BlockState &bottomState) {
-  return isWaterHoleImpl(world_, self_, topPos, topState, bottomPos, bottomState);
+  return isWaterHoleImpl(world_, self_, flowing_, topPos, topState, bottomPos,
+                         bottomState);
 }
 
 // FlowingFluid.getSlopeDistance: shortest walk to a hole, bounded by the
@@ -393,6 +407,8 @@ int getSlopeDistance(World &world, const Fluid &self, Pos pos, int pass,
                      Direction from, const BlockState &state,
                      SpreadContext &context) {
   int lowest = 1000;
+  const Fluid &flowing = context.flowing();
+  const int maxPass = context.slopeDistance();
   for (Direction direction : {Direction::North, Direction::South,
                               Direction::West, Direction::East}) {
     if (direction == from)
@@ -400,12 +416,12 @@ int getSlopeDistance(World &world, const Fluid &self, Pos pos, int pass,
     const Pos testPos = pos.relative(direction);
     const BlockState testState = context.getBlockState(testPos);
     const FluidState testFluidState = fluidStateOf(testState);
-    if (!canPassThrough(world, self, *familyOf(self).flowing, pos, state,
-                        direction, testPos, testState, testFluidState))
+    if (!canPassThrough(world, self, flowing, pos, state, direction, testPos,
+                        testState, testFluidState))
       continue;
     if (context.isHole(testPos))
       return pass;
-    if (pass < slopeFindDistance(world, self)) {
+    if (pass < maxPass) {
       const int v = getSlopeDistance(world, self, testPos, pass + 1,
                                      opposite(direction), testState, context);
       if (v < lowest)
@@ -519,7 +535,7 @@ SpreadResult getSpread(World &world, Pos pos, const BlockState &state,
   for (Direction direction : {Direction::North, Direction::South,
                               Direction::West, Direction::East}) {
     const Pos testPos = pos.relative(direction);
-    const BlockState &testState = world.getBlock(testPos);
+    const BlockState testState = context.getBlockState(testPos);
     const FluidState testFluidState = fluidStateOf(testState);
     if (!canMaybePassThrough(world, self, pos, state, direction, testPos,
                              testState, testFluidState))

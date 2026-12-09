@@ -456,8 +456,13 @@ bool caveVinesUseWithoutItem(World &world, Pos pos, const BlockState &state,
 // ---- VineBlock ----
 bool vineIsAcceptableWorldNeighbour(World &world, Pos neighbourPos,
                                     Direction dirToNeighbour) {
-  return faceSturdy(world, neighbourPos, world.getBlock(neighbourPos),
-                    opposite(dirToNeighbour), SupportType::Full);
+  // Matches 26.1 VineBlock.isAcceptableNeighbour -> MultifaceBlock.canAttachTo
+  // (MultifaceBlock.java:259-264): full support shape OR full collision shape
+  // (leaves have empty support shape but full-cube collision shape).
+  const BlockState neighbourState = world.getBlock(neighbourPos);
+  return faceSturdy(world, neighbourPos, neighbourState,
+                    opposite(dirToNeighbour), SupportType::Full) ||
+         neighbourState.block().isLeaves();
 }
 
 bool vineWorldCanSupportAtFace(World &world, Pos pos, Direction dir) {

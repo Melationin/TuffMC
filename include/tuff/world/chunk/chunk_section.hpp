@@ -32,8 +32,40 @@ inline constexpr int kRandomTickMinisectionCount =
 inline constexpr int kRandomTickLastMinisectionSize =
     kLightVolume -
     kRandomTickMinisectionSize * (kRandomTickMinisectionCount - 1);
+inline constexpr std::uint16_t kRandomTickExactLimit = 8;
 static_assert(kSectionCapacity <= 64,
               "randomTickingSectionMask requires <= 64 sections");
+
+// 兼容现有 Anvil/导入路径对 `randomTickByMinisection.fill(0)` 与 `operator[]` 的直写：
+// 调用 `fill(...)` 时自动将细粒度随机刻过滤器标记为待重建，避免未走 `BlockSection::set`
+// 的批量导入路径残留过期过滤状态。
+struct RandomTickMinisections {
+  std::array<std::uint8_t, kRandomTickMinisectionCount> counts{};
+  bool filterValid = false;
+
+  void fill(std::uint8_t value) noexcept {
+    counts.fill(value);
+    filterValid = false;
+  }
+  std::uint8_t &operator[](std::size_t idx) noexcept { return counts[idx]; }
+  const std::uint8_t &operator[](std::size_t idx) const noexcept {
+    return counts[idx];
+  }
+  std::uint8_t &back() noexcept { return counts.back(); }
+  const std::uint8_t &back() const noexcept { return counts.back(); }
+  bool operator==(const RandomTickMinisections &) const noexcept = default;
+};
+
+// 16 字节内联细粒度随机刻过滤器（与 `tickingBlockCount` 协同解释）：
+// - `1 <= tickingBlockCount <= kRandomTickExactLimit` (8)：`exactCells[0..count-1]`
+//   存精确格子下标（0% 误报，未命中零访问 `SectionStorage`）；
+// - `tickingBlockCount > kRandomTickExactLimit`：`occupancyBits` 为 128-bit 位图
+//   （每 bit 覆盖 32 格，`bucket = blockIndex >> 5`，纯移位无除法，比 248 格分桶精细 8 倍）。
+union RandomTickFilter {
+  std::array<std::uint16_t, kRandomTickExactLimit> exactCells;
+  std::array<std::uint64_t, 2> occupancyBits;
+  constexpr RandomTickFilter() noexcept : occupancyBits{0, 0} {}
+};
 
 // 世界生成期/存档期区段的两个光照层。按需分配 2 KiB，World 模拟路径不使用这两层。
 class LightLayerStorage {
@@ -168,8 +200,8 @@ private:
 public:
   std::int8_t sectionY() const noexcept { return sectionY_; }
   void setSectionY(std::int8_t y) noexcept { sectionY_ = y; }
-  std::array<std::uint8_t, kRandomTickMinisectionCount>
-      randomTickByMinisection{};
+  RandomTickMinisections randomTickByMinisection{};
+  RandomTickFilter randomTickFilter{};
   // 最近一次成功写入的 (状态 id, 调色板索引) 记忆：地形填充连续写同一状态时
   // 跳过调色板线性查找。只在索引仍指向同一状态时使用，扩容/追加都不会移动已有索引。
   std::uint32_t lastPaletteState = 0;
@@ -217,10 +249,45 @@ public:
   inline BlockState::Id get(int index) const noexcept {
     return blocks.get(static_cast<std::size_t>(index));
   }
-  bool tryGetRandomlyTicking(int index, BlockState::Id &outId) const;
+  bool isRandomTickFilterValid() const noexcept {
+    return randomTickByMinisection.filterValid;
+  }
+  void rebuildRandomTickFilter();
+  inline bool tryGetRandomlyTicking(const SectionStorage *base, int index,
+                                    BlockState::Id &outId) const {
+    if (!base) [[unlikely]] {
+      const BlockState::Id sid = blocks.singleValue();
+      if (!stateIsRandomlyTickingId(sid))
+        return false;
+      outId = sid;
+      return true;
+    }
+    if (base->isDirect()) [[unlikely]] {
+      const BlockState::Id sid = base->valueAt(static_cast<std::size_t>(index));
+      if (!stateIsRandomlyTickingId(sid))
+        return false;
+      outId = sid;
+      return true;
+    }
+    const std::uint16_t idx = base->indexAt(static_cast<std::size_t>(index));
+    if (!base->extra.isTickingIndex(idx))
+      return false;
+    outId = base->palettePtr[idx];
+    return true;
+  }
+  inline bool tryGetRandomlyTicking(int index, BlockState::Id &outId) const {
+    return tryGetRandomlyTicking(blocks.storage(), index, outId);
+  }
   void initSingleRandomTick(BlockState::Id state);
   BlockState::Id set(int index, BlockState::Id state, bool compact = false,
                      std::shared_mutex *resizeMutex = nullptr);
+
+private:
+  bool hasTickingInBucket32(int bucketBase) const;
+  void onRandomTickCellChanged(int index, bool becameTicking);
+  void updateCounters(int index, BlockState::Id previous, BlockState::Id state);
+
+public:
 
   static constexpr std::size_t cellIndex(int localX, int localY,
                                          int localZ) noexcept {

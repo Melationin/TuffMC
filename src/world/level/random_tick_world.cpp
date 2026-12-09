@@ -85,6 +85,10 @@ public:
     return world_.rawBrightness(pos);
   }
 
+  std::optional<int> darkenedMaxLocalRawBrightness(Pos pos) const override {
+    return world_.rawBrightness(pos, world_.skyDarken);
+  }
+
   std::optional<bool> isSnowySetting(Pos above) const override {
     const auto state = world_.getBlockIfLoaded(above);
     if (!state)
@@ -163,10 +167,12 @@ public:
     return faceSturdy(world_, pos, state, dir);
   }
   bool isFaceFullBlockSupportOrCollision(Pos pos, BlockState state,
-                                         Direction dir) const override {
-    // Matches MultifaceBlock.canAttachTo: full support shape OR full collision
-    // shape (leaves have empty support shape but full-cube collision shape).
-    if (faceSturdy(world_, pos, state, dir))
+                                         Direction dirToNeighbour) const override {
+    // Matches MultifaceBlock.canAttachTo (MultifaceBlock.java:259-264): full
+    // support shape OR full collision shape on opposite(dirToNeighbour)
+    // (leaves have empty support shape but full-cube collision shape).
+    if (faceSturdy(world_, pos, state, opposite(dirToNeighbour),
+                   SupportType::Full))
       return true;
     return state.block().isLeaves();
   }
@@ -405,12 +411,7 @@ const World *tryWorldFromRandomTickAccess(
 
 std::optional<int> darkenedMaxLocalRawBrightness(const RandomTickAccess &access,
                                                  Pos pos) {
-  if (const World *world = tryWorldFromRandomTickAccess(access)) {
-    if (!world->rawBrightness(pos).has_value())
-      return std::nullopt;
-    return world->maxLocalRawBrightness(pos);
-  }
-  return access.maxLocalRawBrightness(pos);
+  return access.darkenedMaxLocalRawBrightness(pos);
 }
 } // namespace detail
 
@@ -526,7 +527,8 @@ World::sectionRandomTickMinisectionsForTest(int chunkX, int sectionY,
   const int idx = sectionY - (minY_ >> 4);
   if (idx < 0 || idx >= sectionCount())
     return out;
-  return c->sections[static_cast<std::size_t>(idx)].randomTickByMinisection;
+  return c->sections[static_cast<std::size_t>(idx)]
+      .randomTickByMinisection.counts;
 }
 
 int World::nextRandomBlockIndex() {
@@ -545,12 +547,14 @@ int World::nextRandomBlockIndex() {
   rtStats.positionsProbed += static_cast<std::uint64_t>(tickSpeed);
   const int sectionBlockX = chunkX * 16;
   const int sectionBlockZ = chunkZ * 16;
+  const SectionStorage *base = section.storagePtr();
   for (int p = 0; p < tickSpeed; ++p) {
     const int blockIndex = nextRandomBlockIndex();
     BlockState::Id id = 0;
-    if (section.tryGetRandomlyTicking(blockIndex, id)) {
+    if (section.tryGetRandomlyTicking(base, blockIndex, id)) {
       dispatchRandomTickIndex(*this, access, sectionBlockX, sectionBaseY,
                               sectionBlockZ, blockIndex, id);
+      base = section.storagePtr();
     }
   }
 }
@@ -566,23 +570,87 @@ void World::tickRandomChunkSection(int chunkX, int sectionBaseY, int chunkZ,
 
   // Match ServerLevel.tickChunk: test the exact coordinate drawn from
   // Level.getBlockRandomPos instead of remapping random values to ordinals,
-  // while using the minisection counters as an O(1) empty-bucket fast filter
-  // on sparse sections.
+  // while using the inline exact-cell list (<= 8) or 128-bit (32 cells/bit)
+  // occupancy bitmask as an O(1) fast filter on sparse sections.
   if (tickingCount <= kRandomTickSparseThreshold) {
     ++rtStats.sectionsSparsePath;
     rtStats.positionsProbed += static_cast<std::uint64_t>(tickSpeed);
+    if (!section.isRandomTickFilterValid()) [[unlikely]]
+      section.rebuildRandomTickFilter();
     const int sectionBlockX = chunkX * 16;
     const int sectionBlockZ = chunkZ * 16;
-    for (int p = 0; p < tickSpeed; ++p) {
-      const int blockIndex = nextRandomBlockIndex();
-      if (section.randomTickByMinisection[static_cast<std::size_t>(
-              blockIndex / kRandomTickMinisectionSize)] == 0) {
-        continue;
-      }
-      BlockState::Id id = 0;
-      if (section.tryGetRandomlyTicking(blockIndex, id)) {
+    if (tickingCount <= kRandomTickExactLimit) {
+      std::uint16_t curCount = tickingCount;
+      for (int p = 0; p < tickSpeed; ++p) {
+        const int blockIndex = nextRandomBlockIndex();
+        const auto target = static_cast<std::uint16_t>(blockIndex);
+        bool hit = false;
+        for (std::uint16_t i = 0; i < curCount; ++i) {
+          if (section.randomTickFilter.exactCells[i] == target) {
+            hit = true;
+            break;
+          }
+        }
+        if (!hit)
+          continue;
+        const BlockState::Id id = section.get(blockIndex);
         dispatchRandomTickIndex(*this, access, sectionBlockX, sectionBaseY,
                                 sectionBlockZ, blockIndex, id);
+        curCount = section.tickingBlockCount;
+        if (curCount == 0) [[unlikely]] {
+          for (++p; p < tickSpeed; ++p)
+            (void)nextRandomBlockIndex();
+          return;
+        }
+        if (curCount > kRandomTickExactLimit ||
+            !section.isRandomTickFilterValid()) [[unlikely]] {
+          const SectionStorage *base = section.storagePtr();
+          for (++p; p < tickSpeed; ++p) {
+            const int remIdx = nextRandomBlockIndex();
+            BlockState::Id remId = 0;
+            if (section.tryGetRandomlyTicking(base, remIdx, remId)) {
+              dispatchRandomTickIndex(*this, access, sectionBlockX,
+                                      sectionBaseY, sectionBlockZ, remIdx,
+                                      remId);
+              base = section.storagePtr();
+            }
+          }
+          return;
+        }
+      }
+      return;
+    }
+
+    const SectionStorage *base = section.storagePtr();
+    std::uint64_t occ0 = section.randomTickFilter.occupancyBits[0];
+    std::uint64_t occ1 = section.randomTickFilter.occupancyBits[1];
+    for (int p = 0; p < tickSpeed; ++p) {
+      const int blockIndex = nextRandomBlockIndex();
+      const unsigned bucket = static_cast<unsigned>(blockIndex) >> 5u;
+      const std::uint64_t word = (bucket < 64u) ? occ0 : occ1;
+      if (((word >> (bucket & 63u)) & 1ull) == 0ull)
+        continue;
+      BlockState::Id id = 0;
+      if (section.tryGetRandomlyTicking(base, blockIndex, id)) {
+        dispatchRandomTickIndex(*this, access, sectionBlockX, sectionBaseY,
+                                sectionBlockZ, blockIndex, id);
+        base = section.storagePtr();
+        if (section.tickingBlockCount <= kRandomTickExactLimit ||
+            !section.isRandomTickFilterValid()) [[unlikely]] {
+          for (++p; p < tickSpeed; ++p) {
+            const int remIdx = nextRandomBlockIndex();
+            BlockState::Id remId = 0;
+            if (section.tryGetRandomlyTicking(base, remIdx, remId)) {
+              dispatchRandomTickIndex(*this, access, sectionBlockX,
+                                      sectionBaseY, sectionBlockZ, remIdx,
+                                      remId);
+              base = section.storagePtr();
+            }
+          }
+          return;
+        }
+        occ0 = section.randomTickFilter.occupancyBits[0];
+        occ1 = section.randomTickFilter.occupancyBits[1];
       }
     }
     return;
@@ -597,7 +665,15 @@ void World::tickRandomTickingChunks() {
   WorldRandomTickAccess access(*this);
   const int maxSections = sectionCount();
   auto &rtStats = diagnostics().randomTickStats;
-  for (const TickingChunkEntry &entry : randomTickChunkScratch_) {
+  const std::size_t chunkCount = randomTickChunkScratch_.size();
+  for (std::size_t idx = 0; idx < chunkCount; ++idx) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (idx + 2 < chunkCount) {
+      if (const Chunk *nextChunk = randomTickChunkScratch_[idx + 2].chunk)
+        __builtin_prefetch(nextChunk, 0, 1);
+    }
+#endif
+    const TickingChunkEntry &entry = randomTickChunkScratch_[idx];
     Chunk *chunk = entry.chunk;
     if (!chunk || !chunk->loaded)
       continue;

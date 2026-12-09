@@ -120,9 +120,11 @@ template <class ChunkPtr>
 std::optional<int> readWorldBrightness(const LightService *lightService,
                                        ChunkPtr chunk, Pos pos, int cx, int cz,
                                        int minY, int maxY, bool blockOnly,
-                                       bool hasSkyLight) {
+                                       bool hasSkyLight, int skyDarkening = 0,
+                                       bool allowMissingSky = false) {
   if (!chunk)
     return std::nullopt;
+  const int darkening = std::max(0, skyDarkening);
   if (lightService) {
     const auto blockView =
         lightService->latestLayerChunk(LightLayer::Block, cx, cz);
@@ -144,7 +146,20 @@ std::optional<int> readWorldBrightness(const LightService *lightService,
             blockView->lightValue(LightLayer::Block, pos.x, pos.y, pos.z);
         const int sky =
             skyView->lightValue(LightLayer::Sky, pos.x, pos.y, pos.z);
-        return std::max(block, sky);
+        return std::max(block, std::max(0, sky - darkening));
+      }
+      if (allowMissingSky) {
+        const int block =
+            blockView->lightValue(LightLayer::Block, pos.x, pos.y, pos.z);
+        int sky = 0;
+        if (chunk->persistedLight && chunk->persistedLight->isLightOn) {
+          const int sectionY = pos.y >> 4;
+          const int minSectionY = minY >> 4;
+          const int maxSectionY = (maxY + 15) >> 4;
+          sky = readPersistedSkyLight(chunk, pos, sectionY, minSectionY,
+                                      maxSectionY);
+        }
+        return std::max(block, std::max(0, sky - darkening));
       }
     }
   }
@@ -153,13 +168,35 @@ std::optional<int> readWorldBrightness(const LightService *lightService,
     const int sectionY = pos.y >> 4;
     const int minSectionY = minY >> 4;
     const int maxSectionY = (maxY + 15) >> 4;
-    const int block =
-        readPersistedBlockLight(chunk, pos, sectionY, minSectionY, maxSectionY);
+    const bool inLightRange =
+        sectionY >= minSectionY - 1 && sectionY <= maxSectionY;
+    const PersistedLightSection *sec =
+        inLightRange ? findPersistedLightSection(chunk, sectionY, minSectionY)
+                     : nullptr;
+    const int block = sec ? readNibbleLight(sec->blockLight, pos) : 0;
     if (!useSkyLight)
       return block;
-    return std::max(
-        block,
-        readPersistedSkyLight(chunk, pos, sectionY, minSectionY, maxSectionY));
+    int sky = 0;
+    if (sectionY > maxSectionY) {
+      sky = 15;
+    } else if (sec && sec->skyLight.has_value()) {
+      sky = readNibbleLight(sec->skyLight, pos);
+    } else if (sectionY <= minSectionY - 1 || sectionY == maxSectionY) {
+      const int minLightSectionY = minSectionY - 1;
+      const Pos flatPos{pos.x, 0, pos.z};
+      sky = 15;
+      for (int aboveY = std::max(sectionY + 1, minLightSectionY);
+           aboveY <= maxSectionY; ++aboveY) {
+        if (const PersistedLightSection *above =
+                findPersistedLightSection(chunk, aboveY, minSectionY)) {
+          if (above->skyLight.has_value()) {
+            sky = readNibbleLight(above->skyLight, flatPos);
+            break;
+          }
+        }
+      }
+    }
+    return std::max(block, std::max(0, sky - darkening));
   }
   return std::nullopt;
 }
@@ -246,24 +283,30 @@ void visitSpawningChunks(const World &world, const PlayerSpatialGrid &playerGrid
 } // namespace
 
 std::optional<int> World::rawBrightness(Pos pos) const {
+  return rawBrightness(pos, 0);
+}
+
+std::optional<int> World::rawBrightness(Pos pos, int skyDarkening) const {
   const int cx = chunkIndex(pos.x);
   const int cz = chunkIndex(pos.z);
-  return readWorldBrightness(lightService_.get(), chunkAt(cx, cz), pos, cx, cz,
-                             minY_, maxY_, false, dimension_.hasSkyLight);
+  return readWorldBrightness(lightService_.get(), chunkAtCached(cx, cz), pos,
+                             cx, cz, minY_, maxY_, false,
+                             dimension_.hasSkyLight, skyDarkening);
 }
 
 std::optional<int> World::blockBrightness(Pos pos) const {
   const int cx = chunkIndex(pos.x);
   const int cz = chunkIndex(pos.z);
-  return readWorldBrightness(lightService_.get(), chunkAt(cx, cz), pos, cx, cz,
-                             minY_, maxY_, true, dimension_.hasSkyLight);
+  return readWorldBrightness(lightService_.get(), chunkAtCached(cx, cz), pos,
+                             cx, cz, minY_, maxY_, true,
+                             dimension_.hasSkyLight);
 }
 
 std::optional<int> World::skyBrightness(Pos pos) const {
   const int cx = chunkIndex(pos.x);
   const int cz = chunkIndex(pos.z);
-  return readWorldLayerBrightness(lightService_.get(), chunkAt(cx, cz), pos, cx,
-                                  cz, minY_, maxY_, LightLayer::Sky,
+  return readWorldLayerBrightness(lightService_.get(), chunkAtCached(cx, cz),
+                                  pos, cx, cz, minY_, maxY_, LightLayer::Sky,
                                   dimension_.hasSkyLight);
 }
 
@@ -273,14 +316,13 @@ int World::maxLocalRawBrightness(Pos pos, int skyDarkening) const {
   if (pos.x < -30000000 || pos.z < -30000000 || pos.x >= 30000000 ||
       pos.z >= 30000000)
     return 15;
-  const auto block = blockBrightness(pos);
-  // 区块未加载 / 无光照数据：原版读到的方块光为 0，天空光也为 0。
-  if (!block)
-    return 0;
-  const int darkening = std::max(0, skyDarkening);
-  const auto sky = skyBrightness(pos);
-  const int effectiveSky = sky ? std::max(0, *sky - darkening) : 0;
-  return std::max(*block, effectiveSky);
+  const int cx = chunkIndex(pos.x);
+  const int cz = chunkIndex(pos.z);
+  return readWorldBrightness(lightService_.get(), chunkAtCached(cx, cz), pos,
+                             cx, cz, minY_, maxY_, false,
+                             dimension_.hasSkyLight, skyDarkening,
+                             /*allowMissingSky=*/true)
+      .value_or(0);
 }
 
 std::vector<Entity *> World::players() const {

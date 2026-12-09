@@ -142,7 +142,7 @@ struct ProtoChunkMemoryUsage {
 class ProtoChunk : public BaseChunk {
 public:
   ProtoChunk(ChunkTicketPos pos, int minY = -64, int height = 384,
-             std::string defaultBiome = "minecraft:plains");
+             std::string_view defaultBiome = {});
   ProtoChunk(ProtoChunk &&) noexcept = default;
   ProtoChunk &operator=(ProtoChunk &&) noexcept = default;
   ProtoChunk(const ProtoChunk &) = delete;
@@ -249,14 +249,23 @@ public:
   }
 
   std::span<const std::vector<std::int16_t>> postProcessing() const noexcept {
+    if (!postProcessing_) {
+      static const std::array<std::vector<std::int16_t>, kSectionCapacity>
+          kEmpty{};
+      return std::span<const std::vector<std::int16_t>>(
+          kEmpty.data(), static_cast<std::size_t>(sectionCount()));
+    }
     return std::span<const std::vector<std::int16_t>>(
-        postProcessing_.data(), static_cast<std::size_t>(sectionCount()));
+        postProcessing_->data(), static_cast<std::size_t>(sectionCount()));
   }
   void setPostProcessingSection(int sectionIndex,
                                 std::vector<std::int16_t> offsets) {
-    if (sectionIndex >= 0 && sectionIndex < sectionCount())
-      postProcessing_[static_cast<std::size_t>(sectionIndex)] =
-          std::move(offsets);
+    if (sectionIndex < 0 || sectionIndex >= sectionCount())
+      return;
+    if (offsets.empty() && !postProcessing_)
+      return;
+    ensurePostProcessing()[static_cast<std::size_t>(sectionIndex)] =
+        std::move(offsets);
   }
   void clearPostProcessing();
 
@@ -415,17 +424,34 @@ protected:
     }
   };
 
+  struct HeightmapStorage {
+    std::array<std::optional<Heightmap>, 6> maps{};
+    std::uint8_t dirtySummaryMask = 0;
+    std::array<std::uint8_t, 256> dirtyColsMask{};
+  };
+  using PostProcessingArray =
+      std::array<std::vector<std::int16_t>, kSectionCapacity>;
+
+  HeightmapStorage &ensureHeightmapStorageLocked() const {
+    if (!heightmaps_)
+      heightmaps_ = std::make_unique<HeightmapStorage>();
+    return *heightmaps_;
+  }
+  PostProcessingArray &ensurePostProcessing() {
+    if (!postProcessing_)
+      postProcessing_ = std::make_unique<PostProcessingArray>();
+    return *postProcessing_;
+  }
+
   AtomicChunkStatus status_{};
   std::int64_t inhabitedTime_ = 0;
   OpaqueUniquePtr cachedNoiseChunk_{nullptr, +[](void *) {}};
   HeightmapMutex heightmapMutex_;
-  mutable std::array<std::optional<Heightmap>, 6> heightmaps_{};
+  mutable std::unique_ptr<HeightmapStorage> heightmaps_;
   MovableAtomic<std::uint8_t> createdHeightmapMask_{0};
-  mutable std::uint8_t dirtyHeightmapSummaryMask_ = 0;
-  mutable std::array<std::uint8_t, 256> dirtyHeightmapColsMask_{};
   std::optional<CarvingMask> carvingMask_;
   std::optional<BelowZeroRetrogen> belowZeroRetrogen_;
-  std::array<std::vector<std::int16_t>, kSectionCapacity> postProcessing_{};
+  std::unique_ptr<PostProcessingArray> postProcessing_;
   std::vector<terrain::SavedTick> blockTicks_;
   std::vector<terrain::SavedTick> fluidTicks_;
   std::vector<nbt::Tag> entities_;

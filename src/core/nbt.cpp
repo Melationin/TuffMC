@@ -713,14 +713,33 @@ template <typename IntT> struct BigEndianArrayIter {
 
 namespace {
 
-std::size_t modifiedUtf8Start(std::string_view bytes) {
+std::size_t modifiedUtf8Start(std::string_view bytes) noexcept {
+  // Fast path: 8-byte SWAR scan for pure ASCII (no byte has high bit 0x80 set).
+  // Modified UTF-8 markers (0xc0, 0xed) both have bit 7 set, so any 8-byte word
+  // with (word & 0x8080808080808080ULL) == 0 is guaranteed pure ASCII.
+  const char *ptr = bytes.data();
+  const std::size_t len = bytes.size();
+  std::size_t i = 0;
+  while (i + 8 <= len) {
+    std::uint64_t word = 0;
+    std::memcpy(&word, ptr + i, 8);
+    if ((word & 0x8080808080808080ULL) != 0ULL)
+      break;
+    i += 8;
+  }
+  while (i < len && (static_cast<std::uint8_t>(ptr[i]) & 0x80u) == 0u)
+    ++i;
+  if (i == len)
+    return std::string_view::npos;
   // Other bytes can be copied as-is, including UTF-8 from older TuffMC saves.
-  for (std::size_t i = bytes.find_first_of("\xc0\xed");
-       i != std::string_view::npos; i = bytes.find_first_of("\xc0\xed", i + 1)) {
-    if (static_cast<uint8_t>(bytes[i]) == 0xc0 ||
-        (i + 1 < bytes.size() && static_cast<uint8_t>(bytes[i + 1]) >= 0xa0 &&
-         static_cast<uint8_t>(bytes[i + 1]) <= 0xbf))
+  for (; i < len; ++i) {
+    const std::uint8_t b = static_cast<std::uint8_t>(ptr[i]);
+    if (b == 0xc0u ||
+        (b == 0xedu && i + 1 < len &&
+         static_cast<std::uint8_t>(ptr[i + 1]) >= 0xa0u &&
+         static_cast<std::uint8_t>(ptr[i + 1]) <= 0xbfu)) {
       return i;
+    }
   }
   return std::string_view::npos;
 }
@@ -952,16 +971,15 @@ struct Reader {
         payloadInto(e, depth + 1, slot);
         // Matches Java 26.1 ListTag.addAndUnwrap / tryUnwrap (ListTag.java:161-170,215-221):
         // unwrap single-entry empty-key wrapper compounds {"": inner} in TAG_Compound lists.
-        if (e == 10 && slot.isCompound() && slot.asCompound().size() == 1) {
-          if (Tag *inner = slot.get("")) {
-            const bool wrapperInArena =
-                slot.payload_.compound && slot.payload_.compound->arena_ == arena;
-            Tag extracted = std::move(*inner);
-            slot = std::move(extracted);
-            if (wrapperInArena && arenaCompounds > 0)
-              --arenaCompounds;
-            unwrappedAny = true;
-          }
+        if (e == 10 && slot.payload_.compound->size_ == 1 &&
+            slot.payload_.compound->entries_[0].first.empty()) [[unlikely]] {
+          Compound *wrapper = slot.payload_.compound;
+          const bool wrapperInArena = wrapper->arena_ == arena;
+          Tag extracted = std::move(wrapper->entries_[0].second);
+          slot = std::move(extracted);
+          if (wrapperInArena && arenaCompounds > 0)
+            --arenaCompounds;
+          unwrappedAny = true;
         }
       }
       if (unwrappedAny && !out.payload_.list.empty()) {
@@ -995,7 +1013,14 @@ struct Reader {
           break;
         if (e > 12)
           throw Error("invalid NBT tag type");
-        std::string name = str();
+        const std::string_view rawName = strView();
+        const std::size_t mUtf8 = modifiedUtf8Start(rawName);
+        std::string decodedName;
+        const std::string_view nameSv =
+            (mUtf8 == std::string_view::npos)
+                ? rawName
+                : (decodedName = decodeModifiedUtf8(rawName, mUtf8),
+                   std::string_view(decodedName));
         const std::size_t curCount = buf.size() - base;
         // Matches Java 26.1 CompoundTag.loadCompound (CompoundTag.java:57-70):
         // duplicate keys in the same compound keep the last value (map.put).
@@ -1003,12 +1028,12 @@ struct Reader {
         std::size_t existingOffset = kNotFound;
         if (!localIndex) {
           for (std::size_t i = 0; i < curCount; ++i) {
-            if (buf[base + i].first == name) {
+            if (buf[base + i].first == nameSv) {
               existingOffset = i;
               break;
             }
           }
-        } else if (const auto it = localIndex->find(name);
+        } else if (const auto it = localIndex->find(nameSv);
                    it != localIndex->end()) {
           existingOffset = it->second;
         }
@@ -1028,9 +1053,15 @@ struct Reader {
           // 嵌套容器可能递归向 `scratch` 压栈触发扩容，先在局部 `Tag` 完成解析再压入。
           Tag child;
           payloadInto(e, depth + 1, child);
-          buf.emplace_back(std::move(name), std::move(child));
+          if (mUtf8 == std::string_view::npos)
+            buf.emplace_back(std::string(nameSv), std::move(child));
+          else
+            buf.emplace_back(std::move(decodedName), std::move(child));
         } else {
-          buf.emplace_back(std::move(name), Tag{});
+          if (mUtf8 == std::string_view::npos)
+            buf.emplace_back(std::string(nameSv), Tag{});
+          else
+            buf.emplace_back(std::move(decodedName), Tag{});
           payloadInto(e, depth + 1, buf.back().second);
         }
 
