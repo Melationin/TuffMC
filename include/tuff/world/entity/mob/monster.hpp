@@ -154,6 +154,8 @@ public:
 
   void tick(World &world) override;
   bool onClimbable(World &world) override;
+  bool hasDynamicPushability() const noexcept override { return true; }
+  bool canClimbWithoutClimbableBlocks() const noexcept override { return true; }
   bool canBeAffected(MobEffectId id) const override;
   void syncDataFields() override;
   bool isClimbing() const;

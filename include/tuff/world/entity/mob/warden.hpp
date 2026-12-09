@@ -221,6 +221,7 @@ public:
   bool isPushable() const override {
     return !isDiggingOrEmerging() && Monster::isPushable();
   }
+  bool hasDynamicPushability() const noexcept override { return true; }
   EntityDimensions getDimensions(Pose pose) const override;
 
   void tick(World &world) override;

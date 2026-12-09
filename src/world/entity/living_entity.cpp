@@ -2467,6 +2467,28 @@ bool LivingEntity::onClimbable(World &world) {
   return false;
 }
 
+bool LivingEntity::onClimbableCached(World &world) {
+  if (canClimbWithoutClimbableBlocks())
+    return onClimbable(world);
+  if (!world.anyClimbableBlockPossible() || isSpectator())
+    return false;
+  const Pos blockPos{static_cast<int>(std::floor(position.x)),
+                     static_cast<int>(std::floor(position.y)),
+                     static_cast<int>(std::floor(position.z))};
+  const std::uint64_t rev = world.climbableBlockRevision();
+  if (cachedClimbableRev_ == rev && cachedClimbablePos_ == blockPos) {
+    if (!cachedOnClimbable_)
+      return false;
+    lastClimbablePos_ = blockPos;
+    return true;
+  }
+  const bool result = onClimbable(world);
+  cachedClimbableRev_ = rev;
+  cachedClimbablePos_ = blockPos;
+  cachedOnClimbable_ = result;
+  return result;
+}
+
 bool LivingEntity::hasLineOfSight(World &world, const Entity &target) const {
   // 源码对照 `LivingEntity.hasLineOfSight`（LivingEntity.java:3257-3274）：
   // 跨维度或已移除目标无视线；距离 > 128 格直接返回 false；否则执行 COLLIDER / Fluid.NONE 射线裁剪。

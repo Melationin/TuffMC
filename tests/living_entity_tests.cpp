@@ -4,6 +4,8 @@
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/entity/mob/monster.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/potion.hpp"
 #include "tuff/core/shapes.hpp"
@@ -2065,6 +2067,171 @@ void testResolvedFallProbeAndImpulseDistance() {
   assert(player.health() == player.maxHealth() - 2.0f);
 }
 
+void testPushFastPathVanillaParity() {
+  class PushTester final : public LivingEntity {
+  public:
+    PushTester() : LivingEntity("minecraft:zombie") {}
+    using LivingEntity::pushEntities;
+  };
+
+  // 1. Streaming fast path (maxEntityCramming == 0): ladder placed after start
+  //    flips anyClimbableBlockPossible_ and blocks push; removing resumes push.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+    world.rules.maxEntityCramming = 0;
+    assert(!world.anyClimbableBlockPossible());
+
+    auto a = std::make_shared<PushTester>();
+    auto b = std::make_shared<LivingEntity>("minecraft:zombie");
+    a->setPos({0.9, 64.0, 0.5});
+    b->setPos({1.1, 64.0, 0.5});
+    world.addEntity(a);
+    world.addEntity(b);
+
+    a->pushEntities(world);
+    assert(a->deltaMovement.x < 0.0);
+    assert(b->deltaMovement.x > 0.0);
+
+    a->deltaMovement = {};
+    b->deltaMovement = {};
+    world.setBlock({1, 64, 0}, Blocks::LADDER.defaultState(), 18);
+    assert(world.anyClimbableBlockPossible());
+    a->pushEntities(world);
+    assert(a->deltaMovement.lengthSqr() == 0.0);
+    assert(b->deltaMovement.lengthSqr() == 0.0);
+
+    world.setBlock({1, 64, 0}, Blocks::AIR.defaultState(), 18);
+    a->pushEntities(world);
+    assert(a->deltaMovement.x < 0.0);
+    assert(b->deltaMovement.x > 0.0);
+  }
+
+  // 2. Spider wall climbing without any climbable blocks in the world.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+    world.rules.maxEntityCramming = 0;
+    assert(!world.anyClimbableBlockPossible());
+
+    auto pusher = std::make_shared<PushTester>();
+    auto spider = std::make_shared<Spider>();
+    pusher->setPos({0.9, 64.0, 0.5});
+    spider->setPos({1.1, 64.0, 0.5});
+    spider->setClimbing(true);
+    world.addEntity(pusher);
+    world.addEntity(spider);
+
+    assert(!world.isEntityPushableBy(*pusher, *spider));
+    pusher->pushEntities(world);
+    assert(spider->deltaMovement.lengthSqr() == 0.0);
+
+    spider->setClimbing(false);
+    assert(world.isEntityPushableBy(*pusher, *spider));
+    pusher->pushEntities(world);
+    assert(spider->deltaMovement.x > 0.0);
+  }
+
+  // 3. Cramming damage-before-push with >32 entities (overflow scratch buffer).
+  {
+    class CramOrderTester final : public LivingEntity {
+    public:
+      CramOrderTester() : LivingEntity("minecraft:zombie") {}
+      using LivingEntity::pushEntities;
+      bool hurtServer(World &world, const DamageSource &source,
+                      float amount) override {
+        if (source.kind == DamageKind::Cramming) {
+          hurtCalled = true;
+          // At the moment hurtServer runs, no push impulse has been applied yet.
+          assert(neighborForCheck != nullptr &&
+                 neighborForCheck->deltaMovement.lengthSqr() == 0.0);
+        }
+        return LivingEntity::hurtServer(world, source, amount);
+      }
+      Entity *neighborForCheck = nullptr;
+      bool hurtCalled = false;
+    };
+
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+    world.rules.maxEntityCramming = 24;
+
+    auto self = std::make_shared<CramOrderTester>();
+    self->setPos({0.5, 64.0, 0.5});
+    world.addEntity(self);
+    std::vector<std::shared_ptr<LivingEntity>> crowd;
+    for (int i = 0; i < 40; ++i) {
+      auto m = std::make_shared<LivingEntity>("minecraft:zombie");
+      m->setPos({0.55 + (i % 4) * 0.02, 64.0, 0.5 + (i / 4) * 0.01});
+      world.addEntity(m);
+      crowd.push_back(m);
+    }
+    self->neighborForCheck = crowd[0].get();
+
+    std::int64_t hitSeed = 0;
+    while (Random(hitSeed).nextInt(4) != 0)
+      ++hitSeed;
+    self->getRandom().setSeed(hitSeed);
+    self->pushEntities(world);
+    assert(self->hurtCalled);
+    assert(crowd[0]->deltaMovement.lengthSqr() > 0.0);
+  }
+
+  // 4. Scoreboard team collision rules (Never / PushOwnTeam) even with cramming=0.
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+    world.rules.maxEntityCramming = 0;
+
+    auto a = std::make_shared<PushTester>();
+    auto b = std::make_shared<LivingEntity>("minecraft:zombie");
+    a->setPos({0.9, 64.0, 0.5});
+    b->setPos({1.1, 64.0, 0.5});
+    world.addEntity(a);
+    world.addEntity(b);
+
+    auto &sb = world.scoreboard();
+    PlayerTeam *team = sb.addPlayerTeam("no_push");
+    assert(team != nullptr);
+    team->collisionRule = TeamCollisionRule::Never;
+    sb.addPlayerToTeam(entityScoreboardName(*a), "no_push");
+    sb.addPlayerToTeam(entityScoreboardName(*b), "no_push");
+
+    a->pushEntities(world);
+    assert(a->deltaMovement.lengthSqr() == 0.0);
+    assert(b->deltaMovement.lengthSqr() == 0.0);
+
+    team->collisionRule = TeamCollisionRule::Always;
+    a->pushEntities(world);
+    assert(a->deltaMovement.x < 0.0);
+    assert(b->deltaMovement.x > 0.0);
+  }
+
+  // 5. Vehicle push dispatch (Minecart pushes climbing entity; Boat does not).
+  {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+    world.rules.maxEntityCramming = 0;
+    world.setBlock({1, 64, 0}, Blocks::LADDER.defaultState(), 18);
+
+    auto climber = std::make_shared<PushTester>();
+    climber->setPos({1.1, 64.0, 0.5});
+    world.addEntity(climber);
+
+    auto boat = std::make_shared<Boat>(world, Vec3{0.9, 64.0, 0.5});
+    world.addEntity(boat);
+    climber->pushEntities(world);
+    assert(climber->deltaMovement.lengthSqr() == 0.0);
+    boat->discard();
+
+    auto cart = std::make_shared<Minecart>(world, Vec3{0.9, 64.0, 0.5});
+    world.addEntity(cart);
+    climber->pushEntities(world);
+    assert(climber->deltaMovement.lengthSqr() > 0.0 ||
+           cart->deltaMovement.lengthSqr() > 0.0);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -2090,5 +2257,6 @@ int main() {
   testOwnerlessTntCustomNbtChunkRoundTrip();
   testArrowImpactAfterPortalWithoutDestination();
   testResolvedFallProbeAndImpulseDistance();
+  testPushFastPathVanillaParity();
   return 0;
 }

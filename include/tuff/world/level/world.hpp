@@ -231,6 +231,12 @@ public:
   const BlockTagRegistry *customBlockTags() const { return blockTags_.get(); }
   bool hasCustomBlockTags() const noexcept { return blockTags_ != nullptr; }
   std::uint64_t blockTagRevision() const { return blockTagRevision_; }
+  bool anyClimbableBlockPossible() const noexcept {
+    return anyClimbableBlockPossible_;
+  }
+  std::uint64_t climbableBlockRevision() const noexcept {
+    return climbableBlockRevision_;
+  }
 
   // 26.1 战利品表注册表与命名随机序列（LT-1）：
   // 默认自动接入全量 1,326 张 `assets/loot26_1/` 战利品表，支持 `--data-pack` 叠加覆盖。
@@ -1426,6 +1432,17 @@ private:
   bool hadPlayersForEmptyTime_ = false;
   std::vector<std::pair<const void *, AdminBroadcastCallback>>
       adminBroadcastListeners_;
+  struct PushCandidate {
+    Entity *entity = nullptr;
+    bool simple = false;
+  };
+  bool isPotentialClimbableBlock(BlockState state) const noexcept;
+  void noteClimbableBlockChange(BlockState oldState,
+                                BlockState newState) noexcept;
+  void noteChunkClimbableBlocks(const Chunk &chunk) noexcept;
+  bool anyClimbableBlockPossible_ = false;
+  std::uint64_t climbableBlockRevision_ = 1;
+  std::vector<PushCandidate> pushCandidatesScratch_;
   ClockTimeReader clockTimeReader_;
   std::shared_ptr<const bool> aliveToken_ = std::make_shared<bool>(true);
 };

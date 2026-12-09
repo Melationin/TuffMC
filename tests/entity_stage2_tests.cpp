@@ -2747,6 +2747,149 @@ void testBatch2Worker1ProjectileReauditParity() {
     assert(bullet->isRemoved());
   }
 }
+
+void testExplosionFastPathAndDeduperBitExactParity() {
+  // Custom default damage calculator forces the general ray-march path even
+  // when disableExplosionGrid == false, verifying 100% bit-exact World::random
+  // state parity between the all-air fast path and the general path.
+  ExplosionDamageCalculator passthroughCalc;
+  passthroughCalc.getBlockExplosionResistance =
+      [](void *, const World &, Pos, const BlockState &, const FluidState &,
+         std::optional<float> defaultRes) -> std::optional<float> {
+    return defaultRes;
+  };
+  passthroughCalc.shouldBlockExplode = [](void *, const World &, Pos,
+                                          const BlockState &,
+                                          float) -> bool { return true; };
+
+  auto loadBox = [](World &w, int minCx, int maxCx, int minCz, int maxCz) {
+    for (int cx = minCx; cx <= maxCx; ++cx)
+      for (int cz = minCz; cz <= maxCz; ++cz)
+        w.loadChunk(cx, cz);
+  };
+
+  // 1. All-air explosions: radius 0.5 / 4.0 (16^3) / 5.5 (24^3) / 7.5 (32^3),
+  //    positive & negative fractional centers, TNT source vs nullptr, Keep vs Tnt.
+  struct AllAirCase {
+    Vec3 center;
+    float radius;
+    bool withTntSource;
+    ExplosionInteraction interaction;
+    std::uint64_t seed;
+  };
+  const AllAirCase allAirCases[] = {
+      {{8.0, 64.0, 8.0}, 0.5f, false, ExplosionInteraction::Block, 3},
+      {{8.5, 64.5, 8.5}, 4.0f, true, ExplosionInteraction::Tnt, 0x12345678ull},
+      {{-12.37, 64.91, -45.03}, 4.0f, true, ExplosionInteraction::Tnt, 99991},
+      {{8.25, 80.75, 8.125}, 5.5f, false, ExplosionInteraction::Block, 424242},
+      {{8.5, 96.5, 8.5}, 7.5f, true, ExplosionInteraction::Tnt, 777777},
+      {{8.5, 64.5, 8.5}, 4.0f, true, ExplosionInteraction::None, 314159},
+  };
+  for (const auto &c : allAirCases) {
+    World fastWorld;
+    World slowGridOffWorld;
+    World slowCalcWorld;
+    loadBox(fastWorld, -4, 2, -4, 2);
+    loadBox(slowGridOffWorld, -4, 2, -4, 2);
+    loadBox(slowCalcWorld, -4, 2, -4, 2);
+    fastWorld.random.setSeed(c.seed);
+    slowGridOffWorld.random.setSeed(c.seed);
+    slowCalcWorld.random.setSeed(c.seed);
+    slowGridOffWorld.disableExplosionGrid = true;
+
+    std::shared_ptr<PrimedTnt> tntFast, tntOff, tntCalc;
+    if (c.withTntSource) {
+      tntFast = std::make_shared<PrimedTnt>(fastWorld, c.center);
+      tntOff = std::make_shared<PrimedTnt>(slowGridOffWorld, c.center);
+      tntCalc = std::make_shared<PrimedTnt>(slowCalcWorld, c.center);
+    }
+    const auto rFast = fastWorld.explode(tntFast.get(), c.center, c.radius,
+                                         false, nullptr, c.interaction);
+    const auto rOff = slowGridOffWorld.explode(tntOff.get(), c.center, c.radius,
+                                               false, nullptr, c.interaction);
+    const auto rCalc = slowCalcWorld.explode(
+        tntCalc.get(), c.center, c.radius, false, nullptr, c.interaction,
+        &passthroughCalc);
+
+    assert(rFast.blockCount == 0 && rOff.blockCount == 0 &&
+           rCalc.blockCount == 0);
+    const std::int64_t rngFast = fastWorld.random.nextLong();
+    const std::int64_t rngOff = slowGridOffWorld.random.nextLong();
+    const std::int64_t rngCalc = slowCalcWorld.random.nextLong();
+    assert(rngFast == rngOff && rngFast == rngCalc);
+  }
+
+  // 2. All-air explodeTriggerBlock (WindCharge) bit-exact RNG parity.
+  for (const float r : {0.5f, 1.2f, 4.0f, 5.5f}) {
+    World fastWorld;
+    World slowWorld;
+    loadBox(fastWorld, -2, 2, -2, 2);
+    loadBox(slowWorld, -2, 2, -2, 2);
+    fastWorld.random.setSeed(202601);
+    slowWorld.random.setSeed(202601);
+    slowWorld.disableExplosionGrid = true;
+    const auto rFast =
+        fastWorld.explodeTriggerBlock(nullptr, {8.3, 64.7, 8.9}, r, 1.22f);
+    const auto rSlow =
+        slowWorld.explodeTriggerBlock(nullptr, {8.3, 64.7, 8.9}, r, 1.22f);
+    assert(rFast.blockCount == 0 && rSlow.blockCount == 0);
+    assert(fastWorld.random.nextLong() == slowWorld.random.nextLong());
+  }
+
+  // 3. Unloaded chunk boundary & world minY boundary fall back cleanly with
+  //    bit-exact RNG state (rays stop at unloaded sections / out-of-bounds Y).
+  {
+    World fastWorld;
+    World slowWorld;
+    fastWorld.loadChunk(0, 0);
+    slowWorld.loadChunk(0, 0);
+    fastWorld.random.setSeed(55555);
+    slowWorld.random.setSeed(55555);
+    slowWorld.disableExplosionGrid = true;
+    (void)fastWorld.explode(nullptr, {1.5, 64.5, 8.5}, 4.0f, false);
+    (void)slowWorld.explode(nullptr, {1.5, 64.5, 8.5}, 4.0f, false);
+    assert(fastWorld.random.nextLong() == slowWorld.random.nextLong());
+
+    (void)fastWorld.explode(nullptr, {8.5, fastWorld.minY() + 2.0, 8.5}, 4.0f,
+                            false);
+    (void)slowWorld.explode(nullptr, {8.5, slowWorld.minY() + 2.0, 8.5}, 4.0f,
+                            false);
+    assert(fastWorld.random.nextLong() == slowWorld.random.nextLong());
+  }
+
+  // 4. Mixed explosion (non-air terrain + air + fire=false/true): on-insert
+  //    deduper + grid2b/sectionCache air skip must match raw reference path
+  //    on every block state, blockCount, and World::random state.
+  for (const bool withFire : {false, true}) {
+    auto runMixed = [&](bool disableGrid) {
+      World w;
+      loadBox(w, -1, 1, -1, 1);
+      for (int x = 0; x <= 15; ++x)
+        for (int z = 0; z <= 15; ++z)
+          w.setBlock({x, 60, z}, Blocks::STONE.defaultState(), 0);
+      for (int x = 5; x <= 11; ++x) {
+        w.setBlock({x, 61, 6}, Blocks::COBBLESTONE.defaultState(), 0);
+        w.setBlock({x, 62, 10}, Blocks::OAK_PLANKS.defaultState(), 0);
+      }
+      w.setBlock({8, 61, 8}, Blocks::WATER.defaultState(), 0);
+      w.setBlock({10, 61, 8}, Blocks::TNT.defaultState(), 0);
+      w.random.setSeed(0xC0FFEEull);
+      w.disableExplosionGrid = disableGrid;
+      const auto res = w.explode(nullptr, {8.5, 62.5, 8.5}, 4.0f, withFire);
+      std::vector<BlockState::Id> states;
+      for (int x = 0; x <= 15; ++x)
+        for (int y = 58; y <= 68; ++y)
+          for (int z = 0; z <= 15; ++z)
+            states.push_back(w.getBlock({x, y, z}).id());
+      return std::tuple{res.blockCount, w.random.nextLong(), std::move(states)};
+    };
+    const auto [countFast, rngFast, statesFast] = runMixed(false);
+    const auto [countSlow, rngSlow, statesSlow] = runMixed(true);
+    assert(countFast == countSlow && countFast > 0);
+    assert(rngFast == rngSlow);
+    assert(statesFast == statesSlow);
+  }
+}
 } // namespace
 
 int main() {
@@ -2762,5 +2905,6 @@ int main() {
   testTrackBP1P2PhysicsProjectileVehicleParity();
   testBatch1Worker4TrackBReauditParity();
   testBatch2Worker1ProjectileReauditParity();
+  testExplosionFastPathAndDeduperBitExactParity();
   return 0;
 }

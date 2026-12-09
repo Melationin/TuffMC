@@ -63,6 +63,7 @@ public:
   bool isPushable() const override {
     return canMove() && Monster::isPushable();
   }
+  bool hasDynamicPushability() const noexcept override { return true; }
   void push(Entity &entity) override {
     if (canMove())
       Monster::push(entity);

@@ -723,6 +723,7 @@ bool World::setBlock(Pos p, BlockState state, int flags, int limit) {
     return false;
   targetSection.set(localIndex, state.id(), /*compact=*/true,
                     directResizeMutex(*changedChunk));
+  noteClimbableBlockChange(old, state);
   const std::uint64_t changedKey = chunkKey(targetCx, targetCz);
   if (targetSection.storagePtr() != nullptr)
     markSectionDirtyForCompaction(*changedChunk, changedKey, targetSi);

@@ -272,6 +272,8 @@ public:
   virtual void serverAiStep(World &world) { (void)world; }
   virtual void travel(World &world, Vec3 input);
   virtual bool onClimbable(World &world);
+  virtual bool canClimbWithoutClimbableBlocks() const noexcept { return false; }
+  bool onClimbableCached(World &world);
   void igniteForTicks(int ticks) override;
   float getBlockSpeedFactor(World &world) const override;
   virtual float getBlockJumpFactor(World &world) const;
@@ -491,6 +493,9 @@ protected:
   float autoSpinAttackDmg_ = 0.0f;
   ItemStack autoSpinAttackItemStack_;
   std::optional<Pos> lastClimbablePos_;
+  Pos cachedClimbablePos_{};
+  std::uint64_t cachedClimbableRev_ = 0;
+  bool cachedOnClimbable_ = false;
   std::optional<Pos> lastPos_;
   float absorptionAmount_ = 0.0f;
   /// `kDataHealthId` 的本地数值镜像：通过 `setHealth` 与 `onSyncedDataUpdated` 同步更新，

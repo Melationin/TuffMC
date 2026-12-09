@@ -299,9 +299,10 @@ void assertBucketInvariants(const EntitySectionBucket &bucket) {
            cached.maxY == expected.maxY && cached.maxZ == expected.maxZ);
     assert(bucket.posXZ[i].x == e->position.x &&
            bucket.posXZ[i].z == e->position.z);
-    const bool expectedSimple = !e->isRemoved() && e->isPushable() &&
-                                !e->isPlayer() && !e->noPhysics &&
-                                !e->isPassenger() && !e->isVehicle();
+    const bool expectedSimple =
+        !e->isRemoved() && e->isPushable() && !e->isPlayer() && !e->noPhysics &&
+        !e->isPassenger() && !e->isVehicle() && !e->isVehicleEntity() &&
+        !e->canBeCollidedWith() && !e->hasDynamicPushability();
     assert(bucket.active.test(i) == !e->isRemoved());
     assert(bucket.pushable.test(i) == e->isPushable());
     assert(bucket.hardCollider.test(i) == e->canBeCollidedWith());

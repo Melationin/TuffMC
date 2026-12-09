@@ -13,7 +13,9 @@ namespace {
 inline bool computeSimplePushTarget(const Entity &entity, bool isActive,
                                     bool isPushable) noexcept {
   return isActive && isPushable && !entity.isPlayer() && !entity.noPhysics &&
-         !entity.isPassenger() && !entity.isVehicle();
+         !entity.isPassenger() && !entity.isVehicle() &&
+         !entity.isVehicleEntity() && !entity.canBeCollidedWith() &&
+         !entity.hasDynamicPushability();
 }
 } // namespace
 
@@ -940,9 +942,16 @@ void EntitySectionManager::syncEntityPushState(Entity &entity) noexcept {
 void EntitySectionManager::syncEntityHardCollider(Entity &entity) noexcept {
   if (entity.sectionBucket_ != nullptr &&
       entity.entitySectionIndex < entity.sectionBucket_->size()) {
-    storage_.setFlag(*entity.sectionBucket_, entity.entitySectionIndex,
-                     EntitySectionFlag::HardCollider,
+    EntitySectionBucket &bucket = *entity.sectionBucket_;
+    const std::size_t idx = entity.entitySectionIndex;
+    if (bucket.entities[idx] != &entity)
+      return;
+    storage_.setFlag(bucket, idx, EntitySectionFlag::HardCollider,
                      entity.canBeCollidedWith());
+    const bool isActive = bucket.active.test(idx);
+    const bool isPushable = bucket.pushable.test(idx);
+    bucket.simplePushTarget.set(
+        idx, computeSimplePushTarget(entity, isActive, isPushable));
   }
 }
 

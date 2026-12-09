@@ -6,7 +6,9 @@
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/loot/loot_table.hpp"
 
+#include <bit>
 #include <memory>
+#include <typeinfo>
 
 namespace tuff {
 
@@ -96,6 +98,8 @@ struct Explosion2BitCache {
   int x0 = 0, y0 = 0, z0 = 0;
   bool valid = false;
   bool allLoaded = true;
+  bool allColumnsLoaded = true;
+  bool anyNonAir = false;
   bool anyCollidable = false;
   std::array<std::uint64_t, kSide * kSide> rows{};
 
@@ -106,6 +110,7 @@ struct Explosion2BitCache {
     y0 = floorToInt(center.y) - (kSide / 2);
     z0 = floorToInt(center.z) - (kSide / 2);
     valid = true;
+    allColumnsLoaded = true;
     const int x1 = x0 + kSide - 1;
     const int y1 = y0 + kSide - 1;
     const int z1 = z0 + kSide - 1;
@@ -132,6 +137,7 @@ struct Explosion2BitCache {
           const BlockSection *sec = secCache.sectionAt(bx, by, bz);
           if (!sec) {
             allLoaded = false;
+            allColumnsLoaded = false;
             continue;
           }
           if (sec->hasOnlyAir())
@@ -143,6 +149,7 @@ struct Explosion2BitCache {
             const std::uint8_t k = classifyBlock2Bit(sec->singleValue());
             if (k == 0)
               continue;
+            anyNonAir = true;
             if ((k & 2u) != 0u)
               anyCollidable = true;
             std::uint64_t rowBits = 0;
@@ -166,6 +173,7 @@ struct Explosion2BitCache {
                   const std::uint8_t k = classifyBlock2Bit(
                       st->stateAt(static_cast<std::size_t>(rowOff | lx)));
                   if (k != 0) {
+                    anyNonAir = true;
                     if ((k & 2u) != 0u)
                       anyCollidable = true;
                     rowBits |= (std::uint64_t{k} << ((bx + lx - x0) * 2));
@@ -190,6 +198,7 @@ struct Explosion2BitCache {
           }
           if (!secNonAir)
             continue;
+          anyNonAir = true;
           for (int ly = ly0; ly <= ly1; ++ly) {
             const int ry = (by + ly - y0) * kSide;
             const int yOff = ly << 8;
@@ -242,6 +251,239 @@ struct Explosion2BitCache {
       }
     }
     return true;
+  }
+};
+
+template <int NX, int NY, int NZ>
+bool isBoxAllLoadedAir(const LocalSectionCache<NX, NY, NZ> &cache, int x0,
+                       int y0, int z0, int x1, int y1, int z1, int worldMinY,
+                       int worldMaxY) noexcept {
+  const int cy0 = std::max(y0, worldMinY);
+  const int cy1 = std::min(y1, worldMaxY - 1);
+  if (cy0 > cy1)
+    return true;
+  const int sx0 = x0 >> 4;
+  const int sx1 = x1 >> 4;
+  const int sy0 = (cy0 - worldMinY) >> 4;
+  const int sy1 = (cy1 - worldMinY) >> 4;
+  const int sz0 = z0 >> 4;
+  const int sz1 = z1 >> 4;
+  for (int sx = sx0; sx <= sx1; ++sx) {
+    const int bx = sx << 4;
+    for (int sz = sz0; sz <= sz1; ++sz) {
+      const int bz = sz << 4;
+      for (int sy = sy0; sy <= sy1; ++sy) {
+        const int by = worldMinY + (sy << 4);
+        const BlockSection *sec = cache.sectionAt(bx, by, bz);
+        if (!sec || !sec->hasOnlyAir())
+          return false;
+      }
+    }
+  }
+  return true;
+}
+
+template <typename PowerT, PowerT StepDecay>
+double computeMaxAirDisp(float radius) noexcept {
+  PowerT maxP = static_cast<PowerT>(radius) * static_cast<PowerT>(1.300001f);
+  int maxStepIdx = 0;
+  while (maxP - StepDecay > PowerT{0}) {
+    maxP -= StepDecay;
+    ++maxStepIdx;
+  }
+  return static_cast<double>(maxStepIdx) * 0.3 + 1.0e-3;
+}
+
+inline int selectBitsetSide(int cx, int cy, int cz, int minX, int minY,
+                            int minZ, int maxX, int maxY, int maxZ) noexcept {
+  auto fits = [&](int side) noexcept {
+    const int half = side / 2;
+    return minX >= cx - half && maxX < cx - half + side && minY >= cy - half &&
+           maxY < cy - half + side && minZ >= cz - half &&
+           maxZ < cz - half + side;
+  };
+  if (fits(16))
+    return 16;
+  if (fits(24))
+    return 24;
+  if (fits(32))
+    return 32;
+  return 0;
+}
+
+template <int Side, typename PowerT, PowerT StepDecay, bool CheckYBounds>
+std::size_t countAllAirExplodedPositions(Vec3 center, float radius,
+                                         Random &random, int worldMinY,
+                                         int worldMaxY) {
+  static_assert(Side == 16 || Side == 24 || Side == 32);
+  const auto &steps = explosionSteps();
+  const int cx = floorToInt(center.x);
+  const int cy = floorToInt(center.y);
+  const int cz = floorToInt(center.z);
+  if constexpr (CheckYBounds) {
+    if (cy < worldMinY || cy >= worldMaxY) {
+      for (std::size_t i = 0; i < steps.size(); ++i)
+        (void)random.nextFloat();
+      return 0;
+    }
+  }
+  constexpr std::size_t kBits = static_cast<std::size_t>(Side) * Side * Side;
+  constexpr std::size_t kWords = (kBits + 63u) / 64u;
+  std::array<std::uint64_t, kWords> visited{};
+
+  const int ox = cx - (Side / 2);
+  const int oy = cy - (Side / 2);
+  const int oz = cz - (Side / 2);
+
+  const auto setBit = [&](int x, int y, int z) noexcept {
+    const unsigned ux = static_cast<unsigned>(x - ox);
+    const unsigned uy = static_cast<unsigned>(y - oy);
+    const unsigned uz = static_cast<unsigned>(z - oz);
+    unsigned idx;
+    if constexpr (Side == 16) {
+      idx = (uy << 8) | (uz << 4) | ux;
+    } else if constexpr (Side == 32) {
+      idx = (uy << 10) | (uz << 5) | ux;
+    } else {
+      idx = (uy * static_cast<unsigned>(Side) + uz) *
+                static_cast<unsigned>(Side) +
+            ux;
+    }
+    visited[idx >> 6] |= (std::uint64_t{1} << (idx & 63u));
+  };
+
+  // Step 0 is identical for all 1,352 rays whenever radius > 0 and cy in bounds.
+  setBit(cx, cy, cz);
+
+  for (const auto &step : steps) {
+    const double stepX = step.x;
+    const double stepY = step.y;
+    const double stepZ = step.z;
+    PowerT remainingPower =
+        static_cast<PowerT>(radius * (0.7f + random.nextFloat() * 0.6f));
+    double xp = center.x + stepX;
+    double yp = center.y + stepY;
+    double zp = center.z + stepZ;
+    remainingPower -= StepDecay;
+    while (remainingPower > PowerT{0}) {
+      const int by = floorToInt(yp);
+      if constexpr (CheckYBounds) {
+        if (by < worldMinY || by >= worldMaxY)
+          break;
+      }
+      setBit(floorToInt(xp), by, floorToInt(zp));
+      xp += stepX;
+      yp += stepY;
+      zp += stepZ;
+      remainingPower -= StepDecay;
+    }
+  }
+
+  std::size_t count = 0;
+  for (const std::uint64_t word : visited)
+    count += static_cast<std::size_t>(std::popcount(word));
+  return count;
+}
+
+template <typename PowerT, PowerT StepDecay>
+std::size_t countAllAirExplodedDispatch(int side, bool checkYBounds, Vec3 center,
+                                        float radius, Random &random,
+                                        int worldMinY, int worldMaxY) {
+  if (!checkYBounds) {
+    if (side == 16)
+      return countAllAirExplodedPositions<16, PowerT, StepDecay, false>(
+          center, radius, random, worldMinY, worldMaxY);
+    if (side == 24)
+      return countAllAirExplodedPositions<24, PowerT, StepDecay, false>(
+          center, radius, random, worldMinY, worldMaxY);
+    return countAllAirExplodedPositions<32, PowerT, StepDecay, false>(
+        center, radius, random, worldMinY, worldMaxY);
+  }
+  if (side == 16)
+    return countAllAirExplodedPositions<16, PowerT, StepDecay, true>(
+        center, radius, random, worldMinY, worldMaxY);
+  if (side == 24)
+    return countAllAirExplodedPositions<24, PowerT, StepDecay, true>(
+        center, radius, random, worldMinY, worldMaxY);
+  return countAllAirExplodedPositions<32, PowerT, StepDecay, true>(
+      center, radius, random, worldMinY, worldMaxY);
+}
+
+// 混合爆炸射线阶段的原位去重栈位图（512 B / 4 KB，零堆分配）：
+// 按 Pos::operator< 的 (x, y, z) 字典序排布位索引，未溢出时可直接按 word 顺序扫出
+// 已排序的唯一坐标，彻底消除 ~1,800 元素的 std::sort 与射线循环内 push_back。
+struct ExplosionPosDeduper {
+  static constexpr int kMaxSide = 32;
+  static constexpr std::size_t kMaxWords =
+      (static_cast<std::size_t>(kMaxSide) * kMaxSide * kMaxSide) / 64u;
+  int ox = 0, oy = 0, oz = 0;
+  int side = 0; // 0 = disabled, 16 or 32
+  bool overflowed = false;
+  std::array<std::uint64_t, kMaxWords> bits;
+
+  void init(int cx, int cy, int cz, int requestedSide) noexcept {
+    side = requestedSide;
+    overflowed = (side == 0);
+    if (side == 0)
+      return;
+    const int half = side / 2;
+    ox = cx - half;
+    oy = cy - half;
+    oz = cz - half;
+    const std::size_t words = (side == 16) ? 64u : kMaxWords;
+    std::fill_n(bits.data(), words, std::uint64_t{0});
+  }
+
+  void emitSorted(std::vector<Pos> &out) const {
+    if (side == 16) {
+      for (std::size_t w = 0; w < 64u; ++w) {
+        std::uint64_t word = bits[w];
+        const unsigned base = static_cast<unsigned>(w) << 6;
+        while (word != 0u) {
+          const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
+          const unsigned idx = base | bit;
+          const int x = ox + static_cast<int>(idx >> 8);
+          const int y = oy + static_cast<int>((idx >> 4) & 15u);
+          const int z = oz + static_cast<int>(idx & 15u);
+          out.push_back(Pos{x, y, z});
+          word &= (word - 1u);
+        }
+      }
+    } else if (side == 32) {
+      for (std::size_t w = 0; w < kMaxWords; ++w) {
+        std::uint64_t word = bits[w];
+        const unsigned base = static_cast<unsigned>(w) << 6;
+        while (word != 0u) {
+          const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
+          const unsigned idx = base | bit;
+          const int x = ox + static_cast<int>(idx >> 10);
+          const int y = oy + static_cast<int>((idx >> 5) & 31u);
+          const int z = oz + static_cast<int>(idx & 31u);
+          out.push_back(Pos{x, y, z});
+          word &= (word - 1u);
+        }
+      }
+    }
+  }
+
+  void insert(int x, int y, int z, std::vector<Pos> &fallbackOut) {
+    if (overflowed) {
+      fallbackOut.push_back(Pos{x, y, z});
+      return;
+    }
+    const unsigned ux = static_cast<unsigned>(x - ox);
+    const unsigned uy = static_cast<unsigned>(y - oy);
+    const unsigned uz = static_cast<unsigned>(z - oz);
+    const unsigned us = static_cast<unsigned>(side);
+    if (ux >= us || uy >= us || uz >= us) {
+      emitSorted(fallbackOut);
+      overflowed = true;
+      fallbackOut.push_back(Pos{x, y, z});
+      return;
+    }
+    const unsigned idx = (side == 16) ? ((ux << 8) | (uy << 4) | uz)
+                                      : ((ux << 10) | (uy << 5) | uz);
+    bits[idx >> 6] |= (std::uint64_t{1} << (idx & 63u));
   }
 };
 
@@ -562,35 +804,103 @@ ExplosionResult World::explode(
             0xFFFull);
   };
   Explosion2BitCache grid2b;
+  const double blockReach =
+      radius > 0.0f
+          ? (std::floor((static_cast<double>(radius) * 1.300001) / 0.22500001) +
+             2.0) *
+                0.3
+          : 0.0;
+  // 2-bit 网格以 center ± kSide/2 独立展开，区段窗口必须同时覆盖网格与射线/实体
+  // 可达范围；否则网格边缘几列会静默回退到 loadedSectionAt 的哈希查找，破坏窗口
+  // “零哈希”的前提。窗口仍用 fromBox 以最小角取整，保证网格起点总在窗口内。
+  const double gridHalf =
+      static_cast<double>(Explosion2BitCache::kSide) / 2.0;
+  const double cacheReach = std::max(
+      {blockReach, static_cast<double>(radius) * 2.0 + 2.0, gridHalf});
+  const Aabb cacheWindow{center.x - cacheReach, center.y - cacheReach,
+                         center.z - cacheReach, center.x + cacheReach,
+                         center.y + cacheReach, center.z + cacheReach};
+  const LocalSectionCache<4, 4, 4> sectionCache =
+      LocalSectionCache<4, 4, 4>::fromBox(*this, cacheWindow);
+
+  const bool sourceHasDefaultBlockExplode =
+      (source == nullptr) || (typeid(*source) == typeid(PrimedTnt));
+  const int centerBlockX = floorToInt(center.x);
+  const int centerBlockY = floorToInt(center.y);
+  const int centerBlockZ = floorToInt(center.z);
+  bool allAirFastPathHandled = false;
+  std::size_t allAirUniqueCount = 0;
+  bool deduperUsedWithoutOverflow = false;
+
   {
-    const double blockReach =
-        radius > 0.0f
-            ? (std::floor((static_cast<double>(radius) * 1.300001) /
-                          0.22500001) +
-               2.0) *
-                  0.3
-            : 0.0;
-    // 2-bit 网格以 center ± kSide/2 独立展开，区段窗口必须同时覆盖网格与射线/实体
-    // 可达范围；否则网格边缘几列会静默回退到 loadedSectionAt 的哈希查找，破坏窗口
-    // “零哈希”的前提。窗口仍用 fromBox 以最小角取整，保证网格起点总在窗口内。
-    const double gridHalf =
-        static_cast<double>(Explosion2BitCache::kSide) / 2.0;
-    const double cacheReach = std::max(
-        {blockReach, static_cast<double>(radius) * 2.0 + 2.0, gridHalf});
-    const Aabb cacheWindow{center.x - cacheReach, center.y - cacheReach,
-                           center.z - cacheReach, center.x + cacheReach,
-                           center.y + cacheReach, center.z + cacheReach};
-    const LocalSectionCache<4, 4, 4> sectionCache =
-        LocalSectionCache<4, 4, 4>::fromBox(*this, cacheWindow);
-    if (radius > 0.0f && radius <= 4.0f && !disableExplosionGrid &&
-        damageCalculator == nullptr && !sectionCache.isAllAir())
+    int allAirBitsetSide = 0;
+    bool allAirInReach = false;
+    bool allAirNeedsYBounds = false;
+    if (radius > 0.0f && !disableExplosionGrid && !fire &&
+        damageCalculator == nullptr && sourceHasDefaultBlockExplode) {
+      const double maxAirDisp = computeMaxAirDisp<double, 0.22500001>(radius);
+      const int reachMinX = floorToInt(center.x - maxAirDisp);
+      const int reachMaxX = floorToInt(center.x + maxAirDisp);
+      const int reachMinY = floorToInt(center.y - maxAirDisp);
+      const int reachMaxY = floorToInt(center.y + maxAirDisp);
+      const int reachMinZ = floorToInt(center.z - maxAirDisp);
+      const int reachMaxZ = floorToInt(center.z + maxAirDisp);
+      allAirNeedsYBounds = (reachMinY < minY_ || reachMaxY >= maxY_);
+      allAirBitsetSide =
+          selectBitsetSide(centerBlockX, centerBlockY, centerBlockZ, reachMinX,
+                           reachMinY, reachMinZ, reachMaxX, reachMaxY, reachMaxZ);
+      if (allAirBitsetSide != 0) {
+        allAirInReach = isBoxAllLoadedAir(sectionCache, reachMinX, reachMinY,
+                                          reachMinZ, reachMaxX, reachMaxY,
+                                          reachMaxZ, minY_, maxY_);
+      }
+    }
+    if (!allAirInReach && radius > 0.0f && radius <= 4.0f &&
+        !disableExplosionGrid && damageCalculator == nullptr &&
+        !sectionCache.isAllAir()) {
       grid2b.build(sectionCache, center, minY_, maxY_);
+      if (allAirBitsetSide != 0 && grid2b.allColumnsLoaded &&
+          !grid2b.anyNonAir) {
+        const double maxAirDisp = computeMaxAirDisp<double, 0.22500001>(radius);
+        const int reachMinX = floorToInt(center.x - maxAirDisp);
+        const int reachMaxX = floorToInt(center.x + maxAirDisp);
+        const int reachMinY = floorToInt(center.y - maxAirDisp);
+        const int reachMaxY = floorToInt(center.y + maxAirDisp);
+        const int reachMinZ = floorToInt(center.z - maxAirDisp);
+        const int reachMaxZ = floorToInt(center.z + maxAirDisp);
+        if (grid2b.contains(reachMinX, reachMinY, reachMinZ) &&
+            grid2b.contains(reachMaxX, reachMaxY, reachMaxZ)) {
+          allAirNeedsYBounds = (reachMinY < minY_ || reachMaxY >= maxY_);
+          allAirInReach = true;
+        }
+      }
+    }
     const Explosion2BitCache *grid2bPtr = grid2b.valid ? &grid2b : nullptr;
     const auto &steps = explosionSteps();
     if (radius <= 0.0f) {
       for (std::size_t i = 0; i < steps.size(); ++i)
         (void)random.nextFloat();
+    } else if (allAirInReach) {
+      allAirFastPathHandled = true;
+      if (destroyMode == DestroyMode::Keep) {
+        for (std::size_t i = 0; i < steps.size(); ++i)
+          (void)random.nextFloat();
+      } else {
+        allAirUniqueCount = countAllAirExplodedDispatch<double, 0.22500001>(
+            allAirBitsetSide, allAirNeedsYBounds, center, radius, random, minY_,
+            maxY_);
+      }
     } else {
+      ExplosionPosDeduper deduper;
+      const int deduperSide =
+          (!disableExplosionGrid && radius <= 4.0f)
+              ? 16
+              : ((!disableExplosionGrid && radius <= 8.0f) ? 32 : 0);
+      deduper.init(centerBlockX, centerBlockY, centerBlockZ, deduperSide);
+      const bool hasCustomShouldExplode =
+          !sourceHasDefaultBlockExplode ||
+          (damageCalculator != nullptr &&
+           damageCalculator->shouldBlockExplode != nullptr);
       for (const auto &step : steps) {
         const double stepX = step.x;
         const double stepY = step.y;
@@ -613,7 +923,9 @@ ExplosionResult World::explode(
           const bool sameBlock =
               blockX == prevX && blockY == prevY && blockZ == prevZ;
           if (!sameBlock) {
-            if (grid2bPtr && grid2bPtr->allLoaded &&
+            if (blockY < minY_ || blockY >= maxY_)
+              break;
+            if (grid2bPtr && grid2bPtr->allColumnsLoaded &&
                 grid2bPtr->contains(blockX, blockY, blockZ) &&
                 grid2bPtr->get(blockX, blockY, blockZ) == 0u) {
               prevX = blockX;
@@ -684,19 +996,22 @@ ExplosionResult World::explode(
           if (prevHasResistance)
             remainingPower -= prevResistance;
           // ServerExplosion includes air in the candidate set and shuffle.
-          if (!sameBlock && remainingPower > 0 &&
-              (!damageCalculator || !damageCalculator->shouldBlockExplode ||
-               damageCalculator->shouldBlockExplode(
-                   damageCalculator->userData, *this,
-                   Pos{blockX, blockY, blockZ}, BlockState::fromId(prevStateId),
-                   remainingPower))) {
-            const Pos pos{blockX, blockY, blockZ};
-            if (!source ||
-                source->shouldBlockExplode(*this, pos,
-                                           BlockState::fromId(prevStateId),
-                                           static_cast<float>(remainingPower))) {
-              ++stats.candidates;
-              toBlow.push_back(pos);
+          if (!sameBlock && remainingPower > 0) {
+            if (!hasCustomShouldExplode) {
+              deduper.insert(blockX, blockY, blockZ, toBlow);
+            } else {
+              const Pos pos{blockX, blockY, blockZ};
+              const BlockState prevState = BlockState::fromId(prevStateId);
+              if ((!damageCalculator || !damageCalculator->shouldBlockExplode ||
+                   damageCalculator->shouldBlockExplode(
+                       damageCalculator->userData, *this, pos, prevState,
+                       remainingPower)) &&
+                  (!source ||
+                   source->shouldBlockExplode(
+                       *this, pos, prevState,
+                       static_cast<float>(remainingPower)))) {
+                deduper.insert(blockX, blockY, blockZ, toBlow);
+              }
             }
           }
           xp += stepX;
@@ -706,6 +1021,11 @@ ExplosionResult World::explode(
           remainingPower -= 0.22500001;
         }
       }
+      deduperUsedWithoutOverflow = (deduperSide != 0 && !deduper.overflowed);
+      if (deduperUsedWithoutOverflow) {
+        deduper.emitSorted(toBlow);
+      }
+      stats.candidates += toBlow.size();
     }
     // ServerExplosion.hurtEntities.
     if (radius >= 1.0e-5f) {
@@ -768,37 +1088,56 @@ ExplosionResult World::explode(
   }
   // ServerExplosion.interactWithBlocks.
   // Deduplicate first, then shuffle with world.random matching Util.shuffle(toBlow, random).
-  std::sort(toBlow.begin(), toBlow.end());
-  toBlow.erase(std::unique(toBlow.begin(), toBlow.end()), toBlow.end());
-  if (destroyMode != DestroyMode::Keep) {
-    for (std::size_t i = toBlow.size(); i > 1; --i) {
-      const int swapTo = random.nextInt(static_cast<int>(i));
-      std::swap(toBlow[i - 1], toBlow[static_cast<std::size_t>(swapTo)]);
+  if (allAirFastPathHandled) {
+    if (destroyMode != DestroyMode::Keep) {
+      for (std::size_t i = allAirUniqueCount; i > 1; --i)
+        (void)random.nextInt(static_cast<int>(i));
     }
-    ExplosionBlockDrops drops{indirectSource, {}};
-    ExplosionHitContext destroyCtx;
-    destroyCtx.interaction = ExplosionBlockInteraction::Destroy;
-    if (destroyMode == DestroyMode::DestroyWithDecay)
-      destroyCtx.explosionRadius = radius;
-    destroyCtx.sourceEntity = source;
-    destroyCtx.dropUserData = &drops;
-    destroyCtx.onDrop = &collectExplosionBlockDrop;
-    for (const auto pos : toBlow) {
-      const auto state = getBlock(pos);
-      if (state.isAir())
-        continue;
-      ++stats.destroyed;
-      ++result.blockCount;
-      state.block().onExplosionHit(*this, pos, state, destroyCtx);
+  } else {
+    if (!deduperUsedWithoutOverflow) {
+      std::sort(toBlow.begin(), toBlow.end());
+      toBlow.erase(std::unique(toBlow.begin(), toBlow.end()), toBlow.end());
     }
-    for (const auto &entry : drops.stacks)
-      popLootBlockResource(*this, entry.pos, entry.stack, rules.blockDrops);
-  }
-  if (fire) {
-    for (const Pos pos : toBlow) {
-      if (random.nextInt(3) == 0 && getBlock(pos).isAir() &&
-          isSolidRenderState(getBlock(pos.relative(Direction::Down)))) {
-        setBlock(pos, firePlacementState(*this, pos), 3);
+    if (destroyMode != DestroyMode::Keep) {
+      for (std::size_t i = toBlow.size(); i > 1; --i) {
+        const int swapTo = random.nextInt(static_cast<int>(i));
+        std::swap(toBlow[i - 1], toBlow[static_cast<std::size_t>(swapTo)]);
+      }
+      ExplosionBlockDrops drops{indirectSource, {}};
+      ExplosionHitContext destroyCtx;
+      destroyCtx.interaction = ExplosionBlockInteraction::Destroy;
+      if (destroyMode == DestroyMode::DestroyWithDecay)
+        destroyCtx.explosionRadius = radius;
+      destroyCtx.sourceEntity = source;
+      destroyCtx.dropUserData = &drops;
+      destroyCtx.onDrop = &collectExplosionBlockDrop;
+      for (const auto pos : toBlow) {
+        if (grid2b.valid && grid2b.contains(pos.x, pos.y, pos.z) &&
+            grid2b.get(pos.x, pos.y, pos.z) == 0u)
+          continue;
+        const BlockState::Id stateId =
+            sectionCache.getStateId(pos.x, pos.y, pos.z);
+        if (stateId == 0)
+          continue;
+        const auto state = BlockState::fromId(stateId);
+        if (state.isAir())
+          continue;
+        ++stats.destroyed;
+        ++result.blockCount;
+        state.block().onExplosionHit(*this, pos, state, destroyCtx);
+      }
+      for (const auto &entry : drops.stacks)
+        popLootBlockResource(*this, entry.pos, entry.stack, rules.blockDrops);
+    }
+    if (fire) {
+      for (const Pos pos : toBlow) {
+        if (random.nextInt(3) == 0 &&
+            BlockState::fromId(sectionCache.getStateId(pos.x, pos.y, pos.z))
+                .isAir() &&
+            isSolidRenderState(BlockState::fromId(
+                sectionCache.getStateId(pos.x, pos.y - 1, pos.z)))) {
+          setBlock(pos, firePlacementState(*this, pos), 3);
+        }
       }
     }
   }
@@ -833,27 +1172,75 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
   std::vector<Pos> &toBlow = workspaceLease.frame.targets;
   toBlow.clear();
 
+  const bool canTrigger =
+      !(source != nullptr &&
+        source->typeName() == "minecraft:breeze_wind_charge" &&
+        !rules.mobGriefing);
+
+  const double blockReach =
+      radius > 0.0f
+          ? (std::floor((static_cast<double>(radius) * 1.300001) / 0.22500001) +
+             2.0) *
+                0.3
+          : 0.0;
+  const double gridHalf =
+      static_cast<double>(Explosion2BitCache::kSide) / 2.0;
+  const double cacheReach = std::max(
+      {blockReach, static_cast<double>(radius) * 2.0 + 2.0, gridHalf});
+  const Aabb cacheWindow{center.x - cacheReach, center.y - cacheReach,
+                         center.z - cacheReach, center.x + cacheReach,
+                         center.y + cacheReach, center.z + cacheReach};
+  const LocalSectionCache<4, 4, 4> sectionCache =
+      LocalSectionCache<4, 4, 4>::fromBox(*this, cacheWindow);
+  Explosion2BitCache grid2b;
+
+  const int centerBlockX = floorToInt(center.x);
+  const int centerBlockY = floorToInt(center.y);
+  const int centerBlockZ = floorToInt(center.z);
+  bool allAirFastPathHandled = false;
+  std::size_t allAirUniqueCount = 0;
+  bool deduperUsedWithoutOverflow = false;
+
   {
-    const double blockReach =
-        radius > 0.0f
-            ? (std::floor((static_cast<double>(radius) * 1.300001) /
-                          0.22500001) +
-               2.0) *
-                  0.3
-            : 0.0;
-    const double gridHalf =
-        static_cast<double>(Explosion2BitCache::kSide) / 2.0;
-    const double cacheReach = std::max(
-        {blockReach, static_cast<double>(radius) * 2.0 + 2.0, gridHalf});
-    const Aabb cacheWindow{center.x - cacheReach, center.y - cacheReach,
-                           center.z - cacheReach, center.x + cacheReach,
-                           center.y + cacheReach, center.z + cacheReach};
-    const LocalSectionCache<4, 4, 4> sectionCache =
-        LocalSectionCache<4, 4, 4>::fromBox(*this, cacheWindow);
-    Explosion2BitCache grid2b;
-    if (radius > 0.0f && radius <= 4.0f && !disableExplosionGrid &&
-        !sectionCache.isAllAir()) {
+    int allAirBitsetSide = 0;
+    bool allAirInReach = false;
+    bool allAirNeedsYBounds = false;
+    if (radius > 0.0f && !disableExplosionGrid) {
+      const double maxAirDisp = computeMaxAirDisp<float, 0.22500001f>(radius);
+      const int reachMinX = floorToInt(center.x - maxAirDisp);
+      const int reachMaxX = floorToInt(center.x + maxAirDisp);
+      const int reachMinY = floorToInt(center.y - maxAirDisp);
+      const int reachMaxY = floorToInt(center.y + maxAirDisp);
+      const int reachMinZ = floorToInt(center.z - maxAirDisp);
+      const int reachMaxZ = floorToInt(center.z + maxAirDisp);
+      allAirNeedsYBounds = (reachMinY < minY_ || reachMaxY >= maxY_);
+      allAirBitsetSide =
+          selectBitsetSide(centerBlockX, centerBlockY, centerBlockZ, reachMinX,
+                           reachMinY, reachMinZ, reachMaxX, reachMaxY, reachMaxZ);
+      if (allAirBitsetSide != 0) {
+        allAirInReach = isBoxAllLoadedAir(sectionCache, reachMinX, reachMinY,
+                                          reachMinZ, reachMaxX, reachMaxY,
+                                          reachMaxZ, minY_, maxY_);
+      }
+    }
+    if (!allAirInReach && radius > 0.0f && radius <= 4.0f &&
+        !disableExplosionGrid && !sectionCache.isAllAir()) {
       grid2b.build(sectionCache, center, minY_, maxY_);
+      if (allAirBitsetSide != 0 && grid2b.allColumnsLoaded &&
+          !grid2b.anyNonAir) {
+        const double maxAirDisp = computeMaxAirDisp<float, 0.22500001f>(radius);
+        const int reachMinX = floorToInt(center.x - maxAirDisp);
+        const int reachMaxX = floorToInt(center.x + maxAirDisp);
+        const int reachMinY = floorToInt(center.y - maxAirDisp);
+        const int reachMaxY = floorToInt(center.y + maxAirDisp);
+        const int reachMinZ = floorToInt(center.z - maxAirDisp);
+        const int reachMaxZ = floorToInt(center.z + maxAirDisp);
+        if (grid2b.contains(reachMinX, reachMinY, reachMinZ) &&
+            grid2b.contains(reachMaxX, reachMaxY, reachMaxZ)) {
+          allAirNeedsYBounds = (reachMinY < minY_ || reachMaxY >= maxY_);
+          allAirInReach = true;
+        }
+      }
     }
     const Explosion2BitCache *grid2bPtr = grid2b.valid ? &grid2b : nullptr;
 
@@ -862,7 +1249,23 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
     if (radius <= 0.0f) {
       for (std::size_t i = 0; i < steps.size(); ++i)
         (void)random.nextFloat();
+    } else if (allAirInReach) {
+      allAirFastPathHandled = true;
+      if (!canTrigger) {
+        for (std::size_t i = 0; i < steps.size(); ++i)
+          (void)random.nextFloat();
+      } else {
+        allAirUniqueCount = countAllAirExplodedDispatch<float, 0.22500001f>(
+            allAirBitsetSide, allAirNeedsYBounds, center, radius, random, minY_,
+            maxY_);
+      }
     } else {
+      ExplosionPosDeduper deduper;
+      const int deduperSide =
+          (!disableExplosionGrid && radius <= 4.0f)
+              ? 16
+              : ((!disableExplosionGrid && radius <= 8.0f) ? 32 : 0);
+      deduper.init(centerBlockX, centerBlockY, centerBlockZ, deduperSide);
       constexpr float kImmuneResistanceLoss = (3600000.0f + 0.3f) * 0.3f;
       for (const auto &step : steps) {
         float remainingPower = radius * (0.7f + random.nextFloat() * 0.6f);
@@ -882,32 +1285,45 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
           if (!sameBlock) {
             if (blockY < minY_ || blockY >= maxY_)
               break;
-            const BlockSection *sec =
-                sectionCache.sectionAt(blockX, blockY, blockZ);
-            if (!sec)
-              break;
-            const BlockState state =
-                sec->hasOnlyAir()
-                    ? airState()
-                    : BlockState::fromId(sec->get(((blockY & 15) << 8) |
-                                                  ((blockZ & 15) << 4) |
-                                                  (blockX & 15)));
-            prevX = blockX;
-            prevY = blockY;
-            prevZ = blockZ;
-            prevImmune =
-                !state.isAir() && hasTag(state, BlockTag::BlocksWindChargeExplosions);
+            if (grid2bPtr && grid2bPtr->allColumnsLoaded &&
+                grid2bPtr->contains(blockX, blockY, blockZ) &&
+                grid2bPtr->get(blockX, blockY, blockZ) == 0u) {
+              prevX = blockX;
+              prevY = blockY;
+              prevZ = blockZ;
+              prevImmune = false;
+            } else {
+              const BlockSection *sec =
+                  sectionCache.sectionAt(blockX, blockY, blockZ);
+              if (!sec)
+                break;
+              const BlockState state =
+                  sec->hasOnlyAir()
+                      ? airState()
+                      : BlockState::fromId(sec->get(((blockY & 15) << 8) |
+                                                    ((blockZ & 15) << 4) |
+                                                    (blockX & 15)));
+              prevX = blockX;
+              prevY = blockY;
+              prevZ = blockZ;
+              prevImmune =
+                  !state.isAir() &&
+                  hasTag(state, BlockTag::BlocksWindChargeExplosions);
+            }
           }
           if (prevImmune)
             remainingPower -= kImmuneResistanceLoss;
           if (!sameBlock && remainingPower > 0.0f)
-            toBlow.push_back(Pos{blockX, blockY, blockZ});
+            deduper.insert(blockX, blockY, blockZ, toBlow);
           xp += step.x;
           yp += step.y;
           zp += step.z;
           remainingPower -= 0.22500001f;
         }
       }
+      deduperUsedWithoutOverflow = (deduperSide != 0 && !deduper.overflowed);
+      if (deduperUsedWithoutOverflow)
+        deduper.emitSorted(toBlow);
     }
 
     // 2. ServerExplosion.hurtEntities (ServerExplosion.java:171-211) BEFORE
@@ -975,26 +1391,38 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
   // 3. ServerExplosion.interactWithBlocks (ServerExplosion.java:213-224) AFTER
   //    entity knockback. Respect ServerExplosion.canTriggerBlocks
   //    (ServerExplosion.java:298-304) for breeze wind charges when !mobGriefing.
-  std::sort(toBlow.begin(), toBlow.end());
-  toBlow.erase(std::unique(toBlow.begin(), toBlow.end()), toBlow.end());
-  const bool canTrigger =
-      !(source != nullptr &&
-        source->typeName() == "minecraft:breeze_wind_charge" &&
-        !rules.mobGriefing);
-  if (canTrigger) {
-    for (std::size_t i = toBlow.size(); i > 1; --i) {
-      const int swapTo = random.nextInt(static_cast<int>(i));
-      std::swap(toBlow[i - 1], toBlow[static_cast<std::size_t>(swapTo)]);
+  if (allAirFastPathHandled) {
+    if (canTrigger) {
+      for (std::size_t i = allAirUniqueCount; i > 1; --i)
+        (void)random.nextInt(static_cast<int>(i));
     }
-    ExplosionHitContext triggerCtx;
-    triggerCtx.interaction = ExplosionBlockInteraction::TriggerBlock;
-    triggerCtx.sourceEntity = source;
-    for (const Pos pos : toBlow) {
-      const BlockState state = getBlock(pos);
-      if (state.isAir())
-        continue;
-      ++result.blockCount;
-      state.block().onExplosionHit(*this, pos, state, triggerCtx);
+  } else {
+    if (!deduperUsedWithoutOverflow) {
+      std::sort(toBlow.begin(), toBlow.end());
+      toBlow.erase(std::unique(toBlow.begin(), toBlow.end()), toBlow.end());
+    }
+    if (canTrigger) {
+      for (std::size_t i = toBlow.size(); i > 1; --i) {
+        const int swapTo = random.nextInt(static_cast<int>(i));
+        std::swap(toBlow[i - 1], toBlow[static_cast<std::size_t>(swapTo)]);
+      }
+      ExplosionHitContext triggerCtx;
+      triggerCtx.interaction = ExplosionBlockInteraction::TriggerBlock;
+      triggerCtx.sourceEntity = source;
+      for (const Pos pos : toBlow) {
+        if (grid2b.valid && grid2b.contains(pos.x, pos.y, pos.z) &&
+            grid2b.get(pos.x, pos.y, pos.z) == 0u)
+          continue;
+        const BlockState::Id stateId =
+            sectionCache.getStateId(pos.x, pos.y, pos.z);
+        if (stateId == 0)
+          continue;
+        const BlockState state = BlockState::fromId(stateId);
+        if (state.isAir())
+          continue;
+        ++result.blockCount;
+        state.block().onExplosionHit(*this, pos, state, triggerCtx);
+      }
     }
   }
 

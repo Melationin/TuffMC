@@ -20,10 +20,11 @@ namespace {
 // 对应原版 `LivingEntity.getMainHandItem()`；非生物实体持空栈，对应
 // `entity instanceof LivingEntity ? livingEntity.getMainHandItem() : ItemStack.EMPTY`。
 const Item *mainHandItemOf(const Entity *entity) {
-  const auto *living = dynamic_cast<const LivingEntity *>(entity);
-  if (living == nullptr)
+  if (entity == nullptr || !entity->isLiving())
     return nullptr;
-  return living->getItemBySlot(EquipmentSlot::MainHand).item();
+  return static_cast<const LivingEntity *>(entity)
+      ->getItemBySlot(EquipmentSlot::MainHand)
+      .item();
 }
 
 // 对应 `VoxelShape.max(Axis.Y)`：取形状在 Y 轴上的最大值（转换为方块单位 0..1）。

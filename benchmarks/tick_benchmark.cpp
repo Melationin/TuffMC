@@ -135,11 +135,10 @@ static void fingerprint(World &w, int tick, int minX, int maxX, int minZ,
         // A section containing only air-like states can still contain a
         // nonzero state ID. Ignore it only when all its cells are state 0.
         if (!s.nonEmpty) {
-          bool any = s.bits == 0 ? s.single != 0 : false;
-          if (s.bits != 0)
+          bool any = s.blocks.isSingle() ? s.blocks.singleValue() != 0 : false;
+          if (!s.blocks.isSingle())
             for (std::size_t i = 0; i < 4096 && !any; ++i)
-              any =
-                  s.palette[s.bits <= 8 ? s.indices8[i] : s.indices16[i]] != 0;
+              any = s.blocks.get(i) != 0;
           if (!any)
             continue;
         }
@@ -147,11 +146,7 @@ static void fingerprint(World &w, int tick, int minX, int maxX, int minZ,
         blocks.add(z);
         blocks.add(y);
         for (std::size_t i = 0; i < 4096; ++i) {
-          const auto id =
-              s.bits == 0
-                  ? s.single
-                  : s.palette[s.bits <= 8 ? s.indices8[i] : s.indices16[i]];
-          blocks.add(id);
+          blocks.add(s.blocks.get(i));
         }
       }
     }

@@ -19,6 +19,7 @@
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
 
+#include <atomic>
 #include <iostream>
 #include <set>
 #include <span>
@@ -27,6 +28,13 @@
 
 namespace tuff {
 namespace {
+
+std::atomic<std::uint64_t> gNextClimbableWorldSeq{1};
+
+std::uint64_t nextInitialClimbableRevision() noexcept {
+  return (gNextClimbableWorldSeq.fetch_add(1, std::memory_order_relaxed) << 32) |
+         1ull;
+}
 
 // 生成期实体标签 -> 主线程实体对象。对应 26.1 `ChunkStatusTasks.postLoadProtoChunk`
 //（`ChunkStatusTasks.java:200-205`）里的
@@ -106,7 +114,8 @@ World::World(int minY, int maxY, int maxNeighborUpdates)
       worldBorder_(std::make_unique<WorldBorder>()),
       dataPacks_(std::make_unique<DataPackState>()),
       triggers_(std::make_unique<TriggerStore>()),
-      scoreboard_(std::make_unique<Scoreboard>()) {
+      scoreboard_(std::make_unique<Scoreboard>()),
+      climbableBlockRevision_(nextInitialClimbableRevision()) {
   // Chunk section storage is a fixed inline array; reject a taller dimension
   // instead of silently truncating sections or indexing out of bounds.
   if (sectionCount() > kSectionCapacity)
@@ -669,7 +678,10 @@ World::World(World &&other) noexcept
       defaultAdvancementsSeeded_(other.defaultAdvancementsSeeded_),
       nextScheduledFunctionSeq_(other.nextScheduledFunctionSeq_),
       sharedScheduledFunctions_(std::move(other.sharedScheduledFunctions_)),
-      ownsScheduledFunctionTick_(other.ownsScheduledFunctionTick_) {
+      ownsScheduledFunctionTick_(other.ownsScheduledFunctionTick_),
+      anyClimbableBlockPossible_(other.anyClimbableBlockPossible_),
+      climbableBlockRevision_(other.climbableBlockRevision_),
+      pushCandidatesScratch_(std::move(other.pushCandidatesScratch_)) {
   if (chunkMap_)
     chunkMap_->rebindWorld(this);
   if (entityManager_)
@@ -704,8 +716,74 @@ TagReloadResult World::reloadTags(const std::vector<std::filesystem::path> &pack
       blockTags_.reset();
     }
     ++blockTagRevision_;
+    anyClimbableBlockPossible_ = true;
+    ++climbableBlockRevision_;
   }
   return result;
+}
+
+bool World::isPotentialClimbableBlock(BlockState state) const noexcept {
+  if (state.id() == 0)
+    return false;
+  return state.block().isTrapdoor() || hasTag(state, BlockTag::Climbable) ||
+         hasTag(state, BlockTag::Trapdoors);
+}
+
+void World::noteClimbableBlockChange(BlockState oldState,
+                                     BlockState newState) noexcept {
+  if (isPotentialClimbableBlock(newState)) {
+    anyClimbableBlockPossible_ = true;
+    ++climbableBlockRevision_;
+  } else if (anyClimbableBlockPossible_ &&
+             isPotentialClimbableBlock(oldState)) {
+    ++climbableBlockRevision_;
+  }
+}
+
+void World::noteChunkClimbableBlocks(const Chunk &chunk) noexcept {
+  if (anyClimbableBlockPossible_) {
+    ++climbableBlockRevision_;
+    return;
+  }
+  const int secCount = sectionCount();
+  for (int si = 0; si < secCount; ++si) {
+    const Section &sec = chunk.sections[static_cast<std::size_t>(si)];
+    if (sec.hasOnlyAir())
+      continue;
+    if (!sec.storagePtr()) {
+      if (isPotentialClimbableBlock(BlockState::fromId(sec.singleValue()))) {
+        anyClimbableBlockPossible_ = true;
+        ++climbableBlockRevision_;
+        return;
+      }
+      continue;
+    }
+    bool found = false;
+    visitSectionStorage(sec.storagePtr(), [&](const auto *typed) {
+      using BlockT = std::remove_pointer_t<decltype(typed)>;
+      if constexpr (BlockT::kIsDirect) {
+        for (int i = 0; i < kLightVolume; ++i) {
+          if (isPotentialClimbableBlock(
+                  BlockState::fromId(typed->valueAt(static_cast<std::size_t>(i))))) {
+            found = true;
+            return;
+          }
+        }
+      } else {
+        for (std::uint16_t p = 0; p < typed->paletteSize; ++p) {
+          if (isPotentialClimbableBlock(BlockState::fromId(typed->palette[p]))) {
+            found = true;
+            return;
+          }
+        }
+      }
+    });
+    if (found) {
+      anyClimbableBlockPossible_ = true;
+      ++climbableBlockRevision_;
+      return;
+    }
+  }
 }
 
 BlockTagRegistry::ReloadResult World::reloadBlockTags(const std::vector<std::filesystem::path> &packs) {
@@ -1056,6 +1134,7 @@ bool World::installGeneratedProtoChunk(
     return false;
 
   chunk->loaded = true;
+  noteChunkClimbableBlocks(*chunk);
   if (!chunk->blockEntities.empty()) {
     for (const auto &[bePos, be] : chunk->blockEntities) {
       (void)bePos;
@@ -1413,6 +1492,7 @@ void World::loadChunk(int x, int z, bool registerLight) {
   Chunk &c = *cPtr;
   const bool wasLoaded = c.loaded;
   c.loaded = true;
+  noteChunkClimbableBlocks(c);
   chunkMap_->registerWorldIndex(key, &c);
   if (c.randomTickingSectionMask != 0)
     addRandomTickingChunk(c, key);
@@ -1464,6 +1544,8 @@ void World::loadChunk(int x, int z, bool registerLight) {
 
 void World::unloadChunk(int x, int z) {
   blockReadCache_.sectionIndex = -1;
+  if (anyClimbableBlockPossible_)
+    ++climbableBlockRevision_;
   bool wasLoaded = false;
   chunkMap_->unloadWorldChunk(x, z, wasLoaded);
   if (gameEventDispatcher_)
@@ -2014,6 +2096,7 @@ void World::rawSetBlock(Pos p, BlockState state) {
   const BlockState::Id previous =
       section.set(index, state.id(), /*compact=*/true, directResizeMutex(*c));
   if (previous != state.id()) {
+    noteClimbableBlockChange(BlockState::fromId(previous), state);
     const std::uint64_t key = chunkKey(cx, cz);
     if (section.storagePtr() != nullptr)
       markSectionDirtyForCompaction(*c, key, si);
@@ -2081,6 +2164,8 @@ void World::importSectionBlocks(
         poiStorage_->markSectionValidEmpty(cx, cz, si);
       updateChunkRandomTickMask(*c, chunkKey(cx, cz), si, false);
       c->persistedLight.reset();
+      if (anyClimbableBlockPossible_)
+        ++climbableBlockRevision_;
       return;
     }
     std::unique_lock<std::shared_mutex> resizeLock;
@@ -2196,6 +2281,19 @@ void World::importSectionBlocks(
   }
   updateChunkRandomTickMask(*c, chunkKey(cx, cz), si, sec.isRandomlyTicking());
   c->persistedLight.reset();
+  bool paletteHasClimbable = false;
+  for (BlockState::Id sid : palette) {
+    if (isPotentialClimbableBlock(BlockState::fromId(sid))) {
+      paletteHasClimbable = true;
+      break;
+    }
+  }
+  if (paletteHasClimbable) {
+    anyClimbableBlockPossible_ = true;
+    ++climbableBlockRevision_;
+  } else if (anyClimbableBlockPossible_) {
+    ++climbableBlockRevision_;
+  }
 }
 std::map<Pos, BlockState> World::allBlocks() const {
   std::map<Pos, BlockState> result;

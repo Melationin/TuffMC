@@ -245,6 +245,8 @@ public:
   }
   // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual bool isPushable() const { return false; }
+  virtual bool hasDynamicPushability() const noexcept { return false; }
+  virtual bool isVehicleEntity() const noexcept { return false; }
   virtual bool isPickable() const { return false; }
   // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual bool canBeCollidedWith() const { return false; }

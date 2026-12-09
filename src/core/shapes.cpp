@@ -164,6 +164,7 @@ void bindBlockShapeBehaviours(Block &block) {
 
   // ---- ScaffoldingBlock（`ScaffoldingBlock.java:140-149`）----
   if (block.is(Blocks::SCAFFOLDING)) {
+    markDynamicCollisionStateRange(block.firstState(), block.stateCount());
     b.getCollisionShape = [](World &, Pos pos, const BlockState &state,
                              const CollisionContext &ctx) -> VoxelShape {
       if (ctx.isPlacement())
@@ -193,6 +194,7 @@ void bindBlockShapeBehaviours(Block &block) {
 
   // ---- PowderSnowBlock（`PowderSnowBlock.java:115-131`）----
   if (block.is(Blocks::POWDER_SNOW)) {
+    markDynamicCollisionStateRange(block.firstState(), block.stateCount());
     b.getCollisionShape = [](World &, Pos pos, const BlockState &,
                              const CollisionContext &ctx) -> VoxelShape {
       if (!ctx.isPlacement() && ctx.entity() != nullptr) {
@@ -227,6 +229,7 @@ void bindBlockShapeBehaviours(Block &block) {
 
   // ---- LiquidBlock（`LiquidBlock.java:79-93`）----
   if (block.isLiquid()) {
+    markDynamicCollisionStateRange(block.firstState(), block.stateCount());
     b.getCollisionShape = [](World &world, Pos pos, const BlockState &state,
                              const CollisionContext &ctx) -> VoxelShape {
       if (ctx.alwaysCollideWithFluid())

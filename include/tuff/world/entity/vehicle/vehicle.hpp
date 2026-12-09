@@ -29,6 +29,7 @@ public:
   static constexpr std::uint8_t kDataDamageId = 10;
 
   explicit VehicleEntity(std::string typeName);
+  bool isVehicleEntity() const noexcept override { return true; }
   void syncDataFields() override;
   bool hurt(World &world, DamageKind kind, float amount) override;
   bool ignoreExplosion(World &world, ExplosionInteraction interaction,
