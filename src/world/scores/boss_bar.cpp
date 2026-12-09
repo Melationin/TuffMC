@@ -83,10 +83,14 @@ bool parseBossBarUuid(std::string_view text,
 }
 
 float CustomBossBar::progress() const noexcept {
-  if (max <= 0)
-    return 0.0f;
+  // Matches Java 26.1 CustomBossEvent.java:74,80 (`Mth.clamp((float)value / max, 0.0F, 1.0F)`),
+  // guarding 0 / 0 to 0.0f so NaN cannot propagate into boss bar packets.
+  if (max == 0)
+    return value > 0 ? 1.0f : 0.0f;
   const float raw = static_cast<float>(value) / static_cast<float>(max);
-  return std::clamp(raw, 0.0f, 1.0f);
+  if (!(raw > 0.0f))
+    return 0.0f;
+  return raw > 1.0f ? 1.0f : raw;
 }
 
 bool CustomBossBar::hasPlayerUuid(

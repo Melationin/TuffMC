@@ -5916,6 +5916,13 @@ double entityDefaultAttributeBase(const LivingEntity &living, AttributeId id) {
     }
     return table[static_cast<std::size_t>(id)];
   }
+  if (normalizeResourceId(living.typeName()) == "minecraft:armor_stand") {
+    // Matches ArmorStand.createAttributes (ArmorStand.java:101-103) and
+    // ArmorStand::ArmorStand (armor_stand.cpp:57).
+    if (id == AttributeId::StepHeight)
+      return 0.0;
+    return attributeDef(id).defaultValue;
+  }
   return attributeDef(id).defaultValue;
 }
 

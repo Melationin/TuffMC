@@ -52,6 +52,8 @@ std::optional<std::string> tryParseStructureIdentifier(std::string_view raw) {
   }
   if (path.empty())
     return std::nullopt;
+  if (ns == "..")
+    return std::nullopt;
   for (unsigned char c : ns) {
     const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
                     c == '_' || c == '.' || c == '-';

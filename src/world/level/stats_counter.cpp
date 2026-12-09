@@ -373,6 +373,394 @@ bool isValidStatKey(StatCategory category,
   return false;
 }
 
+template <std::size_t N>
+void applyRenameTable(
+    std::string &key,
+    const std::array<std::pair<std::string_view, std::string_view>, N> &table) {
+  for (const auto &[from, to] : table) {
+    if (key == from) {
+      key = std::string(to);
+      return;
+    }
+  }
+}
+
+// Shared block & item rename tables matching Java 26.1 DataFixers.java.
+constexpr std::array<std::pair<std::string_view, std::string_view>, 20>
+    kCoralRenamesV1480{{
+        {"minecraft:blue_coral", "minecraft:tube_coral_block"},
+        {"minecraft:pink_coral", "minecraft:brain_coral_block"},
+        {"minecraft:purple_coral", "minecraft:bubble_coral_block"},
+        {"minecraft:red_coral", "minecraft:fire_coral_block"},
+        {"minecraft:yellow_coral", "minecraft:horn_coral_block"},
+        {"minecraft:blue_coral_plant", "minecraft:tube_coral"},
+        {"minecraft:pink_coral_plant", "minecraft:brain_coral"},
+        {"minecraft:purple_coral_plant", "minecraft:bubble_coral"},
+        {"minecraft:red_coral_plant", "minecraft:fire_coral"},
+        {"minecraft:yellow_coral_plant", "minecraft:horn_coral"},
+        {"minecraft:blue_coral_fan", "minecraft:tube_coral_fan"},
+        {"minecraft:pink_coral_fan", "minecraft:brain_coral_fan"},
+        {"minecraft:purple_coral_fan", "minecraft:bubble_coral_fan"},
+        {"minecraft:red_coral_fan", "minecraft:fire_coral_fan"},
+        {"minecraft:yellow_coral_fan", "minecraft:horn_coral_fan"},
+        {"minecraft:blue_dead_coral", "minecraft:dead_tube_coral"},
+        {"minecraft:pink_dead_coral", "minecraft:dead_brain_coral"},
+        {"minecraft:purple_dead_coral", "minecraft:dead_bubble_coral"},
+        {"minecraft:red_dead_coral", "minecraft:dead_fire_coral"},
+        {"minecraft:yellow_dead_coral", "minecraft:dead_horn_coral"},
+    }};
+
+constexpr std::array<std::pair<std::string_view, std::string_view>, 14>
+    kBlockRenameningV1510{{
+        {"minecraft:portal", "minecraft:nether_portal"},
+        {"minecraft:oak_bark", "minecraft:oak_wood"},
+        {"minecraft:spruce_bark", "minecraft:spruce_wood"},
+        {"minecraft:birch_bark", "minecraft:birch_wood"},
+        {"minecraft:jungle_bark", "minecraft:jungle_wood"},
+        {"minecraft:acacia_bark", "minecraft:acacia_wood"},
+        {"minecraft:dark_oak_bark", "minecraft:dark_oak_wood"},
+        {"minecraft:stripped_oak_bark", "minecraft:stripped_oak_wood"},
+        {"minecraft:stripped_spruce_bark", "minecraft:stripped_spruce_wood"},
+        {"minecraft:stripped_birch_bark", "minecraft:stripped_birch_wood"},
+        {"minecraft:stripped_jungle_bark", "minecraft:stripped_jungle_wood"},
+        {"minecraft:stripped_acacia_bark", "minecraft:stripped_acacia_wood"},
+        {"minecraft:stripped_dark_oak_bark", "minecraft:stripped_dark_oak_wood"},
+        {"minecraft:mob_spawner", "minecraft:spawner"},
+    }};
+
+constexpr std::array<std::pair<std::string_view, std::string_view>, 20>
+    kCopperRenamesV2690{{
+        {"minecraft:weathered_copper_block", "minecraft:oxidized_copper_block"},
+        {"minecraft:semi_weathered_copper_block", "minecraft:weathered_copper_block"},
+        {"minecraft:lightly_weathered_copper_block", "minecraft:exposed_copper_block"},
+        {"minecraft:weathered_cut_copper", "minecraft:oxidized_cut_copper"},
+        {"minecraft:semi_weathered_cut_copper", "minecraft:weathered_cut_copper"},
+        {"minecraft:lightly_weathered_cut_copper", "minecraft:exposed_cut_copper"},
+        {"minecraft:weathered_cut_copper_stairs", "minecraft:oxidized_cut_copper_stairs"},
+        {"minecraft:semi_weathered_cut_copper_stairs", "minecraft:weathered_cut_copper_stairs"},
+        {"minecraft:lightly_weathered_cut_copper_stairs", "minecraft:exposed_cut_copper_stairs"},
+        {"minecraft:weathered_cut_copper_slab", "minecraft:oxidized_cut_copper_slab"},
+        {"minecraft:semi_weathered_cut_copper_slab", "minecraft:weathered_cut_copper_slab"},
+        {"minecraft:lightly_weathered_cut_copper_slab", "minecraft:exposed_cut_copper_slab"},
+        {"minecraft:waxed_semi_weathered_copper", "minecraft:waxed_weathered_copper"},
+        {"minecraft:waxed_lightly_weathered_copper", "minecraft:waxed_exposed_copper"},
+        {"minecraft:waxed_semi_weathered_cut_copper", "minecraft:waxed_weathered_cut_copper"},
+        {"minecraft:waxed_lightly_weathered_cut_copper", "minecraft:waxed_exposed_cut_copper"},
+        {"minecraft:waxed_semi_weathered_cut_copper_stairs", "minecraft:waxed_weathered_cut_copper_stairs"},
+        {"minecraft:waxed_lightly_weathered_cut_copper_stairs", "minecraft:waxed_exposed_cut_copper_stairs"},
+        {"minecraft:waxed_semi_weathered_cut_copper_slab", "minecraft:waxed_weathered_cut_copper_slab"},
+        {"minecraft:waxed_lightly_weathered_cut_copper_slab", "minecraft:waxed_exposed_cut_copper_slab"},
+    }};
+
+constexpr std::array<std::pair<std::string_view, std::string_view>, 4>
+    kCopperSuffixRenamesV2691{{
+        {"minecraft:waxed_copper", "minecraft:waxed_copper_block"},
+        {"minecraft:oxidized_copper_block", "minecraft:oxidized_copper"},
+        {"minecraft:weathered_copper_block", "minecraft:weathered_copper"},
+        {"minecraft:exposed_copper_block", "minecraft:exposed_copper"},
+    }};
+
+constexpr std::array<std::pair<std::string_view, std::string_view>, 17>
+    kGrimstoneRenamesV2696{{
+        {"minecraft:grimstone", "minecraft:deepslate"},
+        {"minecraft:grimstone_slab", "minecraft:cobbled_deepslate_slab"},
+        {"minecraft:grimstone_stairs", "minecraft:cobbled_deepslate_stairs"},
+        {"minecraft:grimstone_wall", "minecraft:cobbled_deepslate_wall"},
+        {"minecraft:polished_grimstone", "minecraft:polished_deepslate"},
+        {"minecraft:polished_grimstone_slab", "minecraft:polished_deepslate_slab"},
+        {"minecraft:polished_grimstone_stairs", "minecraft:polished_deepslate_stairs"},
+        {"minecraft:polished_grimstone_wall", "minecraft:polished_deepslate_wall"},
+        {"minecraft:grimstone_tiles", "minecraft:deepslate_tiles"},
+        {"minecraft:grimstone_tile_slab", "minecraft:deepslate_tile_slab"},
+        {"minecraft:grimstone_tile_stairs", "minecraft:deepslate_tile_stairs"},
+        {"minecraft:grimstone_tile_wall", "minecraft:deepslate_tile_wall"},
+        {"minecraft:grimstone_bricks", "minecraft:deepslate_bricks"},
+        {"minecraft:grimstone_brick_slab", "minecraft:deepslate_brick_slab"},
+        {"minecraft:grimstone_brick_stairs", "minecraft:deepslate_brick_stairs"},
+        {"minecraft:grimstone_brick_wall", "minecraft:deepslate_brick_wall"},
+        {"minecraft:chiseled_grimstone", "minecraft:chiseled_deepslate"},
+    }};
+
+// Versioned BlockRenameFix chain for minecraft:mined stats matching Java 26.1
+// DataFixers.java + V1451_6.java:102.
+std::string upgradeBlockStatKey(std::string key, std::int32_t dataVersion) {
+  if (dataVersion < 1474 && key == "minecraft:purple_shulker_box")
+    key = "minecraft:shulker_box";
+  if (dataVersion < 1475) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 2> kV1475{{
+        {"minecraft:flowing_water", "minecraft:water"},
+        {"minecraft:flowing_lava", "minecraft:lava"},
+    }};
+    applyRenameTable(key, kV1475);
+  }
+  if (dataVersion < 1480)
+    applyRenameTable(key, kCoralRenamesV1480);
+  if (dataVersion < 1484) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 2> kV1484{{
+        {"minecraft:sea_grass", "minecraft:seagrass"},
+        {"minecraft:tall_sea_grass", "minecraft:tall_seagrass"},
+    }};
+    applyRenameTable(key, kV1484);
+  }
+  if (dataVersion < 1487) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 2> kV1487{{
+        {"minecraft:prismarine_bricks_slab", "minecraft:prismarine_brick_slab"},
+        {"minecraft:prismarine_bricks_stairs", "minecraft:prismarine_brick_stairs"},
+    }};
+    applyRenameTable(key, kV1487);
+  }
+  if (dataVersion < 1488) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 2> kV1488{{
+        {"minecraft:kelp_top", "minecraft:kelp"},
+        {"minecraft:kelp", "minecraft:kelp_plant"},
+    }};
+    applyRenameTable(key, kV1488);
+  }
+  if (dataVersion < 1490 && key == "minecraft:melon_block")
+    key = "minecraft:melon";
+  if (dataVersion < 1510)
+    applyRenameTable(key, kBlockRenameningV1510);
+  if (dataVersion < 1515) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 5> kV1515{{
+        {"minecraft:tube_coral_fan", "minecraft:tube_coral_wall_fan"},
+        {"minecraft:brain_coral_fan", "minecraft:brain_coral_wall_fan"},
+        {"minecraft:bubble_coral_fan", "minecraft:bubble_coral_wall_fan"},
+        {"minecraft:fire_coral_fan", "minecraft:fire_coral_wall_fan"},
+        {"minecraft:horn_coral_fan", "minecraft:horn_coral_wall_fan"},
+    }};
+    applyRenameTable(key, kV1515);
+  }
+  if (dataVersion < 1802) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 3> kV1802{{
+        {"minecraft:stone_slab", "minecraft:smooth_stone_slab"},
+        {"minecraft:sign", "minecraft:oak_sign"},
+        {"minecraft:wall_sign", "minecraft:oak_wall_sign"},
+    }};
+    applyRenameTable(key, kV1802);
+  }
+  if (dataVersion < 2209 && key == "minecraft:bee_hive")
+    key = "minecraft:beehive";
+  if (dataVersion < 2508) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 2> kV2508{{
+        {"minecraft:warped_fungi", "minecraft:warped_fungus"},
+        {"minecraft:crimson_fungi", "minecraft:crimson_fungus"},
+    }};
+    applyRenameTable(key, kV2508);
+  }
+  if (dataVersion < 2528) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 3> kV2528{{
+        {"minecraft:soul_fire_torch", "minecraft:soul_torch"},
+        {"minecraft:soul_fire_wall_torch", "minecraft:soul_wall_torch"},
+        {"minecraft:soul_fire_lantern", "minecraft:soul_lantern"},
+    }};
+    applyRenameTable(key, kV2528);
+  }
+  if (dataVersion < 2680 && key == "minecraft:grass_path")
+    key = "minecraft:dirt_path";
+  if (dataVersion < 2690)
+    applyRenameTable(key, kCopperRenamesV2690);
+  if (dataVersion < 2691)
+    applyRenameTable(key, kCopperSuffixRenamesV2691);
+  if (dataVersion < 2696)
+    applyRenameTable(key, kGrimstoneRenamesV2696);
+  if (dataVersion < 2700) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 2> kV2700{{
+        {"minecraft:cave_vines_head", "minecraft:cave_vines"},
+        {"minecraft:cave_vines_body", "minecraft:cave_vines_plant"},
+    }};
+    applyRenameTable(key, kV2700);
+  }
+  if (dataVersion < 2717 && key == "minecraft:azalea_leaves_flowers")
+    key = "minecraft:flowering_azalea_leaves";
+  if (dataVersion < 3692 && key == "minecraft:grass")
+    key = "minecraft:short_grass";
+  if (dataVersion < 4541 && key == "minecraft:chain")
+    key = "minecraft:iron_chain";
+  return key;
+}
+
+// Versioned ItemRenameFix chain for crafted/used/broken/picked_up/dropped
+// stats matching Java 26.1 DataFixers.java + V1451_6.java:95,103-107.
+std::string upgradeItemStatKey(std::string key, std::int32_t dataVersion) {
+  if (dataVersion < 502 && key == "minecraft:cooked_fished")
+    key = "minecraft:cooked_fish";
+  if (dataVersion < 820 && key == "minecraft:totem")
+    key = "minecraft:totem_of_undying";
+  if (dataVersion < 1474 && key == "minecraft:purple_shulker_box")
+    key = "minecraft:shulker_box";
+  if (dataVersion < 1480)
+    applyRenameTable(key, kCoralRenamesV1480);
+  if (dataVersion < 1483 && key == "minecraft:puffer_fish_spawn_egg")
+    key = "minecraft:pufferfish_spawn_egg";
+  if (dataVersion < 1484) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 2> kV1484{{
+        {"minecraft:sea_grass", "minecraft:seagrass"},
+        {"minecraft:tall_sea_grass", "minecraft:tall_seagrass"},
+    }};
+    applyRenameTable(key, kV1484);
+  }
+  if (dataVersion < 1486) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 2> kV1486{{
+        {"minecraft:salmon_mob_spawn_egg", "minecraft:salmon_spawn_egg"},
+        {"minecraft:cod_mob_spawn_egg", "minecraft:cod_spawn_egg"},
+    }};
+    applyRenameTable(key, kV1486);
+  }
+  if (dataVersion < 1487) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 2> kV1487{{
+        {"minecraft:prismarine_bricks_slab", "minecraft:prismarine_brick_slab"},
+        {"minecraft:prismarine_bricks_stairs", "minecraft:prismarine_brick_stairs"},
+    }};
+    applyRenameTable(key, kV1487);
+  }
+  if (dataVersion < 1488 && key == "minecraft:kelp_top")
+    key = "minecraft:kelp";
+  if (dataVersion < 1490) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 3> kV1490{{
+        {"minecraft:melon_block", "minecraft:melon"},
+        {"minecraft:melon", "minecraft:melon_slice"},
+        {"minecraft:speckled_melon", "minecraft:glistering_melon_slice"},
+    }};
+    applyRenameTable(key, kV1490);
+  }
+  if (dataVersion < 1510) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 4> kItemExtraV1510{{
+        {"minecraft:clownfish", "minecraft:tropical_fish"},
+        {"minecraft:chorus_fruit_popped", "minecraft:popped_chorus_fruit"},
+        {"minecraft:evocation_illager_spawn_egg", "minecraft:evoker_spawn_egg"},
+        {"minecraft:vindication_illager_spawn_egg", "minecraft:vindicator_spawn_egg"},
+    }};
+    const std::string before = key;
+    applyRenameTable(key, kBlockRenameningV1510);
+    if (key == before)
+      applyRenameTable(key, kItemExtraV1510);
+  }
+  if (dataVersion < 1800) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 3> kV1800{{
+        {"minecraft:cactus_green", "minecraft:green_dye"},
+        {"minecraft:rose_red", "minecraft:red_dye"},
+        {"minecraft:dandelion_yellow", "minecraft:yellow_dye"},
+    }};
+    applyRenameTable(key, kV1800);
+  }
+  if (dataVersion < 1802) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 2> kV1802{{
+        {"minecraft:stone_slab", "minecraft:smooth_stone_slab"},
+        {"minecraft:sign", "minecraft:oak_sign"},
+    }};
+    applyRenameTable(key, kV1802);
+  }
+  if (dataVersion < 1928 && key == "minecraft:illager_beast_spawn_egg")
+    key = "minecraft:ravager_spawn_egg";
+  if (dataVersion < 2209 && key == "minecraft:bee_hive")
+    key = "minecraft:beehive";
+  if (dataVersion < 2508) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 2> kV2508{{
+        {"minecraft:warped_fungi", "minecraft:warped_fungus"},
+        {"minecraft:crimson_fungi", "minecraft:crimson_fungus"},
+    }};
+    applyRenameTable(key, kV2508);
+  }
+  if (dataVersion < 2509 && key == "minecraft:zombie_pigman_spawn_egg")
+    key = "minecraft:zombified_piglin_spawn_egg";
+  if (dataVersion < 2528) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 2> kV2528{{
+        {"minecraft:soul_fire_torch", "minecraft:soul_torch"},
+        {"minecraft:soul_fire_lantern", "minecraft:soul_lantern"},
+    }};
+    applyRenameTable(key, kV2528);
+  }
+  if (dataVersion < 2680 && key == "minecraft:grass_path")
+    key = "minecraft:dirt_path";
+  if (dataVersion < 2690)
+    applyRenameTable(key, kCopperRenamesV2690);
+  if (dataVersion < 2691)
+    applyRenameTable(key, kCopperSuffixRenamesV2691);
+  if (dataVersion < 2696)
+    applyRenameTable(key, kGrimstoneRenamesV2696);
+  if (dataVersion < 2717 && key == "minecraft:azalea_leaves_flowers")
+    key = "minecraft:flowering_azalea_leaves";
+  if (dataVersion < 3438) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 4> kV3438{{
+        {"minecraft:pottery_shard_archer", "minecraft:archer_pottery_shard"},
+        {"minecraft:pottery_shard_prize", "minecraft:prize_pottery_shard"},
+        {"minecraft:pottery_shard_arms_up", "minecraft:arms_up_pottery_shard"},
+        {"minecraft:pottery_shard_skull", "minecraft:skull_pottery_shard"},
+    }};
+    applyRenameTable(key, kV3438);
+  }
+  if (dataVersion < 3447) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 20> kV3447{{
+        {"minecraft:angler_pottery_shard", "minecraft:angler_pottery_sherd"},
+        {"minecraft:archer_pottery_shard", "minecraft:archer_pottery_sherd"},
+        {"minecraft:arms_up_pottery_shard", "minecraft:arms_up_pottery_sherd"},
+        {"minecraft:blade_pottery_shard", "minecraft:blade_pottery_sherd"},
+        {"minecraft:brewer_pottery_shard", "minecraft:brewer_pottery_sherd"},
+        {"minecraft:burn_pottery_shard", "minecraft:burn_pottery_sherd"},
+        {"minecraft:danger_pottery_shard", "minecraft:danger_pottery_sherd"},
+        {"minecraft:explorer_pottery_shard", "minecraft:explorer_pottery_sherd"},
+        {"minecraft:friend_pottery_shard", "minecraft:friend_pottery_sherd"},
+        {"minecraft:heart_pottery_shard", "minecraft:heart_pottery_sherd"},
+        {"minecraft:heartbreak_pottery_shard", "minecraft:heartbreak_pottery_sherd"},
+        {"minecraft:howl_pottery_shard", "minecraft:howl_pottery_sherd"},
+        {"minecraft:miner_pottery_shard", "minecraft:miner_pottery_sherd"},
+        {"minecraft:mourner_pottery_shard", "minecraft:mourner_pottery_sherd"},
+        {"minecraft:plenty_pottery_shard", "minecraft:plenty_pottery_sherd"},
+        {"minecraft:prize_pottery_shard", "minecraft:prize_pottery_sherd"},
+        {"minecraft:sheaf_pottery_shard", "minecraft:sheaf_pottery_sherd"},
+        {"minecraft:shelter_pottery_shard", "minecraft:shelter_pottery_sherd"},
+        {"minecraft:skull_pottery_shard", "minecraft:skull_pottery_sherd"},
+        {"minecraft:snort_pottery_shard", "minecraft:snort_pottery_sherd"},
+    }};
+    applyRenameTable(key, kV3447);
+  }
+  if (dataVersion < 3692 && key == "minecraft:grass")
+    key = "minecraft:short_grass";
+  if (dataVersion < 3800 && key == "minecraft:scute")
+    key = "minecraft:turtle_scute";
+  if (dataVersion < 4541 && key == "minecraft:chain")
+    key = "minecraft:iron_chain";
+  return key;
+}
+
+// Versioned entity rename chain for killed / killed_by stats matching Java 26.1
+// DataFixers.java + V1451_6.java:108-109.
+std::string upgradeEntityStatKey(std::string key, std::int32_t dataVersion) {
+  if (dataVersion < 1483 && key == "minecraft:puffer_fish")
+    key = "minecraft:pufferfish";
+  if (dataVersion < 1486) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 2> kV1486{{
+        {"minecraft:salmon_mob", "minecraft:salmon"},
+        {"minecraft:cod_mob", "minecraft:cod"},
+    }};
+    applyRenameTable(key, kV1486);
+  }
+  if (dataVersion < 1510) {
+    if (key.starts_with("minecraft:bred_"))
+      key = "minecraft:" + key.substr(std::string_view("minecraft:bred_").size());
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 12> kV1510{{
+        {"minecraft:commandblock_minecart", "minecraft:command_block_minecart"},
+        {"minecraft:ender_crystal", "minecraft:end_crystal"},
+        {"minecraft:snowman", "minecraft:snow_golem"},
+        {"minecraft:evocation_illager", "minecraft:evoker"},
+        {"minecraft:evocation_fangs", "minecraft:evoker_fangs"},
+        {"minecraft:illusion_illager", "minecraft:illusioner"},
+        {"minecraft:vindication_illager", "minecraft:vindicator"},
+        {"minecraft:villager_golem", "minecraft:iron_golem"},
+        {"minecraft:xp_orb", "minecraft:experience_orb"},
+        {"minecraft:xp_bottle", "minecraft:experience_bottle"},
+        {"minecraft:eye_of_ender_signal", "minecraft:eye_of_ender"},
+        {"minecraft:fireworks_rocket", "minecraft:firework_rocket"},
+    }};
+    applyRenameTable(key, kV1510);
+  }
+  if (dataVersion < 1928 && key == "minecraft:illager_beast")
+    key = "minecraft:ravager";
+  if (dataVersion < 2509 && key == "minecraft:zombie_pigman")
+    key = "minecraft:zombified_piglin";
+  return key;
+}
+
 // Versioned DataFixer renames for minecraft:custom stats matching Java 26.1
 // DataFixers.java:707-711 (v1510 SwimStatsRenameFix) and :1040 (v2710).
 std::string upgradeCustomStatKey(std::string key, std::int32_t dataVersion,
@@ -387,6 +775,28 @@ std::string upgradeCustomStatKey(std::string key, std::int32_t dataVersion,
   if (dataVersion < 2710) {
     if (key == "minecraft:play_one_minute")
       key = "minecraft:play_time";
+  }
+  return key;
+}
+
+std::string upgradeStatKey(StatCategory category, std::string key,
+                           std::int32_t dataVersion, bool allowSwimRename) {
+  if (dataVersion >= ServerStatsCounter::kDataVersion)
+    return key;
+  switch (category) {
+  case StatCategory::Mined:
+    return upgradeBlockStatKey(std::move(key), dataVersion);
+  case StatCategory::Crafted:
+  case StatCategory::Used:
+  case StatCategory::Broken:
+  case StatCategory::PickedUp:
+  case StatCategory::Dropped:
+    return upgradeItemStatKey(std::move(key), dataVersion);
+  case StatCategory::Killed:
+  case StatCategory::KilledBy:
+    return upgradeEntityStatKey(std::move(key), dataVersion);
+  case StatCategory::Custom:
+    return upgradeCustomStatKey(std::move(key), dataVersion, allowSwimRename);
   }
   return key;
 }
@@ -508,8 +918,7 @@ bool ServerStatsCounter::loadJson(std::string_view jsonText,
         if (!unpacked)
           continue;
         auto &[cat, normKey] = *unpacked;
-        if (cat == StatCategory::Custom)
-          normKey = upgradeCustomStatKey(std::move(normKey), dataVersion, true);
+        normKey = upgradeStatKey(cat, std::move(normKey), dataVersion, true);
         if (!isValidStatKey(cat, normKey))
           continue;
         stats_[static_cast<std::size_t>(cat)][std::move(normKey)] =
@@ -527,9 +936,9 @@ bool ServerStatsCounter::loadJson(std::string_view jsonText,
       if (!entryVal.isNumber())
         continue;
       std::string normKey = normalizeId(entryKey);
-      if (*catOpt == StatCategory::Custom && dataVersion < kDataVersion) {
-        normKey = upgradeCustomStatKey(std::move(normKey), dataVersion,
-                                       hasExplicitDv);
+      if (dataVersion < kDataVersion) {
+        normKey = upgradeStatKey(*catOpt, std::move(normKey), dataVersion,
+                                 hasExplicitDv);
       }
       if (!isValidStatKey(*catOpt, normKey))
         continue;

@@ -1390,6 +1390,56 @@ void testBatch3SessionSyncFixes(const ProtocolData &data) {
     }
     require(verifiedEndExitKeep, "S5A-P1-17: End exit respawn packet verified");
   }
+
+  // 4. F2-R5: /weather clear|rain|thunder without duration returns -1 with
+  //    !hadFailure and broadcast=true; Session::handleCommand must NOT treat it
+  //    as unknown/failed and MUST broadcast to operators.
+  {
+    World world(overworldDimensionType(), 100000, "minecraft:overworld");
+    world.loadChunk(0, 0);
+    command::Dispatcher dispatcher;
+    command::registerWeatherCommand(dispatcher);
+    command::Context cmdCtx;
+    cmdCtx.world = &world;
+
+    ServerOptions opts;
+    opts.spawn = {8.5, 65.0, 8.5};
+    opts.chunks = {{0, 0}};
+    opts.playerId = 7160;
+    opts.spawnPlayerEntity = true;
+    opts.commandPermissionLevel = 2;
+    std::vector<std::string> broadcastedKeys;
+    opts.onCommandBroadcast = [&](std::string_view,
+                                  const command::Message &msg) {
+      broadcastedKeys.push_back(msg.key);
+    };
+
+    Session session(world, data, opts);
+    session.attachCommands(&dispatcher, &cmdCtx);
+    joinToPlay(session, data, "WeatherOp");
+    (void)drainPackets(session);
+
+    auto sendChatCmd = [&](std::string_view cmd) {
+      Writer out;
+      out.string(cmd);
+      session.receive(
+          frame(data.packet("play", "serverbound", "chat_command"), out.data));
+    };
+
+    sendChatCmd("weather rain");
+    sendChatCmd("weather thunder");
+    sendChatCmd("weather clear");
+    require(broadcastedKeys.size() == 3 &&
+                broadcastedKeys[0] == "commands.weather.set.rain" &&
+                broadcastedKeys[1] == "commands.weather.set.thunder" &&
+                broadcastedKeys[2] == "commands.weather.set.clear",
+            "F2-R5: /weather without duration broadcasts to ops even when returning -1");
+
+    // Verify unknown command still emits no broadcast.
+    sendChatCmd("nonexistent_cmd_xyz");
+    require(broadcastedKeys.size() == 3,
+            "F2-R5: unknown command does not broadcast");
+  }
 }
 
 } // namespace

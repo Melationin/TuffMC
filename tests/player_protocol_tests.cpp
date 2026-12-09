@@ -2833,5 +2833,85 @@ int main(int argc, char **argv) {
   testStage3AAdvancedItemProtocol(data);
   testSessionWorldDetachmentAndThreadAffinity(data);
 
+  // F1-R1 (End credits exit preserves health/hunger/effects) &
+  // F1-R7 (Placing against edge of spawn protection from outside is allowed).
+  {
+    World world(overworldDimensionType(), 100000, "minecraft:overworld");
+    for (int cx = -1; cx <= 1; ++cx)
+      for (int cz = -1; cz <= 1; ++cz)
+        world.loadChunk(cx, cz);
+    world.worldSpawn = Pos{0, 64, 0};
+    // Place support block just outside spawnProtectionRadius=2 at (3, 64, 0),
+    // with target air block inside spawn protection at (2, 64, 0).
+    world.setBlock({3, 64, 0}, Blocks::STONE.defaultState(), 2);
+    world.setBlock({2, 64, 0}, Blocks::AIR.defaultState(), 2);
+    world.setBlock({1, 64, 0}, Blocks::STONE.defaultState(), 2);
+    world.setBlock({1, 65, 0}, Blocks::AIR.defaultState(), 2);
+
+    ServerOptions opts;
+    opts.spawn = {5.5, 64.0, 0.5};
+    opts.chunks = {{-1, -1}, {-1, 0}, {0, -1}, {0, 0}, {1, 0}, {0, 1}, {1, 1}};
+    opts.playerId = 8810;
+    opts.spawnPlayerEntity = true;
+    opts.commandPermissionLevel = 0;
+    opts.spawnProtectionRadius = 2;
+    opts.hasOperators = []() { return true; };
+    opts.isOperatorSession = [](const Session &) { return false; };
+
+    Session session(world, data, opts);
+    joinPlayer(session, data, "EdgeRespawnTest");
+    session.setGameMode(1);
+    setCreativeSlotHelper(session, data, 36, "minecraft:cobblestone", 16);
+    session.setGameMode(0);
+    (void)drainPackets(session);
+
+    // F1-R7: clicking West face of (3,64,0) (outside spawn protection) places
+    // cobblestone at (2,64,0) (inside spawn protection), matching Vanilla 26.1
+    // ServerGamePacketListenerImpl.handleUseItemOn (checks clicked pos only).
+    sendUseItemOn(session, data, Pos{3, 64, 0}, Direction::West, 0, 1);
+    assert(world.getBlock({2, 64, 0}).is(Blocks::COBBLESTONE));
+
+    // Clicking Top face of (1,64,0) (inside spawn protection) is still blocked.
+    sendUseItemOn(session, data, Pos{1, 64, 0}, Direction::Up, 0, 2);
+    assert(world.getBlock({1, 65, 0}).isAir());
+
+    // F1-R1: End credits exit (wonGame=true) preserves health, foodData, and
+    // active status effects instead of calling resetForRespawn().
+    auto sp = session.playerEntity();
+    assert(sp != nullptr);
+    sp->setHealth(11.5f);
+    sp->foodData.foodLevel = 13;
+    sp->foodData.saturationLevel = 2.5f;
+    sp->foodData.exhaustionLevel = 1.25f;
+    sp->addEffect(MobEffectInstance{MobEffectId::Speed, 400, 1});
+    sp->addEffect(MobEffectInstance{MobEffectId::NightVision, 600, 0});
+    sp->wonGame = true;
+    (void)drainPackets(session);
+
+    Writer cc;
+    cc.varInt(0); // PERFORM_RESPAWN
+    session.receive(
+        frame(data.packet("play", "serverbound", "client_command"), cc.data));
+
+    assert(!sp->wonGame);
+    assert(std::abs(sp->health() - 11.5f) < 1e-4f);
+    assert(sp->foodData.foodLevel == 13);
+    assert(std::abs(sp->foodData.saturationLevel - 2.5f) < 1e-4f);
+    assert(std::abs(sp->foodData.exhaustionLevel - 1.25f) < 1e-4f);
+    assert(sp->hasEffect(MobEffectId::Speed));
+    assert(sp->hasEffect(MobEffectId::NightVision));
+
+    // Contrast: death respawn (wonGame=false, dead player) still resets them.
+    sp->hurt(world, DamageKind::GenericKill, 100.0f);
+    assert(!sp->isAlive());
+    session.receive(
+        frame(data.packet("play", "serverbound", "client_command"), cc.data));
+    assert(sp->isAlive());
+    assert(std::abs(sp->health() - sp->maxHealth()) < 1e-4f);
+    assert(sp->foodData.foodLevel == 20);
+    assert(!sp->hasEffect(MobEffectId::Speed));
+    assert(!sp->hasEffect(MobEffectId::NightVision));
+  }
+
   return 0;
 }

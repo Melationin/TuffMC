@@ -264,8 +264,6 @@ struct TrackedPlayerContext {
   double y = 0.0;
   double z = 0.0;
   std::vector<std::string> activeEffects;
-  const World *lastTickedWorld = nullptr;
-  std::optional<std::int64_t> lastTickedGameTime;
 };
 
 struct TrackedPlayerContextTable {
@@ -337,25 +335,6 @@ void updateTrackedPosition(const SessionProgression *owner, double x, double y,
   slot->x = x;
   slot->y = y;
   slot->z = z;
-}
-
-bool claimProgressionStatTick(const SessionProgression *owner,
-                              const World *world) {
-  if (!world)
-    return true;
-  const std::int64_t gt = world->gameTime();
-  auto &table = trackedPlayerContexts();
-  std::lock_guard<std::mutex> lock(table.mutex);
-  auto &slot = table.entries[owner];
-  if (!slot)
-    slot = std::make_shared<TrackedPlayerContext>();
-  if (slot->lastTickedWorld == world && slot->lastTickedGameTime &&
-      *slot->lastTickedGameTime == gt) {
-    return false;
-  }
-  slot->lastTickedWorld = world;
-  slot->lastTickedGameTime = gt;
-  return true;
 }
 
 void updateTrackedFromPlayer(const SessionProgression *owner,
@@ -687,8 +666,34 @@ bool RecipeDisplayCatalog::loadSingleJson(std::string_view recipeId,
     disp.kind = RecipeDisplayKind::Smithing;
     disp.craftingStation = SlotDisplay::item("minecraft:smithing_table");
     entry.displayEntry.craftingRequirements = std::move(requirements);
+  } else if (type == "minecraft:crafting_dye") {
+    // Matches Java 26.1 DyeRecipe extends NormalCraftingRecipe (isSpecial == false,
+    // DyeRecipe.java:20,133-148; VanillaRecipeProvider.java:2244-2249):
+    // leather/wolf armor dyeing is unlockable in the recipe book under limited_crafting.
+    JsonVal targetVal = obj["target"];
+    JsonVal dyeVal = obj["dye"];
+    JsonVal resVal = obj["result"];
+    if (!targetVal || !dyeVal || !resVal)
+      return false;
+    entry.isCrafting = true;
+    entry.isShaped = false;
+    disp.kind = RecipeDisplayKind::CraftingShapeless;
+    disp.craftingStation = SlotDisplay::item("minecraft:crafting_table");
+    if (!parseResultDisplay(resVal, disp.result, entry.resultStack))
+      return false;
+    for (JsonVal src : {targetVal, dyeVal}) {
+      RecipeIngredient ing;
+      SlotDisplay sdisp;
+      RecipeIngredientWire wire;
+      if (!parseIngredientSpec(src, ing, sdisp, wire))
+        return false;
+      entry.shapelessIngredients.push_back(std::move(ing));
+      disp.ingredients.push_back(std::move(sdisp));
+      requirements.push_back(std::move(wire));
+    }
+    entry.displayEntry.craftingRequirements = std::move(requirements);
   } else {
-    // crafting_special_* / crafting_dye / crafting_decorated_pot
+    // crafting_special_* / crafting_decorated_pot (extend CustomRecipe -> isSpecial() == true)
     entry.isSpecial = true;
     disp.kind = RecipeDisplayKind::CraftingShapeless;
     disp.result = SlotDisplay::empty();
@@ -1227,6 +1232,47 @@ SessionProgression::placeRecipeIntoGrid(const PlaceRecipePacket &pkt,
 
   const WorldTagBundle &tags = world.tagBundle();
 
+  // Matches ServerPlaceRecipe.java:91-100: detect whether the crafting grid
+  // already matches this recipe BEFORE clearing the grid.
+  bool recipeMatchesPlaced = false;
+  if (auto matched = defaultRecipeRegistry().matchCrafting(
+          gridWidth, gridHeight,
+          std::span<const ItemStack>(craftingGrid.data(), gridLen), &world);
+      matched && matched->recipeId == catEntry->recipeId) {
+    recipeMatchesPlaced = true;
+  } else {
+    std::vector<bool> plannedSlot(gridLen, false);
+    bool allMatched = true;
+    for (const auto &ps : plan) {
+      plannedSlot[static_cast<std::size_t>(ps.gridIdx)] = true;
+      const ItemStack &cur = craftingGrid[static_cast<std::size_t>(ps.gridIdx)];
+      if (cur.empty() || !ingredientMatchesWithTags(*ps.ingredient, cur, tags)) {
+        allMatched = false;
+        break;
+      }
+    }
+    if (allMatched) {
+      for (std::size_t i = 0; i < gridLen; ++i) {
+        if (!plannedSlot[i] && !craftingGrid[i].empty()) {
+          allMatched = false;
+          break;
+        }
+      }
+    }
+    recipeMatchesPlaced = allMatched;
+  }
+
+  int existingMinCount = 0;
+  if (recipeMatchesPlaced) {
+    int minExisting = std::numeric_limits<int>::max();
+    for (std::size_t i = 0; i < gridLen; ++i) {
+      if (!craftingGrid[i].empty())
+        minExisting = std::min(minExisting, craftingGrid[i].count);
+    }
+    if (minExisting != std::numeric_limits<int>::max())
+      existingMinCount = minExisting;
+  }
+
   // Stage 1: return current craftingGrid items into working copy of inventory[0..35]
   // (matching ServerPlaceRecipe.testClearGrid / clearGrid / Inventory.placeItemBackInInventory).
   std::array<ItemStack, 41> workingInv = player.inventory;
@@ -1246,79 +1292,81 @@ SessionProgression::placeRecipeIntoGrid(const PlaceRecipePacket &pkt,
     }
   }
 
-  // Check if grid currently matched this exact recipe (when !useMaxItems, vanilla increments by 1).
-  int existingMinCount = 0;
-  if (!pkt.useMaxItems) {
-    std::vector<bool> plannedSlot(gridLen, false);
-    bool allMatched = true;
-    int minExisting = std::numeric_limits<int>::max();
-    for (const auto &ps : plan) {
-      plannedSlot[static_cast<std::size_t>(ps.gridIdx)] = true;
-      const ItemStack &cur = craftingGrid[static_cast<std::size_t>(ps.gridIdx)];
-      if (cur.empty() || !ingredientMatchesWithTags(*ps.ingredient, cur, tags)) {
-        allMatched = false;
-        break;
-      }
-      minExisting = std::min(minExisting, cur.count);
-    }
-    if (allMatched) {
-      for (std::size_t i = 0; i < gridLen; ++i) {
-        if (!plannedSlot[i] && !craftingGrid[i].empty()) {
-          allMatched = false;
-          break;
-        }
-      }
-    }
-    if (allMatched && minExisting != std::numeric_limits<int>::max())
-      existingMinCount = minExisting;
-  }
-
-  // Stage 2: allocate 1 craft first (or existingMinCount + 1 if repeating).
-  std::vector<ItemStack> placedGrid(gridLen);
+  // Consume 1 craft round from grid-overflow items first (so Creative full-inventory
+  // re-placement reuses already-placed grid ingredients instead of ejecting them)
+  // and then from workingInv[0..35].
   auto tryConsumeOneRound = [&](std::array<ItemStack, 41> &invCopy,
+                                std::vector<ItemStack> &overflowCopy,
                                 std::vector<ItemStack> &gridCopy) -> bool {
     std::array<ItemStack, 41> rollbackInv = invCopy;
+    std::vector<ItemStack> rollbackOverflow = overflowCopy;
     std::vector<ItemStack> rollbackGrid = gridCopy;
     for (const auto &ps : plan) {
       ItemStack &dst = gridCopy[static_cast<std::size_t>(ps.gridIdx)];
       const int maxDst = dst.empty() ? 64 : dst.maxStackSize();
       if (!dst.empty() && dst.count >= maxDst) {
         invCopy = std::move(rollbackInv);
+        overflowCopy = std::move(rollbackOverflow);
         gridCopy = std::move(rollbackGrid);
         return false;
       }
-      int matchedSlot = -1;
-      for (int s = 0; s < 36; ++s) {
-        const ItemStack &cand = invCopy[static_cast<std::size_t>(s)];
+      ItemStack *srcPtr = nullptr;
+      for (ItemStack &cand : overflowCopy) {
         if (cand.empty())
           continue;
         if (!ingredientMatchesWithTags(*ps.ingredient, cand, tags))
           continue;
         if (!dst.empty() && !dst.isSameItemSameComponents(cand))
           continue;
-        matchedSlot = s;
+        srcPtr = &cand;
         break;
       }
-      if (matchedSlot < 0) {
+      if (!srcPtr) {
+        for (int s = 0; s < 36; ++s) {
+          ItemStack &cand = invCopy[static_cast<std::size_t>(s)];
+          if (cand.empty())
+            continue;
+          if (!ingredientMatchesWithTags(*ps.ingredient, cand, tags))
+            continue;
+          if (!dst.empty() && !dst.isSameItemSameComponents(cand))
+            continue;
+          srcPtr = &cand;
+          break;
+        }
+      }
+      if (!srcPtr) {
         invCopy = std::move(rollbackInv);
+        overflowCopy = std::move(rollbackOverflow);
         gridCopy = std::move(rollbackGrid);
         return false;
       }
-      ItemStack &src = invCopy[static_cast<std::size_t>(matchedSlot)];
       if (dst.empty()) {
-        dst = src;
+        dst = *srcPtr;
         dst.count = 1;
       } else {
         ++dst.count;
       }
-      --src.count;
-      if (src.count <= 0)
-        src = ItemStack{};
+      --srcPtr->count;
+      if (srcPtr->count <= 0)
+        *srcPtr = ItemStack{};
     }
     return true;
   };
 
-  if (!tryConsumeOneRound(workingInv, placedGrid)) {
+  // Account for ingredients across BOTH inventory and crafting grid
+  // (ServerPlaceRecipe.java:43-46, 69-100).
+  int biggestCraftableStack = 0;
+  {
+    auto probeInv = workingInv;
+    auto probeOverflow = overflowToDrop;
+    std::vector<ItemStack> probeGrid(gridLen);
+    while (biggestCraftableStack < 64 &&
+           tryConsumeOneRound(probeInv, probeOverflow, probeGrid)) {
+      ++biggestCraftableStack;
+    }
+  }
+
+  if (biggestCraftableStack <= 0) {
     // ServerPlaceRecipe.java:74-87 + Inventory.java:306-316: clear grid back into
     // inventory (dropping any Creative overflow as ItemEntity) even when
     // ingredients are missing, then emit PLACE_GHOST_RECIPE.
@@ -1340,10 +1388,27 @@ SessionProgression::placeRecipeIntoGrid(const PlaceRecipePacket &pkt,
     return outcome;
   }
 
+  // Matches ServerPlaceRecipe.java:93-100: when the grid already holds this
+  // recipe and cannot increment any slot by +1 (either maxed out or no more
+  // ingredients available), return immediately without clearing or dropping.
+  if (recipeMatchesPlaced) {
+    for (std::size_t i = 0; i < gridLen; ++i) {
+      const ItemStack &cur = craftingGrid[i];
+      if (!cur.empty() &&
+          std::min(biggestCraftableStack, cur.maxStackSize()) < cur.count + 1) {
+        return outcome;
+      }
+    }
+  }
+
+  // Stage 2: allocate targetRounds crafts (max if useMaxItems, else existingMinCount + 1).
+  std::vector<ItemStack> placedGrid(gridLen);
   const int targetRounds =
-      pkt.useMaxItems ? 64 : std::max(1, existingMinCount + 1);
-  for (int r = 1; r < targetRounds; ++r) {
-    if (!tryConsumeOneRound(workingInv, placedGrid))
+      pkt.useMaxItems ? biggestCraftableStack
+                      : std::min(biggestCraftableStack,
+                                 std::max(1, existingMinCount + 1));
+  for (int r = 0; r < targetRounds; ++r) {
+    if (!tryConsumeOneRound(workingInv, overflowToDrop, placedGrid))
       break;
   }
 
@@ -1679,21 +1744,19 @@ void SessionProgression::onCuredZombieVillager(std::string_view zombieTypeId,
 }
 
 void SessionProgression::onTick(const ServerPlayer &player, const World *world) {
-  // Matches 26.1 ServerPlayer.doTick (ServerPlayer.java:651-674):
-  // guard stat increments per (world, gameTime) so invoking onTick from both
-  // Session::tick and server_main never double-counts stats in the same tick,
-  // and skip TIME_SINCE_REST while sleeping.
-  if (claimProgressionStatTick(this, world)) {
-    ++tickCounter_;
-    stats_.increment(StatCategory::Custom, "minecraft:play_time", 1);
-    stats_.increment(StatCategory::Custom, "minecraft:total_world_time", 1);
-    if (player.isAlive())
-      stats_.increment(StatCategory::Custom, "minecraft:time_since_death", 1);
-    if (!player.isSleeping())
-      stats_.increment(StatCategory::Custom, "minecraft:time_since_rest", 1);
-    if (player.isShiftKeyDown())
-      stats_.increment(StatCategory::Custom, "minecraft:sneak_time", 1);
-  }
+  // Matches 26.1 ServerGamePacketListenerImpl.tickPlayer + ServerPlayer.doTick
+  // (ServerGamePacketListenerImpl.java:319-327, ServerPlayer.java:651-674):
+  // advance player time stats once per server tick even while /tick freeze holds
+  // world.gameTime() constant, and skip TIME_SINCE_REST while sleeping.
+  ++tickCounter_;
+  stats_.increment(StatCategory::Custom, "minecraft:play_time", 1);
+  stats_.increment(StatCategory::Custom, "minecraft:total_world_time", 1);
+  if (player.isAlive())
+    stats_.increment(StatCategory::Custom, "minecraft:time_since_death", 1);
+  if (!player.isSleeping())
+    stats_.increment(StatCategory::Custom, "minecraft:time_since_rest", 1);
+  if (player.isShiftKeyDown())
+    stats_.increment(StatCategory::Custom, "minecraft:sneak_time", 1);
 
   updateTrackedFromPlayer(this, player, world);
   if (advancementRegistry_ != nullptr) {

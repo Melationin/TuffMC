@@ -1072,7 +1072,7 @@ void testStatsCounter(const std::filesystem::path &scratchDir) {
             "S5D-P1-4: DataVersion < 1510 must rename swim_one_cm & dive_one_cm");
 
     // Current DataVersion (4786) keeps swim_one_cm as swim_one_cm and rejects
-    // play_one_minute as unknown.
+    // play_one_minute and legacy grass_path as unknown.
     ServerStatsCounter current;
     require(current.loadJson(R"({
       "DataVersion": 4786,
@@ -1080,14 +1080,75 @@ void testStatsCounter(const std::filesystem::path &scratchDir) {
         "minecraft:custom": {
           "minecraft:swim_one_cm": 88,
           "minecraft:play_one_minute": 99
+        },
+        "minecraft:mined": {
+          "minecraft:grass_path": 5
         }
       }
     })"),
             "S5D-P1-4 current DataVersion load failed");
     require(current.getValue(StatCategory::Custom, "minecraft:swim_one_cm") == 88 &&
                 current.getValue(StatCategory::Custom, "minecraft:play_time") == 0 &&
-                current.getValue(StatCategory::Custom, "minecraft:play_one_minute") == 0,
+                current.getValue(StatCategory::Custom, "minecraft:play_one_minute") == 0 &&
+                current.getValue(StatCategory::Mined, "minecraft:dirt_path") == 0 &&
+                current.getValue(StatCategory::Mined, "minecraft:grass_path") == 0,
             "S5D-P1-4: current DataVersion must not apply legacy renames");
+
+    // F2-R2: Versioned block/item/entity stat renames migrate legacy keys
+    // before registry validation and persist cleanly on save.
+    ServerStatsCounter legacyBlocksItems;
+    require(legacyBlocksItems.loadJson(R"({
+      "DataVersion": 2586,
+      "stats": {
+        "minecraft:mined": {
+          "minecraft:grass_path": 7,
+          "minecraft:grass": 4,
+          "minecraft:chain": 2,
+          "minecraft:weathered_copper_block": 3
+        },
+        "minecraft:crafted": {
+          "minecraft:grass_path": 6
+        },
+        "minecraft:used": {
+          "minecraft:scute": 5
+        },
+        "minecraft:picked_up": {
+          "minecraft:pottery_shard_archer": 11
+        }
+      }
+    })"),
+            "F2-R2: DataVersion 2586 stats load failed");
+    require(legacyBlocksItems.getValue(StatCategory::Mined, "minecraft:dirt_path") == 7 &&
+                legacyBlocksItems.getValue(StatCategory::Mined, "minecraft:short_grass") == 4 &&
+                legacyBlocksItems.getValue(StatCategory::Mined, "minecraft:iron_chain") == 2 &&
+                legacyBlocksItems.getValue(StatCategory::Mined, "minecraft:oxidized_copper") == 3 &&
+                legacyBlocksItems.getValue(StatCategory::Crafted, "minecraft:dirt_path") == 6 &&
+                legacyBlocksItems.getValue(StatCategory::Used, "minecraft:turtle_scute") == 5 &&
+                legacyBlocksItems.getValue(StatCategory::PickedUp, "minecraft:archer_pottery_sherd") == 11,
+            "F2-R2: legacy block/item stat keys must migrate to 26.1 IDs");
+    const std::string migratedSaved = legacyBlocksItems.saveJson();
+    require(migratedSaved.find("\"minecraft:dirt_path\"") != std::string::npos &&
+                migratedSaved.find("\"minecraft:grass_path\"") == std::string::npos,
+            "F2-R2: saved stats JSON must persist migrated dirt_path key");
+    ServerStatsCounter migratedReloaded;
+    require(migratedReloaded.loadJson(migratedSaved) &&
+                migratedReloaded.getValue(StatCategory::Mined, "minecraft:dirt_path") == 7 &&
+                migratedReloaded.getValue(StatCategory::Used, "minecraft:turtle_scute") == 5 &&
+                migratedReloaded.getValue(StatCategory::PickedUp, "minecraft:archer_pottery_sherd") == 11,
+            "F2-R2: migrated stats must survive save/load round-trip");
+
+    ServerStatsCounter legacyEntityStats;
+    require(legacyEntityStats.loadJson(R"({
+      "DataVersion": 2500,
+      "stats": {
+        "minecraft:killed": {
+          "minecraft:zombie_pigman": 9
+        }
+      }
+    })"),
+            "F2-R2: DataVersion 2500 entity stats load failed");
+    require(legacyEntityStats.getValue(StatCategory::Killed, "minecraft:zombified_piglin") == 9,
+            "F2-R2: legacy entity stat zombie_pigman must migrate to zombified_piglin");
   }
 }
 
@@ -1214,7 +1275,45 @@ void testRecipeBookAndKnowledgeBook() {
                 !creativeBook.empty() && creativeBook.count == 1,
             "S5D-P1-5: creative knowledge book must succeed without consuming");
 
-    // 5. ServerRecipeBook::applyKnowledgeBook rejects unknown recipe atomically.
+    // 5. F2-R1 part B: explicit empty minecraft:recipes=[] list consumes in
+    // survival (Fail) and does NOT consume in creative (Fail); stacked book
+    // consumes 1; unnamespaced valid recipe succeeds.
+    {
+      ItemStack explicitEmpty = itemStack(Items::KNOWLEDGE_BOOK, 1);
+      auto c = std::make_shared<ItemComponentData>();
+      c->extraComponents.emplace("minecraft:recipes", nbt::Tag::makeList(8, {}));
+      explicitEmpty.components = c;
+      const ItemUseResult survEmptyRes =
+          useItemInAir(world, explicitEmpty, survivalParams);
+      require(survEmptyRes.outcome == InteractionOutcome::Fail &&
+                  explicitEmpty.empty(),
+              "F2-R1B: explicit empty recipes list consumes in survival and returns Fail");
+
+      ItemStack creativeEmpty = itemStack(Items::KNOWLEDGE_BOOK, 1);
+      creativeEmpty.components = c;
+      const ItemUseResult creaEmptyRes =
+          useItemInAir(world, creativeEmpty, creativeParams);
+      require(creaEmptyRes.outcome == InteractionOutcome::Fail &&
+                  !creativeEmpty.empty() && creativeEmpty.count == 1,
+              "F2-R1B: explicit empty recipes list in creative fails without consuming");
+
+      ItemStack stackedBad = makeKb({"minecraft:nonexistent_recipe_f2"});
+      stackedBad.count = 2;
+      const ItemUseResult stackedRes =
+          useItemInAir(world, stackedBad, survivalParams);
+      require(stackedRes.outcome == InteractionOutcome::Fail &&
+                  stackedBad.count == 1,
+              "F2-R1B: survival invalid book consumes exactly 1 item");
+
+      ItemStack unnamespaced = makeKb({"crafting_table"});
+      const ItemUseResult unnsRes =
+          useItemInAir(world, unnamespaced, survivalParams);
+      require(unnsRes.outcome == InteractionOutcome::Success &&
+                  unnamespaced.empty(),
+              "F2-R1B: unnamespaced valid recipe succeeds and consumes in survival");
+    }
+
+    // 6. ServerRecipeBook::applyKnowledgeBook rejects unknown recipe atomically.
     ServerRecipeBook strictBook;
     ItemStack mixedBook =
         makeKb({"minecraft:crafting_table", "minecraft:does_not_exist_999"});

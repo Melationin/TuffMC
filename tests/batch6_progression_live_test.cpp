@@ -518,6 +518,45 @@ void testRecipeCommandsAndPlaceRecipe(const ProtocolData &protocol) {
                 grid[0].id() == "minecraft:diamond" &&
                 dropWorld.entities.size() == entityCountBefore,
             "B1-R3: survival full-inventory place_recipe must do nothing");
+
+    // F1-R6: Creative mode with full inventory and the recipe ALREADY placed in
+    // the crafting grid: clicking the same recipe again (single or max) must
+    // leave the placed recipe intact without clearing or dropping ingredients.
+    creativePlayer.creative = true;
+    for (int s = 0; s < 36; ++s)
+      creativePlayer.setInventoryItem(s, itemStack("minecraft:stone", 64));
+    grid = {itemStack("minecraft:oak_planks", 1),
+            itemStack("minecraft:oak_planks", 1),
+            itemStack("minecraft:oak_planks", 1),
+            itemStack("minecraft:oak_planks", 1)};
+    const std::size_t entitiesBeforeSameClick = dropWorld.entities.size();
+    pkt.useMaxItems = false;
+    const auto sameSingle = prog.placeRecipeIntoGrid(
+        pkt, creativePlayer, dropWorld, /*limitedCrafting=*/false, 2, 2, grid);
+    require(!sameSingle.mutated && !sameSingle.sendGhostRecipe &&
+                grid[0].id() == "minecraft:oak_planks" && grid[0].count == 1 &&
+                grid[3].id() == "minecraft:oak_planks" && grid[3].count == 1 &&
+                dropWorld.entities.size() == entitiesBeforeSameClick,
+            "F1-R6: clicking already-placed recipe in Creative with full inventory keeps grid intact");
+    pkt.useMaxItems = true;
+    const auto sameMax = prog.placeRecipeIntoGrid(
+        pkt, creativePlayer, dropWorld, /*limitedCrafting=*/false, 2, 2, grid);
+    require(!sameMax.mutated && !sameMax.sendGhostRecipe &&
+                grid[0].count == 1 && grid[3].count == 1 &&
+                dropWorld.entities.size() == entitiesBeforeSameClick,
+            "F1-R6: shift-clicking already-placed recipe with no extra ingredients keeps grid intact");
+
+    // And if full inventory HAS extra oak_planks, clicking increments grid to 2
+    // per slot while reusing the grid planks (dropping zero items).
+    creativePlayer.setInventoryItem(0, itemStack("minecraft:oak_planks", 64));
+    pkt.useMaxItems = false;
+    const auto incOutcome = prog.placeRecipeIntoGrid(
+        pkt, creativePlayer, dropWorld, /*limitedCrafting=*/false, 2, 2, grid);
+    require(incOutcome.mutated && !incOutcome.sendGhostRecipe &&
+                grid[0].count == 2 && grid[3].count == 2 &&
+                creativePlayer.inventory[0].count == 60 &&
+                dropWorld.entities.size() == entitiesBeforeSameClick,
+            "F1-R6: Creative full-inventory increment reuses grid ingredients without dropping");
   }
 }
 
@@ -944,28 +983,127 @@ void testSessionPlaceRecipeAndQuickCraft(const ProtocolData &protocol) {
 }
 
 void testBatch3ProgressionFixes(const ProtocolData &protocol) {
-  // 1. S5A-P1-18: same-tick guard prevents double stat increment & sleeping skips time_since_rest.
+  // 1. S5A-P1-18 + F1-R8: player time stats advance once per server tick even
+  //    while /tick freeze holds world.gameTime() constant, and sleeping skips
+  //    time_since_rest.
   {
     World world(overworldDimensionType(), 100000, "minecraft:overworld");
     world.loadChunk(0, 0);
     ServerPlayer player(world, {8.5, 66.0, 8.5}, "StatSleeper");
     SessionProgression prog;
 
+    // Hold world.gameTime() constant (simulating /tick freeze).
     world.setGameTime(10);
     prog.onTick(player, &world);
-    prog.onTick(player, &world); // Duplicate same-tick call (e.g. session + server_main)
-    require(prog.stats().getValue(StatCategory::Custom, "minecraft:play_time") == 1,
-            "S5A-P1-18: duplicate onTick in same gameTime must increment play_time once");
-    require(prog.stats().getValue(StatCategory::Custom, "minecraft:time_since_rest") == 1,
-            "S5A-P1-18: awake tick increments time_since_rest once");
-
-    world.setGameTime(11);
-    player.setSleepingPos(Pos{8, 66, 8});
     prog.onTick(player, &world);
     require(prog.stats().getValue(StatCategory::Custom, "minecraft:play_time") == 2,
-            "S5A-P1-18: next gameTime increments play_time");
-    require(prog.stats().getValue(StatCategory::Custom, "minecraft:time_since_rest") == 1,
+            "F1-R8: play_time advances on each server tick while world.gameTime() is frozen");
+    require(prog.stats().getValue(StatCategory::Custom, "minecraft:time_since_rest") == 2,
+            "F1-R8: time_since_rest advances on each awake tick while frozen");
+
+    player.setSleepingPos(Pos{8, 66, 8});
+    prog.onTick(player, &world);
+    require(prog.stats().getValue(StatCategory::Custom, "minecraft:play_time") == 3,
+            "F1-R8: play_time continues advancing while sleeping");
+    require(prog.stats().getValue(StatCategory::Custom, "minecraft:time_since_rest") == 2,
             "S5A-P1-18: sleeping skips time_since_rest increment");
+  }
+
+  // 1b. F2-R1 part A: Survival knowledge book use consumes book, unlocks
+  //     recipes via SessionProgression, emits recipe_book_add, and increments
+  //     StatCategory::Used("minecraft:knowledge_book"); invalid knowledge book
+  //     in Survival still consumes 1 book without unlocking recipes or stat.
+  {
+    World world(overworldDimensionType(), 100000, "minecraft:overworld");
+    world.loadChunk(0, 0);
+    ServerOptions opts;
+    opts.spawn = {8.5, 66.0, 8.5};
+    opts.chunks = {{0, 0}};
+    opts.playerId = 8120;
+    opts.spawnPlayerEntity = true;
+    Session session(world, protocol, opts);
+    AdvancementRegistry emptyAdvReg;
+    SessionProgression prog(emptyAdvReg);
+    session.setProgression(&prog);
+    {
+      Writer hs;
+      hs.varInt(775);
+      hs.string("localhost");
+      hs.i16(25565);
+      hs.varInt(2);
+      session.receive(frame(0, hs.data));
+      Writer hello;
+      hello.string("BookReader");
+      hello.raw(Uuid{});
+      session.receive(frame(0, hello.data));
+      (void)session.takeOutput();
+      session.receive(frame(3, {}));
+      (void)session.takeOutput();
+      Writer known;
+      known.varInt(0);
+      session.receive(frame(7, known.data));
+      (void)session.takeOutput();
+      session.receive(frame(3, {}));
+      (void)session.takeOutput();
+      Writer tp;
+      tp.varInt(1);
+      session.receive(frame(
+          protocol.packet("play", "serverbound", "accept_teleportation"),
+          tp.data));
+      (void)session.takeOutput();
+    }
+    session.setGameMode(0); // Survival
+
+    // Give 1 valid knowledge book with minecraft:recipes = ["minecraft:oak_planks"].
+    auto validComp = std::make_shared<ItemComponentData>();
+    validComp->extraComponents["minecraft:recipes"] =
+        nbt::Tag::makeList(8, {nbt::Tag::makeString("minecraft:oak_planks")});
+    ItemStack validBook(Items::KNOWLEDGE_BOOK, 1, validComp);
+    session.playerEntity()->setInventoryItem(0, validBook);
+    (void)session.takeOutput();
+
+    auto sendUseItem = [&](int hand, int seq) {
+      Writer u;
+      u.varInt(hand);
+      u.varInt(seq);
+      u.f32(0.0f);
+      u.f32(0.0f);
+      session.receive(
+          frame(protocol.packet("play", "serverbound", "use_item"), u.data));
+    };
+
+    sendUseItem(0, 1);
+    require(session.inventory()[0].empty(),
+            "F2-R1A: valid knowledge book consumed in Survival");
+    require(prog.recipeBook().contains("minecraft:oak_planks"),
+            "F2-R1A: valid knowledge book unlocks minecraft:oak_planks");
+    require(prog.stats().getValue(StatCategory::Used,
+                                  "minecraft:knowledge_book") == 1,
+            "F2-R1A: valid knowledge book increments Used stat");
+    const int recipeBookAddId =
+        protocol.packet("play", "clientbound", "recipe_book_add");
+    bool sawRecipeAdd = false;
+    for (const auto &f : session.takeOutput()) {
+      if (readPacketId(f) == recipeBookAddId)
+        sawRecipeAdd = true;
+    }
+    require(sawRecipeAdd,
+            "F2-R1A: valid knowledge book emits recipe_book_add packet");
+
+    // Invalid knowledge book in Survival: still consumes 1 book, unlocks nothing,
+    // does not increment Used stat.
+    auto badComp = std::make_shared<ItemComponentData>();
+    badComp->extraComponents["minecraft:recipes"] =
+        nbt::Tag::makeList(8, {nbt::Tag::makeString("minecraft:no_such_recipe")});
+    ItemStack badBook(Items::KNOWLEDGE_BOOK, 1, badComp);
+    session.playerEntity()->setInventoryItem(0, badBook);
+    (void)session.takeOutput();
+    sendUseItem(0, 2);
+    require(session.inventory()[0].empty(),
+            "F2-R1A: invalid knowledge book still consumed in Survival");
+    require(prog.stats().getValue(StatCategory::Used,
+                                  "minecraft:knowledge_book") == 1,
+            "F2-R1A: invalid knowledge book does not increment Used stat");
   }
 
   // 2. S5A-P1-19: survival block break calls onBlockMined and block place calls onBlockPlaced.

@@ -14,20 +14,72 @@ bool DataPackState::isDisabled(std::string_view id) const noexcept {
          disabledPacks.end();
 }
 
+bool DataPackState::isDiscovered(std::string_view id) const noexcept {
+  return std::find(discoveredPacks.begin(), discoveredPacks.end(), id) !=
+         discoveredPacks.end();
+}
+
+bool DataPackState::isAvailableUnselected(std::string_view id) const noexcept {
+  return !isEnabled(id) && (isDisabled(id) || isDiscovered(id));
+}
+
 bool DataPackState::isFeaturePack(std::string_view id) const noexcept {
   return featurePacks.find(id) != featurePacks.end();
+}
+
+std::vector<std::string> DataPackState::availableUnselectedPacks() const {
+  std::vector<std::string> out;
+  out.reserve(disabledPacks.size() + discoveredPacks.size());
+  for (const std::string &pack : disabledPacks) {
+    if (!isEnabled(pack) &&
+        std::find(out.begin(), out.end(), pack) == out.end()) {
+      out.push_back(pack);
+    }
+  }
+  for (const std::string &pack : discoveredPacks) {
+    if (!isEnabled(pack) &&
+        std::find(out.begin(), out.end(), pack) == out.end()) {
+      out.push_back(pack);
+    }
+  }
+  return out;
 }
 
 void DataPackState::discoverNewPacks() {
   if (!discoverPacks)
     return;
-  // Aligns with 26.1 PackRepository.reload() + DataPackCommand.list*Packs:
-  // discovering new packs refreshes the available/unselected discovery view
-  // WITHOUT mutating the currently enabled/selected pack list.
+  // Aligns with 26.1 PackRepository.reload() + DataPackCommand.list*Packs +
+  // ReloadCommand.discoverNewPacks: refresh discovered unselected packs WITHOUT
+  // mutating enabledPacks or explicitly disabledPacks.
   const auto available = discoverPacks();
+  std::vector<std::string> nextDiscovered;
+  nextDiscovered.reserve(available.size());
   for (const std::string &pack : available) {
-    if (!isDisabled(pack) && !isEnabled(pack))
-      disabledPacks.push_back(pack);
+    if (!isEnabled(pack) && !isDisabled(pack) &&
+        std::find(nextDiscovered.begin(), nextDiscovered.end(), pack) ==
+            nextDiscovered.end()) {
+      nextDiscovered.push_back(pack);
+    }
+  }
+  discoveredPacks = std::move(nextDiscovered);
+}
+
+void DataPackState::configureSafeMode(
+    std::span<const std::string> discoveredOnDisk) {
+  // Matches 26.1 MinecraftServer.configurePackRepository(safeMode=true) ->
+  // configureRepositoryWithSelection(..., List.of("vanilla"), ..., disableInactive=false):
+  // enabled = {"vanilla"}, disabled = {} (so saving level.dat in safeMode does not
+  // mark previously enabled packs as disabled on the next normal boot).
+  enabledPacks = {"vanilla"};
+  disabledPacks.clear();
+  discoveredPacks.clear();
+  discoveredPacks.reserve(discoveredOnDisk.size());
+  for (const std::string &pack : discoveredOnDisk) {
+    if (pack != "vanilla" &&
+        std::find(discoveredPacks.begin(), discoveredPacks.end(), pack) ==
+            discoveredPacks.end()) {
+      discoveredPacks.push_back(pack);
+    }
   }
 }
 

@@ -1506,6 +1506,15 @@ void testStructureBlockFeedbackMessages(const ProtocolData &data) {
           "S5A-P1-22: invalid identifier emits invalid_structure_name");
   require(structureBlockEntityAt(world, pos)->structureName.empty(),
           "S5A-P1-22: invalid identifier clears structureName");
+
+  // 6. Namespace ".." is rejected per Identifier.isValidNamespace (Identifier.java:233).
+  pkt.name = "..:escape";
+  require(sendAndReadChatKey(pkt, arg0) ==
+                  "structure_block.invalid_structure_name" &&
+              arg0 == "..:escape",
+          "Identifier.java:233: namespace '..' rejected in structure block name");
+  require(structureBlockEntityAt(world, pos)->structureName.empty(),
+          "Identifier.java:233: rejected '..' namespace keeps structureName empty");
 }
 
 } // namespace

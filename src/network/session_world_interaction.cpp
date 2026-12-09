@@ -1159,9 +1159,6 @@ void Session::useItemOn(Reader &in) {
   } else if (canInteract(clicked) && !held.empty() && isBucketItem(held.id())) {
     // BucketItem uses server-side raycast on use_item, not block placement.
   } else if (canInteract(clicked) && canInteract(target) && !held.empty() &&
-             isUnderSpawnProtection(target)) {
-    sendSpawnProtectionMessage(target);
-  } else if (canInteract(clicked) && canInteract(target) && !held.empty() &&
              canReplaceForPlacement(world_->getBlock(target), held, hitY, face,
                                     clickedReplaceable, sneaking_)) {
     const std::string placeBlockId(placementBlockNameForItem(held.id()));
@@ -1506,11 +1503,52 @@ void Session::useItem(Reader &in) {
     params.findOrConsumeProjectile = [&](bool consume) {
       return findOrConsumeArrow(consume);
     };
+    std::vector<std::string> knowledgeBookRecipes;
+    if (heldDef == &Items::KNOWLEDGE_BOOK && held.components &&
+        !itemIsComponentRemoved(held, "minecraft:recipes")) {
+      const nbt::Tag *recipesTag = nullptr;
+      if (const auto it = held.components->extraComponents.find("minecraft:recipes");
+          it != held.components->extraComponents.end()) {
+        recipesTag = &it->second;
+      } else if (const auto it2 = held.components->extraComponents.find("recipes");
+                 it2 != held.components->extraComponents.end()) {
+        recipesTag = &it2->second;
+      }
+      if (recipesTag && recipesTag->isList()) {
+        knowledgeBookRecipes.reserve(recipesTag->asList().size());
+        for (const auto &entry : recipesTag->asList()) {
+          if (!entry.isString())
+            continue;
+          std::string norm(entry.asStringView());
+          if (norm.empty())
+            continue;
+          if (norm.find(':') == std::string::npos)
+            norm.insert(0, "minecraft:");
+          knowledgeBookRecipes.push_back(std::move(norm));
+        }
+      }
+    }
     ItemStack updated = held;
     const ItemUseResult res = useItemInAir(*world_, updated, params);
+    // Matches Java 26.1 KnowledgeBookItem.use (KnowledgeBookItem.java:26-53):
+    // knowledge books consume 1 item in Survival BEFORE recipe validation, so
+    // commit the consumed stack even when useItemInAir returns Fail.
+    if (updated != held &&
+        (res.consumesAction() || heldDef == &Items::KNOWLEDGE_BOOK)) {
+      setSlot(handSlot, std::move(updated));
+    }
     if (res.consumesAction()) {
-      if (updated != held)
-        setSlot(handSlot, std::move(updated));
+      if (heldDef == &Items::KNOWLEDGE_BOOK &&
+          res.outcome == InteractionOutcome::Success && progression_) {
+        (void)progression_->awardRecipes(knowledgeBookRecipes,
+                                         /*queueForDirtyFlush=*/true);
+        progression_->stats().increment(StatCategory::Used,
+                                        "minecraft:knowledge_book", 1);
+        for (const Bytes &frameBytes : progression_->flushDirtyFrames(
+                 data_, world_->rules.showAdvancementMessages)) {
+          sendSyncedPacket(frameBytes);
+        }
+      }
       if (heldDef &&
           (heldDef->behavior() == ItemBehaviorKind::WritableBook ||
            heldDef->behavior() == ItemBehaviorKind::WrittenBook)) {

@@ -213,19 +213,6 @@ bool nbtEqualRecursive(const nbt::Tag &a, const nbt::Tag &b) {
   }
 }
 
-void mergeCompoundNbt(nbt::Tag &dst, const nbt::Tag &patch) {
-  if (!dst.isCompound() || !patch.isCompound())
-    return;
-  for (const auto &[key, val] : patch.asCompound()) {
-    nbt::Tag *existing = dst.get(key);
-    if (existing && existing->isCompound() && val.isCompound()) {
-      mergeCompoundNbt(*existing, val);
-    } else {
-      dst.put(key, val);
-    }
-  }
-}
-
 bool applyBlockEntityNbtAt(World &world, Pos pos, const BlockState &state,
                            const nbt::Tag &rawNbt) {
   if (!state.block().hasBlockEntity())
@@ -253,9 +240,10 @@ bool placeBlockInput(World &world, Pos pos, const BlockStateInput &input,
   if (input.place(world, pos, flags))
     return true;
   // Matches BlockInput.place (BlockInput.java:80-102): when the block state
-  // already matches and block-entity NBT is provided, merge onto the existing
-  // block entity and compare before vs after; only report changed if NBT
-  // actually mutated.
+  // already matches and block-entity NBT is provided, reload the block entity
+  // cleanly from the supplied NBT (do NOT merge onto existing fields, so e.g.
+  // `chest{}` clears existing `Items`), then compare before vs after and only
+  // report changed if the saved NBT actually mutated.
   if (!isInWorldBounds(world, pos) || !world.isLoaded(pos))
     return false;
   const BlockState existing = world.getBlock(pos);
@@ -263,17 +251,17 @@ bool placeBlockInput(World &world, Pos pos, const BlockStateInput &input,
       existing.block().hasBlockEntity()) {
     if (auto existingBe = world.getBlockEntity(pos)) {
       const nbt::Tag before = saveBlockEntityWithId(*existingBe);
-      nbt::Tag merged = before;
-      mergeCompoundNbt(merged, *input.nbt);
-      merged.put("x", nbt::Tag::makeInt(pos.x));
-      merged.put("y", nbt::Tag::makeInt(pos.y));
-      merged.put("z", nbt::Tag::makeInt(pos.z));
+      nbt::Tag fresh =
+          input.nbt->isCompound() ? *input.nbt : nbt::Tag::makeCompound();
+      fresh.put("x", nbt::Tag::makeInt(pos.x));
+      fresh.put("y", nbt::Tag::makeInt(pos.y));
+      fresh.put("z", nbt::Tag::makeInt(pos.z));
       const auto &desc =
           blockEntityTypeDesc(existing.block().blockEntityType());
-      if (!desc.id.empty() && !merged.get("id")) {
-        merged.put("id", nbt::Tag::makeString(desc.id));
+      if (!desc.id.empty()) {
+        fresh.put("id", nbt::Tag::makeString(desc.id));
       }
-      auto updatedBe = loadBlockEntityFromNbt(merged, existing);
+      auto updatedBe = loadBlockEntityFromNbt(fresh, existing);
       if (!updatedBe)
         return false;
       const nbt::Tag after = saveBlockEntityWithId(*updatedBe);
@@ -2382,16 +2370,20 @@ void registerRecipeCommand(Dispatcher &dispatcher) {
     // players, while the command still returns `total`.
     int selectedRecipeCount = 1;
     if (isWildcard) {
+      int regCount = 0;
       if (World *w = resolveWorld(ctx, src)) {
         const RecipeRegistry &reg = w->recipes();
-        const std::size_t regCount =
+        const std::size_t vectorCount =
             reg.craftingRecipeCount() + reg.cookingRecipeCount() +
-            reg.stonecutterRecipeCount() + reg.smithingRecipeCount();
-        selectedRecipeCount =
-            regCount > 0 ? static_cast<int>(regCount) : maxPerPlayer;
-      } else {
-        selectedRecipeCount = maxPerPlayer;
+            reg.stonecutterRecipeCount() + reg.smithingRecipeCount() +
+            (reg.hasRepairItemRecipe() ? std::size_t{1} : std::size_t{0});
+        const std::size_t totalLoaded =
+            std::max(reg.diagnostics().loadedCount, vectorCount);
+        regCount = static_cast<int>(totalLoaded);
       }
+      // Include datapack recipes active in modifyRecipes even if they outnumber
+      // the world's RecipeRegistry count.
+      selectedRecipeCount = std::max(regCount, maxPerPlayer);
     }
     const std::string countStr = std::to_string(selectedRecipeCount);
     if (players.size() == 1) {

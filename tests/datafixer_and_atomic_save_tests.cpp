@@ -983,6 +983,26 @@ void testHeightmapUpgradeDimensionsAndClamping() {
                 !flatOw.value.contains("blending_data") &&
                 flatOw.value.get("Status")->asStringView() == "minecraft:full",
             "S4C-R-P0-1: superflat Overworld must NOT generate below_zero_retrogen");
+
+    // Tiny Polish: DV 4295 BlendingDataFix must erase legacy old_noise /
+    // blending_data even when __context.generator == "minecraft:flat".
+    nbt::RootTag flatOldNoise = makeModernChunkRoot(0, 0, "minecraft:stone");
+    flatOldNoise.value.put("DataVersion", nbt::Tag::makeInt(4294));
+    nbt::Tag flatCtx = nbt::Tag::makeCompound();
+    flatCtx.put("dimension", nbt::Tag::makeString("minecraft:overworld"));
+    flatCtx.put("generator", nbt::Tag::makeString("minecraft:flat"));
+    flatOldNoise.value.put("__context", std::move(flatCtx));
+    nbt::Tag legacyBlend = nbt::Tag::makeCompound();
+    legacyBlend.put("min_section", nbt::Tag::makeInt(-4));
+    legacyBlend.put("max_section", nbt::Tag::makeInt(20));
+    legacyBlend.put("old_noise", nbt::Tag::makeByte(1));
+    flatOldNoise.value.put("blending_data", std::move(legacyBlend));
+    require(DataFixer::defaultFixer().upgrade(FixDomain::Chunk,
+                                              flatOldNoise.value, 4295),
+            "DV 4294 -> 4295 flat chunk upgrade");
+    const nbt::Tag *flatBlendAfter = flatOldNoise.value.get("blending_data");
+    require(flatBlendAfter == nullptr || !flatBlendAfter->contains("old_noise"),
+            "DV 4295 BlendingDataFix strips legacy old_noise on flat generator chunks");
   }
 
   // 7. Versioned ChunkDeleteLightFix at DV 3451 and DV 4537.

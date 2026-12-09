@@ -695,6 +695,22 @@ void testWorldBorderScoreboardBossBarAndLeashObservers() {
       bars.create("custom:test", nbt::Tag::makeString("Test"), "Test");
   B6_CHECK(bar != nullptr);
   bar->value = 50;
+  B6_CHECK(std::fabs(bar->progress() - 0.5f) < 1e-6f);
+  // F2-R4: CustomBossEvent progress edge cases (max == 0 and max < 0).
+  bar->value = 1;
+  bar->max = 0;
+  B6_CHECK(bar->progress() == 1.0f);
+  bar->value = 0;
+  bar->max = 0;
+  B6_CHECK(bar->progress() == 0.0f);
+  bar->value = -1;
+  bar->max = 0;
+  B6_CHECK(bar->progress() == 0.0f);
+  bar->value = -3;
+  bar->max = -6;
+  B6_CHECK(std::fabs(bar->progress() - 0.5f) < 1e-6f);
+  bar->value = 50;
+  bar->max = 100;
   bars.notifyUpdated("custom:test", BossBarManager::kOpSyncPlayers);
   bars.notifyUpdated("custom:test", 2);
   B6_CHECK(bars.remove("custom:test"));

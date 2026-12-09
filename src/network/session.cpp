@@ -4062,12 +4062,8 @@ void Session::runCommand(std::string_view line) {
       return 0;
     };
   }
-  if (commands_->run(line, source, runCtx) < 0) {
-    if (!source.messages.empty()) {
-      for (const auto &message : source.messages)
-        sendCommandMessage(message);
-      return;
-    }
+  const int rc = commands_->run(line, source, runCtx);
+  if (rc < 0 && source.messages.empty() && !source.hadFailure) {
     // The client parses against the exported tree before sending, so this is a
     // malformed or unknown line: brigadier would answer with a syntax error.
     Writer out;
@@ -4078,7 +4074,7 @@ void Session::runCommand(std::string_view line) {
   }
   for (const auto &message : source.messages) {
     sendCommandMessage(message);
-    if (message.broadcast && !source.silent &&
+    if (!source.hadFailure && message.broadcast && !source.silent &&
         (!world_ || world_->rules.sendCommandFeedback)) {
       const std::string senderName =
           source.name.empty() ? std::string("Server") : source.name;
@@ -4603,7 +4599,22 @@ void Session::performRespawn() {
     playerEntity_->triggerOnDeathMobEffects(*world_);
   if (ticketTransfer && targetWorld != world_)
     ticketTransfer(spawnPos);
-  playerEntity_->resetForRespawn(spawnPos, spawnYaw, spawnPitch);
+  if (!endExitRespawn) {
+    playerEntity_->resetForRespawn(spawnPos, spawnYaw, spawnPitch);
+  } else {
+    // Matches 26.1 ServerPlayer.restoreFrom(oldPlayer, restoreAll=true)
+    // (ServerPlayer.java:1578-1595) + ServerGamePacketListenerImpl.java:1847-1853:
+    // End credits exit keeps living player health, foodData, and active effects.
+    playerEntity_->resetFallDistance();
+    playerEntity_->clearFire();
+    playerEntity_->clearFreeze();
+    if (world_)
+      playerEntity_->stopFallFlying(*world_);
+    playerEntity_->setSprinting(false);
+    playerEntity_->setPose(Pose::Standing);
+    playerEntity_->yBodyRot = spawnYaw;
+    playerEntity_->yBodyRotO = spawnYaw;
+  }
   switchOrRespawnDimension(*targetWorld, *targetStem, spawnPos, spawnYaw,
                            spawnPitch, {}, dataToKeep);
   resetMovePosition();

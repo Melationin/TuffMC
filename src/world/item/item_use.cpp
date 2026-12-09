@@ -2367,9 +2367,9 @@ ItemUseResult knowledgeBookUse(World &world, const Item &, ItemStack &stack,
       return {InteractionOutcome::Fail, {}, {}};
   }
 
-  // TODO: Dispatch awarded recipeIds to ServerRecipeBook::applyKnowledgeBook
-  // and record StatCategory::Used("minecraft:knowledge_book") once player-level
-  // progression callbacks are exposed on ServerPlayer/WorldObservers.
+  // Awarding recipes and StatCategory::Used("minecraft:knowledge_book") on
+  // Success (and committing the consumed hand stack even on Fail in survival)
+  // are handled by the session interaction layer.
   return {InteractionOutcome::Success, {}, {}};
 }
 

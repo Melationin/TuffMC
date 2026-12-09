@@ -4009,7 +4009,7 @@ int runServer(int argc, char **argv) {
             serverDataPacks.enabledPacks.push_back(packId);
         }
       }
-      if (worldSet) {
+      if (worldSet && !safeMode) {
         const nbt::Tag *dataTag = worldSet->metadata().levelRoot.value.get("Data");
         const nbt::Tag *dpTag =
             (dataTag && dataTag->isCompound()) ? dataTag->get("DataPacks") : nullptr;
@@ -4028,12 +4028,10 @@ int runServer(int argc, char **argv) {
             }
           }
         };
-        if (safeMode)
-          collectDisabledFromList(
-              (dpTag && dpTag->isCompound()) ? dpTag->get("Enabled") : nullptr);
         collectDisabledFromList(
             (dpTag && dpTag->isCompound()) ? dpTag->get("Disabled") : nullptr);
       }
+      std::vector<std::string> safeModeDiscoveredIds;
       if (!datapacksDir.empty() && std::filesystem::is_directory(datapacksDir)) {
         std::vector<std::pair<std::string, std::filesystem::path>> discovered;
         std::error_code ec;
@@ -4053,11 +4051,19 @@ int runServer(int argc, char **argv) {
                   [](const auto &a, const auto &b) { return a.first < b.first; });
         for (const auto &[id, path] : discovered) {
           packPathsById[id] = path;
-          if (!serverDataPacks.isEnabled(id) &&
-              !serverDataPacks.isDisabled(id)) {
+          if (safeMode) {
+            safeModeDiscoveredIds.push_back(id);
+          } else if (!serverDataPacks.isEnabled(id) &&
+                     !serverDataPacks.isDisabled(id)) {
             serverDataPacks.disabledPacks.push_back(id);
           }
         }
+      }
+      if (safeMode) {
+        // Matches 26.1 MinecraftServer.configurePackRepository(safeMode=true):
+        // select {"vanilla"} with an EMPTY disabled list so saving level.dat in
+        // safe mode does not permanently disable previously enabled datapacks.
+        serverDataPacks.configureSafeMode(safeModeDiscoveredIds);
       }
       serverDataPacks.discoverPacks = [&, datapacksDir]() {
         std::vector<std::string> found;
@@ -4184,16 +4190,31 @@ int runServer(int argc, char **argv) {
       }
       serverDataPacks.enabledPacks = committedEnabled;
       serverDataPacks.disabledPacks = committedDisabled;
+      serverDataPacks.discoveredPacks.clear();
       for (World *rw : allRuntimeWorlds()) {
         rw->dataPacks().enabledPacks = committedEnabled;
         rw->dataPacks().disabledPacks = committedDisabled;
+        rw->dataPacks().discoveredPacks.clear();
       }
       if (worldSet) {
         writeDataPacksToLevelRoot(worldSet->metadata().levelRoot,
                                   committedEnabled, committedDisabled);
         metadataDirty = true;
         if (!readOnlyMode && !ticketedWorldPath.empty()) {
-          saveWorldMetadata(ticketedWorldPath, worldSet->metadata());
+          try {
+            saveWorldMetadata(ticketedWorldPath, worldSet->metadata());
+          } catch (const std::exception &e) {
+            if (serverLogger) {
+              serverLogger->warn(
+                  "Server thread",
+                  std::string("Failed to save level.dat after datapack reload: ") +
+                      e.what());
+            } else {
+              std::cerr << "[Server thread/WARN]: Failed to save level.dat "
+                           "after datapack reload: "
+                        << e.what() << std::endl;
+            }
+          }
         }
       }
       for (auto &c : connections) {
@@ -5408,7 +5429,8 @@ int runServer(int argc, char **argv) {
             source.world = &world;
             source.position = options.spawn;
           }
-          if (commands.run(line, source, commandContext) < 0) {
+          const int rc = commands.run(line, source, commandContext);
+          if (rc < 0 && source.messages.empty() && !source.hadFailure) {
             std::cout << "Unknown or incomplete command: " << line << std::endl;
             continue;
           }
@@ -5928,8 +5950,11 @@ int runServer(int argc, char **argv) {
                   kickConnection(*c, "You have been idle for too long!");
                   continue;
                 }
-                if (tickRate.runsNormally()) {
-                  c->progression.onTick(*player, &c->session->world());
+                // Session::tick already runs progression_->onTick once per
+                // server tick (including while /tick freeze holds gameTime
+                // constant, matching ServerGamePacketListenerImpl.tickPlayer).
+                // Drain pending advancement rewards/announcements here.
+                {
                   const int rewardXp = c->progression.takePendingRewardExperience();
                   if (rewardXp > 0)
                     player->giveExperiencePoints(rewardXp);

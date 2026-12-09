@@ -1985,6 +1985,7 @@ int executeReload(const Context &ctx, Source &src) {
   DataPackState *packs = resolveDataPacks(ctx, src);
   std::vector<std::string> prevEnabled;
   std::vector<std::string> prevDisabled;
+  std::vector<std::string> prevDiscovered;
   std::vector<std::string> candidateEnabled{"vanilla"};
   if (packs) {
     // Aligns with 26.1 ReloadCommand.discoverNewPacks + MinecraftServer.reloadResources:
@@ -1992,6 +1993,7 @@ int executeReload(const Context &ctx, Source &src) {
     // commit ONLY if the reload succeeds (rolling back cleanly on failure).
     prevEnabled = packs->enabledPacks;
     prevDisabled = packs->disabledPacks;
+    prevDiscovered = packs->discoveredPacks;
     candidateEnabled = packs->enabledPacks;
     if (packs->discoverPacks) {
       const auto available = packs->discoverPacks();
@@ -2015,9 +2017,19 @@ int executeReload(const Context &ctx, Source &src) {
     if (packs) {
       packs->enabledPacks = std::move(prevEnabled);
       packs->disabledPacks = std::move(prevDisabled);
+      packs->discoveredPacks = std::move(prevDiscovered);
     }
     src.failure("commands.reload.failure");
     return 0;
+  }
+  if (packs) {
+    packs->discoveredPacks.erase(
+        std::remove_if(packs->discoveredPacks.begin(),
+                       packs->discoveredPacks.end(),
+                       [&](const std::string &id) {
+                         return packs->isEnabled(id) || packs->isDisabled(id);
+                       }),
+        packs->discoveredPacks.end());
   }
   src.success("commands.reload.success", {}, true);
   return 0;
@@ -2048,17 +2060,18 @@ int listAvailablePacks(const Context &ctx, Source &src) {
     src.success("commands.datapack.list.available.none", {}, false);
     return 0;
   }
-  // Refreshes available/unselected discovery view without mutating enabledPacks.
+  // Refreshes available/unselected discovery view without mutating enabledPacks
+  // or explicitly disabledPacks (DataPackCommand.java:248-267).
   packs->discoverNewPacks();
-  if (packs->disabledPacks.empty()) {
+  const auto available = packs->availableUnselectedPacks();
+  if (available.empty()) {
     src.success("commands.datapack.list.available.none", {}, false);
     return 0;
   }
   src.success("commands.datapack.list.available.success",
-              {std::to_string(packs->disabledPacks.size()),
-               joinPackList(packs->disabledPacks)},
+              {std::to_string(available.size()), joinPackList(available)},
               false);
-  return static_cast<int>(packs->disabledPacks.size());
+  return static_cast<int>(available.size());
 }
 
 enum class PackInsertMode { Default, First, Last, Before, After };
@@ -2070,13 +2083,17 @@ int executeEnablePack(const Context &ctx, Source &src, const std::string &name,
     src.failure("commands.datapack.unknown", {name});
     return 0;
   }
+  packs->discoverNewPacks();
   if (packs->isEnabled(name)) {
     src.failure("commands.datapack.enable.failed", {name});
     return 0;
   }
   auto disIt = std::find(packs->disabledPacks.begin(),
                          packs->disabledPacks.end(), name);
-  if (disIt == packs->disabledPacks.end()) {
+  auto discIt = std::find(packs->discoveredPacks.begin(),
+                          packs->discoveredPacks.end(), name);
+  if (disIt == packs->disabledPacks.end() &&
+      discIt == packs->discoveredPacks.end()) {
     src.failure("commands.datapack.unknown", {name});
     return 0;
   }
@@ -2085,7 +2102,7 @@ int executeEnablePack(const Context &ctx, Source &src, const std::string &name,
   if (mode == PackInsertMode::First) {
     insertIdx = 0;
   } else if (mode == PackInsertMode::Before || mode == PackInsertMode::After) {
-    if (packs->isDisabled(existing)) {
+    if (packs->isAvailableUnselected(existing)) {
       src.failure("commands.datapack.disable.failed", {existing});
       return 0;
     }
@@ -2101,7 +2118,11 @@ int executeEnablePack(const Context &ctx, Source &src, const std::string &name,
 
   const auto prevEnabled = packs->enabledPacks;
   const auto prevDisabled = packs->disabledPacks;
-  packs->disabledPacks.erase(disIt);
+  const auto prevDiscovered = packs->discoveredPacks;
+  if (disIt != packs->disabledPacks.end())
+    packs->disabledPacks.erase(disIt);
+  if (discIt != packs->discoveredPacks.end())
+    packs->discoveredPacks.erase(discIt);
   packs->enabledPacks.insert(
       packs->enabledPacks.begin() + static_cast<std::ptrdiff_t>(insertIdx),
       name);
@@ -2109,6 +2130,7 @@ int executeEnablePack(const Context &ctx, Source &src, const std::string &name,
   if (!invokePackReload(ctx, *packs)) {
     packs->enabledPacks = prevEnabled;
     packs->disabledPacks = prevDisabled;
+    packs->discoveredPacks = prevDiscovered;
     src.failure("commands.reload.failure");
     return 0;
   }
@@ -2123,7 +2145,8 @@ int executeDisablePack(const Context &ctx, Source &src,
     src.failure("commands.datapack.unknown", {name});
     return 0;
   }
-  if (packs->isDisabled(name)) {
+  packs->discoverNewPacks();
+  if (packs->isAvailableUnselected(name)) {
     src.failure("commands.datapack.disable.failed", {name});
     return 0;
   }
@@ -2140,12 +2163,18 @@ int executeDisablePack(const Context &ctx, Source &src,
 
   const auto prevEnabled = packs->enabledPacks;
   const auto prevDisabled = packs->disabledPacks;
+  const auto prevDiscovered = packs->discoveredPacks;
   packs->enabledPacks.erase(enIt);
+  packs->discoveredPacks.erase(
+      std::remove(packs->discoveredPacks.begin(), packs->discoveredPacks.end(),
+                  name),
+      packs->discoveredPacks.end());
   packs->disabledPacks.push_back(name);
 
   if (!invokePackReload(ctx, *packs)) {
     packs->enabledPacks = prevEnabled;
     packs->disabledPacks = prevDisabled;
+    packs->discoveredPacks = prevDiscovered;
     src.failure("commands.reload.failure");
     return 0;
   }
@@ -2664,7 +2693,8 @@ void registerDataPackCommand(Dispatcher &dispatcher) {
     const DataPackState *packs =
         ctx ? resolveDataPacks(*ctx, mutableSrc)
             : (src.world ? &src.world->dataPacks() : nullptr);
-    return packs ? packs->disabledPacks : std::vector<std::string>{};
+    return packs ? packs->availableUnselectedPacks()
+                 : std::vector<std::string>{};
   };
 
   dispatcher.registerCommand(

@@ -787,11 +787,11 @@ bool isAllowedToStartSnbtUnquoted(char c) noexcept {
   return !((c >= '0' && c <= '9') || c == '.' || c == '+' || c == '-');
 }
 
-// Matches Java 26.1 UUID.fromString + UUIDUtil.uuidToIntArray
-// (SnbtOperations.java:54-73, UUIDUtil.java:61-69).
+// Matches Java 26.1 java.util.UUID.fromString + UUIDUtil.uuidToIntArray
+// (SnbtOperations.java:54-73, UUIDUtil.java:61-69): accepts 5 dash-separated
+// hex groups each up to 16 hex digits, combined via the same shifts/ORs.
 bool parseSnbtUuidString(std::string_view s,
                          std::array<std::int32_t, 4> &out) noexcept {
-  static constexpr std::array<std::size_t, 5> kMaxGroupLens = {8, 4, 4, 4, 12};
   std::array<std::uint64_t, 5> groups{};
   std::size_t pos = 0;
   for (std::size_t g = 0; g < 5; ++g) {
@@ -802,7 +802,7 @@ bool parseSnbtUuidString(std::string_view s,
       return false;
     const std::string_view part =
         (g < 4) ? s.substr(pos, dash - pos) : s.substr(pos);
-    if (part.empty() || part.size() > kMaxGroupLens[g])
+    if (part.empty() || part.size() > 16)
       return false;
     std::uint64_t val = 0;
     for (char ch : part) {
@@ -821,14 +821,27 @@ bool parseSnbtUuidString(std::string_view s,
     if (g < 4)
       pos = dash + 1;
   }
-  const std::uint64_t msb =
-      (groups[0] << 32) | (groups[1] << 16) | groups[2];
+  std::uint64_t msb = groups[0];
+  msb = (msb << 16) | groups[1];
+  msb = (msb << 16) | groups[2];
   const std::uint64_t lsb = (groups[3] << 48) | groups[4];
   out[0] = static_cast<std::int32_t>(msb >> 32);
   out[1] = static_cast<std::int32_t>(msb & 0xFFFFFFFFULL);
   out[2] = static_cast<std::int32_t>(lsb >> 32);
   out[3] = static_cast<std::int32_t>(lsb & 0xFFFFFFFFULL);
   return true;
+}
+
+// Matches Java Number.byteValue() = (byte)intValue() used by
+// DynamicOps.getBooleanValue on NbtOps (SnbtOperations.java:45-53).
+std::int8_t javaDoubleToByte(double d) noexcept {
+  if (std::isnan(d))
+    return 0;
+  if (d >= 2147483647.0)
+    return static_cast<std::int8_t>(std::numeric_limits<std::int32_t>::max());
+  if (d <= -2147483648.0)
+    return static_cast<std::int8_t>(std::numeric_limits<std::int32_t>::min());
+  return static_cast<std::int8_t>(static_cast<std::int32_t>(d));
 }
 
 std::optional<nbt::Tag> parseSnbtValueImpl(StringReader &reader, int depth,
@@ -902,9 +915,10 @@ std::optional<nbt::Tag> parseSnbtValueImpl(StringReader &reader, int depth,
     if (token == "bool" && args.size() == 1) {
       const nbt::Tag &arg = args[0];
       if (arg.isInteger())
-        return nbt::Tag::makeByte(arg.asNumber() != 0 ? 1 : 0);
+        return nbt::Tag::makeByte(
+            static_cast<std::int8_t>(arg.asNumber()) != 0 ? 1 : 0);
       if (arg.isFloat() || arg.isDouble())
-        return nbt::Tag::makeByte(arg.asReal() != 0.0 ? 1 : 0);
+        return nbt::Tag::makeByte(javaDoubleToByte(arg.asReal()) != 0 ? 1 : 0);
       reader.setCursor(start);
       reader.setError(err, "snbt.parser.expected_number_or_boolean", {},
                       "Expected number or boolean argument for bool()");

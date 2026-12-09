@@ -1299,16 +1299,19 @@ void testBatch3DataPackListingRollbackAndMaxWorldSize() {
   Dispatcher dispatcher;
   registerVanillaCommands(dispatcher);
 
-  // 1. S5B-P1-9: /datapack list must discover new packs into available/disabled
-  //    WITHOUT mutating enabledPacks.
+  // 1. S5B-P1-9 + F1-R2: /datapack list surfaces newly discovered packs in
+  //    available output WITHOUT mutating enabledPacks or disabledPacks, so a
+  //    subsequent /reload still discovers and enables them (while explicitly
+  //    disabled packs stay disabled across /reload).
   {
     World world;
     Context ctx;
     ctx.world = &world;
     world.dataPacks().enabledPacks = {"vanilla"};
-    world.dataPacks().disabledPacks.clear();
+    world.dataPacks().disabledPacks = {"file/explicitly_disabled"};
     world.dataPacks().discoverPacks = []() {
-      return std::vector<std::string>{"vanilla", "file/newly_dropped"};
+      return std::vector<std::string>{"vanilla", "file/explicitly_disabled",
+                                      "file/newly_dropped"};
     };
     Source admin = opSource(world);
 
@@ -1317,13 +1320,28 @@ void testBatch3DataPackListingRollbackAndMaxWorldSize() {
                 world.dataPacks().enabledPacks ==
                     std::vector<std::string>{"vanilla"},
             "S5B-P1-9: /datapack list enabled does not mutate enabledPacks");
-    require(runCmd(dispatcher, admin, ctx, "datapack list available") == 1 &&
+    require(runCmd(dispatcher, admin, ctx, "datapack list available") == 2 &&
                 hasMsg(admin, "commands.datapack.list.available.success") &&
+                findMsg(admin, "commands.datapack.list.available.success")
+                        .args.size() == 2 &&
+                findMsg(admin, "commands.datapack.list.available.success")
+                        .args[1]
+                        .find("[file/newly_dropped]") != std::string::npos &&
                 world.dataPacks().enabledPacks ==
                     std::vector<std::string>{"vanilla"} &&
                 world.dataPacks().disabledPacks ==
-                    std::vector<std::string>{"file/newly_dropped"},
-            "S5B-P1-9: /datapack list available surfaces new pack without enabling it");
+                    std::vector<std::string>{"file/explicitly_disabled"},
+            "F1-R2: /datapack list available surfaces newly discovered pack without marking it disabled");
+
+    // Subsequent /reload must discover and enable file/newly_dropped while
+    // keeping file/explicitly_disabled disabled!
+    require(runCmd(dispatcher, admin, ctx, "reload") == 0 &&
+                hasMsg(admin, "commands.reload.success") &&
+                world.dataPacks().enabledPacks ==
+                    std::vector<std::string>({"vanilla", "file/newly_dropped"}) &&
+                world.dataPacks().disabledPacks ==
+                    std::vector<std::string>{"file/explicitly_disabled"},
+            "F1-R2: /reload after /datapack list still enables newly discovered pack");
   }
 
   // 2. S5B-P1-9: /reload rolls back newly discovered packs cleanly on reload failure

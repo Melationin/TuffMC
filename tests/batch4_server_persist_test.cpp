@@ -763,6 +763,38 @@ void testDataPackSelectionSafeModeAndPersistence(
                 dp.isDisabled("file/disabled_pack") &&
                 dp.isDisabled("file/auto_pack"),
             "S5B-P1-7: safeMode forces enabled={vanilla} and disables other packs");
+
+    // F1-R3: Server-level --safeMode configures enabled={"vanilla"} with an
+    // EMPTY disabled list (keeping on-disk packs in discoveredPacks only), so
+    // saving level.dat during a safe-mode run does NOT leave previously enabled
+    // packs disabled on the next normal boot (MinecraftServer.java:1606-1607,1697).
+    DataPackState serverSafePacks;
+    serverSafePacks.configureSafeMode(
+        std::vector<std::string>{"file/auto_pack", "file/disabled_pack"});
+    require(serverSafePacks.enabledPacks == std::vector<std::string>{"vanilla"} &&
+                serverSafePacks.disabledPacks.empty() &&
+                serverSafePacks.availableUnselectedPacks() ==
+                    std::vector<std::string>({"file/auto_pack",
+                                              "file/disabled_pack"}),
+            "F1-R3: configureSafeMode selects vanilla only with empty disabledPacks");
+    safeSet.overworld()->world->dataPacks() = serverSafePacks;
+    safeSet.saveMetadataAndTickets();
+  }
+  {
+    const WorldMetadata afterSafeSave = loadWorldMetadata(worldDir);
+    const nbt::Tag *dataTag = afterSafeSave.levelRoot.value.get("Data");
+    const nbt::Tag *dpTag = dataTag ? dataTag->get("DataPacks") : nullptr;
+    const nbt::Tag *enTag = dpTag ? dpTag->get("Enabled") : nullptr;
+    const nbt::Tag *disTag = dpTag ? dpTag->get("Disabled") : nullptr;
+    require(enTag && enTag->isList() && enTag->asList().size() == 1 &&
+                enTag->asList()[0].asStringView() == "vanilla" &&
+                disTag && disTag->isList() && disTag->asList().empty(),
+            "F1-R3: safeMode save persists Enabled=[vanilla], Disabled=[]");
+
+    const WorldDataPackSelection nextNormalSel =
+        selectWorldDataPacks(worldDir, afterSafeSave.levelRoot);
+    require(nextNormalSel.paths.size() == 2,
+            "F1-R3: next normal start after safeMode save re-enables on-disk packs");
   }
 }
 

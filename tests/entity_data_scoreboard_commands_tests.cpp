@@ -784,21 +784,41 @@ void testTrack5CP0Regressions(const Dispatcher &d) {
             "S5C-P0-6: execute store result bossbar max");
     require(bar->max == 250, "S5C-P0-6: bossbar max == 250");
 
-    // S5C-P0-6: /execute store bossbar max passes integer directly without
-    // clamping to >= 1; CustomBossBar::progress() safely returns 0.0f for max <= 0.
+    // S5C-P0-6 + F2-R4: /execute store bossbar max passes integer directly
+    // without clamping to >= 1; CustomBossBar::progress() matches Java 26.1
+    // CustomBossEvent (`Mth.clamp((float)value / max, 0.0F, 1.0F)`), with 0/0
+    // guarded to 0.0f.
     d.run("execute store result bossbar test:hp max run scoreboard players get #neg bb",
           src, ctx);
     require(bar->max == -5 && bar->progress() == 0.0f,
-            "S5C-P0-6: execute store bossbar max stores -5 unclamped with safe progress 0.0f");
+            "S5C-P0-6: value=42, max=-5 -> negative ratio clamped to 0.0f");
     d.run("scoreboard players set #zero bb 0", src, ctx);
     d.run("execute store result bossbar test:hp max run scoreboard players get #zero bb",
           src, ctx);
-    require(bar->max == 0 && bar->progress() == 0.0f,
-            "S5C-P0-6: execute store bossbar max stores 0 unclamped with safe progress 0.0f");
+    require(bar->max == 0 && bar->progress() == 1.0f,
+            "F2-R4: value=42, max=0 -> +Inf clamped to 1.0f (full bar)");
 
     d.run("execute store success bossbar test:hp value run scoreboard players get #v bb",
           src, ctx);
-    require(bar->value == 1, "S5C-P0-6: execute store success bossbar value == 1");
+    require(bar->value == 1 && bar->progress() == 1.0f,
+            "F2-R4: value=1, max=0 -> full bar (1.0f)");
+
+    d.run("execute store result bossbar test:hp value run scoreboard players get #zero bb",
+          src, ctx);
+    require(bar->value == 0 && bar->max == 0 && bar->progress() == 0.0f,
+            "F2-R4: value=0, max=0 -> safe 0.0f (no NaN)");
+
+    d.run("execute store result bossbar test:hp value run scoreboard players get #neg bb",
+          src, ctx);
+    require(bar->value == -5 && bar->max == 0 && bar->progress() == 0.0f,
+            "F2-R4: value=-5, max=0 -> -Inf clamped to 0.0f");
+
+    d.run("scoreboard players set #neg10 bb -10", src, ctx);
+    d.run("execute store result bossbar test:hp max run scoreboard players get #neg10 bb",
+          src, ctx);
+    require(bar->value == -5 && bar->max == -10 &&
+                std::fabs(bar->progress() - 0.5f) < 1e-6f,
+            "F2-R4: value=-5, max=-10 -> 0.5f");
 
     require(d.run("execute store result bossbar test:missing value run scoreboard players get #v bb",
                   src, ctx) == 0,
@@ -1862,6 +1882,30 @@ void testTrack5CP1AndP2Regressions(Dispatcher &d) {
             "S5C-P2-4: emoji UTF-16 surrogate-pair length == 2 (not 4 UTF-8 bytes)");
     require(d.run("data get storage test:utf16 mixed", src, ctx) == 4,
             "S5C-P2-4: mixed UTF-16 length == 4");
+  }
+
+  // F2-R5: /attribute <armor_stand> minecraft:step_height base reset -> 0.0
+  {
+    auto stand = createEntityById(world, "minecraft:armor_stand", {3.5, 64.0, 3.5});
+    require(stand != nullptr, "F2-R5: create armor_stand");
+    stand->setCustomName("AttrStand");
+    world.addEntity(stand);
+    require(d.run("attribute @e[type=minecraft:armor_stand,name=AttrStand,limit=1] "
+                  "minecraft:step_height base set 1.5",
+                  src, ctx) == 1,
+            "F2-R5: set armor_stand step_height base to 1.5");
+    require(d.run("attribute @e[type=minecraft:armor_stand,name=AttrStand,limit=1] "
+                  "minecraft:step_height base get 10",
+                  src, ctx) == 15,
+            "F2-R5: armor_stand step_height base is 1.5 before reset");
+    require(d.run("attribute @e[type=minecraft:armor_stand,name=AttrStand,limit=1] "
+                  "minecraft:step_height base reset",
+                  src, ctx) == 1,
+            "F2-R5: reset armor_stand step_height base");
+    require(d.run("attribute @e[type=minecraft:armor_stand,name=AttrStand,limit=1] "
+                  "minecraft:step_height base get 10",
+                  src, ctx) == 0,
+            "F2-R5: armor_stand step_height resets to 0.0 (not 0.6)");
   }
 }
 

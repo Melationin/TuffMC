@@ -7,6 +7,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -16,6 +17,9 @@ namespace tuff {
 struct DataPackState {
   std::vector<std::string> enabledPacks{"vanilla"};
   std::vector<std::string> disabledPacks;
+  // Unselected packs discovered on disk (e.g. via /datapack list or --safeMode)
+  // that have NOT been explicitly disabled, so /reload can still auto-enable them.
+  std::vector<std::string> discoveredPacks;
   std::set<std::string, std::less<>> featurePacks;
 
   std::function<std::vector<std::string>()> discoverPacks;
@@ -25,8 +29,12 @@ struct DataPackState {
 
   bool isEnabled(std::string_view id) const noexcept;
   bool isDisabled(std::string_view id) const noexcept;
+  bool isDiscovered(std::string_view id) const noexcept;
+  bool isAvailableUnselected(std::string_view id) const noexcept;
   bool isFeaturePack(std::string_view id) const noexcept;
+  std::vector<std::string> availableUnselectedPacks() const;
   void discoverNewPacks();
+  void configureSafeMode(std::span<const std::string> discoveredOnDisk = {});
 };
 
 struct TriggerStore {

@@ -19,6 +19,7 @@
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/enchantment.hpp"
+#include "tuff/world/item/recipe.hpp"
 #include "tuff/network/wire.hpp"
 #include "tuff/world/chunk/storage.hpp"
 #include <cassert>
@@ -3278,6 +3279,122 @@ void testTrack5cP1WorldAndExecuteFixes() {
     const Message &msg = find(src, "commands.recipe.give.success.multiple");
     require(msg.args.size() == 2 && msg.args[0] == "1" && msg.args[1] == "2",
             "S5C-P2-3: feedback shows selected recipe count (1) and player count (2)");
+
+    // F2-R5: /recipe give|take <targets> * reports active catalog count
+    // including datapack recipes (never truncated below modifyRecipes catalog).
+    const std::size_t baseCount =
+        std::max(world.recipes().diagnostics().loadedCount,
+                 world.recipes().craftingRecipeCount() +
+                     world.recipes().cookingRecipeCount() +
+                     world.recipes().stonecutterRecipeCount() +
+                     world.recipes().smithingRecipeCount() +
+                     (world.recipes().hasRepairItemRecipe() ? std::size_t{1}
+                                                            : std::size_t{0}));
+    const int datapackCatalogCount = static_cast<int>(baseCount) + 5;
+    ctx.modifyRecipes = [datapackCatalogCount](ServerPlayer &,
+                                               std::string_view key, bool) {
+      return key == "*" ? datapackCatalogCount : 1;
+    };
+    src.messages.clear();
+    require(dispatcher.run("recipe give @a *", src, ctx) ==
+                datapackCatalogCount * 2,
+            "F2-R5: /recipe give @a * returns total changes across players");
+    const Message wildMsg = find(src, "commands.recipe.give.success.multiple");
+    require(wildMsg.args.size() == 2 &&
+                wildMsg.args[0] == std::to_string(datapackCatalogCount) &&
+                wildMsg.args[1] == "2",
+            "F2-R5: /recipe give @a * feedback includes datapack recipe count");
+  }
+
+  // F2-R3: /setblock and /fill with chest{} clear items on matching chest
+  // and report unchanged (0) on an already-empty chest.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    Context ctx;
+    ctx.world = &world;
+    Source src = admin();
+    src.world = &world;
+
+    require(dispatcher.run(
+                "setblock 4 64 4 minecraft:chest{Items:[{Slot:0b,id:\"minecraft:diamond\",count:3}]}",
+                src, ctx) == 1,
+            "F2-R3: place chest with items");
+    auto chestBe = world.getBlockEntity({4, 64, 4});
+    require(chestBe != nullptr, "F2-R3: chest BE must exist");
+    const nbt::Tag beforeTag = saveBlockEntityWithId(*chestBe);
+    require(beforeTag.get("Items") && beforeTag.get("Items")->isList() &&
+                beforeTag.get("Items")->asList().size() == 1,
+            "F2-R3: chest initially holds 1 item");
+
+    // Replacing matching chest with chest{} MUST clear items and return 1.
+    require(dispatcher.run("setblock 4 64 4 minecraft:chest{}", src, ctx) == 1,
+            "F2-R3: /setblock chest{} on populated chest must clear and return 1");
+    chestBe = world.getBlockEntity({4, 64, 4});
+    require(chestBe != nullptr, "F2-R3: chest BE must remain after clear");
+    const nbt::Tag clearedTag = saveBlockEntityWithId(*chestBe);
+    require(!clearedTag.get("Items") || clearedTag.get("Items")->asList().empty(),
+            "F2-R3: /setblock chest{} must clear old Items");
+
+    // Running chest{} again on the now-empty chest MUST return 0 (unchanged).
+    src.messages.clear();
+    require(dispatcher.run("setblock 4 64 4 minecraft:chest{}", src, ctx) == 0 &&
+                has(src, "commands.setblock.failed"),
+            "F2-R3: /setblock chest{} on already-empty chest must return 0");
+
+    // /fill chest{} across 1 populated chest + 1 empty chest clears only the
+    // populated one and returns 1.
+    require(dispatcher.run(
+                "setblock 5 64 4 minecraft:chest{Items:[{Slot:0b,id:\"minecraft:emerald\",count:1}]}",
+                src, ctx) == 1,
+            "F2-R3: place second chest with items for /fill");
+    require(dispatcher.run("fill 4 64 4 5 64 4 minecraft:chest{}", src, ctx) == 1,
+            "F2-R3: /fill chest{} modifies only the 1 populated chest");
+    auto chestBe2 = world.getBlockEntity({5, 64, 4});
+    require(chestBe2 != nullptr, "F2-R3: second chest BE must exist");
+    const nbt::Tag clearedTag2 = saveBlockEntityWithId(*chestBe2);
+    require(!clearedTag2.get("Items") || clearedTag2.get("Items")->asList().empty(),
+            "F2-R3: /fill chest{} must clear items in matching chest");
+    src.messages.clear();
+    require(dispatcher.run("fill 4 64 4 5 64 4 minecraft:chest{}", src, ctx) == 0 &&
+                has(src, "commands.fill.failed"),
+            "F2-R3: /fill chest{} on already-empty chests must return 0");
+  }
+
+  // F2-R5: SNBT bool() uses Java Number.byteValue() != 0 and uuid() accepts
+  // lenient Java UUID.fromString hex group lengths (<= 16 hex digits per group).
+  {
+    auto parseTag = [](std::string_view snbt) -> nbt::Tag {
+      StringReader reader(snbt);
+      CommandSyntaxError err;
+      auto tag = parseSnbtTag(reader, &err);
+      require(tag.has_value() && !reader.canRead(),
+              ("expected valid SNBT tag: " + std::string(snbt)).c_str());
+      return *tag;
+    };
+    const nbt::Tag b256 = parseTag("bool(256)");
+    require(b256.isByte() && b256.asNumber() == 0,
+            "F2-R5: bool(256) must produce 0b matching Number.byteValue()");
+    const nbt::Tag b257 = parseTag("bool(257)");
+    require(b257.isByte() && b257.asNumber() == 1,
+            "F2-R5: bool(257) must produce 1b");
+    const nbt::Tag bHalf = parseTag("bool(0.5d)");
+    require(bHalf.isByte() && bHalf.asNumber() == 0,
+            "F2-R5: bool(0.5d) must produce 0b matching Double.byteValue()");
+    const nbt::Tag bOneHalf = parseTag("bool(1.5d)");
+    require(bOneHalf.isByte() && bOneHalf.asNumber() == 1,
+            "F2-R5: bool(1.5d) must produce 1b");
+    const nbt::Tag b256d = parseTag("bool(256.0d)");
+    require(b256d.isByte() && b256d.asNumber() == 0,
+            "F2-R5: bool(256.0d) must produce 0b");
+
+    const nbt::Tag lenientUuid = parseTag("uuid(\"000000001-1-1-1-1\")");
+    require(lenientUuid.isIntArray() && lenientUuid.asInts().size() == 4 &&
+                lenientUuid.asInts()[0] == 1 &&
+                lenientUuid.asInts()[1] == 0x00010001 &&
+                lenientUuid.asInts()[2] == 0x00010000 &&
+                lenientUuid.asInts()[3] == 1,
+            "F2-R5: uuid(\"000000001-1-1-1-1\") must match Java UUID.fromString");
   }
 }
 } // namespace

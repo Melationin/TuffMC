@@ -2483,8 +2483,14 @@ void fixChunkBlendingDataV4295(nbt::Tag &root, const FixContext &ctx) {
       generatorId = genTag->asStringView();
     }
   }
-  if (generatorId == "minecraft:flat" || generatorId == "flat")
+  if (nbt::Tag *existingBlend = root.get("blending_data");
+      existingBlend && existingBlend->isCompound()) {
+    existingBlend->erase("old_noise");
+  }
+  if (generatorId == "minecraft:flat" || generatorId == "flat") {
+    root.erase("blending_data");
     return;
+  }
 
   const bool hadBlendingData = root.contains("blending_data");
 

@@ -1276,6 +1276,42 @@ void testS5BCraftingOffhandAndLimitedCrafting(const ProtocolData &data) {
           "S5B-P0-10: 3x3 Ctrl+Q dropped all 12 planks");
   sendContainerClose(session, data, cCid);
   (void)drainPackets(session);
+
+  // F1-R5: minecraft:crafting_dye (leather_helmet_dyed) is a non-special recipe
+  // in Vanilla 26.1 (DyeRecipe extends NormalCraftingRecipe): locked under
+  // limited_crafting until unlocked, AND unlockable via awardRecipes().
+  {
+    const auto *dyeEntry =
+        progression.recipeCatalog().findById("minecraft:leather_helmet_dyed");
+    require(dyeEntry != nullptr && !dyeEntry->isSpecial,
+            "F1-R5: leather_helmet_dyed must not be classified as special in recipe catalog");
+    session.setGameMode(1);
+    setCreativeSlot(session, data, 36, itemStack(Items::LEATHER_HELMET, 1));
+    setCreativeSlot(session, data, 37, itemStack(Items::RED_DYE, 1));
+    session.setGameMode(0);
+    // Place leather_helmet + red_dye into 2x2 grid while locked.
+    sendContainerClick(session, data, 0, 36, 0, 0);
+    sendContainerClick(session, data, 0, 1, 0, 0);
+    sendContainerClick(session, data, 0, 37, 0, 0);
+    sendContainerClick(session, data, 0, 2, 0, 0);
+    require(session.craftingOutput().empty(),
+            "F1-R5: locked leather_helmet_dyed hidden under limitedCrafting");
+
+    const auto awarded = progression.awardRecipes(
+        std::vector<std::string>{"minecraft:leather_helmet_dyed"});
+    require(awarded.size() == 1 &&
+                awarded[0] == "minecraft:leather_helmet_dyed" &&
+                progression.recipeBook().contains("minecraft:leather_helmet_dyed"),
+            "F1-R5: leather_helmet_dyed can be unlocked in recipe book");
+
+    // Re-place red dye into grid slot 2 to refresh output after unlock.
+    sendContainerClick(session, data, 0, 2, 0, 0);
+    sendContainerClick(session, data, 0, 2, 0, 0);
+    require(session.craftingOutput().is(Items::LEATHER_HELMET) &&
+                session.craftingOutput().components &&
+                session.craftingOutput().components->dyedColor.has_value(),
+            "F1-R5: unlocked leather_helmet_dyed crafts dyed helmet under limitedCrafting");
+  }
 }
 
 void testS5BMerchantQuickMoveHintsAndRestock(const ProtocolData &data) {
