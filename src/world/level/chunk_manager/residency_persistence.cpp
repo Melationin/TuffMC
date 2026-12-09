@@ -341,7 +341,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     terrain::PackedBlockStates &packed = *loadedSection.blockStates;
     section.tickingBlockCount = 0;
     section.fluidCount = 0;
-    section.randomTickByMinisection.fill(0);
+    section.resetRandomTickFilter(true);
     if (packed.palette.size() == 1) {
       const BlockState::Id id = packed.palette.front().state.id();
       section.setSingleValue(id);
@@ -382,9 +382,9 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
             if (paletteFluid[value])
               ++fluidCount;
             if (paletteTicking[value]) {
+              section.noteImportedRandomTickCell(static_cast<int>(i),
+                                                 tickingCount);
               ++tickingCount;
-              ++section.randomTickByMinisection
-                    [i / World::kRandomTickMinisectionSize];
             }
           }
         } else {
@@ -409,9 +409,9 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
             if (paletteFluid[value])
               ++fluidCount;
             if (paletteTicking[value]) {
+              section.noteImportedRandomTickCell(static_cast<int>(i),
+                                                 tickingCount);
               ++tickingCount;
-              ++section.randomTickByMinisection
-                    [i / World::kRandomTickMinisectionSize];
             }
           }
         }

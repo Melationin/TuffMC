@@ -29,32 +29,9 @@ inline constexpr int kRandomTickMinisectionSize = 248;
 inline constexpr int kRandomTickMinisectionCount =
     (kLightVolume + kRandomTickMinisectionSize - 1) /
     kRandomTickMinisectionSize;
-inline constexpr int kRandomTickLastMinisectionSize =
-    kLightVolume -
-    kRandomTickMinisectionSize * (kRandomTickMinisectionCount - 1);
 inline constexpr std::uint16_t kRandomTickExactLimit = 8;
 static_assert(kSectionCapacity <= 64,
               "randomTickingSectionMask requires <= 64 sections");
-
-// 兼容现有 Anvil/导入路径对 `randomTickByMinisection.fill(0)` 与 `operator[]` 的直写：
-// 调用 `fill(...)` 时自动将细粒度随机刻过滤器标记为待重建，避免未走 `BlockSection::set`
-// 的批量导入路径残留过期过滤状态。
-struct RandomTickMinisections {
-  std::array<std::uint8_t, kRandomTickMinisectionCount> counts{};
-  bool filterValid = false;
-
-  void fill(std::uint8_t value) noexcept {
-    counts.fill(value);
-    filterValid = false;
-  }
-  std::uint8_t &operator[](std::size_t idx) noexcept { return counts[idx]; }
-  const std::uint8_t &operator[](std::size_t idx) const noexcept {
-    return counts[idx];
-  }
-  std::uint8_t &back() noexcept { return counts.back(); }
-  const std::uint8_t &back() const noexcept { return counts.back(); }
-  bool operator==(const RandomTickMinisections &) const noexcept = default;
-};
 
 // 16 字节内联细粒度随机刻过滤器（与 `tickingBlockCount` 协同解释）：
 // - `1 <= tickingBlockCount <= kRandomTickExactLimit` (8)：`exactCells[0..count-1]`
@@ -198,10 +175,11 @@ private:
   std::int8_t sectionY_ = 0;
 
 public:
+  // 紧贴 7 字节头部（offset 7）零填充存放，与随后的 8 字节对齐 RandomTickFilter 紧凑拼接。
+  bool randomTickFilterValid = true;
+  RandomTickFilter randomTickFilter{};
   std::int8_t sectionY() const noexcept { return sectionY_; }
   void setSectionY(std::int8_t y) noexcept { sectionY_ = y; }
-  RandomTickMinisections randomTickByMinisection{};
-  RandomTickFilter randomTickFilter{};
   // 最近一次成功写入的 (状态 id, 调色板索引) 记忆：地形填充连续写同一状态时
   // 跳过调色板线性查找。只在索引仍指向同一状态时使用，扩容/追加都不会移动已有索引。
   std::uint32_t lastPaletteState = 0;
@@ -250,7 +228,32 @@ public:
     return blocks.get(static_cast<std::size_t>(index));
   }
   bool isRandomTickFilterValid() const noexcept {
-    return randomTickByMinisection.filterValid;
+    return randomTickFilterValid;
+  }
+  void resetRandomTickFilter(bool valid = true) noexcept {
+    randomTickFilter.occupancyBits = {0, 0};
+    randomTickFilterValid = valid;
+  }
+  void invalidateRandomTickFilter() noexcept { randomTickFilterValid = false; }
+  // 批量导入路径（Anvil/区块解码）逐格追加随机刻索引时就地维护过滤器（无除法、无二次扫描）。
+  inline void noteImportedRandomTickCell(int index,
+                                         std::uint16_t prevCount) noexcept {
+    if (prevCount < kRandomTickExactLimit) {
+      randomTickFilter.exactCells[prevCount] = static_cast<std::uint16_t>(index);
+    } else if (prevCount == kRandomTickExactLimit) {
+      const auto prev = randomTickFilter.exactCells;
+      std::array<std::uint64_t, 2> bits{0, 0};
+      for (const std::uint16_t c : prev) {
+        const unsigned b = static_cast<unsigned>(c) >> 5u;
+        bits[b >> 6u] |= std::uint64_t{1} << (b & 63u);
+      }
+      const unsigned b = static_cast<unsigned>(index) >> 5u;
+      bits[b >> 6u] |= std::uint64_t{1} << (b & 63u);
+      randomTickFilter.occupancyBits = bits;
+    } else {
+      const unsigned b = static_cast<unsigned>(index) >> 5u;
+      randomTickFilter.occupancyBits[b >> 6u] |= std::uint64_t{1} << (b & 63u);
+    }
   }
   void rebuildRandomTickFilter();
   inline bool tryGetRandomlyTicking(const SectionStorage *base, int index,

@@ -338,8 +338,6 @@ public:
       tuff::kRandomTickMinisectionSize;
   static constexpr int kRandomTickMinisectionCount =
       tuff::kRandomTickMinisectionCount;
-  static constexpr int kRandomTickLastMinisectionSize =
-      tuff::kRandomTickLastMinisectionSize;
   // 对应 `ServerLevelMixin.MAX_COUNT_FOR_BLOCK_SEARCH_AFTER_RANDOM_CHANCE = 4096 * 0.09375`：
   // 低于该阈值走微区段稀疏直达路径，高于该阈值直接按随机索引探测。
   static constexpr int kRandomTickSparseThreshold = 384;

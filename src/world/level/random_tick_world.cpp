@@ -527,8 +527,15 @@ World::sectionRandomTickMinisectionsForTest(int chunkX, int sectionY,
   const int idx = sectionY - (minY_ >> 4);
   if (idx < 0 || idx >= sectionCount())
     return out;
-  return c->sections[static_cast<std::size_t>(idx)]
-      .randomTickByMinisection.counts;
+  const Section &sec = c->sections[static_cast<std::size_t>(idx)];
+  if (sec.tickingBlockCount == 0)
+    return out;
+  for (int i = 0; i < kLightVolume; ++i) {
+    if (stateIsRandomlyTickingId(sec.get(i))) {
+      ++out[static_cast<std::size_t>(i) / kRandomTickMinisectionSize];
+    }
+  }
+  return out;
 }
 
 int World::nextRandomBlockIndex() {

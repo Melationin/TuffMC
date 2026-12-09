@@ -2159,7 +2159,7 @@ void World::importSectionBlocks(
       sec.nonEmpty = 0;
       sec.tickingBlockCount = 0;
       sec.fluidCount = 0;
-      sec.randomTickByMinisection.fill(0);
+      sec.resetRandomTickFilter(true);
       if (poiStorage_)
         poiStorage_->markSectionValidEmpty(cx, cz, si);
       updateChunkRandomTickMask(*c, chunkKey(cx, cz), si, false);
@@ -2195,7 +2195,7 @@ void World::importSectionBlocks(
     std::uint16_t nonEmpty = 0;
     std::uint16_t tickingCount = 0;
     std::uint16_t fluidCount = 0;
-    sec.randomTickByMinisection.fill(0);
+    sec.resetRandomTickFilter(true);
     std::vector<std::pair<std::uint16_t, PoiTypeId>> poiFound;
     bool hasAnyPoi = false;
     visitSectionStorage(block.get(), [&](auto *typed) {
@@ -2212,9 +2212,8 @@ void World::importSectionBlocks(
           if (blockStateHasFluid(sid))
             ++fluidCount;
           if (stateIsRandomlyTickingId(sid)) {
+            sec.noteImportedRandomTickCell(i, tickingCount);
             ++tickingCount;
-            ++sec.randomTickByMinisection[static_cast<std::size_t>(i) /
-                                          kRandomTickMinisectionSize];
           }
           const PoiTypeId poi = fastPoiTypeForState(sid);
           if (poi != PoiTypeId::None) {
@@ -2249,9 +2248,8 @@ void World::importSectionBlocks(
           if (hasFluid[pi])
             ++fluidCount;
           if (typed->extra.isTickingIndex(pi)) {
+            sec.noteImportedRandomTickCell(i, tickingCount);
             ++tickingCount;
-            ++sec.randomTickByMinisection[static_cast<std::size_t>(i) /
-                                          kRandomTickMinisectionSize];
           }
           if (hasAnyPoi && palettePoi[pi] != PoiTypeId::None)
             poiFound.emplace_back(static_cast<std::uint16_t>(i), palettePoi[pi]);

@@ -1495,6 +1495,21 @@ int main() {
     assert(rw.sectionTickingBlockCountForTest(0, 0, 0) == 3);
     const auto minisWide = rw.sectionRandomTickMinisectionsForTest(0, 0, 0);
     assert(minisWide[0] == 1 && minisWide[1] == 1 && minisWide[16] == 1);
+
+    // 6b. Compact BlockSection layout guard (no redundant minisection bloat) &
+    //     exact(<=8) <-> 128-bit bitmask(>8) transition coverage.
+    static_assert(sizeof(BlockSection) <= 80,
+                  "BlockSection must stay compact without redundant filter bloat");
+    for (int k = 0; k < 10; ++k) {
+      rw.setBlock(indexPos(512 + k * 33), Blocks::GRASS_BLOCK.defaultState());
+    }
+    assert(rw.sectionTickingBlockCountForTest(0, 0, 0) == 13);
+    for (int k = 0; k < 6; ++k) {
+      rw.setBlock(indexPos(512 + k * 33), Blocks::STONE.defaultState());
+    }
+    assert(rw.sectionTickingBlockCountForTest(0, 0, 0) == 7);
+    rw.rules.randomTickSpeed = 64;
+    rw.tick();
   }
 
   {
