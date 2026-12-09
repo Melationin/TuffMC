@@ -1,4 +1,5 @@
 #include "tuff/core/json.hpp"
+#include "tuff/commands/command_arguments.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/block/entity/containers.hpp"
@@ -2844,6 +2845,84 @@ void testS5DP0MobLootRegistrySeedAndLegacyRandomSequences() {
     assert(s2 != nullptr);
     assert(s2->random().engine().seedLo() == expectedLo);
     assert(s2->random().engine().seedHi() == expectedHi);
+  }
+  // S5D-P1-8: SNBT built-in operations bool()/uuid() & trailing whitespace in
+  // set_custom_data (TagParser.parseFully + SnbtOperations.java:31-73).
+  {
+    LootTableRegistry reg;
+    std::string err;
+    const std::string tableJson = R"({
+      "type": "minecraft:generic",
+      "pools": [{
+        "rolls": 1,
+        "entries": [{
+          "type": "minecraft:item",
+          "name": "minecraft:stone",
+          "functions": [{
+            "function": "minecraft:set_custom_data",
+            "tag": "  {flag:bool(1), zero:bool(0.0), neg:bool(-2.5), t:bool(true), f:bool(false), id:uuid(\"12345678-9abc-def0-1234-56789abcdef0\")}   \t\n"
+          }]
+        }]
+      }]
+    })";
+    assert(reg.loadSingleJson("test:snbt_ops", tableJson, err));
+    const LootTable *tbl = reg.find("test:snbt_ops");
+    assert(tbl != nullptr);
+    World world;
+    LootParams params;
+    params.world = &world;
+    Random rng(42);
+    LootContext ctx(params, LootRng(&rng), &reg);
+    const auto drops = tbl->getRandomItems(ctx);
+    assert(drops.size() == 1 && drops[0].components);
+    const auto cdIt =
+        drops[0].components->extraComponents.find("minecraft:custom_data");
+    assert(cdIt != drops[0].components->extraComponents.end() &&
+           cdIt->second.isCompound());
+    const nbt::Tag &cd = cdIt->second;
+    assert(cd.get("flag") && cd.get("flag")->isByte() &&
+           cd.get("flag")->asNumber() == 1);
+    assert(cd.get("zero") && cd.get("zero")->isByte() &&
+           cd.get("zero")->asNumber() == 0);
+    assert(cd.get("neg") && cd.get("neg")->isByte() &&
+           cd.get("neg")->asNumber() == 1);
+    assert(cd.get("t") && cd.get("t")->isByte() && cd.get("t")->asNumber() == 1);
+    assert(cd.get("f") && cd.get("f")->isByte() && cd.get("f")->asNumber() == 0);
+    const nbt::Tag *uuidTag = cd.get("id");
+    assert(uuidTag && uuidTag->isIntArray() && uuidTag->asInts().size() == 4);
+    assert(uuidTag->asInts()[0] == 0x12345678);
+    assert(uuidTag->asInts()[1] == static_cast<std::int32_t>(0x9abcdef0u));
+    assert(uuidTag->asInts()[2] == 0x12345678);
+    assert(uuidTag->asInts()[3] == static_cast<std::int32_t>(0x9abcdef0u));
+
+    // Reject invalid SNBT built-in operations and trailing non-whitespace junk.
+    assert(!reg.loadSingleJson("test:bad_bool", R"({
+      "pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone",
+        "functions":[{"function":"minecraft:set_custom_data","tag":"{x:bool(\"str\")}"}]}]}]
+    })", err));
+    assert(!reg.loadSingleJson("test:bad_uuid", R"({
+      "pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone",
+        "functions":[{"function":"minecraft:set_custom_data","tag":"{x:uuid(\"not-a-uuid\")}"}]}]}]
+    })", err));
+    assert(!reg.loadSingleJson("test:bad_op", R"({
+      "pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone",
+        "functions":[{"function":"minecraft:set_custom_data","tag":"{x:unknown(1)}"}]}]}]
+    })", err));
+    assert(!reg.loadSingleJson("test:bad_trailing", R"({
+      "pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone",
+        "functions":[{"function":"minecraft:set_custom_data","tag":"{x:1} trailing"}]}]}]
+    })", err));
+
+    // Direct parseSnbtTag coverage for bool() and compact dashed uuid().
+    {
+      command::StringReader r1("bool(2b)");
+      auto b = command::parseSnbtTag(r1);
+      assert(b && b->isByte() && b->asNumber() == 1);
+      command::StringReader r2("uuid(\"0-0-0-0-1\")");
+      auto u = command::parseSnbtTag(r2);
+      assert(u && u->isIntArray() &&
+             u->asInts() == std::vector<std::int32_t>({0, 0, 0, 1}));
+    }
   }
 }
 

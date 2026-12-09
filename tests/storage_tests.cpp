@@ -1908,6 +1908,61 @@ int main() try {
     assert(netMixed[1].isString() && netMixed[1].asStringView() == "hello");
     assert(netMixed[3].isCompound() && netMixed[3].get("")->asNumber() == 42);
   }
+  // S5D-P2-2: Duplicate keys in disk NBT compounds keep the last value
+  // (CompoundTag.java:57-70) without throwing or leaking NbtArena refs.
+  {
+    Bytes raw = root();
+    integer(raw, "k", 1);
+    tag(raw, 10, "nested");
+    integer(raw, "inner", 10);
+    raw.push_back(0);
+    integer(raw, "k", 2);
+    tag(raw, 10, "nested");
+    integer(raw, "inner", 20);
+    raw.push_back(0);
+    raw.push_back(0);
+    const nbt::RootTag parsed = nbt::parseRoot(raw);
+    assert(parsed.value.asCompound().size() == 2);
+    assert(parsed.value.get("k") && parsed.value.get("k")->asNumber() == 2);
+    assert(parsed.value.get("nested") &&
+           parsed.value.get("nested")->get("inner")->asNumber() == 20);
+
+    // Also test indexed compound (> Compound::kIndexThreshold keys) with duplicate key.
+    Bytes large = root();
+    for (int i = 0; i < 40; ++i)
+      integer(large, "k" + std::to_string(i), i);
+    integer(large, "k5", 555);
+    large.push_back(0);
+    const nbt::RootTag parsedLarge = nbt::parseRoot(large);
+    assert(parsedLarge.value.asCompound().size() == 40);
+    assert(parsedLarge.value.get("k5")->asNumber() == 555);
+  }
+  // S5D-P2-3: Disk NBT writeRoot falls back to empty string for >65535B UTF-8
+  // strings (NbtIo.StringFallbackDataOutput), while writeNetworkAny still throws.
+  {
+    const std::string hugeAscii(70000, 'a');
+    const std::string hugeModUtf8(40000, '\0'); // 80000 bytes in Modified UTF-8
+    nbt::RootTag doc{"", nbt::Tag::makeCompound()};
+    doc.value.put("ok", nbt::Tag::makeInt(42));
+    doc.value.put("huge_ascii", nbt::Tag::makeString(hugeAscii));
+    doc.value.put("huge_mod", nbt::Tag::makeString(hugeModUtf8));
+
+    const auto diskBytes = nbt::writeRoot(doc);
+    const nbt::RootTag decoded = nbt::parseRoot(diskBytes);
+    assert(decoded.value.get("ok")->asNumber() == 42);
+    assert(decoded.value.get("huge_ascii")->isString() &&
+           decoded.value.get("huge_ascii")->asStringView().empty());
+    assert(decoded.value.get("huge_mod")->isString() &&
+           decoded.value.get("huge_mod")->asStringView().empty());
+
+    bool netThrew = false;
+    try {
+      (void)nbt::writeNetworkAny(nbt::Tag::makeString(hugeAscii));
+    } catch (const nbt::Error &) {
+      netThrew = true;
+    }
+    assert(netThrew);
+  }
   return 0;
 } catch (const std::exception &failure) {
   std::fprintf(stderr, "storage test failure: %s\n", failure.what());

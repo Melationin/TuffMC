@@ -14,6 +14,8 @@
 #include "tuff/world/scores/scoreboard.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/equine.hpp"
+#include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/enchantment.hpp"
@@ -2966,6 +2968,318 @@ void testTrack5cP0Fixes() {
             "S5C-P0-10: permission level 2 allows /msg @a");
   }
 }
+
+void testTrack5cP1WorldAndExecuteFixes() {
+  Dispatcher dispatcher;
+  registerVanillaCommands(dispatcher);
+
+  // S5C-P1-2: /execute if loaded checks chunk loaded + entityTickPositionReady + chunkEntitiesLoaded
+  {
+    World world;
+    world.loadChunk(0, 0);
+    Context ctx;
+    ctx.world = &world;
+    ctx.dispatcher = &dispatcher;
+    Source src = admin();
+    src.world = &world;
+
+    require(dispatcher.run("execute if loaded 4 64 4", src, ctx) == 1,
+            "S5C-P1-2: loaded chunk passes without managed observers");
+
+    bool entityTicking = false;
+    bool entitiesLoaded = true;
+    world.observers().entityTickPositionReady = [&](Pos) {
+      return entityTicking;
+    };
+    world.observers().chunkEntitiesLoaded = [&](int, int) {
+      return entitiesLoaded;
+    };
+    require(dispatcher.run("execute if loaded 4 64 4", src, ctx) == 0,
+            "S5C-P1-2: non-entity-ticking chunk fails /execute if loaded");
+
+    entityTicking = true;
+    entitiesLoaded = false;
+    require(dispatcher.run("execute if loaded 4 64 4", src, ctx) == 0,
+            "S5C-P1-2: unloaded entities chunk fails /execute if loaded");
+
+    entitiesLoaded = true;
+    require(dispatcher.run("execute if loaded 4 64 4", src, ctx) == 1,
+            "S5C-P1-2: entity-ticking + entities-loaded chunk passes");
+  }
+
+  // S5C-P1-3: /execute if items expanded SlotRanges (horse.*, horse.chest, villager.*, mob.inventory.*, player.cursor, player.crafting.*, armor.body, saddle, contents)
+  {
+    World world;
+    world.loadChunk(0, 0);
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "Alex");
+    world.addEntity(player);
+    auto donkey = std::make_shared<Donkey>("minecraft:donkey");
+    donkey->setPos({1.5, 64.0, 0.5});
+    donkey->setChest(true);
+    if (const Item *apple = itemByName("minecraft:apple")) {
+      if (!donkey->chestInventory().empty())
+        donkey->chestInventory()[0] = ItemStack(apple, 3);
+    }
+    if (const Item *saddle = itemByName("minecraft:saddle")) {
+      donkey->setItemSlot(EquipmentSlot::Saddle, ItemStack(saddle, 1));
+    }
+    world.addEntity(donkey);
+
+    auto villager = std::make_shared<Villager>("minecraft:villager");
+    villager->setPos({2.5, 64.0, 0.5});
+    if (const Item *wheat = itemByName("minecraft:wheat")) {
+      villager->addToInventory(ItemStack(wheat, 5));
+    }
+    world.addEntity(villager);
+
+    Context ctx;
+    ctx.world = &world;
+    ctx.dispatcher = &dispatcher;
+    Source src = admin();
+    src.world = &world;
+
+    require(dispatcher.run(
+                "execute if items entity @e[type=minecraft:donkey,limit=1] horse.chest minecraft:chest",
+                src, ctx) == 1,
+            "S5C-P1-3: horse.chest detects chest on chested donkey");
+    require(dispatcher.run(
+                "execute if items entity @e[type=minecraft:donkey,limit=1] horse.* minecraft:apple",
+                src, ctx) == 3,
+            "S5C-P1-3: horse.* counts items in donkey chest inventory");
+    require(dispatcher.run(
+                "execute if items entity @e[type=minecraft:donkey,limit=1] saddle minecraft:saddle",
+                src, ctx) == 1,
+            "S5C-P1-3: saddle slot matches equipped saddle");
+    require(dispatcher.run(
+                "execute if items entity @e[type=minecraft:villager,limit=1] villager.* minecraft:wheat",
+                src, ctx) == 5,
+            "S5C-P1-3: villager.* counts items in villager inventory");
+    require(dispatcher.run(
+                "execute if items entity @e[type=minecraft:villager,limit=1] mob.inventory.* minecraft:wheat",
+                src, ctx) == 5,
+            "S5C-P1-3: mob.inventory.* counts items in villager inventory");
+    require(dispatcher.run(
+                "execute unless items entity @p player.cursor *", src, ctx) == 1,
+            "S5C-P1-3: player.cursor parses and passes unless when empty");
+    require(dispatcher.run(
+                "execute unless items entity @p player.crafting.* *", src, ctx) == 1,
+            "S5C-P1-3: player.crafting.* parses and passes unless when empty");
+  }
+
+  // S5C-P1-6: /gamemode counts and reports ONLY players whose mode actually changed
+  {
+    World world;
+    world.loadChunk(0, 0);
+    auto alice = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "Alice");
+    alice->creative = true;
+    auto bob = std::make_shared<ServerPlayer>(world, Vec3{2.5, 64.0, 0.5}, "Bob");
+    bob->creative = false;
+    bob->adventure = false;
+    bob->setSpectator(false);
+    world.addEntity(alice);
+    world.addEntity(bob);
+
+    Context ctx;
+    ctx.world = &world;
+    ctx.dispatcher = &dispatcher;
+    Source src = admin();
+    src.world = &world;
+    src.entity = alice.get();
+    src.name = "Alice";
+
+    src.messages.clear();
+    require(dispatcher.run("gamemode creative @a", src, ctx) == 1,
+            "S5C-P1-6: only Bob changed from survival to creative");
+    require(src.messages.size() == 1 &&
+                src.messages[0].key == "commands.gamemode.success.other" &&
+                src.messages[0].args[0] == "Bob",
+            "S5C-P1-6: only Bob reported in feedback");
+
+    src.messages.clear();
+    require(dispatcher.run("gamemode creative @a", src, ctx) == 0 &&
+                src.messages.empty(),
+            "S5C-P1-6: no players changed returns 0 with no success feedback");
+
+    src.messages.clear();
+    require(dispatcher.run("gamemode creative", src, ctx) == 0 &&
+                src.messages.empty(),
+            "S5C-P1-6: self gamemode unchanged returns 0 with no feedback");
+
+    src.messages.clear();
+    require(dispatcher.run("gamemode survival", src, ctx) == 1 &&
+                has(src, "commands.gamemode.success.self"),
+            "S5C-P1-6: self gamemode changed returns 1 with self feedback");
+  }
+
+  // S5C-P1-9: /weather without explicit duration returns -1 while sampling random timer
+  {
+    World world;
+    Context ctx;
+    ctx.world = &world;
+    Source src = admin();
+    src.world = &world;
+
+    require(dispatcher.run("weather rain", src, ctx) == -1 &&
+                world.weather().raining && world.weather().rainTime >= 12000,
+            "S5C-P1-9: /weather rain without duration returns -1 and samples timer");
+    require(dispatcher.run("weather thunder", src, ctx) == -1 &&
+                world.weather().thundering && world.weather().rainTime >= 3600,
+            "S5C-P1-9: /weather thunder without duration returns -1");
+    require(dispatcher.run("weather clear", src, ctx) == -1 &&
+                !world.weather().raining &&
+                world.weather().clearWeatherTime >= 12000,
+            "S5C-P1-9: /weather clear without duration returns -1");
+    require(dispatcher.run("weather rain 150", src, ctx) == 150 &&
+                world.weather().rainTime == 150,
+            "S5C-P1-9: /weather rain with explicit duration returns duration");
+  }
+
+  // S5C-P1-11: /setworldspawn preserves dimension, pos, yaw, and pitch
+  {
+    World nether(netherDimensionType(), 1000000, "minecraft:the_nether");
+    nether.loadChunk(0, 0);
+    Context ctx;
+    ctx.world = &nether;
+    Pos cbPos{};
+    std::string cbDim;
+    float cbYaw = 0.0f;
+    float cbPitch = 0.0f;
+    ctx.setWorldSpawnEx = [&](Pos p, std::string_view dim, float y, float pi) {
+      cbPos = p;
+      cbDim = std::string(dim);
+      cbYaw = y;
+      cbPitch = pi;
+    };
+    Source src = admin();
+    src.world = &nether;
+
+    require(dispatcher.run("setworldspawn 10 70 -5 135 -25", src, ctx) == 1,
+            "S5C-P1-11: /setworldspawn with yaw and pitch succeeds");
+    require(nether.worldSpawn == (Pos{10, 70, -5}) &&
+                nether.worldSpawnDimension() == "minecraft:the_nether" &&
+                std::abs(nether.worldSpawnYaw - 135.0f) < 1e-4f &&
+                std::abs(nether.worldSpawnPitch - (-25.0f)) < 1e-4f,
+            "S5C-P1-11: World spawn pos/dim/yaw/pitch updated");
+    require(cbPos == (Pos{10, 70, -5}) && cbDim == "minecraft:the_nether" &&
+                std::abs(cbYaw - 135.0f) < 1e-4f &&
+                std::abs(cbPitch - (-25.0f)) < 1e-4f,
+            "S5C-P1-11: setWorldSpawnEx received full dim/pos/yaw/pitch");
+  }
+
+  // S5C-P1-13: /damage ... minecraft:sonic_boom bypasses Protection enchantment
+  {
+    World world;
+    world.loadChunk(0, 0);
+    auto zombie = createMob("minecraft:zombie");
+    zombie->setPos({0.5, 64.0, 0.5});
+    zombie->setHealth(20.0f);
+    {
+      StringReader ri("diamond_chestplate[enchantments={protection:4}]");
+      auto chestInput = parseItemInput(ri);
+      require(chestInput.has_value(), "S5C-P1-13: parse protection IV chestplate");
+      zombie->setItemSlot(EquipmentSlot::Chest, chestInput->createStack(1));
+    }
+    world.addEntity(zombie);
+
+    Context ctx;
+    ctx.world = &world;
+    Source src = admin();
+    src.world = &world;
+
+    require(dispatcher.run("damage @e[type=minecraft:zombie,limit=1] 10 minecraft:magic",
+                           src, ctx) == 1,
+            "S5C-P1-13: magic damage succeeds");
+    const float hpAfterMagic = zombie->health();
+    require(hpAfterMagic > 10.5f && hpAfterMagic < 12.5f,
+            "S5C-P1-13: Protection IV reduces minecraft:magic damage");
+
+    zombie->setHealth(20.0f);
+    zombie->invulnerableTime = 0;
+    require(dispatcher.run("damage @e[type=minecraft:zombie,limit=1] 10 minecraft:sonic_boom",
+                           src, ctx) == 1,
+            "S5C-P1-13: sonic_boom damage succeeds");
+    require(std::abs(zombie->health() - 10.0f) < 1e-4f,
+            "S5C-P1-13: minecraft:sonic_boom bypasses Protection IV reduction");
+  }
+
+  // S5C-P1-15: /setblock and /fill compare BE NBT before vs after merging on matching state
+  {
+    World world;
+    world.loadChunk(0, 0);
+    Context ctx;
+    ctx.world = &world;
+    Source src = admin();
+    src.world = &world;
+
+    require(dispatcher.run("setblock 1 64 1 minecraft:chest{CustomName:'\"Loot\"'}",
+                           src, ctx) == 1,
+            "S5C-P1-15: initial setblock chest with NBT succeeds");
+    src.messages.clear();
+    require(dispatcher.run("setblock 1 64 1 minecraft:chest{CustomName:'\"Loot\"'}",
+                           src, ctx) == 0 &&
+                has(src, "commands.setblock.failed"),
+            "S5C-P1-15: identical state + BE NBT fails as unchanged");
+    src.messages.clear();
+    require(dispatcher.run("setblock 1 64 1 minecraft:chest{CustomName:'\"Gold\"'}",
+                           src, ctx) == 1 &&
+                has(src, "commands.setblock.success"),
+            "S5C-P1-15: same state with changed BE NBT succeeds");
+
+    src.messages.clear();
+    require(dispatcher.run("fill 1 64 1 1 64 1 minecraft:chest{CustomName:'\"Gold\"'}",
+                           src, ctx) == 0 &&
+                has(src, "commands.fill.failed"),
+            "S5C-P1-15: /fill with identical state + BE NBT fails as unchanged");
+    src.messages.clear();
+    require(dispatcher.run("fill 1 64 1 1 64 1 minecraft:chest{CustomName:'\"Silver\"'}",
+                           src, ctx) == 1 &&
+                has(src, "commands.fill.success"),
+            "S5C-P1-15: /fill with changed BE NBT succeeds");
+  }
+
+  // S5C-P1-16: /clone allows destination extending past maxBuildHeight and skips out-of-bounds blocks
+  {
+    World world;
+    world.loadChunk(0, 0);
+    world.setBlock({0, 64, 0}, Blocks::STONE.defaultState(), 3);
+    world.setBlock({0, 65, 0}, Blocks::STONE.defaultState(), 3);
+    world.setBlock({0, 66, 0}, Blocks::STONE.defaultState(), 3);
+
+    Context ctx;
+    ctx.world = &world;
+    Source src = admin();
+    src.world = &world;
+
+    require(dispatcher.run("clone 0 64 0 0 66 0 0 318 1", src, ctx) == 2,
+            "S5C-P1-16: /clone places 2 in-bounds blocks (318,319) and skips 320");
+    require(world.getBlock({0, 318, 1}).is(Blocks::STONE) &&
+                world.getBlock({0, 319, 1}).is(Blocks::STONE),
+            "S5C-P1-16: cloned in-bounds blocks placed at 318 and 319");
+  }
+
+  // S5C-P2-3: /recipe give|take feedback displays selected recipe count, not total across players
+  {
+    World world;
+    world.loadChunk(0, 0);
+    auto alice = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "Alice");
+    auto bob = std::make_shared<ServerPlayer>(world, Vec3{2.5, 64.0, 0.5}, "Bob");
+    world.addEntity(alice);
+    world.addEntity(bob);
+
+    Context ctx;
+    ctx.world = &world;
+    ctx.modifyRecipes = [](ServerPlayer &, std::string_view, bool) { return 1; };
+    Source src = admin();
+    src.world = &world;
+
+    src.messages.clear();
+    require(dispatcher.run("recipe give @a minecraft:stick", src, ctx) == 2,
+            "S5C-P2-3: /recipe give returns total changes across players (2)");
+    const Message &msg = find(src, "commands.recipe.give.success.multiple");
+    require(msg.args.size() == 2 && msg.args[0] == "1" && msg.args[1] == "2",
+            "S5C-P2-3: feedback shows selected recipe count (1) and player count (2)");
+  }
+}
 } // namespace
 
 int main() {
@@ -2995,6 +3309,7 @@ int main() {
     testEntityInventoryMessagingAndExecuteCommands();
     testMigratedCommandsWithRealSelectors();
     testTrack5cP0Fixes();
+    testTrack5cP1WorldAndExecuteFixes();
     std::cout << "command tests passed\n";
     return 0;
   } catch (const std::exception &e) {

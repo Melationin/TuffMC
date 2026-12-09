@@ -363,29 +363,62 @@ void testDatapackReloadAcrossAllFiveTypes() {
   assert(world.hasTag("minecraft:igloo", StructureTag::CatsSpawnIn));
   assert(!world.hasTag("minecraft:swamp_hut", StructureTag::CatsSpawnIn));
 
-  // Verify cyclic dependency causes atomic rollback without mutating world!
+  // S5D-P1-6: Cyclic tag dependencies match Java 26.1 DependencySorter +
+  // TagLoader (skip cycle-closing edge with diagnostic, omit unresolvable
+  // cyclic tags, and still build all other valid tags & optional cycles).
   const auto cyclic = base / "cyclic";
   writeFile(cyclic / "data/test/tags/entity_type/cycle_a.json",
             R"({"values":["#test:cycle_b"]})");
   writeFile(cyclic / "data/test/tags/entity_type/cycle_b.json",
             R"({"values":["#test:cycle_a"]})");
-  const auto prevRevision = world.blockTagRevision();
+  writeFile(cyclic / "data/test/tags/entity_type/good_mobs.json",
+            R"({"values":["minecraft:zombie"]})");
+  writeFile(cyclic / "data/test/tags/block/opt_cycle_a.json",
+            R"({"values":["minecraft:stone",{"id":"#test:opt_cycle_b","required":false}]})");
+  writeFile(cyclic / "data/test/tags/block/opt_cycle_b.json",
+            R"({"values":["minecraft:dirt",{"id":"#test:opt_cycle_a","required":false}]})");
   const auto cycRes = world.reloadTags({cyclic});
-  assert(!cycRes.applied);
+  assert(cycRes.applied);
   assert(!cycRes.diagnostics.empty());
-  assert(world.blockTagRevision() == prevRevision);
-  // Previous ZIP state must remain intact after rollback
-  assert(world.hasTag(Items::BLAZE_ROD, ItemTag::Axes));
-  assert(world.hasTag("minecraft:igloo", StructureTag::CatsSpawnIn));
+  // Required cycle tags fail individually and are omitted, while non-cyclic
+  // tags and optional cycles resolve cleanly!
+  assert(!world.tagBundle().entityTypes.hasTag("test:cycle_a"));
+  assert(!world.tagBundle().entityTypes.hasTag("test:cycle_b"));
+  assert(world.hasEntityTypeTag("zombie", "test:good_mobs") == true);
+  assert(world.tagBundle().blocks.hasTag("test:opt_cycle_a"));
+  assert(world.tagBundle().blocks.hasTag("test:opt_cycle_b"));
+  assert(world.hasBlockTag(Blocks::STONE.defaultState(), "test:opt_cycle_a") ==
+         true);
+  assert(world.hasBlockTag(Blocks::DIRT.defaultState(), "test:opt_cycle_b") ==
+         true);
 
-  // Self-cycle in structure tags also rolls back atomically
+  // Self-cycle in structure tags: omits cyclic tag with warning, keeps reload applied.
   const auto selfCyclic = base / "self_cyclic";
   writeFile(selfCyclic / "data/test/tags/worldgen/structure/self.json",
             R"({"values":["#test:self"]})");
+  writeFile(selfCyclic / "data/test/tags/worldgen/structure/valid_struct.json",
+            R"({"values":["minecraft:igloo"]})");
   const auto selfRes = world.reloadTags({selfCyclic});
-  assert(!selfRes.applied);
+  assert(selfRes.applied);
   assert(!selfRes.diagnostics.empty());
-  assert(world.hasTag("minecraft:igloo", StructureTag::CatsSpawnIn));
+  assert(!world.tagBundle().structures.hasTag("test:self"));
+  assert(world.hasStructureTag("igloo", "test:valid_struct") == true);
+
+  // S5D-P1-7: Preserve first-occurrence declaration order (LinkedHashSet)
+  // rather than sorting tag members alphabetically.
+  const auto ordered = base / "ordered";
+  writeFile(ordered / "data/test/tags/item/sub_order.json",
+            R"({"values":["minecraft:gold_ingot","minecraft:apple","minecraft:emerald"]})");
+  writeFile(ordered / "data/test/tags/item/loot_order.json",
+            R"({"values":["minecraft:diamond","minecraft:apple","minecraft:diamond","#test:sub_order"]})");
+  const auto ordRes = world.reloadTags({ordered});
+  assert(ordRes.applied);
+  const auto members = world.tagBundle().items.members("test:loot_order");
+  assert(members.size() == 4);
+  assert(members[0] == "minecraft:diamond");
+  assert(members[1] == "minecraft:apple");
+  assert(members[2] == "minecraft:gold_ingot");
+  assert(members[3] == "minecraft:emerald");
 
   // Reloading empty packs restores vanillaTagBundle()
   const auto resetRes = world.reloadTags({});

@@ -3828,19 +3828,32 @@ int runServer(int argc, char **argv) {
         defaultGameMode = mode;
     };
     commandContext.getDefaultGameMode = [&]() { return defaultGameMode; };
-    commandContext.setWorldSpawn = [&](Pos pos, float angle) {
+    commandContext.setWorldSpawnEx = [&](Pos pos, std::string_view dimensionId,
+                                         float yaw, float pitch) {
+      const std::string dimId = dimensionId.empty()
+                                    ? std::string("minecraft:overworld")
+                                    : std::string(dimensionId);
       options.spawn = {static_cast<double>(pos.x) + 0.5,
                        static_cast<double>(pos.y),
                        static_cast<double>(pos.z) + 0.5};
       if (worldSet) {
-        setWorldMetadataSpawn(worldSet->metadata(), pos, "minecraft:overworld",
-                              angle, 0.0f);
-        worldSet->setWorldSpawn(pos, "minecraft:overworld");
+        setWorldMetadataSpawn(worldSet->metadata(), pos, dimId, yaw, pitch);
+        for (const auto &level : worldSet->levels()) {
+          if (level && level->world) {
+            level->world->setWorldSpawn(pos);
+            level->world->setWorldSpawnDimension(dimId);
+            level->world->setWorldSpawnRotation(yaw, pitch);
+          }
+        }
         metadataDirty = true;
       } else {
         world.setWorldSpawn(pos);
-        world.setWorldSpawnRotation(angle, 0.0f);
+        world.setWorldSpawnDimension(dimId);
+        world.setWorldSpawnRotation(yaw, pitch);
       }
+    };
+    commandContext.setWorldSpawn = [&](Pos pos, float angle) {
+      commandContext.setWorldSpawnEx(pos, "minecraft:overworld", angle, 0.0f);
     };
     commandContext.weatherChanged = [&](int clearTime, int rainTime,
                                         bool isRaining, bool isThundering) {

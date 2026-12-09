@@ -11,6 +11,7 @@
 #include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/potion.hpp"
+#include "tuff/world/item/recipe.hpp"
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/block/copper_family.hpp"
 #include "tuff/world/entity/entity.hpp"
@@ -31,9 +32,11 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <numbers>
 #include <type_traits>
+#include <unordered_set>
 
 namespace tuff {
 
@@ -2268,6 +2271,108 @@ ItemUseResult consumableDefaultUse(World &world, const Item &item,
   return result;
 }
 
+const std::unordered_set<std::string> &knowledgeBookVanillaRecipeIds() {
+  static const std::unordered_set<std::string> kIds = []() {
+    std::unordered_set<std::string> ids;
+    const auto dir = discoverDefaultRecipeDirectory();
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec) ||
+        !std::filesystem::is_directory(dir, ec)) {
+      return ids;
+    }
+    for (const auto &entry :
+         std::filesystem::recursive_directory_iterator(dir, ec)) {
+      if (ec)
+        break;
+      if (!entry.is_regular_file(ec) || entry.path().extension() != ".json")
+        continue;
+      auto rel = std::filesystem::relative(entry.path(), dir, ec);
+      if (ec)
+        continue;
+      rel.replace_extension();
+      ids.emplace("minecraft:" + rel.generic_string());
+    }
+    return ids;
+  }();
+  return kIds;
+}
+
+bool isKnownKnowledgeBookRecipe(const World &world, std::string_view recipeId) {
+  const auto &vanillaIds = knowledgeBookVanillaRecipeIds();
+  if (vanillaIds.contains(std::string(recipeId)))
+    return true;
+  const RecipeRegistry &reg = world.recipes();
+  for (const auto &r : reg.cookingRecipes()) {
+    if (r.id == recipeId)
+      return true;
+  }
+  for (const auto &r : reg.stonecutterRecipes()) {
+    if (r.id == recipeId)
+      return true;
+  }
+  for (const auto &r : reg.smithingRecipes()) {
+    if (r.id == recipeId)
+      return true;
+  }
+  return false;
+}
+
+// Matches Java 26.1 KnowledgeBookItem.use (KnowledgeBookItem.java:26-53):
+// 1. Read DataComponents.RECIPES before consuming the stack.
+// 2. Consume 1 knowledge book in survival/adventure mode BEFORE validating
+//    the recipes list component (lines 30-34).
+// 3. Validate all recipe IDs against the recipe catalog; fail if empty or any
+//    recipe ID is invalid.
+ItemUseResult knowledgeBookUse(World &world, const Item &, ItemStack &stack,
+                               const ItemUseParams &params) {
+  std::vector<std::string> recipeIds;
+  bool hasInvalidEntry = false;
+  if (stack.components && !itemIsComponentRemoved(stack, "minecraft:recipes")) {
+    const nbt::Tag *recipesTag = nullptr;
+    if (const auto it = stack.components->extraComponents.find("minecraft:recipes");
+        it != stack.components->extraComponents.end()) {
+      recipesTag = &it->second;
+    } else if (const auto it2 = stack.components->extraComponents.find("recipes");
+               it2 != stack.components->extraComponents.end()) {
+      recipesTag = &it2->second;
+    }
+    if (recipesTag && recipesTag->isList()) {
+      const auto &list = recipesTag->asList();
+      recipeIds.reserve(list.size());
+      for (const auto &entry : list) {
+        if (!entry.isString()) {
+          hasInvalidEntry = true;
+          break;
+        }
+        std::string norm(entry.asStringView());
+        if (norm.empty()) {
+          hasInvalidEntry = true;
+          break;
+        }
+        if (norm.find(':') == std::string::npos)
+          norm.insert(0, "minecraft:");
+        recipeIds.push_back(std::move(norm));
+      }
+    }
+  }
+
+  // Consume 1 book BEFORE checking whether recipes is empty or valid.
+  shrinkOne(stack, params.creative);
+
+  if (hasInvalidEntry || recipeIds.empty())
+    return {InteractionOutcome::Fail, {}, {}};
+
+  for (const auto &recipeId : recipeIds) {
+    if (!isKnownKnowledgeBookRecipe(world, recipeId))
+      return {InteractionOutcome::Fail, {}, {}};
+  }
+
+  // TODO: Dispatch awarded recipeIds to ServerRecipeBook::applyKnowledgeBook
+  // and record StatCategory::Used("minecraft:knowledge_book") once player-level
+  // progression callbacks are exposed on ServerPlayer/WorldObservers.
+  return {InteractionOutcome::Success, {}, {}};
+}
+
 } // namespace
 
 std::optional<BlockState> blockStateForAxeStrip(const BlockState &oldState) {
@@ -2432,6 +2537,9 @@ void bindItemBehaviours(Item &item) {
     break;
   case ItemBehaviorKind::WrittenBook:
     b.use = &writtenBookUse;
+    break;
+  case ItemBehaviorKind::KnowledgeBook:
+    b.use = &knowledgeBookUse;
     break;
   case ItemBehaviorKind::Map:
   case ItemBehaviorKind::EmptyMap:

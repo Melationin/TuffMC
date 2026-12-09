@@ -749,6 +749,11 @@ int setGameModeSelf(const Context &context, Source &source, GameMode gm) {
       source.failure("permissions.requires.player");
       return 0;
     }
+    // Match GameModeCommand.java:66-72 (`player.setGameMode(type)` returns false
+    // when already in the requested mode: do not count or send success).
+    if (selfPlayer->effectiveGameMode() == mode) {
+      return 0;
+    }
     applyGameModeToPlayer(*selfPlayer, gm);
     bool synced = false;
     if (context.setPlayerGameMode && !selfPlayer->username.empty())
@@ -764,6 +769,9 @@ int setGameModeSelf(const Context &context, Source &source, GameMode gm) {
   if (!source.name.empty()) {
     if (ServerPlayer *namedPlayer =
             findPlayerByName(resolveWorld(context, source), source.name)) {
+      if (namedPlayer->effectiveGameMode() == mode) {
+        return 0;
+      }
       applyGameModeToPlayer(*namedPlayer, gm);
       bool synced = false;
       if (context.setPlayerGameMode && !namedPlayer->username.empty())
@@ -800,7 +808,12 @@ int setGameModeTargets(const Context &context, Source &source,
 
   const std::vector<ServerPlayer *> players = sel.findPlayers(context, source);
   if (!players.empty()) {
+    // Match GameModeCommand.java:50-72: count and report ONLY players whose
+    // game mode actually changed, skipping players already in `gm`.
+    int changed = 0;
     for (ServerPlayer *sp : players) {
+      if (sp->effectiveGameMode() == mode)
+        continue;
       applyGameModeToPlayer(*sp, gm);
       const bool isSelf =
           (source.entity != nullptr)
@@ -819,8 +832,9 @@ int setGameModeTargets(const Context &context, Source &source,
         source.success("commands.gamemode.success.other",
                        {sp->username, modeKey}, true);
       }
+      ++changed;
     }
-    return static_cast<int>(players.size());
+    return changed;
   }
 
   // Fallback for session/hook-driven servers or unit tests where ServerPlayer
@@ -1002,7 +1016,9 @@ int setWeatherCmd(const Context &context, Source &source, WeatherCmdKind kind,
     target->setWeatherParameters(clearTime, rainTime, isRaining, isThundering);
   }
   source.success(key, {}, true);
-  return resolved;
+  // Match WeatherCommand.java:42,48,54: return the raw `duration` argument
+  // (-1 when omitted), even though a random duration was sampled for the world.
+  return duration;
 }
 
 // ---------------------------------------------------------------------------

@@ -583,8 +583,10 @@ TagLoader::load(const std::vector<std::filesystem::path> &packs) const {
       }
     }
 
-    // Build dependency graph and detect cycles explicitly so cyclic datapack
-    // graphs fail atomically without mutating active worlds.
+    // Build dependency graph matching Java 26.1 DependencySorter.java:31-48 and
+    // TagLoader.java:97-140: add required dependencies before optional ones,
+    // skip any cycle-closing edge with a diagnostic warning instead of aborting
+    // the entire tag reload, and let tryBuildTag resolve all valid tags.
     std::map<std::string, std::set<std::string>, std::less<>> edges;
     std::function<bool(const std::string &, const std::string &,
                        std::set<std::string> &)>
@@ -600,7 +602,6 @@ TagLoader::load(const std::vector<std::filesystem::path> &packs) const {
           return false;
         };
 
-    bool hasCycle = false;
     for (bool required : {true, false}) {
       for (const auto &[id, entries] : definitions) {
         for (const auto &entry : entries) {
@@ -610,7 +611,6 @@ TagLoader::load(const std::vector<std::filesystem::path> &packs) const {
               result.diagnostics.push_back("cyclic tag dependency in " +
                                            tagsSubdir_ + ": " + id + " -> #" +
                                            entry.id);
-              hasCycle = true;
             } else {
               edges[id].insert(entry.id);
             }
@@ -618,8 +618,6 @@ TagLoader::load(const std::vector<std::filesystem::path> &packs) const {
         }
       }
     }
-    if (hasCycle)
-      return result;
 
     ResolvedMap resolved;
     std::set<std::string> visited;
@@ -631,13 +629,21 @@ TagLoader::load(const std::vector<std::filesystem::path> &packs) const {
       auto definition = definitions.find(id);
       if (definition == definitions.end())
         return;
-      std::set<std::string> values;
+      // Preserve first-occurrence declaration order (matching Java 26.1
+      // TagLoader.tryBuildTag LinkedHashSet, TagLoader.java:98).
+      std::vector<std::string> values;
+      std::set<std::string> seenValues;
+      auto appendUnique = [&](const std::string &member) {
+        if (seenValues.insert(member).second)
+          values.push_back(member);
+      };
       bool valid = true;
       for (const auto &entry : definition->second) {
         if (entry.tag) {
           const auto found = resolved.find(entry.id);
           if (found != resolved.end()) {
-            values.insert(found->second.begin(), found->second.end());
+            for (const auto &member : found->second)
+              appendUnique(member);
           } else if (entry.required) {
             valid = false;
             result.diagnostics.push_back(id + ": missing required tag #" +
@@ -646,7 +652,7 @@ TagLoader::load(const std::vector<std::filesystem::path> &packs) const {
         } else {
           const bool known = isValidElement_ ? isValidElement_(entry.id) : false;
           if (known) {
-            values.insert(entry.id);
+            appendUnique(entry.id);
           } else if (entry.required) {
             valid = false;
             result.diagnostics.push_back(id + ": missing required entry " +
@@ -655,8 +661,7 @@ TagLoader::load(const std::vector<std::filesystem::path> &packs) const {
         }
       }
       if (valid)
-        resolved.emplace(id,
-                         std::vector<std::string>(values.begin(), values.end()));
+        resolved.emplace(id, std::move(values));
     };
     for (const auto &[id, entries] : definitions) {
       (void)entries;

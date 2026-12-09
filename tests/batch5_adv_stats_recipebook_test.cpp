@@ -7,6 +7,7 @@
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
+#include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/advancement_system.hpp"
 #include "tuff/world/level/dimension.hpp"
 #include "tuff/world/level/recipe_book.hpp"
@@ -1003,6 +1004,91 @@ void testStatsCounter(const std::filesystem::path &scratchDir) {
           "reloaded killed_by creeper mismatch");
   require(reloaded.getValue(StatCategory::Custom, "minecraft:jump") == 25,
           "reloaded custom jump mismatch");
+
+  // S5D-P1-4: Legacy DataVersion stat renames + strict per-category registry validation.
+  {
+    ServerStatsCounter upgraded;
+    std::string err;
+    const std::string legacyJson = R"({
+      "DataVersion": 2586,
+      "stats": {
+        "minecraft:custom": {
+          "minecraft:play_one_minute": 420,
+          "minecraft:jump": 7,
+          "minecraft:not_a_real_custom_stat": 99
+        },
+        "minecraft:mined": {
+          "minecraft:stone": 10,
+          "minecraft:not_a_real_block": 55
+        },
+        "minecraft:used": {
+          "minecraft:diamond_pickaxe": 3,
+          "minecraft:not_a_real_item": 44
+        },
+        "minecraft:killed": {
+          "minecraft:zombie": 4,
+          "minecraft:not_a_real_entity": 33
+        }
+      }
+    })";
+    require(upgraded.loadJson(legacyJson, &err),
+            "S5D-P1-4 legacy stats JSON load failed: " + err);
+    require(upgraded.getValue(StatCategory::Custom, "minecraft:play_time") == 420,
+            "S5D-P1-4: play_one_minute must upgrade to play_time for DataVersion < 2710");
+    require(upgraded.getValue(StatCategory::Custom, "minecraft:play_one_minute") == 0,
+            "S5D-P1-4: old play_one_minute key must not remain");
+    require(upgraded.getValue(StatCategory::Custom, "minecraft:jump") == 7,
+            "S5D-P1-4: valid custom stat must survive");
+    require(upgraded.getValue(StatCategory::Custom, "minecraft:not_a_real_custom_stat") == 0,
+            "S5D-P1-4: invalid custom stat must be discarded");
+    require(upgraded.getValue(StatCategory::Mined, "minecraft:stone") == 10 &&
+                upgraded.getValue(StatCategory::Mined, "minecraft:not_a_real_block") == 0,
+            "S5D-P1-4: mined stat must validate against block registry");
+    require(upgraded.getValue(StatCategory::Used, "minecraft:diamond_pickaxe") == 3 &&
+                upgraded.getValue(StatCategory::Used, "minecraft:not_a_real_item") == 0,
+            "S5D-P1-4: used stat must validate against item registry");
+    require(upgraded.getValue(StatCategory::Killed, "minecraft:zombie") == 4 &&
+                upgraded.getValue(StatCategory::Killed, "minecraft:not_a_real_entity") == 0,
+            "S5D-P1-4: killed stat must validate against entity registry");
+    require(upgraded.size() == 5,
+            "S5D-P1-4: only 5 valid stats should be retained");
+
+    // Pre-1510 SwimStatsRenameFix upgrades swim_one_cm -> walk_on_water_one_cm
+    // and dive_one_cm -> walk_under_water_one_cm.
+    ServerStatsCounter pre1510;
+    require(pre1510.loadJson(R"({
+      "DataVersion": 1460,
+      "stats": {
+        "minecraft:custom": {
+          "minecraft:swim_one_cm": 111,
+          "minecraft:dive_one_cm": 222
+        }
+      }
+    })"),
+            "S5D-P1-4 pre-1510 load failed");
+    require(pre1510.getValue(StatCategory::Custom, "minecraft:walk_on_water_one_cm") == 111 &&
+                pre1510.getValue(StatCategory::Custom, "minecraft:walk_under_water_one_cm") == 222 &&
+                pre1510.getValue(StatCategory::Custom, "minecraft:swim_one_cm") == 0,
+            "S5D-P1-4: DataVersion < 1510 must rename swim_one_cm & dive_one_cm");
+
+    // Current DataVersion (4786) keeps swim_one_cm as swim_one_cm and rejects
+    // play_one_minute as unknown.
+    ServerStatsCounter current;
+    require(current.loadJson(R"({
+      "DataVersion": 4786,
+      "stats": {
+        "minecraft:custom": {
+          "minecraft:swim_one_cm": 88,
+          "minecraft:play_one_minute": 99
+        }
+      }
+    })"),
+            "S5D-P1-4 current DataVersion load failed");
+    require(current.getValue(StatCategory::Custom, "minecraft:swim_one_cm") == 88 &&
+                current.getValue(StatCategory::Custom, "minecraft:play_time") == 0 &&
+                current.getValue(StatCategory::Custom, "minecraft:play_one_minute") == 0,
+            "S5D-P1-4: current DataVersion must not apply legacy renames");
+  }
 }
 
 void testRecipeBookAndKnowledgeBook() {
@@ -1067,6 +1153,75 @@ void testRecipeBookAndKnowledgeBook() {
           "restored known recipes mismatch");
   require(restored.highlightedRecipes() == book.highlightedRecipes(),
           "restored highlighted recipes mismatch");
+
+  // S5D-P1-5: KnowledgeBookItem::use binding & survival consume-before-validate.
+  {
+    World world;
+    ServerPlayer player(world, {0.5, 64.0, 0.5}, "KnowledgeTester");
+    player.creative = false;
+
+    auto makeKb = [](const std::vector<std::string> &recipes) {
+      ItemStack st = itemStack(Items::KNOWLEDGE_BOOK, 1);
+      if (!recipes.empty()) {
+        auto c = std::make_shared<ItemComponentData>();
+        std::vector<nbt::Tag> list;
+        for (const auto &r : recipes)
+          list.push_back(nbt::Tag::makeString(r));
+        c->extraComponents.emplace("minecraft:recipes",
+                                   nbt::Tag::makeList(8, std::move(list)));
+        st.components = std::move(c);
+      }
+      return st;
+    };
+
+    ItemUseParams survivalParams;
+    survivalParams.creative = false;
+    survivalParams.player = &player;
+
+    // 1. Missing/empty recipes in survival: book IS consumed, outcome is Fail.
+    ItemStack emptyBook = makeKb({});
+    const ItemUseResult emptyRes =
+        useItemInAir(world, emptyBook, survivalParams);
+    require(emptyRes.outcome == InteractionOutcome::Fail,
+            "S5D-P1-5: knowledge book with no recipes must return Fail");
+    require(emptyBook.empty(),
+            "S5D-P1-5: survival knowledge book must be consumed before validation");
+
+    // 2. Invalid recipe ID in survival: book IS consumed, outcome is Fail.
+    ItemStack badBook =
+        makeKb({"minecraft:crafting_table", "minecraft:does_not_exist_999"});
+    const ItemUseResult badRes = useItemInAir(world, badBook, survivalParams);
+    require(badRes.outcome == InteractionOutcome::Fail,
+            "S5D-P1-5: knowledge book with invalid recipe must return Fail");
+    require(badBook.empty(),
+            "S5D-P1-5: survival knowledge book must be consumed even on invalid recipe");
+
+    // 3. Valid recipe IDs in survival: book consumed, outcome is Success.
+    ItemStack goodBook = makeKb({"minecraft:crafting_table", "minecraft:furnace"});
+    const ItemUseResult goodRes = useItemInAir(world, goodBook, survivalParams);
+    require(goodRes.outcome == InteractionOutcome::Success,
+            "S5D-P1-5: knowledge book with valid vanilla recipes must return Success");
+    require(goodBook.empty(),
+            "S5D-P1-5: survival knowledge book must be consumed on success");
+
+    // 4. Creative mode: book NOT consumed, outcome is Success.
+    ItemUseParams creativeParams = survivalParams;
+    creativeParams.creative = true;
+    ItemStack creativeBook = makeKb({"minecraft:crafting_table"});
+    const ItemUseResult creativeRes =
+        useItemInAir(world, creativeBook, creativeParams);
+    require(creativeRes.outcome == InteractionOutcome::Success &&
+                !creativeBook.empty() && creativeBook.count == 1,
+            "S5D-P1-5: creative knowledge book must succeed without consuming");
+
+    // 5. ServerRecipeBook::applyKnowledgeBook rejects unknown recipe atomically.
+    ServerRecipeBook strictBook;
+    ItemStack mixedBook =
+        makeKb({"minecraft:crafting_table", "minecraft:does_not_exist_999"});
+    const auto badApply = strictBook.applyKnowledgeBook(mixedBook);
+    require(!badApply.applied && !strictBook.contains("minecraft:crafting_table"),
+            "S5D-P1-5: applyKnowledgeBook must reject invalid recipe atomically");
+  }
 }
 
 void testProgressionSyncWirePackets(const ProtocolData &protocol) {

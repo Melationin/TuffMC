@@ -15,6 +15,7 @@
 #include "tuff/world/scores/scoreboard.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -782,14 +783,67 @@ std::optional<nbt::Tag> parseSnbtListOrArrayImpl(StringReader &reader,
   return nbt::Tag::makeList(0, std::move(items));
 }
 
+bool isAllowedToStartSnbtUnquoted(char c) noexcept {
+  return !((c >= '0' && c <= '9') || c == '.' || c == '+' || c == '-');
+}
+
+// Matches Java 26.1 UUID.fromString + UUIDUtil.uuidToIntArray
+// (SnbtOperations.java:54-73, UUIDUtil.java:61-69).
+bool parseSnbtUuidString(std::string_view s,
+                         std::array<std::int32_t, 4> &out) noexcept {
+  static constexpr std::array<std::size_t, 5> kMaxGroupLens = {8, 4, 4, 4, 12};
+  std::array<std::uint64_t, 5> groups{};
+  std::size_t pos = 0;
+  for (std::size_t g = 0; g < 5; ++g) {
+    const std::size_t dash = s.find('-', pos);
+    if (g < 4 && dash == std::string_view::npos)
+      return false;
+    if (g == 4 && dash != std::string_view::npos)
+      return false;
+    const std::string_view part =
+        (g < 4) ? s.substr(pos, dash - pos) : s.substr(pos);
+    if (part.empty() || part.size() > kMaxGroupLens[g])
+      return false;
+    std::uint64_t val = 0;
+    for (char ch : part) {
+      std::uint64_t nib = 0;
+      if (ch >= '0' && ch <= '9')
+        nib = static_cast<std::uint64_t>(ch - '0');
+      else if (ch >= 'a' && ch <= 'f')
+        nib = static_cast<std::uint64_t>(10 + (ch - 'a'));
+      else if (ch >= 'A' && ch <= 'F')
+        nib = static_cast<std::uint64_t>(10 + (ch - 'A'));
+      else
+        return false;
+      val = (val << 4) | nib;
+    }
+    groups[g] = val;
+    if (g < 4)
+      pos = dash + 1;
+  }
+  const std::uint64_t msb =
+      (groups[0] << 32) | (groups[1] << 16) | groups[2];
+  const std::uint64_t lsb = (groups[3] << 48) | groups[4];
+  out[0] = static_cast<std::int32_t>(msb >> 32);
+  out[1] = static_cast<std::int32_t>(msb & 0xFFFFFFFFULL);
+  out[2] = static_cast<std::int32_t>(lsb >> 32);
+  out[3] = static_cast<std::int32_t>(lsb & 0xFFFFFFFFULL);
+  return true;
+}
+
 std::optional<nbt::Tag> parseSnbtValueImpl(StringReader &reader, int depth,
                                            CommandSyntaxError *err) {
+  if (depth > 64) {
+    reader.setError(err, "snbt.parser.depth", {}, "SNBT depth limit exceeded");
+    return std::nullopt;
+  }
   reader.skipWhitespace();
   if (!reader.canRead()) {
     reader.setError(err, "argument.nbt.expected.value", {},
                     "Expected NBT value");
     return std::nullopt;
   }
+  const std::size_t start = reader.cursor();
   const char c = reader.peek();
   if (c == '{')
     return parseSnbtCompoundImpl(reader, depth, err);
@@ -807,9 +861,93 @@ std::optional<nbt::Tag> parseSnbtValueImpl(StringReader &reader, int depth,
                     "Expected NBT value");
     return std::nullopt;
   }
+
+  // Matches Java 26.1 SnbtGrammar.java:551-581 + SnbtOperations.java:31-74:
+  // Built-in SNBT operations: bool(arg), uuid(arg).
+  const std::size_t afterToken = reader.cursor();
+  reader.skipWhitespace();
+  if (reader.canRead() && reader.peek() == '(') {
+    if (!isAllowedToStartSnbtUnquoted(token.front())) {
+      reader.setCursor(start);
+      reader.setError(err, "snbt.parser.invalid_unquoted_start", {},
+                      "Invalid unquoted string start");
+      return std::nullopt;
+    }
+    reader.skip(); // '('
+    reader.skipWhitespace();
+    std::vector<nbt::Tag> args;
+    while (reader.canRead() && reader.peek() != ')') {
+      reader.skipWhitespace();
+      auto arg = parseSnbtValueImpl(reader, depth + 1, err);
+      if (!arg) {
+        reader.setCursor(start);
+        return std::nullopt;
+      }
+      args.push_back(std::move(*arg));
+      reader.skipWhitespace();
+      if (reader.canRead() && reader.peek() == ',') {
+        reader.skip();
+        reader.skipWhitespace();
+        if (reader.canRead() && reader.peek() == ')')
+          break;
+      } else {
+        break;
+      }
+    }
+    reader.skipWhitespace();
+    if (!reader.expect(')', err)) {
+      reader.setCursor(start);
+      return std::nullopt;
+    }
+    if (token == "bool" && args.size() == 1) {
+      const nbt::Tag &arg = args[0];
+      if (arg.isInteger())
+        return nbt::Tag::makeByte(arg.asNumber() != 0 ? 1 : 0);
+      if (arg.isFloat() || arg.isDouble())
+        return nbt::Tag::makeByte(arg.asReal() != 0.0 ? 1 : 0);
+      reader.setCursor(start);
+      reader.setError(err, "snbt.parser.expected_number_or_boolean", {},
+                      "Expected number or boolean argument for bool()");
+      return std::nullopt;
+    }
+    if (token == "uuid" && args.size() == 1) {
+      const nbt::Tag &arg = args[0];
+      std::array<std::int32_t, 4> ints{};
+      if (!arg.isString() || !parseSnbtUuidString(arg.asStringView(), ints)) {
+        reader.setCursor(start);
+        reader.setError(err, "snbt.parser.expected_string_uuid", {},
+                        "Expected UUID string argument for uuid()");
+        return std::nullopt;
+      }
+      return nbt::Tag::makeIntArray(
+          {ints[0], ints[1], ints[2], ints[3]});
+    }
+    reader.setCursor(start);
+    reader.setError(err, "snbt.parser.no_such_operation",
+                    {token + "/" + std::to_string(args.size())},
+                    "Unknown SNBT built-in operation");
+    return std::nullopt;
+  }
+  reader.setCursor(afterToken);
+
   nbt::Tag num;
   if (parseNumberToken(token, num))
     return num;
+  if (token.size() == 4 &&
+      (token[0] == 't' || token[0] == 'T') &&
+      (token[1] == 'r' || token[1] == 'R') &&
+      (token[2] == 'u' || token[2] == 'U') &&
+      (token[3] == 'e' || token[3] == 'E')) {
+    return nbt::Tag::makeByte(1);
+  }
+  if (token.size() == 5 &&
+      (token[0] == 'f' || token[0] == 'F') &&
+      (token[1] == 'a' || token[1] == 'A') &&
+      (token[2] == 'l' || token[2] == 'L') &&
+      (token[3] == 's' || token[3] == 'S') &&
+      (token[4] == 'e' || token[4] == 'E')) {
+    return nbt::Tag::makeByte(0);
+  }
   return nbt::Tag::makeString(token);
 }
 

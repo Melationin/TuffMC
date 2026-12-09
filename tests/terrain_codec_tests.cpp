@@ -203,14 +203,19 @@ void testNbtBoundaryRoundTrip() {
   require(nbt::parseRoot(duplicateBytes).value.get("value")->asNumber() == 7,
           "duplicate key writes preserve single entry");
 
+  // S5D-P2-3: disk writeRoot falls back to empty string for >65535-byte strings
+  // (NbtIo.StringFallbackDataOutput), while writeNetworkAny still throws.
   nbt::RootTag longName{std::string(65536, 'n'), nbt::Tag::makeCompound()};
-  bool longNameRejected = false;
+  const auto longNameBytes = nbt::writeRoot(longName);
+  require(nbt::parseRoot(longNameBytes).name.empty(),
+          "disk writeRoot falls back to empty string for >65535-byte strings");
+  bool netLongRejected = false;
   try {
-    (void)nbt::writeRoot(longName);
+    (void)nbt::writeNetworkAny(nbt::Tag::makeString(std::string(65536, 'n')));
   } catch (const nbt::Error &) {
-    longNameRejected = true;
+    netLongRejected = true;
   }
-  require(longNameRejected, "NBT strings longer than uint16 are rejected");
+  require(netLongRejected, "network NBT strings longer than uint16 are rejected");
 
   nbt::Tag deep = number(1, 0);
   for (int i = 0; i < 514; ++i) {

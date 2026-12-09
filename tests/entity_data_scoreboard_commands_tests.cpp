@@ -10,6 +10,7 @@
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
+#include "tuff/world/level/advancement_system.hpp"
 #include "tuff/world/level/dimension.hpp"
 #include "tuff/world/level/server_worlds.hpp"
 #include "tuff/world/level/world.hpp"
@@ -1594,6 +1595,276 @@ void testProtocolSessionSyncAndPackets(const std::filesystem::path &protocolDir)
 }
 #endif
 
+void testTrack5CP1AndP2Regressions(Dispatcher &d) {
+  auto hasMsgKey = [](const Source &s, std::string_view key) {
+    for (const auto &m : s.messages) {
+      if (m.key == key)
+        return true;
+    }
+    return false;
+  };
+  auto findMsg = [](const Source &s, std::string_view key) -> const Message * {
+    for (const auto &m : s.messages) {
+      if (m.key == key)
+        return &m;
+    }
+    return nullptr;
+  };
+
+  World world;
+  world.loadChunk(0, 0);
+  auto alice =
+      std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "Alice");
+  auto bob =
+      std::make_shared<ServerPlayer>(world, Vec3{2.5, 64.0, 0.5}, "Bob");
+  world.addEntity(alice);
+  world.addEntity(bob);
+
+  Context ctx;
+  ctx.world = &world;
+  ctx.scoreboard = &world.scoreboard();
+  ctx.gameRules = &world.rules;
+  ctx.dispatcher = &d;
+
+  Source src = makeAdminSource(world, alice.get());
+
+  // S5C-P1-1: terminal /execute if data returns actual match count; intermediate acts as boolean gate
+  {
+    require(d.run("data merge storage test:cnt {items:[{id:1},{id:2},{id:3}]}",
+                  src, ctx) == 1,
+            "S5C-P1-1: seed storage list");
+    src.messages.clear();
+    require(d.run("execute if data storage test:cnt items[]", src, ctx) == 3,
+            "S5C-P1-1: terminal if data returns match count 3");
+    const Message *passMsg = findMsg(src, "commands.execute.conditional.pass_count");
+    require(passMsg && passMsg->args.size() == 1 && passMsg->args[0] == "3",
+            "S5C-P1-1: terminal if data emits pass_count=3");
+
+    src.messages.clear();
+    require(d.run("execute unless data storage test:cnt items[]", src, ctx) == 0,
+            "S5C-P1-1: terminal unless data fails when count == 3");
+    const Message *failMsg = findMsg(src, "commands.execute.conditional.fail_count");
+    require(failMsg && failMsg->args.size() == 1 && failMsg->args[0] == "3",
+            "S5C-P1-1: terminal unless data emits fail_count=3");
+
+    require(d.run("scoreboard objectives add cnt_obj dummy", src, ctx) == 1,
+            "S5C-P1-1: add dummy objective");
+    require(d.run("scoreboard players set Gate cnt_obj 0", src, ctx) == 0,
+            "S5C-P1-1: init Gate score");
+    require(d.run("execute if data storage test:cnt items[] run scoreboard players add Gate cnt_obj 1",
+                  src, ctx) == 1,
+            "S5C-P1-1: intermediate if data ... run executes once");
+    require(d.run("scoreboard players get Gate cnt_obj", src, ctx) == 1,
+            "S5C-P1-1: intermediate if data acts as boolean gate (not 3x)");
+  }
+
+  // S5C-P1-4: /scoreboard players operation /= and %= with 0 fails with div0 while preserving prior edits
+  {
+    auto e1 = createMob("minecraft:pig");
+    e1->setPos({0.5, 64.0, 1.5});
+    e1->commandTags.insert("div_src");
+    auto e2 = createMob("minecraft:pig");
+    e2->setPos({0.5, 64.0, 2.5});
+    e2->commandTags.insert("div_src");
+    world.addEntity(e1);
+    world.addEntity(e2);
+
+    require(d.run("scoreboard objectives add div_obj dummy", src, ctx) >= 1,
+            "S5C-P1-4: add objective");
+    require(d.run("scoreboard players set Numer div_obj 20", src, ctx) == 20,
+            "S5C-P1-4: set Numer=20");
+    require(d.run("scoreboard players set @e[tag=div_src,sort=nearest,limit=1] div_obj 2",
+                  src, ctx) == 2,
+            "S5C-P1-4: set first divisor=2");
+    require(d.run("scoreboard players set @e[tag=div_src,sort=furthest,limit=1] div_obj 0",
+                  src, ctx) == 0,
+            "S5C-P1-4: set second divisor=0");
+
+    src.messages.clear();
+    require(d.run("scoreboard players operation Numer div_obj /= @e[tag=div_src,sort=nearest] div_obj",
+                  src, ctx) == 0 &&
+                hasMsgKey(src, "arguments.operation.div0"),
+            "S5C-P1-4: /= by 0 fails with arguments.operation.div0");
+    require(d.run("scoreboard players get Numer div_obj", src, ctx) == 10,
+            "S5C-P1-4: change from earlier non-zero operand (20/2=10) preserved");
+
+    require(d.run("scoreboard players set Zero div_obj 0", src, ctx) == 0,
+            "S5C-P1-4: set Zero=0");
+    src.messages.clear();
+    require(d.run("scoreboard players operation Numer div_obj %= Zero div_obj",
+                  src, ctx) == 0 &&
+                hasMsgKey(src, "arguments.operation.div0"),
+            "S5C-P1-4: %= by 0 fails with arguments.operation.div0");
+  }
+
+  // S5C-P1-5: /team leave returns members.size() even when some members aren't in a team
+  {
+    require(d.run("team add alpha", src, ctx) >= 1, "S5C-P1-5: add team");
+    require(d.run("team join alpha Alice", src, ctx) == 1,
+            "S5C-P1-5: Alice joins team");
+    require(d.run("team leave @a", src, ctx) == 2,
+            "S5C-P1-5: /team leave @a returns 2 even though Bob was not on a team");
+    require(d.run("team leave Bob", src, ctx) == 1,
+            "S5C-P1-5: /team leave Bob returns 1 even though Bob is not on a team");
+  }
+
+  // S5C-P1-7: /attribute base reset resets to entity type's default base value
+  {
+    auto ghast = createMob("minecraft:ghast");
+    ghast->setPos({4.5, 70.0, 4.5});
+    world.addEntity(ghast);
+    require(std::abs(ghast->maxHealth() - 10.0f) < 1e-4f,
+            "S5C-P1-7: ghast starts with default max_health=10");
+    require(d.run("attribute @e[type=minecraft:ghast,limit=1] minecraft:max_health base set 50",
+                  src, ctx) == 1,
+            "S5C-P1-7: set ghast max_health=50");
+    require(std::abs(ghast->maxHealth() - 50.0f) < 1e-4f,
+            "S5C-P1-7: ghast max_health mutated to 50");
+    require(d.run("attribute @e[type=minecraft:ghast,limit=1] minecraft:max_health base reset",
+                  src, ctx) == 1,
+            "S5C-P1-7: reset ghast max_health");
+    require(std::abs(ghast->maxHealth() - 10.0f) < 1e-4f,
+            "S5C-P1-7: ghast max_health reset to entity-type default 10.0 (not 20.0)");
+
+    require(d.run("attribute Alice minecraft:movement_speed base set 0.5", src, ctx) == 1,
+            "S5C-P1-7: set player movement_speed=0.5");
+    require(d.run("attribute Alice minecraft:movement_speed base reset", src, ctx) == 1,
+            "S5C-P1-7: reset player movement_speed");
+    require(std::abs(alice->attributes().getBaseValue(AttributeId::MovementSpeed) - 0.1) < 1e-6,
+            "S5C-P1-7: player movement_speed reset to 0.1 (not generic 0.7)");
+  }
+
+  // S5C-P1-8: /item replace ... with <item> [count] allows up to 99 and rejects overstacked
+  {
+    src.messages.clear();
+    require(d.run("item replace entity Alice hotbar.0 with minecraft:diamond_sword 2",
+                  src, ctx) == 0 &&
+                hasMsgKey(src, "arguments.item.overstacked"),
+            "S5C-P1-8: 2 diamond_sword fails with arguments.item.overstacked");
+    src.messages.clear();
+    require(d.run("item replace entity Alice hotbar.0 with minecraft:ender_pearl 17",
+                  src, ctx) == 0 &&
+                hasMsgKey(src, "arguments.item.overstacked"),
+            "S5C-P1-8: 17 ender_pearl fails with arguments.item.overstacked");
+    require(d.run("item replace entity Alice hotbar.0 with minecraft:ender_pearl 16",
+                  src, ctx) == 1 &&
+                alice->getInventoryItem(0).count == 16,
+            "S5C-P1-8: 16 ender_pearl succeeds");
+    require(d.run("item replace entity Alice hotbar.1 with minecraft:stone[minecraft:max_stack_size=99] 99",
+                  src, ctx) == 1 &&
+                alice->getInventoryItem(1).count == 99,
+            "S5C-P1-8: count 99 succeeds with max_stack_size=99");
+
+    world.setBlock({5, 64, 5}, Blocks::CHEST.defaultState(), 3);
+    world.ensureBlockEntity({5, 64, 5}, Blocks::CHEST.defaultState());
+    src.messages.clear();
+    require(d.run("item replace block 5 64 5 container.0 with minecraft:diamond_sword 2",
+                  src, ctx) == 0 &&
+                hasMsgKey(src, "arguments.item.overstacked"),
+            "S5C-P1-8: block replace with 2 diamond_sword fails overstacked");
+  }
+
+  // S5C-P1-10: /schedule function rejects macro function BEFORE mutating existing entry
+  {
+    world.registerFunction("test:sched_target", {"say hello"});
+    require(d.run("schedule function test:sched_target 10t replace", src, ctx) == 10,
+            "S5C-P1-10: schedule non-macro function");
+    require(world.activeScheduledFunctions().size() == 1,
+            "S5C-P1-10: 1 scheduled entry exists");
+
+    // Re-register the same ID with a macro command and attempt replace:
+    // must fail with commands.schedule.macro and leave the existing entry intact.
+    world.registerFunction("test:sched_target", {"$say $(msg)"});
+    src.messages.clear();
+    require(d.run("schedule function test:sched_target 5t replace", src, ctx) == 0 &&
+                hasMsgKey(src, "commands.schedule.macro"),
+            "S5C-P1-10: macro function rejected with commands.schedule.macro");
+    require(world.activeScheduledFunctions().size() == 1 &&
+                world.activeScheduledFunctions().front().triggerTime == 10,
+            "S5C-P1-10: existing scheduled entry preserved when macro rejected");
+  }
+
+  // S5C-P1-14: /advancement grant evaluates OR-groups in requirements and grants rewards once
+  {
+    require(d.run("advancement grant Alice only minecraft:story/obtain_armor iron_helmet",
+                  src, ctx) == 1,
+            "S5C-P1-14: grant 1 OR-alternative criterion of story/obtain_armor");
+    require(alice->advancements["minecraft:story/obtain_armor"].done,
+            "S5C-P1-14: story/obtain_armor completes with any 1 armor piece");
+
+    adv::AdvancementRegistry customReg = adv::AdvancementRegistry::createBuiltinVanilla();
+    adv::AdvancementDefinition customAdv;
+    customAdv.id = "test:or_reward";
+    customAdv.criteria["a1"] = {"a1", adv::CriteriaTriggerId::Impossible, {}};
+    customAdv.criteria["a2"] = {"a2", adv::CriteriaTriggerId::Impossible, {}};
+    customAdv.criteria["b1"] = {"b1", adv::CriteriaTriggerId::Impossible, {}};
+    customAdv.criteria["b2"] = {"b2", adv::CriteriaTriggerId::Impossible, {}};
+    customAdv.requirements = {{"a1", "a2"}, {"b1", "b2"}};
+    customAdv.rewards.experience = 50;
+    customAdv.rewards.recipes = {"minecraft:stick"};
+    customAdv.rewards.function = "test:adv_reward_fn";
+    require(customReg.add(customAdv), "S5C-P1-14: add custom advancement");
+
+    world.registerFunction("test:adv_reward_fn",
+                           {"scoreboard players add RewardRan cnt_obj 1"});
+    std::vector<std::string> grantedRecipes;
+    ctx.advancementRegistry = &customReg;
+    ctx.modifyRecipes = [&](ServerPlayer &, std::string_view id, bool give) {
+      if (give)
+        grantedRecipes.emplace_back(id);
+      return 1;
+    };
+
+    alice->totalExperience = 0;
+    alice->experienceLevel = 0;
+    alice->experienceProgress = 0.0f;
+
+    require(d.run("advancement grant Alice only test:or_reward a1", src, ctx) == 1,
+            "S5C-P1-14: grant first OR-group");
+    require(!alice->advancements["test:or_reward"].done &&
+                alice->totalExperience == 0 && grantedRecipes.empty(),
+            "S5C-P1-14: not complete until both AND clauses satisfied");
+
+    require(d.run("advancement grant Alice only test:or_reward b2", src, ctx) == 1,
+            "S5C-P1-14: grant second OR-group completes advancement");
+    require(alice->advancements["test:or_reward"].done &&
+                alice->totalExperience == 50 &&
+                grantedRecipes.size() == 1 &&
+                grantedRecipes[0] == "minecraft:stick" &&
+                d.run("scoreboard players get RewardRan cnt_obj", src, ctx) == 1,
+            "S5C-P1-14: XP, recipe, and function rewards granted on completion");
+
+    // Granting another alternative criterion on an already-done advancement must NOT re-grant rewards
+    require(d.run("advancement grant Alice only test:or_reward a2", src, ctx) == 1,
+            "S5C-P1-14: grant additional criterion a2");
+    require(alice->totalExperience == 50 && grantedRecipes.size() == 1 &&
+                d.run("scoreboard players get RewardRan cnt_obj", src, ctx) == 1,
+            "S5C-P1-14: rewards not granted twice");
+
+    ctx.advancementRegistry = nullptr;
+    ctx.modifyRecipes = {};
+  }
+
+  // S5C-P2-4: /data get on TAG_String returns UTF-16 code-unit length
+  {
+    nbt::Tag storageRoot = nbt::Tag::makeCompound();
+    storageRoot.put("ascii", nbt::Tag::makeString("hello"));
+    storageRoot.put("accented", nbt::Tag::makeString("\xC3\xA9")); // é (U+00E9, 2 UTF-8 bytes, 1 UTF-16 unit)
+    storageRoot.put("emoji", nbt::Tag::makeString("\xF0\x9F\x98\x80")); // 😀 (U+1F600, 4 UTF-8 bytes, 2 UTF-16 units)
+    storageRoot.put("mixed", nbt::Tag::makeString("a\xC3\xA9\xF0\x9F\x98\x80")); // 1+1+2 = 4 UTF-16 units
+    world.commandStorage["test:utf16"] = std::move(storageRoot);
+
+    require(d.run("data get storage test:utf16 ascii", src, ctx) == 5,
+            "S5C-P2-4: ASCII string length == 5");
+    require(d.run("data get storage test:utf16 accented", src, ctx) == 1,
+            "S5C-P2-4: accented é UTF-16 length == 1 (not 2 UTF-8 bytes)");
+    require(d.run("data get storage test:utf16 emoji", src, ctx) == 2,
+            "S5C-P2-4: emoji UTF-16 surrogate-pair length == 2 (not 4 UTF-8 bytes)");
+    require(d.run("data get storage test:utf16 mixed", src, ctx) == 4,
+            "S5C-P2-4: mixed UTF-16 length == 4");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1606,6 +1877,7 @@ int main(int argc, char **argv) {
   testFunctionsAndSchedule(d);
   testTitleTellrawSpreadAndAdvancements(d);
   testTrack5CP0Regressions(d);
+  testTrack5CP1AndP2Regressions(d);
 
 #ifdef TUFF_HAVE_PROTOCOL
   if (argc >= 2)

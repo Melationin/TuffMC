@@ -2406,6 +2406,8 @@ bool parseFunctionJson(JsonVal v, LootFunctionNode &out,
       command::StringReader sr(tagNode.asStringView());
       command::CommandSyntaxError snbtErr;
       auto parsed = command::parseSnbtCompound(sr, &snbtErr);
+      if (parsed)
+        sr.skipWhitespace();
       if (!parsed || sr.canRead()) {
         error = "set_custom_data invalid SNBT 'tag'";
         return false;

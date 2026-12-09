@@ -19,6 +19,9 @@
 #include <vector>
 
 namespace tuff {
+namespace adv {
+class AdvancementRegistry;
+}
 struct DataPackState;
 class Entity;
 class Scoreboard;
@@ -119,6 +122,11 @@ struct Context {
   std::function<void(int)> setDefaultGameMode;
   std::function<int()> getDefaultGameMode;
   std::function<void(Pos, float)> setWorldSpawn;
+  // 26.1 SetWorldSpawnCommand 完整签名：传递维度 ID、坐标、yaw 与 pitch（优先于旧 2 参 setWorldSpawn）。
+  std::function<void(Pos pos, std::string_view dimensionId, float yaw,
+                     float pitch)>
+      setWorldSpawnEx;
+  const adv::AdvancementRegistry *advancementRegistry = nullptr;
   DataPackState *dataPacks = nullptr;
   TriggerStore *triggers = nullptr;
   std::function<bool(const std::vector<std::string> &enabledPacks,

@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cstdio>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -813,6 +814,22 @@ struct Reader {
   size_t p = 0, nodes = 0;
   std::uint32_t arenaCompounds = 0;
 
+  std::uint32_t countArenaCompounds(const Tag &tag) const noexcept {
+    if (tag.type_ == 10 && tag.payload_.compound) {
+      std::uint32_t count = (tag.payload_.compound->arena_ == arena) ? 1u : 0u;
+      for (const auto &[_, child] : *tag.payload_.compound)
+        count += countArenaCompounds(child);
+      return count;
+    }
+    if (tag.type_ == 9) {
+      std::uint32_t count = 0;
+      for (const auto &child : tag.payload_.list)
+        count += countArenaCompounds(child);
+      return count;
+    }
+    return 0;
+  }
+
   uint8_t readU8() {
     if (p >= d.size())
       throw Error("truncated NBT");
@@ -937,8 +954,12 @@ struct Reader {
         // unwrap single-entry empty-key wrapper compounds {"": inner} in TAG_Compound lists.
         if (e == 10 && slot.isCompound() && slot.asCompound().size() == 1) {
           if (Tag *inner = slot.get("")) {
+            const bool wrapperInArena =
+                slot.payload_.compound && slot.payload_.compound->arena_ == arena;
             Tag extracted = std::move(*inner);
             slot = std::move(extracted);
+            if (wrapperInArena && arenaCompounds > 0)
+              --arenaCompounds;
             unwrappedAny = true;
           }
         }
@@ -976,13 +997,31 @@ struct Reader {
           throw Error("invalid NBT tag type");
         std::string name = str();
         const std::size_t curCount = buf.size() - base;
+        // Matches Java 26.1 CompoundTag.loadCompound (CompoundTag.java:57-70):
+        // duplicate keys in the same compound keep the last value (map.put).
+        constexpr std::size_t kNotFound = std::numeric_limits<std::size_t>::max();
+        std::size_t existingOffset = kNotFound;
         if (!localIndex) {
-          for (std::size_t i = base; i < buf.size(); ++i) {
-            if (buf[i].first == name)
-              throw Error("duplicate NBT key");
+          for (std::size_t i = 0; i < curCount; ++i) {
+            if (buf[base + i].first == name) {
+              existingOffset = i;
+              break;
+            }
           }
-        } else if (localIndex->contains(name)) {
-          throw Error("duplicate NBT key");
+        } else if (const auto it = localIndex->find(name);
+                   it != localIndex->end()) {
+          existingOffset = it->second;
+        }
+
+        if (existingOffset != kNotFound) {
+          Tag replacement;
+          payloadInto(e, depth + 1, replacement);
+          const std::uint32_t dropped =
+              countArenaCompounds(buf[base + existingOffset].second);
+          arenaCompounds =
+              (dropped <= arenaCompounds) ? (arenaCompounds - dropped) : 0u;
+          buf[base + existingOffset].second = std::move(replacement);
+          continue;
         }
 
         if (e == 9 || e == 10) {
@@ -1102,7 +1141,9 @@ namespace {
 // 仅在满块或大数组时批量 `insert` 到 `out_`，彻底消除 `resize()` 零初始化与逐字段 `_M_range_insert` 开销。
 class FastByteWriter {
 public:
-  explicit FastByteWriter(std::size_t reserveBytes) {
+  explicit FastByteWriter(std::size_t reserveBytes,
+                          bool fallbackOversizedStrings = false)
+      : fallbackOversizedStrings_(fallbackOversizedStrings) {
     out_.reserve(reserveBytes);
   }
 
@@ -1147,8 +1188,17 @@ public:
   }
 
   void putStr(std::string_view value) {
-    if (value.size() > std::numeric_limits<std::uint16_t>::max())
+    if (value.size() > std::numeric_limits<std::uint16_t>::max()) {
+      if (fallbackOversizedStrings_) {
+        std::fprintf(stderr,
+                     "[TuffMC] Failed to write NBT String (length %zu > 65535); "
+                     "falling back to empty string\n",
+                     value.size());
+        putBe16(0);
+        return;
+      }
       throw Error("NBT string too long");
+    }
     const auto first = std::find_if(value.begin(), value.end(), [](char byte) {
       return byte == '\0' || static_cast<uint8_t>(byte) >= 0xf0;
     });
@@ -1161,8 +1211,17 @@ public:
 
   void putEncodedStr(std::string_view value) {
     const std::size_t n = value.size();
-    if (n > std::numeric_limits<std::uint16_t>::max())
+    if (n > std::numeric_limits<std::uint16_t>::max()) {
+      if (fallbackOversizedStrings_) {
+        std::fprintf(stderr,
+                     "[TuffMC] Failed to write NBT String (modified UTF-8 "
+                     "length %zu > 65535); falling back to empty string\n",
+                     n);
+        putBe16(0);
+        return;
+      }
       throw Error("NBT string too long");
+    }
     if (pos_ + 2 + n <= kBufSize) {
       uint16_t be = static_cast<uint16_t>(n);
       if constexpr (std::endian::native == std::endian::little)
@@ -1344,6 +1403,7 @@ private:
   static constexpr std::size_t kBufSize = 4096;
   std::vector<uint8_t> out_;
   std::size_t pos_ = 0;
+  bool fallbackOversizedStrings_ = false;
   uint8_t buf_[kBufSize];
 };
 
@@ -1355,7 +1415,9 @@ std::vector<uint8_t> writeRoot(const RootTag &root) {
   const auto &comp = root.value.asCompound();
   const std::size_t initialReserve =
       comp.contains("sections") ? (std::size_t{192} << 10) : (std::size_t{4} << 10);
-  FastByteWriter writer(initialReserve);
+  // Matches Java 26.1 NbtIo.write -> writeUnnamedTagWithFallback /
+  // StringFallbackDataOutput (NbtIo.java:328-329,374-375,400-414).
+  FastByteWriter writer(initialReserve, /*fallbackOversizedStrings=*/true);
   writer.putU8(10);
   writer.putStr(root.name);
   std::size_t nodes = 0;

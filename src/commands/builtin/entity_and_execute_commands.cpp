@@ -10,11 +10,15 @@
 #include "tuff/world/entity/item/primed_tnt.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/allay.hpp"
 #include "tuff/world/entity/mob/equine.hpp"
 #include "tuff/world/entity/mob/illagers.hpp"
+#include "tuff/world/entity/mob/piglin.hpp"
 #include "tuff/world/entity/mob/tamable_and_pets.hpp"
+#include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
+#include "tuff/world/item/item.hpp"
 #include "tuff/world/level/dimension.hpp"
 #include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/server_worlds.hpp"
@@ -365,10 +369,12 @@ DamageKind mapDamageKind(std::string_view id) noexcept {
       id == "minecraft:wither_skull") {
     return DamageKind::Projectile;
   }
-  if (id == "minecraft:in_fire" || id == "minecraft:on_fire" ||
-      id == "minecraft:campfire" || id == "minecraft:hot_floor") {
+  if (id == "minecraft:in_fire" || id == "minecraft:campfire")
     return DamageKind::Fire;
-  }
+  if (id == "minecraft:on_fire")
+    return DamageKind::OnFire;
+  if (id == "minecraft:hot_floor")
+    return DamageKind::HotFloor;
   if (id == "minecraft:lava")
     return DamageKind::Lava;
   if (id == "minecraft:explosion" || id == "minecraft:player_explosion" ||
@@ -381,12 +387,16 @@ DamageKind mapDamageKind(std::string_view id) noexcept {
     return DamageKind::Anvil;
   if (id == "minecraft:falling_stalactite")
     return DamageKind::FallingStalactite;
-  if (id == "minecraft:magic" || id == "minecraft:indirect_magic" ||
-      id == "minecraft:dragon_breath" || id == "minecraft:sonic_boom") {
+  if (id == "minecraft:sonic_boom")
+    return DamageKind::SonicBoom;
+  if (id == "minecraft:indirect_magic")
+    return DamageKind::IndirectMagic;
+  if (id == "minecraft:magic" || id == "minecraft:dragon_breath") {
     return DamageKind::Magic;
   }
-  if (id == "minecraft:fall" || id == "minecraft:stalagmite" ||
-      id == "minecraft:fly_into_wall") {
+  if (id == "minecraft:fly_into_wall")
+    return DamageKind::FlyIntoWall;
+  if (id == "minecraft:fall" || id == "minecraft:stalagmite") {
     return DamageKind::Fall;
   }
   if (id == "minecraft:ender_pearl")
@@ -396,13 +406,16 @@ DamageKind mapDamageKind(std::string_view id) noexcept {
   if (id == "minecraft:player_attack" || id == "minecraft:spear") {
     return DamageKind::PlayerAttack;
   }
-  if (id == "minecraft:mob_attack" || id == "minecraft:mob_attack_no_aggro" ||
-      id == "minecraft:sting") {
+  if (id == "minecraft:sting")
+    return DamageKind::Sting;
+  if (id == "minecraft:mob_attack" || id == "minecraft:mob_attack_no_aggro") {
     return DamageKind::MobAttack;
   }
   if (id == "minecraft:cramming")
     return DamageKind::Cramming;
-  if (id == "minecraft:drown" || id == "minecraft:dry_out")
+  if (id == "minecraft:dry_out")
+    return DamageKind::DryOut;
+  if (id == "minecraft:drown")
     return DamageKind::Drown;
   if (id == "minecraft:freeze")
     return DamageKind::Freeze;
@@ -852,21 +865,40 @@ Entity *findEntityByUuidInContext(const Context &ctx, const Source &src,
   return nullptr;
 }
 
-std::vector<ItemSlotInput> resolveExecuteSlotSpec(std::string_view token) {
-  std::vector<ItemSlotInput> out;
-  auto pushIndexedRange = [&](std::string_view prefix, int maxIdx,
-                              ItemSlotInput::Kind kind) {
+struct ExecuteSlotSpec {
+  enum class Kind : std::uint8_t {
+    Container,
+    Hotbar,
+    Inventory,
+    Armor,
+    Weapon,
+    EnderChest,
+    Contents,
+    Saddle,
+    Horse,
+    HorseChest,
+    MobInventory,
+    PlayerCursor,
+    PlayerCrafting,
+  };
+  Kind kind = Kind::Container;
+  int index = 0;
+  EquipmentSlot equipmentSlot = EquipmentSlot::MainHand;
+};
+
+std::vector<ExecuteSlotSpec> resolveExecuteSlotSpec(std::string_view token) {
+  std::vector<ExecuteSlotSpec> out;
+  auto pushIndexedRange = [&](int maxIdx, ExecuteSlotSpec::Kind kind) {
     out.reserve(static_cast<std::size_t>(maxIdx + 1));
     for (int i = 0; i <= maxIdx; ++i) {
-      ItemSlotInput s;
+      ExecuteSlotSpec s;
       s.kind = kind;
       s.index = i;
-      s.canonical = std::string(prefix) + std::to_string(i);
-      out.push_back(std::move(s));
+      out.push_back(s);
     }
   };
   auto parseSingleIndex = [&](std::string_view prefix, int minV, int maxV,
-                              ItemSlotInput::Kind kind) -> bool {
+                              ExecuteSlotSpec::Kind kind) -> bool {
     if (!token.starts_with(prefix))
       return false;
     const std::string_view rest = token.substr(prefix.size());
@@ -877,157 +909,225 @@ std::vector<ItemSlotInput> resolveExecuteSlotSpec(std::string_view token) {
         val > maxV) {
       return false;
     }
-    ItemSlotInput s;
+    ExecuteSlotSpec s;
     s.kind = kind;
     s.index = val;
-    s.canonical = std::string(token);
-    out.push_back(std::move(s));
+    out.push_back(s);
     return true;
   };
   if (token == "container.*") {
-    pushIndexedRange("container.", 53, ItemSlotInput::Kind::Container);
+    pushIndexedRange(53, ExecuteSlotSpec::Kind::Container);
     return out;
   }
   if (token == "hotbar.*") {
-    pushIndexedRange("hotbar.", 8, ItemSlotInput::Kind::Hotbar);
+    pushIndexedRange(8, ExecuteSlotSpec::Kind::Hotbar);
     return out;
   }
   if (token == "inventory.*") {
-    pushIndexedRange("inventory.", 26, ItemSlotInput::Kind::Inventory);
+    pushIndexedRange(26, ExecuteSlotSpec::Kind::Inventory);
     return out;
   }
   if (token == "enderchest.*") {
-    pushIndexedRange("enderchest.", 26, ItemSlotInput::Kind::EnderChest);
+    pushIndexedRange(26, ExecuteSlotSpec::Kind::EnderChest);
+    return out;
+  }
+  if (token == "horse.*") {
+    pushIndexedRange(14, ExecuteSlotSpec::Kind::Horse);
+    return out;
+  }
+  if (token == "player.crafting.*") {
+    pushIndexedRange(3, ExecuteSlotSpec::Kind::PlayerCrafting);
+    return out;
+  }
+  if (token == "villager.*" || token == "mob.inventory.*") {
+    pushIndexedRange(7, ExecuteSlotSpec::Kind::MobInventory);
     return out;
   }
   if (token == "armor.*") {
-    for (const auto &[name, eq] :
-         {std::pair{"armor.feet", EquipmentSlot::Feet},
-          std::pair{"armor.legs", EquipmentSlot::Legs},
-          std::pair{"armor.chest", EquipmentSlot::Chest},
-          std::pair{"armor.head", EquipmentSlot::Head},
-          std::pair{"armor.body", EquipmentSlot::Body}}) {
-      ItemSlotInput s;
-      s.kind = ItemSlotInput::Kind::Armor;
+    for (const EquipmentSlot eq :
+         {EquipmentSlot::Head, EquipmentSlot::Chest, EquipmentSlot::Legs,
+          EquipmentSlot::Feet, EquipmentSlot::Body}) {
+      ExecuteSlotSpec s;
+      s.kind = ExecuteSlotSpec::Kind::Armor;
       s.equipmentSlot = eq;
-      s.canonical = name;
-      out.push_back(std::move(s));
+      out.push_back(s);
     }
     return out;
   }
   if (token == "weapon.*") {
-    for (const auto &[name, eq, idx] :
-         {std::tuple{"weapon.mainhand", EquipmentSlot::MainHand, 0},
-          std::tuple{"weapon.offhand", EquipmentSlot::OffHand, 1}}) {
-      ItemSlotInput s;
-      s.kind = ItemSlotInput::Kind::Weapon;
+    for (const auto &[eq, idx] :
+         {std::pair{EquipmentSlot::MainHand, 0},
+          std::pair{EquipmentSlot::OffHand, 1}}) {
+      ExecuteSlotSpec s;
+      s.kind = ExecuteSlotSpec::Kind::Weapon;
       s.equipmentSlot = eq;
       s.index = idx;
-      s.canonical = name;
-      out.push_back(std::move(s));
+      out.push_back(s);
     }
     return out;
   }
-  if (parseSingleIndex("container.", 0, 53, ItemSlotInput::Kind::Container) ||
-      parseSingleIndex("hotbar.", 0, 8, ItemSlotInput::Kind::Hotbar) ||
-      parseSingleIndex("inventory.", 0, 26, ItemSlotInput::Kind::Inventory) ||
-      parseSingleIndex("enderchest.", 0, 26, ItemSlotInput::Kind::EnderChest)) {
+  if (parseSingleIndex("container.", 0, 53, ExecuteSlotSpec::Kind::Container) ||
+      parseSingleIndex("hotbar.", 0, 8, ExecuteSlotSpec::Kind::Hotbar) ||
+      parseSingleIndex("inventory.", 0, 26, ExecuteSlotSpec::Kind::Inventory) ||
+      parseSingleIndex("enderchest.", 0, 26,
+                       ExecuteSlotSpec::Kind::EnderChest) ||
+      parseSingleIndex("horse.", 0, 14, ExecuteSlotSpec::Kind::Horse) ||
+      parseSingleIndex("player.crafting.", 0, 3,
+                       ExecuteSlotSpec::Kind::PlayerCrafting) ||
+      parseSingleIndex("villager.", 0, 7,
+                       ExecuteSlotSpec::Kind::MobInventory) ||
+      parseSingleIndex("mob.inventory.", 0, 7,
+                       ExecuteSlotSpec::Kind::MobInventory)) {
     return out;
   }
-  ItemSlotInput single;
-  single.canonical = std::string(token);
+  ExecuteSlotSpec single;
   if (token == "weapon" || token == "weapon.mainhand") {
-    single.kind = ItemSlotInput::Kind::Weapon;
+    single.kind = ExecuteSlotSpec::Kind::Weapon;
     single.equipmentSlot = EquipmentSlot::MainHand;
-    out.push_back(std::move(single));
+    out.push_back(single);
   } else if (token == "weapon.offhand") {
-    single.kind = ItemSlotInput::Kind::Weapon;
+    single.kind = ExecuteSlotSpec::Kind::Weapon;
     single.equipmentSlot = EquipmentSlot::OffHand;
     single.index = 1;
-    out.push_back(std::move(single));
+    out.push_back(single);
   } else if (token == "armor.feet") {
-    single.kind = ItemSlotInput::Kind::Armor;
+    single.kind = ExecuteSlotSpec::Kind::Armor;
     single.equipmentSlot = EquipmentSlot::Feet;
-    out.push_back(std::move(single));
+    out.push_back(single);
   } else if (token == "armor.legs") {
-    single.kind = ItemSlotInput::Kind::Armor;
+    single.kind = ExecuteSlotSpec::Kind::Armor;
     single.equipmentSlot = EquipmentSlot::Legs;
-    out.push_back(std::move(single));
+    out.push_back(single);
   } else if (token == "armor.chest") {
-    single.kind = ItemSlotInput::Kind::Armor;
+    single.kind = ExecuteSlotSpec::Kind::Armor;
     single.equipmentSlot = EquipmentSlot::Chest;
-    out.push_back(std::move(single));
+    out.push_back(single);
   } else if (token == "armor.head") {
-    single.kind = ItemSlotInput::Kind::Armor;
+    single.kind = ExecuteSlotSpec::Kind::Armor;
     single.equipmentSlot = EquipmentSlot::Head;
-    out.push_back(std::move(single));
+    out.push_back(single);
   } else if (token == "armor.body") {
-    single.kind = ItemSlotInput::Kind::Armor;
+    single.kind = ExecuteSlotSpec::Kind::Armor;
     single.equipmentSlot = EquipmentSlot::Body;
-    out.push_back(std::move(single));
+    out.push_back(single);
   } else if (token == "saddle") {
-    single.kind = ItemSlotInput::Kind::Saddle;
+    single.kind = ExecuteSlotSpec::Kind::Saddle;
     single.equipmentSlot = EquipmentSlot::Saddle;
-    out.push_back(std::move(single));
+    out.push_back(single);
   } else if (token == "contents") {
-    single.kind = ItemSlotInput::Kind::Contents;
-    out.push_back(std::move(single));
+    single.kind = ExecuteSlotSpec::Kind::Contents;
+    out.push_back(single);
+  } else if (token == "horse.chest") {
+    single.kind = ExecuteSlotSpec::Kind::HorseChest;
+    out.push_back(single);
+  } else if (token == "player.cursor") {
+    single.kind = ExecuteSlotSpec::Kind::PlayerCursor;
+    out.push_back(single);
   }
   return out;
 }
 
-bool readSlotForExecuteItems(Entity &entity, const ItemSlotInput &slot,
+bool readSlotForExecuteItems(Entity &entity, const ExecuteSlotSpec &slot,
                              ItemStack &out) {
   if (entity.isPlayer()) {
     auto &player = static_cast<ServerPlayer &>(entity);
     switch (slot.kind) {
-    case ItemSlotInput::Kind::Hotbar:
+    case ExecuteSlotSpec::Kind::Hotbar:
       if (slot.index < 0 || slot.index >= 9)
         return false;
       out = player.getInventoryItem(slot.index);
       return true;
-    case ItemSlotInput::Kind::Inventory:
+    case ExecuteSlotSpec::Kind::Inventory:
       if (slot.index < 0 || slot.index >= 27)
         return false;
       out = player.getInventoryItem(9 + slot.index);
       return true;
-    case ItemSlotInput::Kind::Container:
+    case ExecuteSlotSpec::Kind::Container:
       if (slot.index < 0 || slot.index >= 41)
         return false;
       out = player.getInventoryItem(slot.index);
       return true;
-    case ItemSlotInput::Kind::EnderChest:
+    case ExecuteSlotSpec::Kind::EnderChest:
       if (slot.index < 0 || slot.index >= 27)
         return false;
       out = player.getEnderChestItem(slot.index);
       return true;
-    case ItemSlotInput::Kind::Armor:
-    case ItemSlotInput::Kind::Weapon:
+    case ExecuteSlotSpec::Kind::Armor:
+    case ExecuteSlotSpec::Kind::Weapon:
       out = player.getItemBySlot(slot.equipmentSlot);
+      return true;
+    case ExecuteSlotSpec::Kind::PlayerCursor:
+    case ExecuteSlotSpec::Kind::PlayerCrafting:
+      // ServerPlayer does not hold transient menu cursor/crafting slots on the
+      // core entity (matches empty InventoryMenu slots in offline state).
+      out = ItemStack{};
       return true;
     default:
       return false;
     }
   }
   if (entity.isItemEntity()) {
-    if (slot.kind == ItemSlotInput::Kind::Contents && slot.index == 0) {
+    if (slot.kind == ExecuteSlotSpec::Kind::Contents && slot.index == 0) {
       out = static_cast<ItemEntity &>(entity).item;
       return true;
     }
     return false;
   }
-  if (const auto *chested = dynamic_cast<const AbstractChestedHorse *>(&entity)) {
-    if (slot.kind == ItemSlotInput::Kind::Container && chested->hasChest() &&
-        slot.index >= 0 &&
+  if (const auto *chested =
+          dynamic_cast<const AbstractChestedHorse *>(&entity)) {
+    if (slot.kind == ExecuteSlotSpec::Kind::HorseChest) {
+      if (chested->hasChest()) {
+        if (const Item *chestItem = itemByName("minecraft:chest")) {
+          out = ItemStack(chestItem, 1);
+          return true;
+        }
+      }
+      out = ItemStack{};
+      return true;
+    }
+    if ((slot.kind == ExecuteSlotSpec::Kind::Horse ||
+         slot.kind == ExecuteSlotSpec::Kind::Container) &&
+        chested->hasChest() && slot.index >= 0 &&
         slot.index < static_cast<int>(chested->chestInventory().size())) {
       out = chested->chestInventory()[static_cast<std::size_t>(slot.index)];
       return true;
     }
   }
+  if (slot.kind == ExecuteSlotSpec::Kind::MobInventory && slot.index >= 0) {
+    if (const auto *villager =
+            dynamic_cast<const AbstractVillager *>(&entity)) {
+      if (slot.index < static_cast<int>(villager->inventory().size())) {
+        out = villager->inventory()[static_cast<std::size_t>(slot.index)];
+        return true;
+      }
+      return false;
+    }
+    if (const auto *piglin = dynamic_cast<const Piglin *>(&entity)) {
+      if (slot.index < static_cast<int>(piglin->inventory().size())) {
+        out = piglin->inventory()[static_cast<std::size_t>(slot.index)];
+        return true;
+      }
+      return false;
+    }
+    if (const auto *pillager = dynamic_cast<const Pillager *>(&entity)) {
+      if (slot.index < static_cast<int>(pillager->inventory().size())) {
+        out = pillager->inventory()[static_cast<std::size_t>(slot.index)];
+        return true;
+      }
+      return false;
+    }
+    if (const auto *allay = dynamic_cast<const Allay *>(&entity)) {
+      if (slot.index == 0) {
+        out = allay->inventorySlot();
+        return true;
+      }
+      return false;
+    }
+  }
   if (auto *living = dynamic_cast<LivingEntity *>(&entity)) {
-    if (slot.kind == ItemSlotInput::Kind::Armor ||
-        slot.kind == ItemSlotInput::Kind::Weapon ||
-        slot.kind == ItemSlotInput::Kind::Saddle) {
+    if (slot.kind == ExecuteSlotSpec::Kind::Armor ||
+        slot.kind == ExecuteSlotSpec::Kind::Weapon ||
+        slot.kind == ExecuteSlotSpec::Kind::Saddle) {
       out = living->getItemBySlot(slot.equipmentSlot);
       return true;
     }
@@ -1050,7 +1150,7 @@ int countItemsOnEntities(const Context &ctx, const Source &src,
   for (Entity *e : entities) {
     if (!e || e->isRemoved())
       continue;
-    for (const ItemSlotInput &s : slots) {
+    for (const ExecuteSlotSpec &s : slots) {
       ItemStack stack;
       if (readSlotForExecuteItems(*e, s, stack) && pred.matches(stack))
         count += stack.empty() ? 0 : stack.count;
@@ -1085,12 +1185,20 @@ int countItemsInBlock(const Context &ctx, const Source &src,
   const auto slots = resolveExecuteSlotSpec(slotToken);
   const ItemPredicateInput &pred = cc.getItemPredicate("item_predicate");
   int count = 0;
-  for (const ItemSlotInput &s : slots) {
-    if (s.kind != ItemSlotInput::Kind::Container || s.index < 0 ||
-        s.index >= container->containerSize()) {
+  for (const ExecuteSlotSpec &s : slots) {
+    int slotIdx = -1;
+    if (s.kind == ExecuteSlotSpec::Kind::Container ||
+        s.kind == ExecuteSlotSpec::Kind::Hotbar) {
+      slotIdx = s.index;
+    } else if (s.kind == ExecuteSlotSpec::Kind::Contents) {
+      slotIdx = 0;
+    } else if (s.kind == ExecuteSlotSpec::Kind::Inventory) {
+      slotIdx = 9 + s.index;
+    }
+    if (slotIdx < 0 || slotIdx >= container->containerSize()) {
       continue;
     }
-    const ItemStack &stack = container->getItem(s.index);
+    const ItemStack &stack = container->getItem(slotIdx);
     if (pred.matches(stack))
       count += stack.empty() ? 0 : stack.count;
   }
@@ -1133,36 +1241,48 @@ LiteralBuilder buildExecuteConditionals(const Node &execRoot,
   };
 
   auto attachSlotChildren = [&](ArgumentBuilder targetArg, bool isEntity) {
-    auto addForToken = [&](const char *wildcardToken) {
-      return literal(wildcardToken).then(makeCountBranch(
+    auto addForToken = [&](std::string slotToken) {
+      return literal(slotToken).then(makeCountBranch(
           argument("item_predicate", Node::ArgumentKind::ItemPredicate),
-          [isEntity, wildcardToken](const Context &ctx, const Source &src,
-                                    const CommandContext &cc) {
-            return isEntity
-                       ? countItemsOnEntities(ctx, src, cc, wildcardToken)
-                       : countItemsInBlock(ctx, src, cc, wildcardToken);
+          [isEntity, tok = std::move(slotToken)](
+              const Context &ctx, const Source &src, const CommandContext &cc) {
+            return isEntity ? countItemsOnEntities(ctx, src, cc, tok)
+                            : countItemsInBlock(ctx, src, cc, tok);
           }));
     };
-    targetArg = std::move(targetArg)
-                    .then(addForToken("container.*"))
-                    .then(addForToken("hotbar.*"))
-                    .then(addForToken("inventory.*"))
-                    .then(addForToken("enderchest.*"))
-                    .then(addForToken("armor.*"))
-                    .then(addForToken("weapon.*"))
-                    .then(argument("slots", Node::ArgumentKind::ItemSlot)
-                              .then(makeCountBranch(
-                                  argument("item_predicate",
-                                           Node::ArgumentKind::ItemPredicate),
-                                  [isEntity](const Context &ctx,
-                                             const Source &src,
-                                             const CommandContext &cc) {
-                                    return isEntity
-                                               ? countItemsOnEntities(ctx, src,
-                                                                      cc)
-                                               : countItemsInBlock(ctx, src,
-                                                                   cc);
-                                  })));
+    // Match SlotRanges.java:19-48, 68-78 (plus villager.* alias).
+    static constexpr const char *kSlotTokens[] = {
+        "container.*",     "hotbar.*",       "inventory.*",   "enderchest.*",
+        "armor.*",         "weapon.*",       "horse.*",       "player.crafting.*",
+        "villager.*",      "mob.inventory.*", "horse.chest",  "player.cursor",
+        "contents",        "armor.body",     "saddle",
+    };
+    for (const char *tok : kSlotTokens) {
+      targetArg = std::move(targetArg).then(addForToken(tok));
+    }
+    for (int i = 0; i < 15; ++i) {
+      targetArg =
+          std::move(targetArg).then(addForToken("horse." + std::to_string(i)));
+    }
+    for (int i = 0; i < 4; ++i) {
+      targetArg = std::move(targetArg).then(
+          addForToken("player.crafting." + std::to_string(i)));
+    }
+    for (int i = 0; i < 8; ++i) {
+      targetArg = std::move(targetArg).then(
+          addForToken("villager." + std::to_string(i)));
+      targetArg = std::move(targetArg).then(
+          addForToken("mob.inventory." + std::to_string(i)));
+    }
+    targetArg = std::move(targetArg).then(
+        argument("slots", Node::ArgumentKind::ItemSlot)
+            .then(makeCountBranch(
+                argument("item_predicate", Node::ArgumentKind::ItemPredicate),
+                [isEntity](const Context &ctx, const Source &src,
+                           const CommandContext &cc) {
+                  return isEntity ? countItemsOnEntities(ctx, src, cc)
+                                  : countItemsInBlock(ctx, src, cc);
+                })));
     return targetArg;
   };
 
@@ -1278,7 +1398,22 @@ LiteralBuilder buildExecuteConditionals(const Node &execRoot,
                 if (!w)
                   return false;
                 const Pos pos = cc.getCoords("pos").resolveBlockPos(src);
-                return w->isChunkLoaded(pos.x >> 4, pos.z >> 4);
+                const int cx = pos.x >> 4;
+                const int cz = pos.z >> 4;
+                if (!w->isChunkLoaded(cx, cz))
+                  return false;
+                // Match ExecuteCommand.java:446-450: require BOTH
+                // FullChunkStatus.ENTITY_TICKING and areEntitiesLoaded when
+                // managed chunk observers are installed.
+                if (w->observers().entityTickPositionReady &&
+                    !w->observers().entityTickPositionReady(pos)) {
+                  return false;
+                }
+                if (w->observers().chunkEntitiesLoaded &&
+                    !w->observers().chunkEntitiesLoaded(cx, cz)) {
+                  return false;
+                }
+                return true;
               })))
           .then(literal("items")
                     .then(literal("entity").then(attachSlotChildren(

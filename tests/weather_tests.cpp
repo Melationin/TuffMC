@@ -348,8 +348,9 @@ void testWeatherAndGameruleCommands(const std::filesystem::path &protocolDir) {
   require(!world.weather().raining && !world.weather().thundering && world.weather().clearWeatherTime == 100,
           "/weather clear 100 sets clear state");
 
-  require(dispatcher.run("weather rain", admin, ctx) >= 12000,
-          "/weather rain default samples RAIN_DURATION >= 12000");
+  require(dispatcher.run("weather rain", admin, ctx) == -1 &&
+              world.weather().rainTime >= 12000,
+          "/weather rain default returns -1 and samples RAIN_DURATION >= 12000");
   require(world.weather().raining, "/weather rain default enables rain");
 
   require(dispatcher.run("gamerule advance_weather false", admin, ctx) == 0,

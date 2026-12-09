@@ -6,8 +6,10 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/chunk/chunk_section.hpp"
+#include "tuff/world/chunk/storage.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/item/recipe.hpp"
 #include "tuff/world/level/dimension.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/level_effects.hpp"
@@ -98,9 +100,12 @@ bool checkLoadedPos(const World &world, Pos pos, Source &source) {
 }
 
 bool hasChunksAt(const World &world, Pos a, Pos b) {
+  // Matches LevelReader.hasChunksAt (LevelReader.java:189-214):
+  // Y-range only needs to intersect [minY, maxY - 1] (y1 >= getMinY() && y0 <= getMaxY());
+  // individual out-of-build-height blocks are skipped by Level.setBlock.
   const int minY = std::min(a.y, b.y);
   const int maxY = std::max(a.y, b.y);
-  if (minY < world.minY() || maxY >= world.maxY())
+  if (maxY < world.minY() || minY >= world.maxY())
     return false;
   const int minX = std::min(a.x, b.x);
   const int maxX = std::max(a.x, b.x);
@@ -158,6 +163,69 @@ bool destroyBlock(World &world, Pos pos, bool dropResources) {
   return destroyed;
 }
 
+bool nbtEqualRecursive(const nbt::Tag &a, const nbt::Tag &b) {
+  if (a.type() != b.type())
+    return false;
+  switch (a.type()) {
+  case 0:
+    return true;
+  case 1:
+  case 2:
+  case 3:
+  case 4:
+    return a.asNumber() == b.asNumber();
+  case 5:
+  case 6:
+    return a.asReal() == b.asReal();
+  case 7:
+    return a.asBytes() == b.asBytes();
+  case 8:
+    return a.asString() == b.asString();
+  case 9: {
+    const auto &la = a.asList();
+    const auto &lb = b.asList();
+    if (la.size() != lb.size())
+      return false;
+    for (std::size_t i = 0; i < la.size(); ++i) {
+      if (!nbtEqualRecursive(la[i], lb[i]))
+        return false;
+    }
+    return true;
+  }
+  case 10: {
+    const auto &ca = a.asCompound();
+    const auto &cb = b.asCompound();
+    if (ca.size() != cb.size())
+      return false;
+    for (const auto &[k, v] : ca) {
+      const auto it = cb.find(k);
+      if (it == cb.end() || !nbtEqualRecursive(v, it->second))
+        return false;
+    }
+    return true;
+  }
+  case 11:
+    return a.asInts() == b.asInts();
+  case 12:
+    return a.asLongs() == b.asLongs();
+  default:
+    return false;
+  }
+}
+
+void mergeCompoundNbt(nbt::Tag &dst, const nbt::Tag &patch) {
+  if (!dst.isCompound() || !patch.isCompound())
+    return;
+  for (const auto &[key, val] : patch.asCompound()) {
+    nbt::Tag *existing = dst.get(key);
+    if (existing && existing->isCompound() && val.isCompound()) {
+      mergeCompoundNbt(*existing, val);
+    } else {
+      dst.put(key, val);
+    }
+  }
+}
+
 bool applyBlockEntityNbtAt(World &world, Pos pos, const BlockState &state,
                            const nbt::Tag &rawNbt) {
   if (!state.block().hasBlockEntity())
@@ -182,12 +250,40 @@ bool applyBlockEntityNbtAt(World &world, Pos pos, const BlockState &state,
 
 bool placeBlockInput(World &world, Pos pos, const BlockStateInput &input,
                      int flags) {
-  const BlockState existing = world.getBlock(pos);
   if (input.place(world, pos, flags))
     return true;
-  if (input.nbt && input.state.block().hasBlockEntity() &&
-      existing == input.state) {
-    return applyBlockEntityNbtAt(world, pos, input.state, *input.nbt);
+  // Matches BlockInput.place (BlockInput.java:80-102): when the block state
+  // already matches and block-entity NBT is provided, merge onto the existing
+  // block entity and compare before vs after; only report changed if NBT
+  // actually mutated.
+  if (!isInWorldBounds(world, pos) || !world.isLoaded(pos))
+    return false;
+  const BlockState existing = world.getBlock(pos);
+  if (input.nbt && existing.sameBlock(input.state) &&
+      existing.block().hasBlockEntity()) {
+    if (auto existingBe = world.getBlockEntity(pos)) {
+      const nbt::Tag before = saveBlockEntityWithId(*existingBe);
+      nbt::Tag merged = before;
+      mergeCompoundNbt(merged, *input.nbt);
+      merged.put("x", nbt::Tag::makeInt(pos.x));
+      merged.put("y", nbt::Tag::makeInt(pos.y));
+      merged.put("z", nbt::Tag::makeInt(pos.z));
+      const auto &desc =
+          blockEntityTypeDesc(existing.block().blockEntityType());
+      if (!desc.id.empty() && !merged.get("id")) {
+        merged.put("id", nbt::Tag::makeString(desc.id));
+      }
+      auto updatedBe = loadBlockEntityFromNbt(merged, existing);
+      if (!updatedBe)
+        return false;
+      const nbt::Tag after = saveBlockEntityWithId(*updatedBe);
+      if (nbtEqualRecursive(before, after))
+        return false;
+      world.setBlockEntity(std::move(updatedBe));
+      world.notifyBlockEntityUpdate(pos);
+      return true;
+    }
+    return applyBlockEntityNbtAt(world, pos, existing, *input.nbt);
   }
   return false;
 }
@@ -566,17 +662,23 @@ int executeClone(const Context &ctx, Source &source, const CommandContext &cmd,
     blockInfoList.push_back(std::move(info));
 
   for (auto it = blockInfoList.rbegin(); it != blockInfoList.rend(); ++it) {
+    if (!isInWorldBounds(*toWorld, it->pos))
+      continue;
     toWorld->setBlock(it->pos, barrierState, defaultUpdateFlags | 816);
   }
 
   int count = 0;
   for (const auto &info : blockInfoList) {
+    if (!isInWorldBounds(*toWorld, info.pos))
+      continue;
     if (toWorld->setBlock(info.pos, info.state, defaultUpdateFlags)) {
       ++count;
     }
   }
 
   for (const auto &info : blockInfoList) {
+    if (!isInWorldBounds(*toWorld, info.pos))
+      continue;
     if (info.beNbt) {
       applyBlockEntityNbtAt(*toWorld, info.pos, info.state, *info.beNbt);
       toWorld->setBlock(info.pos, info.state, defaultUpdateFlags);
@@ -585,6 +687,8 @@ int executeClone(const Context &ctx, Source &source, const CommandContext &cmd,
 
   if (!strict) {
     for (auto it = blockInfoList.rbegin(); it != blockInfoList.rend(); ++it) {
+      if (!isInWorldBounds(*toWorld, it->pos))
+        continue;
       updateNeighboursOnBlockSet(*toWorld, it->pos,
                                  it->previousStateAtDestination);
     }
@@ -592,6 +696,8 @@ int executeClone(const Context &ctx, Source &source, const CommandContext &cmd,
 
   const std::int64_t fromTime = fromWorld->gameTime();
   for (const auto &[dstTickPos, tick] : copiedTicks) {
+    if (!isInWorldBounds(*toWorld, dstTickPos))
+      continue;
     const int delay =
         static_cast<int>(std::max<std::int64_t>(0, tick.trigger - fromTime));
     toWorld->scheduleTick(dstTickPos, tick.block, delay, tick.priority);
@@ -1072,25 +1178,52 @@ LiteralBuilder buildPlaySoundSourceNode(const char *literalName,
 // 8. /setworldspawn
 // ---------------------------------------------------------------------------
 
+// Matches LevelData.RespawnData.of (LevelData.java:57-59).
+float wrapRespawnDegrees(float deg) noexcept {
+  float f = std::fmod(deg, 360.0f);
+  if (f >= 180.0f)
+    f -= 360.0f;
+  if (f < -180.0f)
+    f += 360.0f;
+  return f;
+}
+
 int executeSetWorldSpawn(const Context &ctx, Source &source, Pos pos, float yaw,
                          float pitch) {
   if (!isInSpawnableBounds(pos)) {
     source.failure("argument.pos.outofbounds");
     return 0;
   }
+  const float wrappedYaw = wrapRespawnDegrees(yaw);
+  const float clampedPitch = std::clamp(pitch, -90.0f, 90.0f);
   World *world = resolveWorld(ctx, source);
-  if (world) {
-    world->worldSpawn = pos;
-  }
-  if (ctx.setWorldSpawn) {
-    ctx.setWorldSpawn(pos, yaw);
-  }
   const std::string dimName =
       world ? worldDimensionName(*world) : std::string("minecraft:overworld");
+  if (world) {
+    world->setWorldSpawn(pos);
+    world->setWorldSpawnDimension(dimName);
+    world->setWorldSpawnRotation(wrappedYaw, clampedPitch);
+  }
+  if (ctx.worlds) {
+    setWorldMetadataSpawn(ctx.worlds->metadata(), pos, dimName, wrappedYaw,
+                          clampedPitch);
+    for (const auto &level : ctx.worlds->levels()) {
+      if (level && level->world) {
+        level->world->setWorldSpawn(pos);
+        level->world->setWorldSpawnDimension(dimName);
+        level->world->setWorldSpawnRotation(wrappedYaw, clampedPitch);
+      }
+    }
+  }
+  if (ctx.setWorldSpawnEx) {
+    ctx.setWorldSpawnEx(pos, dimName, wrappedYaw, clampedPitch);
+  } else if (ctx.setWorldSpawn) {
+    ctx.setWorldSpawn(pos, wrappedYaw);
+  }
   source.success("commands.setworldspawn.success",
                  {std::to_string(pos.x), std::to_string(pos.y),
-                  std::to_string(pos.z), formatFloat(yaw), formatFloat(pitch),
-                  dimName},
+                  std::to_string(pos.z), formatFloat(wrappedYaw),
+                  formatFloat(clampedPitch), dimName},
                  true);
   return 1;
 }
@@ -2226,19 +2359,41 @@ void registerRecipeCommand(Dispatcher &dispatcher) {
       src.failure("argument.entity.notfound.player");
       return 0;
     }
+    const bool isWildcard = (recipeKey == "*");
     int total = 0;
+    int maxPerPlayer = 0;
     if (ctx.modifyRecipes) {
       const std::string normalized =
-          recipeKey == "*" ? std::string("*") : normalizeResourceName(recipeKey);
-      for (ServerPlayer *p : players)
-        total += ctx.modifyRecipes(*p, normalized, give);
+          isWildcard ? std::string("*") : normalizeResourceName(recipeKey);
+      for (ServerPlayer *p : players) {
+        const int changed = ctx.modifyRecipes(*p, normalized, give);
+        total += changed;
+        if (changed > maxPerPlayer)
+          maxPerPlayer = changed;
+      }
     }
     if (total == 0) {
       src.failure(give ? "commands.recipe.give.failed"
                        : "commands.recipe.take.failed");
       return 0;
     }
-    const std::string countStr = std::to_string(total);
+    // Matches RecipeCommand.java:56-98: feedback reports the number of
+    // selected recipes (`recipes.size()`), not total changes summed across all
+    // players, while the command still returns `total`.
+    int selectedRecipeCount = 1;
+    if (isWildcard) {
+      if (World *w = resolveWorld(ctx, src)) {
+        const RecipeRegistry &reg = w->recipes();
+        const std::size_t regCount =
+            reg.craftingRecipeCount() + reg.cookingRecipeCount() +
+            reg.stonecutterRecipeCount() + reg.smithingRecipeCount();
+        selectedRecipeCount =
+            regCount > 0 ? static_cast<int>(regCount) : maxPerPlayer;
+      } else {
+        selectedRecipeCount = maxPerPlayer;
+      }
+    }
+    const std::string countStr = std::to_string(selectedRecipeCount);
     if (players.size() == 1) {
       src.success(give ? "commands.recipe.give.success.single"
                        : "commands.recipe.take.success.single",

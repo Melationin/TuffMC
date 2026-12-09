@@ -9,10 +9,12 @@
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/living_entity.hpp"
+#include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/item/item_stack.hpp"
+#include "tuff/world/level/advancement_system.hpp"
 #include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/server_worlds.hpp"
 #include "tuff/world/level/world.hpp"
@@ -21,9 +23,11 @@
 #include "tuff/world/scores/boss_bar.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
 
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
 
 #include <algorithm>
@@ -822,6 +826,41 @@ std::optional<DataAccessor> resolveDataAccessor(const Context &ctx,
   return acc;
 }
 
+// Matches Java String.length() (UTF-16 code unit count):
+// BMP code points (U+0000..U+FFFF) count as 1 unit; supplementary code points
+// (U+10000..U+10FFFF, 4-byte UTF-8) count as 2 units (surrogate pair).
+int utf16CodeUnitLength(std::string_view utf8) noexcept {
+  int units = 0;
+  std::size_t i = 0;
+  const std::size_t n = utf8.size();
+  while (i < n) {
+    const auto b0 = static_cast<unsigned char>(utf8[i]);
+    if (b0 < 0x80) {
+      ++units;
+      ++i;
+    } else if ((b0 & 0xE0) == 0xC0 && i + 1 < n &&
+               (static_cast<unsigned char>(utf8[i + 1]) & 0xC0) == 0x80) {
+      ++units;
+      i += 2;
+    } else if ((b0 & 0xF0) == 0xE0 && i + 2 < n &&
+               (static_cast<unsigned char>(utf8[i + 1]) & 0xC0) == 0x80 &&
+               (static_cast<unsigned char>(utf8[i + 2]) & 0xC0) == 0x80) {
+      ++units;
+      i += 3;
+    } else if ((b0 & 0xF8) == 0xF0 && i + 3 < n &&
+               (static_cast<unsigned char>(utf8[i + 1]) & 0xC0) == 0x80 &&
+               (static_cast<unsigned char>(utf8[i + 2]) & 0xC0) == 0x80 &&
+               (static_cast<unsigned char>(utf8[i + 3]) & 0xC0) == 0x80) {
+      units += 2;
+      i += 4;
+    } else {
+      ++units;
+      ++i;
+    }
+  }
+  return units;
+}
+
 int executeDataGet(Source &src, const DataAccessor &acc, const NbtPath *path,
                    std::optional<double> scale) {
   nbt::Tag root;
@@ -862,7 +901,7 @@ int executeDataGet(Source &src, const DataAccessor &acc, const NbtPath *path,
                            : static_cast<int>(std::floor(val.asReal()));
   }
   if (val.isString())
-    return static_cast<int>(val.asString().size());
+    return utf16CodeUnitLength(val.asStringView());
   if (val.isList())
     return static_cast<int>(val.asList().size());
   if (val.isCompound())
@@ -2081,25 +2120,104 @@ FunctionRunResult runFunctionImpl(const Dispatcher &dispatcher,
 // 4. /advancement helpers
 // ---------------------------------------------------------------------------
 
-void collectAdvancementTreeNodes(const World &world, std::string_view rootId,
-                                 bool includeAncestors, bool includeRoot,
-                                 bool includeDescendants,
-                                 std::vector<const AdvancementDefinition *> &out) {
-  const auto &all = world.advancements();
-  const AdvancementDefinition *start = world.findAdvancement(rootId);
+struct ResolvedAdvancement {
+  std::string id;
+  std::optional<std::string> parent;
+  std::vector<std::string> criteria;
+  std::vector<std::vector<std::string>> requirements;
+  adv::AdvancementRewards rewards;
+};
+
+const adv::AdvancementRegistry &defaultVanillaAdvancements() {
+  static const adv::AdvancementRegistry kBuiltin =
+      adv::AdvancementRegistry::createBuiltinVanilla();
+  return kBuiltin;
+}
+
+std::map<std::string, ResolvedAdvancement, std::less<>>
+buildResolvedAdvancementMap(const Context &ctx, const World &world) {
+  std::map<std::string, ResolvedAdvancement, std::less<>> out;
+  const adv::AdvancementRegistry &builtin = defaultVanillaAdvancements();
+
+  auto populateFromRich = [](const adv::AdvancementDefinition &rdef) {
+    ResolvedAdvancement res;
+    res.id = rdef.id;
+    res.parent = rdef.parent;
+    res.criteria.reserve(rdef.criteria.size());
+    for (const auto &[cname, _] : rdef.criteria)
+      res.criteria.push_back(cname);
+    res.requirements = rdef.effectiveRequirements();
+    res.rewards = rdef.rewards;
+    return res;
+  };
+
+  for (const auto &[id, def] : world.advancements()) {
+    ResolvedAdvancement res;
+    res.id = def.id;
+    res.parent = def.parent;
+    res.criteria = def.criteria;
+    const adv::AdvancementDefinition *rich =
+        ctx.advancementRegistry ? ctx.advancementRegistry->get(def.id) : nullptr;
+    if (!rich)
+      rich = builtin.get(def.id);
+    if (rich) {
+      const auto effReq = rich->effectiveRequirements();
+      bool allReferencedKnown = !effReq.empty();
+      for (const auto &group : effReq) {
+        for (const std::string &cname : group) {
+          if (std::find(res.criteria.begin(), res.criteria.end(), cname) ==
+              res.criteria.end()) {
+            allReferencedKnown = false;
+            break;
+          }
+        }
+        if (!allReferencedKnown)
+          break;
+      }
+      if (allReferencedKnown) {
+        res.requirements = effReq;
+      }
+      res.rewards = rich->rewards;
+    }
+    if (res.requirements.empty()) {
+      for (const std::string &c : res.criteria)
+        res.requirements.push_back({c});
+    }
+    out[res.id] = std::move(res);
+  }
+
+  if (ctx.advancementRegistry) {
+    for (const auto &[id, rdef] : ctx.advancementRegistry->all()) {
+      out[rdef.id] = populateFromRich(rdef);
+    }
+  }
+  return out;
+}
+
+void collectAdvancementTreeNodes(
+    const std::map<std::string, ResolvedAdvancement, std::less<>> &all,
+    std::string_view rootId, bool includeAncestors, bool includeRoot,
+    bool includeDescendants,
+    std::vector<const ResolvedAdvancement *> &out) {
+  const std::string normRoot = normalizeResourceId(rootId);
+  const auto findAdv = [&](std::string_view id) -> const ResolvedAdvancement * {
+    const auto it = all.find(normalizeResourceId(id));
+    return it == all.end() ? nullptr : &it->second;
+  };
+  const ResolvedAdvancement *start = findAdv(normRoot);
   if (!start)
     return;
   std::unordered_set<std::string> visited;
-  auto pushNode = [&](const AdvancementDefinition *def) {
+  auto pushNode = [&](const ResolvedAdvancement *def) {
     if (def && visited.insert(def->id).second)
       out.push_back(def);
   };
   if (includeAncestors) {
-    const AdvancementDefinition *cur =
-        start->parent ? world.findAdvancement(*start->parent) : nullptr;
+    const ResolvedAdvancement *cur =
+        start->parent ? findAdv(*start->parent) : nullptr;
     while (cur && visited.insert(cur->id).second) {
       out.push_back(cur);
-      cur = cur->parent ? world.findAdvancement(*cur->parent) : nullptr;
+      cur = cur->parent ? findAdv(*cur->parent) : nullptr;
     }
   }
   if (includeRoot)
@@ -2120,10 +2238,113 @@ void collectAdvancementTreeNodes(const World &world, std::string_view rootId,
   }
 }
 
-bool grantAdvancementNode(ServerPlayer &player,
-                          const AdvancementDefinition &def,
+// Matches AdvancementRequirements.test (AdvancementRequirements.java:40-52):
+// outer list is AND, inner list is OR.
+bool isAdvancementDone(const ResolvedAdvancement &def,
+                       const AdvancementProgress &prog) {
+  if (def.requirements.empty())
+    return false;
+  for (const auto &orGroup : def.requirements) {
+    bool anyMet = false;
+    for (const std::string &criterion : orGroup) {
+      if (prog.obtainedCriteria.contains(criterion)) {
+        anyMet = true;
+        break;
+      }
+    }
+    if (!anyMet)
+      return false;
+  }
+  return true;
+}
+
+// Matches AdvancementRewards.grant (AdvancementRewards.java:37-85).
+void grantAdvancementRewards(const Context &ctx, World &world,
+                             ServerPlayer &player,
+                             const ResolvedAdvancement &def) {
+  if (def.rewards.empty())
+    return;
+  if (def.rewards.experience != 0) {
+    player.giveExperiencePoints(def.rewards.experience);
+  }
+  if (!def.rewards.loot.empty()) {
+    LootParams params;
+    params.world = &world;
+    params.origin = player.position;
+    params.thisEntity = &player;
+    LootContext lootCtx =
+        LootContext::Builder(params).withRegistry(&world.lootTables()).create();
+    for (const std::string &tableId : def.rewards.loot) {
+      const LootTable *table = world.lootTables().find(tableId);
+      if (!table)
+        continue;
+      for (ItemStack &stack : table->getRandomItems(lootCtx)) {
+        if (stack.empty())
+          continue;
+        int remaining = stack.count;
+        if (player.onItemPickup) {
+          const int accepted = player.onItemPickup(stack);
+          remaining = std::max(0, stack.count - accepted);
+        } else {
+          for (int slot = 0; slot < 36 && remaining > 0; ++slot) {
+            const ItemStack &cur = player.getInventoryItem(slot);
+            if (!cur.empty() && cur.isSameItemSameComponents(stack)) {
+              const int maxSt = std::max(1, cur.maxStackSize());
+              const int space = maxSt - cur.count;
+              if (space > 0) {
+                ItemStack updated = cur;
+                const int add = std::min(space, remaining);
+                updated.count += add;
+                player.setInventoryItem(slot, std::move(updated));
+                remaining -= add;
+              }
+            }
+          }
+          for (int slot = 0; slot < 36 && remaining > 0; ++slot) {
+            if (player.getInventoryItem(slot).empty()) {
+              ItemStack placed = stack;
+              const int maxSt = std::max(1, placed.maxStackSize());
+              placed.count = std::min(maxSt, remaining);
+              remaining -= placed.count;
+              player.setInventoryItem(slot, std::move(placed));
+            }
+          }
+        }
+        if (remaining > 0) {
+          ItemStack dropped = stack;
+          dropped.count = remaining;
+          world.spawnItemAt(player.position, dropped, false);
+        }
+      }
+    }
+  }
+  if (!def.rewards.recipes.empty() && ctx.modifyRecipes) {
+    for (const std::string &recipeId : def.rewards.recipes) {
+      (void)ctx.modifyRecipes(player, recipeId, true);
+    }
+  }
+  if (def.rewards.function && !def.rewards.function->empty() &&
+      ctx.dispatcher) {
+    Source fnSrc;
+    fnSrc.permissionLevel = 2;
+    fnSrc.silent = true;
+    fnSrc.world = &world;
+    fnSrc.entity = &player;
+    fnSrc.position = player.position;
+    fnSrc.yaw = player.yaw;
+    fnSrc.pitch = player.pitch;
+    fnSrc.name = player.username;
+    (void)runFunctionImpl(*ctx.dispatcher, ctx, world, fnSrc,
+                          *def.rewards.function, false, 0);
+  }
+}
+
+bool grantAdvancementNode(const Context &ctx, World &world,
+                          ServerPlayer &player,
+                          const ResolvedAdvancement &def,
                           std::optional<std::string_view> singleCriterion) {
   AdvancementProgress &prog = player.advancements[def.id];
+  const bool wasDone = prog.done;
   bool changed = false;
   if (singleCriterion.has_value()) {
     const bool known = std::find(def.criteria.begin(), def.criteria.end(),
@@ -2138,22 +2359,17 @@ bool grantAdvancementNode(ServerPlayer &player,
         changed = true;
     }
   }
-  bool nowDone = !def.criteria.empty();
-  for (const std::string &c : def.criteria) {
-    if (!prog.obtainedCriteria.contains(c)) {
-      nowDone = false;
-      break;
-    }
-  }
-  if (nowDone && !prog.done) {
+  const bool nowDone = isAdvancementDone(def, prog);
+  if (nowDone && !wasDone) {
     prog.done = true;
     changed = true;
+    grantAdvancementRewards(ctx, world, player, def);
   }
   return changed;
 }
 
 bool revokeAdvancementNode(ServerPlayer &player,
-                           const AdvancementDefinition &def,
+                           const ResolvedAdvancement &def,
                            std::optional<std::string_view> singleCriterion) {
   auto it = player.advancements.find(def.id);
   if (it == player.advancements.end())
@@ -2169,14 +2385,9 @@ bool revokeAdvancementNode(ServerPlayer &player,
       changed = true;
     }
   }
-  if (prog.done) {
-    for (const std::string &c : def.criteria) {
-      if (!prog.obtainedCriteria.contains(c)) {
-        prog.done = false;
-        changed = true;
-        break;
-      }
-    }
+  if (prog.done && !isAdvancementDone(def, prog)) {
+    prog.done = false;
+    changed = true;
   }
   if (prog.obtainedCriteria.empty() && !prog.done)
     player.advancements.erase(it);
@@ -2253,6 +2464,46 @@ bool compareScores(int lhs, std::string_view cmp, int rhs) noexcept {
   if (cmp == ">=")
     return lhs >= rhs;
   return false;
+}
+
+template <typename CountFn>
+auto makeNumericConditionalTerminal(const Node &execRoot, bool expected,
+                                    CountFn fn) {
+  // Matches ExecuteCommand.java:691-699,747-768:
+  // intermediate `if/unless ... run ...` acts as a boolean gate (count > 0),
+  // while terminal `if ...` returns the actual match count (`pass_count`) and
+  // terminal `unless ...` fails with `fail_count` when count > 0.
+  return [execRoot = &execRoot, expected, fn = std::move(fn)](auto builder) {
+    return std::move(builder)
+        .fork(*execRoot,
+              [expected, fn](const Context &ctx, const Source &src,
+                             const CommandContext &cc) -> std::vector<Source> {
+                const bool matched = (fn(ctx, src, cc) > 0);
+                if (matched == expected)
+                  return {src};
+                return {};
+              })
+        .executes([expected, fn](const Context &ctx, Source &src,
+                                 const CommandContext &cc) -> int {
+          const int count = fn(ctx, src, cc);
+          if (expected) {
+            if (count > 0) {
+              src.success("commands.execute.conditional.pass_count",
+                          {std::to_string(count)}, false);
+              return count;
+            }
+            src.failure("commands.execute.conditional.fail");
+            return 0;
+          }
+          if (count == 0) {
+            src.success("commands.execute.conditional.pass", {}, false);
+            return 1;
+          }
+          src.failure("commands.execute.conditional.fail_count",
+                      {std::to_string(count)});
+          return 0;
+        });
+  };
 }
 
 template <typename PredicateFn>
@@ -2436,35 +2687,35 @@ LiteralBuilder addExecuteScoreAndDataConditionals(const Node &execRoot,
     return cc.getRange("range").matches(static_cast<double>(ts->value));
   };
 
-  auto dataBlockEval = [](const Context &ctx, const Source &src,
-                          const CommandContext &cc) -> bool {
+  auto dataBlockCount = [](const Context &ctx, const Source &src,
+                           const CommandContext &cc) -> int {
     std::string err;
     auto acc = resolveDataAccessor(ctx, src, cc, DataTargetKind::Block, "pos",
                                    err);
     nbt::Tag root;
     if (!acc || !acc->read(root, err))
-      return false;
-    return cc.getNbtPath("path").countMatching(root) > 0;
+      return 0;
+    return cc.getNbtPath("path").countMatching(root);
   };
-  auto dataEntityEval = [](const Context &ctx, const Source &src,
-                           const CommandContext &cc) -> bool {
+  auto dataEntityCount = [](const Context &ctx, const Source &src,
+                            const CommandContext &cc) -> int {
     std::string err;
     auto acc = resolveDataAccessor(ctx, src, cc, DataTargetKind::EntityTarget,
                                    "target", err);
     nbt::Tag root;
     if (!acc || !acc->read(root, err))
-      return false;
-    return cc.getNbtPath("path").countMatching(root) > 0;
+      return 0;
+    return cc.getNbtPath("path").countMatching(root);
   };
-  auto dataStorageEval = [](const Context &ctx, const Source &src,
-                            const CommandContext &cc) -> bool {
+  auto dataStorageCount = [](const Context &ctx, const Source &src,
+                             const CommandContext &cc) -> int {
     std::string err;
     auto acc = resolveDataAccessor(ctx, src, cc, DataTargetKind::Storage,
                                    "source", err);
     nbt::Tag root;
     if (!acc || !acc->read(root, err))
-      return false;
-    return cc.getNbtPath("path").countMatching(root) > 0;
+      return 0;
+    return cc.getNbtPath("path").countMatching(root);
   };
   auto predicateIdEval = [](const Context &ctx, const Source &src,
                             const CommandContext &cc) -> bool {
@@ -2546,18 +2797,18 @@ LiteralBuilder addExecuteScoreAndDataConditionals(const Node &execRoot,
       .then(literal("data")
                 .then(literal("block").then(
                     argument("pos", Node::ArgumentKind::BlockPos)
-                        .then(makeConditionalTerminal(
-                            execRoot, expected, dataBlockEval)(argument(
+                        .then(makeNumericConditionalTerminal(
+                            execRoot, expected, dataBlockCount)(argument(
                             "path", Node::ArgumentKind::NbtPath)))))
                 .then(literal("entity").then(
                     argument("target", Node::ArgumentKind::EntitySingle)
-                        .then(makeConditionalTerminal(
-                            execRoot, expected, dataEntityEval)(argument(
+                        .then(makeNumericConditionalTerminal(
+                            execRoot, expected, dataEntityCount)(argument(
                             "path", Node::ArgumentKind::NbtPath)))))
                 .then(literal("storage").then(
                     argument("source", Node::ArgumentKind::Identifier)
-                        .then(makeConditionalTerminal(
-                            execRoot, expected, dataStorageEval)(argument(
+                        .then(makeNumericConditionalTerminal(
+                            execRoot, expected, dataStorageCount)(argument(
                             "path", Node::ArgumentKind::NbtPath))))))
       .then(literal("predicate")
                 .then(makeConditionalTerminal(execRoot, expected,
@@ -2722,38 +2973,66 @@ LiteralBuilder buildExecuteStoreBranch(const Node &execRoot, bool storeResult) {
 // ---------------------------------------------------------------------------
 
 void registerItemCommand(Dispatcher &dispatcher) {
-  auto buildBlockTarget = []() {
+  // Matches ItemInput.createItemStack (ItemInput.java:21-28):
+  // fail with `arguments.item.overstacked` when count exceeds maxStackSize.
+  auto createValidatedItemStack = [](Source &src, const ItemInput &itemInput,
+                                     int count, ItemStack &out) -> bool {
+    out = itemInput.createStack(count);
+    if (out.empty() || !out.item())
+      return true;
+    const int maxStack = std::max(1, out.maxStackSize());
+    if (count > maxStack) {
+      src.failure("arguments.item.overstacked",
+                  {std::string(out.item()->name()), std::to_string(maxStack)});
+      return false;
+    }
+    return true;
+  };
+
+  auto buildBlockTarget = [createValidatedItemStack]() {
     return literal("block").then(
         argument("pos", Node::ArgumentKind::BlockPos)
             .then(
                 argument("slot", Node::ArgumentKind::ItemSlot)
                     .then(literal("with").then(
                         argument("item", Node::ArgumentKind::ItemStack)
-                            .executes([](const Context &ctx, Source &src,
-                                         const CommandContext &cc) -> int {
+                            .executes([createValidatedItemStack](
+                                          const Context &ctx, Source &src,
+                                          const CommandContext &cc) -> int {
                               World *w = resolveWorld(ctx, src);
                               const Pos pos =
                                   cc.getCoords("pos").resolveBlockPos(src);
+                              ItemStack stack;
+                              if (!createValidatedItemStack(
+                                      src, cc.getItem("item"), 1, stack)) {
+                                return 0;
+                              }
                               return executeItemSetBlock(
                                   src, w, pos, cc.getItemSlot("slot"),
-                                  cc.getItem("item").createStack(1));
+                                  std::move(stack));
                             })
                             .then(argument("count",
                                            Node::ArgumentKind::Integer)
-                                      .bounds(1.0, 64.0)
-                                      .executes([](const Context &ctx,
-                                                   Source &src,
-                                                   const CommandContext &cc)
+                                      .bounds(1.0, 99.0)
+                                      .executes([createValidatedItemStack](
+                                                    const Context &ctx,
+                                                    Source &src,
+                                                    const CommandContext &cc)
                                                     -> int {
                                         World *w = resolveWorld(ctx, src);
                                         const Pos pos =
                                             cc.getCoords("pos")
                                                 .resolveBlockPos(src);
+                                        ItemStack stack;
+                                        if (!createValidatedItemStack(
+                                                src, cc.getItem("item"),
+                                                cc.getInt("count"), stack)) {
+                                          return 0;
+                                        }
                                         return executeItemSetBlock(
                                             src, w, pos,
                                             cc.getItemSlot("slot"),
-                                            cc.getItem("item").createStack(
-                                                cc.getInt("count")));
+                                            std::move(stack));
                                       }))))
                     .then(
                         literal("from")
@@ -2834,36 +3113,47 @@ void registerItemCommand(Dispatcher &dispatcher) {
                                               })))))));
   };
 
-  auto buildEntityTarget = []() {
+  auto buildEntityTarget = [createValidatedItemStack]() {
     return literal("entity").then(
         argument("targets", Node::ArgumentKind::Entities)
             .then(
                 argument("slot", Node::ArgumentKind::ItemSlot)
                     .then(literal("with").then(
                         argument("item", Node::ArgumentKind::ItemStack)
-                            .executes([](const Context &ctx, Source &src,
-                                         const CommandContext &cc) -> int {
+                            .executes([createValidatedItemStack](
+                                          const Context &ctx, Source &src,
+                                          const CommandContext &cc) -> int {
+                              ItemStack stack;
+                              if (!createValidatedItemStack(
+                                      src, cc.getItem("item"), 1, stack)) {
+                                return 0;
+                              }
                               return executeItemSetEntities(
                                   src,
                                   cc.getSelector("targets").findEntities(ctx,
                                                                          src),
-                                  cc.getItemSlot("slot"),
-                                  cc.getItem("item").createStack(1));
+                                  cc.getItemSlot("slot"), std::move(stack));
                             })
                             .then(argument("count",
                                            Node::ArgumentKind::Integer)
-                                      .bounds(1.0, 64.0)
-                                      .executes([](const Context &ctx,
-                                                   Source &src,
-                                                   const CommandContext &cc)
+                                      .bounds(1.0, 99.0)
+                                      .executes([createValidatedItemStack](
+                                                    const Context &ctx,
+                                                    Source &src,
+                                                    const CommandContext &cc)
                                                     -> int {
+                                        ItemStack stack;
+                                        if (!createValidatedItemStack(
+                                                src, cc.getItem("item"),
+                                                cc.getInt("count"), stack)) {
+                                          return 0;
+                                        }
                                         return executeItemSetEntities(
                                             src,
                                             cc.getSelector("targets")
                                                 .findEntities(ctx, src),
                                             cc.getItemSlot("slot"),
-                                            cc.getItem("item").createStack(
-                                                cc.getInt("count")));
+                                            std::move(stack));
                                       }))))
                     .then(
                         literal("from")
@@ -4035,23 +4325,29 @@ void registerScoreboardCommand(Dispatcher &dispatcher) {
                                                                 break;
                                                               case ScoreOperation::
                                                                   Divide:
-                                                                if (ss->value !=
+                                                                if (ss->value ==
                                                                     0) {
-                                                                  ts->value =
-                                                                      floorDivInt(
-                                                                          ts->value,
-                                                                          ss->value);
+                                                                  src.failure(
+                                                                      "arguments.operation.div0");
+                                                                  return 0;
                                                                 }
+                                                                ts->value =
+                                                                    floorDivInt(
+                                                                        ts->value,
+                                                                        ss->value);
                                                                 break;
                                                               case ScoreOperation::
                                                                   Modulo:
-                                                                if (ss->value !=
+                                                                if (ss->value ==
                                                                     0) {
-                                                                  ts->value =
-                                                                      floorModInt(
-                                                                          ts->value,
-                                                                          ss->value);
+                                                                  src.failure(
+                                                                      "arguments.operation.div0");
+                                                                  return 0;
                                                                 }
+                                                                ts->value =
+                                                                    floorModInt(
+                                                                        ts->value,
+                                                                        ss->value);
                                                                 break;
                                                               case ScoreOperation::
                                                                   Min:
@@ -4514,10 +4810,12 @@ void registerTeamCommand(Dispatcher &dispatcher) {
                       return 0;
                     const auto members =
                         cc.getScoreHolder("members").resolve(ctx, src);
-                    int removed = 0;
+                    if (members.empty()) {
+                      src.failure("argument.scoreHolder.empty");
+                      return 0;
+                    }
                     for (const std::string &m : members) {
-                      if (sb->removePlayerFromTeam(m))
-                        ++removed;
+                      (void)sb->removePlayerFromTeam(m);
                     }
                     src.success(
                         members.size() == 1
@@ -4527,7 +4825,9 @@ void registerTeamCommand(Dispatcher &dispatcher) {
                              ? members.front()
                              : std::to_string(members.size())},
                         true);
-                    return removed;
+                    // Matches TeamCommand.leaveTeam (TeamCommand.java:197-211):
+                    // returns members.size(), even if some weren't in a team.
+                    return static_cast<int>(members.size());
                   })))
           .then(std::move(modifyNode)));
 }
@@ -4851,19 +5151,44 @@ void registerScheduleCommand(Dispatcher &dispatcher) {
         (ctx.worlds && ctx.worlds->overworld() && ctx.worlds->overworld()->world)
             ? ctx.worlds->overworld()->world.get()
             : nullptr;
-    const bool found =
-        isTag
-            ? (w->findFunctionTag(cleanId) != nullptr ||
-               (serverOverworld &&
-                serverOverworld->findFunctionTag(cleanId) != nullptr))
-            : (w->findFunction(cleanId) != nullptr ||
-               (serverOverworld &&
-                serverOverworld->findFunction(cleanId) != nullptr));
-    if (!found) {
-      src.failure(isTag ? "arguments.function.tag.unknown"
-                        : "commands.function.unknown",
-                  {std::string(cleanId)});
-      return 0;
+    if (isTag) {
+      const bool found =
+          w->findFunctionTag(cleanId) != nullptr ||
+          (serverOverworld &&
+           serverOverworld->findFunctionTag(cleanId) != nullptr);
+      if (!found) {
+        src.failure("arguments.function.tag.unknown", {std::string(cleanId)});
+        return 0;
+      }
+    } else {
+      const auto *cmds = w->findFunction(cleanId);
+      if (!cmds && serverOverworld)
+        cmds = serverOverworld->findFunction(cleanId);
+      if (!cmds) {
+        src.failure("commands.function.unknown", {std::string(cleanId)});
+        return 0;
+      }
+      // Matches ScheduleCommand.java:86-88: reject a direct macro function
+      // BEFORE mutating or replacing any existing scheduled entry.
+      bool isMacroFn = false;
+      for (std::size_t i = 0; i < cmds->size(); ++i) {
+        std::string line(trimAsciiWs((*cmds)[i]));
+        while (!line.empty() && line.back() == '\\' && i + 1 < cmds->size()) {
+          line.pop_back();
+          line.append(trimAsciiWs((*cmds)[++i]));
+        }
+        const std::string_view trimmed = trimAsciiWs(line);
+        if (trimmed.empty() || trimmed.front() == '#')
+          continue;
+        if (trimmed.front() == '$') {
+          isMacroFn = true;
+          break;
+        }
+      }
+      if (isMacroFn) {
+        src.failure("commands.schedule.macro");
+        return 0;
+      }
     }
     const std::int64_t baseTime =
         serverOverworld ? serverOverworld->gameTime() : w->gameTime();
@@ -5320,25 +5645,26 @@ void registerAdvancementCommand(Dispatcher &dispatcher) {
       return 0;
     }
 
-    std::vector<const AdvancementDefinition *> nodes;
+    const auto allAdv = buildResolvedAdvancementMap(ctx, *w);
+    std::vector<const ResolvedAdvancement *> nodes;
     if (mode == AdvMode::Everything) {
-      for (const auto &[_, def] : w->advancements())
+      for (const auto &[_, def] : allAdv)
         nodes.push_back(&def);
     } else {
       const std::string &advId = cc.getString("advancement");
-      const AdvancementDefinition *found = w->findAdvancement(advId);
-      if (!found) {
+      const auto foundIt = allAdv.find(normalizeResourceId(advId));
+      if (foundIt == allAdv.end()) {
         src.failure("advancement.advancementNotFound", {advId});
         return 0;
       }
       if (mode == AdvMode::Only) {
-        nodes.push_back(found);
+        nodes.push_back(&foundIt->second);
       } else if (mode == AdvMode::From) {
-        collectAdvancementTreeNodes(*w, advId, false, true, true, nodes);
+        collectAdvancementTreeNodes(allAdv, advId, false, true, true, nodes);
       } else if (mode == AdvMode::Until) {
-        collectAdvancementTreeNodes(*w, advId, true, true, false, nodes);
+        collectAdvancementTreeNodes(allAdv, advId, true, true, false, nodes);
       } else if (mode == AdvMode::Through) {
-        collectAdvancementTreeNodes(*w, advId, true, true, true, nodes);
+        collectAdvancementTreeNodes(allAdv, advId, true, true, true, nodes);
       }
     }
 
@@ -5347,8 +5673,8 @@ void registerAdvancementCommand(Dispatcher &dispatcher) {
                       : std::nullopt;
     int changedTotal = 0;
     for (ServerPlayer *p : players) {
-      for (const AdvancementDefinition *def : nodes) {
-        const bool ch = grant ? grantAdvancementNode(*p, *def, criterion)
+      for (const ResolvedAdvancement *def : nodes) {
+        const bool ch = grant ? grantAdvancementNode(ctx, *w, *p, *def, criterion)
                               : revokeAdvancementNode(*p, *def, criterion);
         if (ch)
           ++changedTotal;
@@ -5508,6 +5834,89 @@ float wrapDegreesFloat(float deg) noexcept {
   if (f < -180.0f)
     f += 360.0f;
   return f;
+}
+
+// Matches AttributeMap.resetBaseValue (AttributeMap.java:124-135):
+// resolves the entity type's default base value (not the generic Attribute
+// registry default), so e.g. a Ghast resets max_health to 10.0.
+double entityDefaultAttributeBase(const LivingEntity &living, AttributeId id) {
+  if (living.isPlayer()) {
+    switch (id) {
+    case AttributeId::AttackDamage:
+      return 1.0;
+    case AttributeId::AttackSpeed:
+      return 4.0;
+    case AttributeId::MovementSpeed:
+      return 0.1;
+    case AttributeId::BlockInteractionRange:
+      return 4.5;
+    case AttributeId::Luck:
+      return 0.0;
+    case AttributeId::BlockBreakSpeed:
+      return 1.0;
+    case AttributeId::SubmergedMiningSpeed:
+      return 0.2;
+    case AttributeId::SneakingSpeed:
+      return 0.3;
+    case AttributeId::MiningEfficiency:
+      return 0.0;
+    case AttributeId::SweepingDamageRatio:
+      return 0.0;
+    case AttributeId::EntityInteractionRange:
+      return 3.0;
+    case AttributeId::WaypointTransmitRange:
+      return 60000000.0;
+    case AttributeId::WaypointReceiveRange:
+      return 60000000.0;
+    default:
+      return attributeDef(id).defaultValue;
+    }
+  }
+  if (dynamic_cast<const Mob *>(&living) != nullptr) {
+    static constexpr std::size_t kAttrCount =
+        static_cast<std::size_t>(AttributeId::Count);
+    using BaseTable = std::array<double, kAttrCount>;
+    static std::mutex cacheMu;
+    static std::unordered_map<std::string, BaseTable> mobDefaultsCache;
+    const std::string key = normalizeResourceId(living.typeName());
+    {
+      std::lock_guard<std::mutex> lock(cacheMu);
+      if (auto it = mobDefaultsCache.find(key); it != mobDefaultsCache.end()) {
+        return it->second[static_cast<std::size_t>(id)];
+      }
+    }
+    BaseTable table{};
+    for (std::size_t i = 0; i < kAttrCount; ++i) {
+      table[i] = attributeDef(static_cast<AttributeId>(i)).defaultValue;
+    }
+    if (const auto proto = createMob(key)) {
+      for (std::size_t i = 0; i < kAttrCount; ++i) {
+        const auto attrId = static_cast<AttributeId>(i);
+        if (const auto *inst = proto->attributes().getInstance(attrId)) {
+          table[i] = inst->baseValue();
+        }
+      }
+    } else if (const MobTypeSpec *spec = findMobTypeSpec(key)) {
+      table[static_cast<std::size_t>(AttributeId::MaxHealth)] =
+          spec->attributes.maxHealth;
+      table[static_cast<std::size_t>(AttributeId::MovementSpeed)] =
+          spec->attributes.movementSpeed;
+      table[static_cast<std::size_t>(AttributeId::FollowRange)] =
+          spec->attributes.followRange;
+      table[static_cast<std::size_t>(AttributeId::AttackDamage)] =
+          spec->attributes.attackDamage;
+      table[static_cast<std::size_t>(AttributeId::Armor)] =
+          spec->attributes.armor;
+      table[static_cast<std::size_t>(AttributeId::StepHeight)] =
+          spec->attributes.stepHeight;
+    }
+    {
+      std::lock_guard<std::mutex> lock(cacheMu);
+      mobDefaultsCache.try_emplace(key, table);
+    }
+    return table[static_cast<std::size_t>(id)];
+  }
+  return attributeDef(id).defaultValue;
 }
 
 void syncMutatedAttribute(LivingEntity &living, AttributeId id) {
@@ -5695,7 +6104,8 @@ void registerAttributeCommand(Dispatcher &dispatcher) {
                         if (!resolveTargetAttribute(ctx, src, cc, living, id,
                                                     inst))
                           return 0;
-                        const double defVal = attributeDef(id).defaultValue;
+                        const double defVal =
+                            entityDefaultAttributeBase(*living, id);
                         inst->setBaseValue(defVal);
                         syncMutatedAttribute(*living, id);
                         src.success(

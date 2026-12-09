@@ -1,6 +1,7 @@
 #include "tuff/world/level/stats_counter.hpp"
 
 #include "tuff/core/json.hpp"
+#include "tuff/core/tag_registry.hpp"
 #include "tuff/world/storage/world_layout.hpp"
 
 #include <algorithm>
@@ -348,6 +349,138 @@ std::string ServerStatsCounter::saveJson() const {
   return doc.serialize(true);
 }
 
+namespace {
+
+bool isValidStatKey(StatCategory category,
+                    std::string_view normalizedKey) noexcept {
+  if (normalizedKey.empty())
+    return false;
+  switch (category) {
+  case StatCategory::Mined:
+    return findBlockIndex(normalizedKey).has_value();
+  case StatCategory::Crafted:
+  case StatCategory::Used:
+  case StatCategory::Broken:
+  case StatCategory::PickedUp:
+  case StatCategory::Dropped:
+    return findItemIndex(normalizedKey).has_value();
+  case StatCategory::Killed:
+  case StatCategory::KilledBy:
+    return findEntityTypeIndex(normalizedKey).has_value();
+  case StatCategory::Custom:
+    return customStatProtocolId(normalizedKey).has_value();
+  }
+  return false;
+}
+
+// Versioned DataFixer renames for minecraft:custom stats matching Java 26.1
+// DataFixers.java:707-711 (v1510 SwimStatsRenameFix) and :1040 (v2710).
+std::string upgradeCustomStatKey(std::string key, std::int32_t dataVersion,
+                                 bool allowSwimRename) {
+  if (dataVersion < 1510) {
+    if (key == "minecraft:dive_one_cm") {
+      key = "minecraft:walk_under_water_one_cm";
+    } else if (allowSwimRename && key == "minecraft:swim_one_cm") {
+      key = "minecraft:walk_on_water_one_cm";
+    }
+  }
+  if (dataVersion < 2710) {
+    if (key == "minecraft:play_one_minute")
+      key = "minecraft:play_time";
+  }
+  return key;
+}
+
+// Pre-1.13 flat key unpacking matching Java 26.1 StatsCounterFix.java (v1451_6).
+std::optional<std::pair<StatCategory, std::string>>
+unpackPre113StatKey(std::string_view raw) {
+  static constexpr std::pair<std::string_view, std::string_view> kLegacyCustom[] = {
+          {"stat.leaveGame", "minecraft:leave_game"},
+          {"stat.playOneMinute", "minecraft:play_one_minute"},
+          {"stat.timeSinceDeath", "minecraft:time_since_death"},
+          {"stat.sneakTime", "minecraft:sneak_time"},
+          {"stat.walkOneCm", "minecraft:walk_one_cm"},
+          {"stat.crouchOneCm", "minecraft:crouch_one_cm"},
+          {"stat.sprintOneCm", "minecraft:sprint_one_cm"},
+          {"stat.swimOneCm", "minecraft:swim_one_cm"},
+          {"stat.fallOneCm", "minecraft:fall_one_cm"},
+          {"stat.climbOneCm", "minecraft:climb_one_cm"},
+          {"stat.flyOneCm", "minecraft:fly_one_cm"},
+          {"stat.diveOneCm", "minecraft:dive_one_cm"},
+          {"stat.minecartOneCm", "minecraft:minecart_one_cm"},
+          {"stat.boatOneCm", "minecraft:boat_one_cm"},
+          {"stat.pigOneCm", "minecraft:pig_one_cm"},
+          {"stat.horseOneCm", "minecraft:horse_one_cm"},
+          {"stat.aviateOneCm", "minecraft:aviate_one_cm"},
+          {"stat.jump", "minecraft:jump"},
+          {"stat.drop", "minecraft:drop"},
+          {"stat.damageDealt", "minecraft:damage_dealt"},
+          {"stat.damageTaken", "minecraft:damage_taken"},
+          {"stat.deaths", "minecraft:deaths"},
+          {"stat.mobKills", "minecraft:mob_kills"},
+          {"stat.animalsBred", "minecraft:animals_bred"},
+          {"stat.playerKills", "minecraft:player_kills"},
+          {"stat.fishCaught", "minecraft:fish_caught"},
+          {"stat.talkedToVillager", "minecraft:talked_to_villager"},
+          {"stat.tradedWithVillager", "minecraft:traded_with_villager"},
+          {"stat.cakeSlicesEaten", "minecraft:eat_cake_slice"},
+          {"stat.cauldronFilled", "minecraft:fill_cauldron"},
+          {"stat.cauldronUsed", "minecraft:use_cauldron"},
+          {"stat.armorCleaned", "minecraft:clean_armor"},
+          {"stat.bannerCleaned", "minecraft:clean_banner"},
+          {"stat.brewingstandInteraction", "minecraft:interact_with_brewingstand"},
+          {"stat.beaconInteraction", "minecraft:interact_with_beacon"},
+          {"stat.dropperInspected", "minecraft:inspect_dropper"},
+          {"stat.hopperInspected", "minecraft:inspect_hopper"},
+          {"stat.dispenserInspected", "minecraft:inspect_dispenser"},
+          {"stat.noteblockPlayed", "minecraft:play_noteblock"},
+          {"stat.noteblockTuned", "minecraft:tune_noteblock"},
+          {"stat.flowerPotted", "minecraft:pot_flower"},
+          {"stat.trappedChestTriggered", "minecraft:trigger_trapped_chest"},
+          {"stat.enderchestOpened", "minecraft:open_enderchest"},
+          {"stat.itemEnchanted", "minecraft:enchant_item"},
+          {"stat.recordPlayed", "minecraft:play_record"},
+          {"stat.furnaceInteraction", "minecraft:interact_with_furnace"},
+          {"stat.craftingTableInteraction",
+           "minecraft:interact_with_crafting_table"},
+          {"stat.chestOpened", "minecraft:open_chest"},
+          {"stat.sleepInBed", "minecraft:sleep_in_bed"},
+          {"stat.shulkerBoxOpened", "minecraft:open_shulker_box"},
+  };
+  for (const auto &[legacy, modern] : kLegacyCustom) {
+    if (raw == legacy)
+      return std::make_pair(StatCategory::Custom, std::string(modern));
+  }
+  const std::size_t dot1 = raw.find('.');
+  if (dot1 == std::string_view::npos)
+    return std::nullopt;
+  const std::size_t dot2 = raw.find('.', dot1 + 1);
+  if (dot2 == std::string_view::npos || dot2 + 1 >= raw.size())
+    return std::nullopt;
+  const std::string_view prefix = raw.substr(0, dot2);
+  std::string rest(raw.substr(dot2 + 1));
+  std::replace(rest.begin(), rest.end(), '.', ':');
+  if (prefix == "stat.mineBlock")
+    return std::make_pair(StatCategory::Mined, normalizeId(rest));
+  if (prefix == "stat.craftItem")
+    return std::make_pair(StatCategory::Crafted, normalizeId(rest));
+  if (prefix == "stat.useItem")
+    return std::make_pair(StatCategory::Used, normalizeId(rest));
+  if (prefix == "stat.breakItem")
+    return std::make_pair(StatCategory::Broken, normalizeId(rest));
+  if (prefix == "stat.pickup")
+    return std::make_pair(StatCategory::PickedUp, normalizeId(rest));
+  if (prefix == "stat.drop")
+    return std::make_pair(StatCategory::Dropped, normalizeId(rest));
+  if (prefix == "stat.killEntity")
+    return std::make_pair(StatCategory::Killed, normalizeId(rest));
+  if (prefix == "stat.entityKilledBy")
+    return std::make_pair(StatCategory::KilledBy, normalizeId(rest));
+  return std::nullopt;
+}
+
+} // namespace
+
 bool ServerStatsCounter::loadJson(std::string_view jsonText,
                                   std::string *outError) {
   std::string err;
@@ -358,8 +491,31 @@ bool ServerStatsCounter::loadJson(std::string_view jsonText,
     return false;
   }
   clear();
+  // Matches ServerStatsCounter.java:138 — missing DataVersion defaults to 1343.
+  const JsonVal dvVal = doc.root()["DataVersion"];
+  const bool hasExplicitDv = dvVal.isNumber();
+  const std::int32_t dataVersion =
+      hasExplicitDv ? static_cast<std::int32_t>(dvVal.asInt64()) : 1343;
+
   JsonVal statsVal = doc.root()["stats"];
   if (!statsVal.isObject()) {
+    // Support pre-1.13 flat stat files (StatsCounterFix v1451_6).
+    if (dataVersion < 1451) {
+      for (auto [rawKey, rawVal] : doc.root().entries()) {
+        if (!rawVal.isNumber())
+          continue;
+        auto unpacked = unpackPre113StatKey(rawKey);
+        if (!unpacked)
+          continue;
+        auto &[cat, normKey] = *unpacked;
+        if (cat == StatCategory::Custom)
+          normKey = upgradeCustomStatKey(std::move(normKey), dataVersion, true);
+        if (!isValidStatKey(cat, normKey))
+          continue;
+        stats_[static_cast<std::size_t>(cat)][std::move(normKey)] =
+            static_cast<std::int32_t>(rawVal.asInt64());
+      }
+    }
     return true;
   }
   for (auto [catKey, catVal] : statsVal.entries()) {
@@ -370,7 +526,14 @@ bool ServerStatsCounter::loadJson(std::string_view jsonText,
     for (auto [entryKey, entryVal] : catVal.entries()) {
       if (!entryVal.isNumber())
         continue;
-      stats_[idx][normalizeId(entryKey)] =
+      std::string normKey = normalizeId(entryKey);
+      if (*catOpt == StatCategory::Custom && dataVersion < kDataVersion) {
+        normKey = upgradeCustomStatKey(std::move(normKey), dataVersion,
+                                       hasExplicitDv);
+      }
+      if (!isValidStatKey(*catOpt, normKey))
+        continue;
+      stats_[idx][std::move(normKey)] =
           static_cast<std::int32_t>(entryVal.asInt64());
     }
   }

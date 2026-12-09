@@ -2048,13 +2048,11 @@ void testNbtArenaLifecycleAndEscapeSafety() {
         0x01, 0x00, 0x01, 'a', 0x02,        // duplicate Byte "a" = 2
         0x00
     };
-    bool threwDup = false;
-    try {
-      (void)nbt::parseRoot(dupBytes);
-    } catch (const nbt::Error &) {
-      threwDup = true;
-    }
-    assert(threwDup);
+    // S5D-P2-2: disk NBT duplicate keys keep the last value (CompoundTag.java:57-70).
+    const nbt::RootTag dupParsed = nbt::parseRoot(dupBytes);
+    assert(dupParsed.value.isCompound() &&
+           dupParsed.value.get("a") != nullptr &&
+           dupParsed.value.get("a")->asNumber() == 2);
   }
 }
 

@@ -631,7 +631,8 @@ void testTransactionalReloadAndRollback(const std::filesystem::path &scratch,
               advReg.contains("custom:pack_adv"),
           "rolled-back AdvancementRegistry must keep previous state");
 
-  // Also test cyclic/broken tag JSON failure without extraWorldValidator.
+  // S5D-P1-6: cyclic tags skip the cycle-closing edge and omit unresolvable
+  // cycle tags without aborting unrelated valid tags (TagLoader.java:97-140).
   targets.extraWorldValidator = {};
   const std::filesystem::path packBadTag = scratch / "pack_bad_tag";
   writeTextFile(packBadTag / "data/custom/tags/block/cycle_a.json",
@@ -640,10 +641,10 @@ void testTransactionalReloadAndRollback(const std::filesystem::path &scratch,
                 R"({"values":["#custom:cycle_a"]})");
   const auto resCycle =
       reloadDataPacksTransactional(targets, {packOk, packBadTag});
-  require(!resCycle.applied, "cyclic tag pack must fail reload");
+  require(resCycle.applied, "cyclic tag skips cycle-closing edge without rejecting valid packs");
   require(overworld.tagBundle().blocks.hasTag("custom:my_blocks") &&
               !overworld.tagBundle().blocks.hasTag("custom:cycle_a"),
-          "previous tags must remain intact after cyclic tag failure");
+          "unrelated valid tags remain loaded while cyclic tag is omitted");
 }
 
 void testSessionPlaceRecipeAndQuickCraft(const ProtocolData &protocol) {

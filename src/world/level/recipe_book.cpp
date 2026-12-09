@@ -1,8 +1,11 @@
 #include "tuff/world/level/recipe_book.hpp"
 
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/item/recipe.hpp"
 
 #include <array>
+#include <filesystem>
+#include <unordered_set>
 #include <utility>
 
 namespace tuff {
@@ -30,6 +33,32 @@ std::string normalizeId(std::string_view raw) {
   out.append("minecraft:");
   out.append(raw);
   return out;
+}
+
+const std::unordered_set<std::string> &defaultVanillaRecipeIds() {
+  static const std::unordered_set<std::string> kIds = []() {
+    std::unordered_set<std::string> ids;
+    const auto dir = discoverDefaultRecipeDirectory();
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec) ||
+        !std::filesystem::is_directory(dir, ec)) {
+      return ids;
+    }
+    for (const auto &entry :
+         std::filesystem::recursive_directory_iterator(dir, ec)) {
+      if (ec)
+        break;
+      if (!entry.is_regular_file(ec) || entry.path().extension() != ".json")
+        continue;
+      auto rel = std::filesystem::relative(entry.path(), dir, ec);
+      if (ec)
+        continue;
+      rel.replace_extension();
+      ids.emplace("minecraft:" + rel.generic_string());
+    }
+    return ids;
+  }();
+  return kIds;
 }
 
 bool readBoolField(const nbt::Tag &compound, std::string_view key,
@@ -112,8 +141,10 @@ KnowledgeBookApplyResult
 ServerRecipeBook::applyKnowledgeBook(const ItemStack &stack,
                                      const RecipeValidator &validator) {
   KnowledgeBookApplyResult result;
-  if (stack.empty() || !stack.components)
+  if (stack.empty() || !stack.components ||
+      itemIsComponentRemoved(stack, "minecraft:recipes")) {
     return result;
+  }
 
   const nbt::Tag *recipesTag = nullptr;
   if (auto it = stack.components->extraComponents.find("minecraft:recipes");
@@ -130,16 +161,21 @@ ServerRecipeBook::applyKnowledgeBook(const ItemStack &stack,
   if (list.empty())
     return result;
 
+  const auto &vanillaIds = defaultVanillaRecipeIds();
   std::vector<std::string> requested;
   requested.reserve(list.size());
   for (const auto &entry : list) {
     if (!entry.isString())
-      continue;
+      return KnowledgeBookApplyResult{};
     const std::string norm = normalizeId(entry.asString());
     if (norm.empty())
-      continue;
-    if (validator && !validator(norm))
       return KnowledgeBookApplyResult{};
+    if (validator) {
+      if (!validator(norm))
+        return KnowledgeBookApplyResult{};
+    } else if (!vanillaIds.empty() && !vanillaIds.contains(norm)) {
+      return KnowledgeBookApplyResult{};
+    }
     requested.push_back(norm);
   }
   if (requested.empty())
