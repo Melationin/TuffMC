@@ -14,6 +14,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace tuff {
 namespace {
@@ -174,20 +175,19 @@ std::optional<std::uint32_t> findBlockIndex(std::string_view name) noexcept {
 }
 
 std::optional<std::uint32_t> findItemIndex(std::string_view name) noexcept {
-  static const phmap::flat_hash_map<std::string_view, std::uint32_t,
-                                    AnkerlStringHash, std::equal_to<>>
-      kMap = []() {
-        const auto &items = allItems();
-        phmap::flat_hash_map<std::string_view, std::uint32_t, AnkerlStringHash,
-                             std::equal_to<>>
-            m;
-        m.reserve(items.size() * 2);
-        for (const Item *it : items) {
-          if (it != nullptr)
-            m.emplace(it->name(), static_cast<std::uint32_t>(it->index()));
-        }
-        return m;
-      }();
+  // A legacy scoped Item can leave the registry after this snapshot.
+  using ItemIndex = phmap::flat_hash_map<std::string, std::uint32_t,
+                                         AnkerlStringHash, std::equal_to<>>;
+  static const ItemIndex kMap = []() {
+    const auto &items = allItems();
+    ItemIndex m;
+    m.reserve(items.size() * 2);
+    for (const Item *it : items) {
+      if (it != nullptr)
+        m.emplace(it->name(), static_cast<std::uint32_t>(it->index()));
+    }
+    return m;
+  }();
   char buf[256];
   std::string heapFallback;
   const std::string_view key =
@@ -747,6 +747,60 @@ CompiledTagRegistry::CompiledTagRegistry(
       populateSlot(nextCustomSlot++, tagName, membersVec);
     }
   }
+}
+
+void CompiledTagRegistry::rebuildSlotMembers() {
+  slotMembers_.assign(tagCount_, nullptr);
+  for (const auto &[tagName, membersVec] : entries_) {
+    if (const auto it = nameToSlot_.find(tagName); it != nameToSlot_.end()) {
+      if (it->second < slotMembers_.size())
+        slotMembers_[it->second] = &membersVec;
+    }
+  }
+}
+
+CompiledTagRegistry::CompiledTagRegistry(const CompiledTagRegistry &other)
+    : entries_(other.entries_), nameToSlot_(other.nameToSlot_),
+      bitsets_(other.bitsets_), wordsPerTag_(other.wordsPerTag_),
+      builtinTagCount_(other.builtinTagCount_), tagCount_(other.tagCount_),
+      maxElemIndex_(other.maxElemIndex_), indexResolver_(other.indexResolver_) {
+  rebuildSlotMembers();
+}
+
+CompiledTagRegistry &
+CompiledTagRegistry::operator=(const CompiledTagRegistry &other) {
+  if (this == &other)
+    return *this;
+  CompiledTagRegistry copy(other);
+  swap(copy);
+  return *this;
+}
+
+void CompiledTagRegistry::swap(CompiledTagRegistry &other) {
+  // Keys own their strings. std::map::swap preserves node addresses, so
+  // slotMembers_ travels with entries_ without any allocation or rebinding.
+  nameToSlot_.swap(other.nameToSlot_);
+  entries_.swap(other.entries_);
+  slotMembers_.swap(other.slotMembers_);
+  bitsets_.swap(other.bitsets_);
+  std::swap(wordsPerTag_, other.wordsPerTag_);
+  std::swap(builtinTagCount_, other.builtinTagCount_);
+  std::swap(tagCount_, other.tagCount_);
+  std::swap(maxElemIndex_, other.maxElemIndex_);
+  std::swap(indexResolver_, other.indexResolver_);
+}
+
+CompiledTagRegistry::CompiledTagRegistry(CompiledTagRegistry &&other) {
+  swap(other);
+}
+
+CompiledTagRegistry &
+CompiledTagRegistry::operator=(CompiledTagRegistry &&other) {
+  if (this != &other) {
+    CompiledTagRegistry moved(std::move(other));
+    swap(moved);
+  }
+  return *this;
 }
 
 std::optional<std::uint16_t>

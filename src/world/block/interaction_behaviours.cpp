@@ -1,4 +1,5 @@
 #include "tuff/world/block/block.hpp"
+#include "world/gameplay_bindings.hpp"
 #include "tuff/world/block/block_leaves.hpp"
 #include "tuff/world/item/item_stack.hpp"
 #include "tuff/world/level/world.hpp"
@@ -9,6 +10,10 @@
 #include <numbers>
 
 namespace tuff {
+
+namespace {
+const detail::GameplayBindingsAutoRegister kGameplayBindings;
+} // namespace
 
 std::array<Direction, 6> lookingDirections(float yaw, float pitch) {
   const double yr = yaw * std::numbers::pi / 180.0;

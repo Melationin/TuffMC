@@ -2,6 +2,7 @@
 // 实体子系统内部辅助工具：封装流体判断、UUID 生成、爆炸射线步长、AABB/体素碰撞、
 // 支撑判定及区块区段空间索引等共用实现细节，避免在多个实体实现文件间重复代码。
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/simulation/collision_kernel.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
 #include "tuff/core/shapes.hpp"
@@ -26,7 +27,8 @@ inline bool isWaterFluidState(const FluidState &fs) {
 // `generateEntityUuid` 已上移到实体层（`tuff/world/entity/entity.hpp`）：世界生成 worker 也需要
 // 在不持有 `World` 的情况下为生成期实体分配可持久化 UUID。`entity.hpp` 已由本头文件包含。
 
-constexpr double EPS = 1.0e-7;
+constexpr double EPS = kCollisionEps;
+static_assert(EPS == kCollisionEps);
 // 预计算原版爆炸射线遍历的 1352 个固定步进向量（16x16x16 立方体外壳各格点归一化后乘以 0.3），
 // 存在原因：避免每次爆炸重复做 1352 次开方归一化，同时锁定原版射线顺序。
 inline const std::array<Vec3, 1352> &explosionSteps() {
@@ -91,75 +93,6 @@ inline bool fullCube(World &world, Pos pos) {
           box.y1 >= 16 && box.z1 >= 16))
       return false;
   return true;
-}
-// 按轴索引（0=X、1=Y、2=Z）访问 ShapeBox/Aabb 边界，使三轴碰撞解算共用同一套逻辑。
-inline double boxMin(const ShapeBox &b, int axis) {
-  return axis == 0 ? b.x0 : axis == 1 ? b.y0 : b.z0;
-}
-inline double boxMax(const ShapeBox &b, int axis) {
-  return axis == 0 ? b.x1 : axis == 1 ? b.y1 : b.z1;
-}
-inline double aabbMin(const Aabb &b, int axis) {
-  return axis == 0 ? b.minX : axis == 1 ? b.minY : b.minZ;
-}
-inline double aabbMax(const Aabb &b, int axis) {
-  return axis == 0 ? b.maxX : axis == 1 ? b.maxY : b.maxZ;
-}
-// 判断实体 Aabb 与方块 ShapeBox 在除当前移动轴外的其余两轴上是否存在有效重叠（带 EPS 容差）。
-inline bool overlapsOtherAxes(const Aabb &box, const ShapeBox &shape, int axis) {
-  for (int other = 0; other < 3; ++other) {
-    if (other == axis)
-      continue;
-    if (!(aabbMax(box, other) > boxMin(shape, other) + EPS &&
-          aabbMin(box, other) < boxMax(shape, other) - EPS))
-      return false;
-  }
-  return true;
-}
-// 沿单一轴向计算实体 Aabb 移动 distance 时受碰撞箱集合阻挡后的实际可移动距离，
-// 用于对齐原版分轴扫掠碰撞（先 Y 后 X/Z）而非同时三轴裁剪。
-inline double collideAxis(int axis, const Aabb &box,
-                   const std::vector<ShapeBox> &colliders, double distance) {
-  for (const auto &part : colliders) {
-    if (std::abs(distance) < EPS)
-      return 0;
-    if (!overlapsOtherAxes(box, part, axis))
-      continue;
-    if (distance > 0) {
-      if (boxMin(part, axis) < aabbMax(box, axis) - EPS)
-        continue;
-      distance = std::min(distance, boxMin(part, axis) - aabbMax(box, axis));
-    } else {
-      if (boxMax(part, axis) > aabbMin(box, axis) + EPS)
-        continue;
-      distance = std::max(distance, boxMax(part, axis) - aabbMin(box, axis));
-    }
-  }
-  return distance;
-}
-// 使用 slab 平板求交法判定线段 [from, to] 是否命中方块碰撞箱 ShapeBox。
-inline bool rayBox(Vec3 from, Vec3 to, const ShapeBox &box) {
-  double tmin = 0, tmax = 1;
-  const double lo[3] = {box.x0, box.y0, box.z0};
-  const double hi[3] = {box.x1, box.y1, box.z1};
-  const double start[3] = {from.x, from.y, from.z};
-  const double delta[3] = {to.x - from.x, to.y - from.y, to.z - from.z};
-  for (int axis = 0; axis < 3; ++axis) {
-    if (std::abs(delta[axis]) < EPS) {
-      if (start[axis] < lo[axis] || start[axis] > hi[axis])
-        return false;
-      continue;
-    }
-    double a = (lo[axis] - start[axis]) / delta[axis];
-    double b = (hi[axis] - start[axis]) / delta[axis];
-    if (a > b)
-      std::swap(a, b);
-    tmin = std::max(tmin, a);
-    tmax = std::min(tmax, b);
-    if (tmin > tmax)
-      return false;
-  }
-  return tmax >= tmin;
 }
 inline double clamp(double value, double min, double max) {
   return std::max(min, std::min(max, value));

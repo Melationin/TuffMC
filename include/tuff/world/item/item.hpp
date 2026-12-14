@@ -68,8 +68,31 @@ struct ItemBehaviours {
 
 namespace detail {
 std::optional<nbt::Tag> parseItemCustomData(std::string_view snbt);
+using ItemCustomDataParserFn = std::optional<nbt::Tag> (*)(std::string_view);
+void registerItemCustomDataParser(ItemCustomDataParserFn fn) noexcept;
 void bindItemBehaviours(Item &item);
+std::vector<Item *> snapshotMutableItems();
 } // namespace detail
+
+// 阶段 B 物品行为装配回调：由上层玩法系统注册（线程安全且幂等）。
+// 注册时会对所有已注册物品立即回放，并记录到全局列表中自动应用于后续动态构造的物品。
+using ItemBinderFn = void (*)(Item &);
+void registerItemBinder(ItemBinderFn fn);
+std::vector<const Item *> registeredItems();
+
+template <typename Fn> void forEachRegisteredItem(Fn &&fn) {
+  for (const Item *item : registeredItems()) {
+    if (item)
+      fn(*item);
+  }
+}
+
+template <typename Fn> void forEachMutableItem(Fn &&fn) {
+  for (Item *item : detail::snapshotMutableItems()) {
+    if (item)
+      fn(*item);
+  }
+}
 
 // 物品稀有度（对应原版 Rarity，决定物品名称显示颜色）。
 enum class ItemRarity : std::uint8_t {
@@ -357,7 +380,14 @@ struct ItemComponentData {
 // 实例唯一存在，因此可直接通过指针地址比较物品类型是否相同。
 class Item {
 public:
+  // Generated singletons register during construction. For runtime items use
+  // registerDynamicItem so registry snapshots can outlive the caller.
   Item(std::string name, ItemMetadata meta);
+  ~Item();
+  Item(const Item &) = delete;
+  Item &operator=(const Item &) = delete;
+  Item(Item &&) = delete;
+  Item &operator=(Item &&) = delete;
 
   std::uint16_t id() const noexcept { return meta_.id; }
   std::uint16_t index() const noexcept { return meta_.id; }
@@ -419,6 +449,7 @@ public:
   bool operator==(const Item &other) const noexcept { return this == &other; }
 
   const ItemBehaviours &behaviours() const noexcept { return behaviours_; }
+  ItemBehaviours &mutableBehaviours() noexcept { return behaviours_; }
   ItemUseResult useOn(World &world, ItemStack &stack,
                       const ItemUseOnParams &params) const;
   ItemUseResult use(World &world, ItemStack &stack,
@@ -439,7 +470,7 @@ private:
   friend void detail::bindItemBehaviours(Item &item);
   std::string name_;
   ItemMetadata meta_;
-  ItemBehaviours behaviours_{};
+  mutable ItemBehaviours behaviours_{};
 };
 static_assert(!std::is_polymorphic_v<Item>, "Item must stay zero-vtable");
 
@@ -447,6 +478,9 @@ namespace Items {
 #include "tuff/world/item/items_decl.inc"
 } // namespace Items
 
+// The registry owns both the item and its metadata strings. Duplicate IDs
+// and canonical names are rejected with std::invalid_argument.
+const Item &registerDynamicItem(std::string name, ItemMetadata meta);
 const Item &airItem();
 const Item *itemByName(std::string_view name);
 const Item *itemById(std::uint16_t id);

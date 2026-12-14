@@ -1,4 +1,5 @@
 #include "world/level/internal.hpp"
+#include "world/gameplay_bindings.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 
 #include "tuff/world/entity/entity_codec.hpp"
@@ -28,6 +29,7 @@
 
 namespace tuff {
 namespace {
+const detail::GameplayBindingsAutoRegister kGameplayBindings;
 
 std::atomic<std::uint64_t> gNextClimbableWorldSeq{1};
 
@@ -121,6 +123,7 @@ World::World(int minY, int maxY, int maxNeighborUpdates)
   if (sectionCount() > kSectionCapacity)
     throw std::invalid_argument(
         "World: vertical range needs more than kSectionCapacity sections");
+  registerGameplayBehaviours();
   dimension_.minY = minY;
   dimension_.height = maxY - minY;
   dimension_.logicalHeight = dimension_.height;
@@ -660,7 +663,6 @@ World::World(World &&other) noexcept
       pendingLightChunkKeys_(std::move(other.pendingLightChunkKeys_)),
       dirtyCompactChunkKeys_(std::move(other.dirtyCompactChunkKeys_)),
       blockEventQueue_(std::move(other.blockEventQueue_)),
-      blockEventsToReschedule_(std::move(other.blockEventsToReschedule_)),
       neighborUpdater_(std::move(other.neighborUpdater_)),
       diagnostics_(std::move(other.diagnostics_)),
       blockEntityTickers_(std::move(other.blockEntityTickers_)),
@@ -1328,17 +1330,13 @@ bool World::managedChunkTransientUnloadState(
     reason = "chunk is pinned by active world generation";
     return true;
   }
-  for (const BlockEvent &event : blockEventQueue_->order) {
-    if (chunkKey(event.pos.x >> 4, event.pos.z >> 4) == key) {
-      reason = "chunk has a transient pending block event";
-      return true;
-    }
+  if (blockEventQueue_ && blockEventQueue_->hasQueuedInChunk(key)) {
+    reason = "chunk has a transient pending block event";
+    return true;
   }
-  for (const BlockEvent &event : blockEventsToReschedule_) {
-    if (chunkKey(event.pos.x >> 4, event.pos.z >> 4) == key) {
-      reason = "chunk has a transient deferred block event";
-      return true;
-    }
+  if (blockEventQueue_ && blockEventQueue_->hasDeferredInChunk(key)) {
+    reason = "chunk has a transient deferred block event";
+    return true;
   }
   return false;
 }
@@ -1393,15 +1391,8 @@ bool World::removeManagedChunk(int x, int z, std::string &error,
   unloadChunk(x, z);
   tickQueue_->removeContainer(key);
   fluidTickQueue_->removeContainer(key);
-  std::erase_if(blockEventQueue_->order, [key](const BlockEvent &event) {
-    return chunkKey(event.pos.x >> 4, event.pos.z >> 4) == key;
-  });
-  blockEventQueue_->index.clear();
-  for (const BlockEvent &event : blockEventQueue_->order)
-    blockEventQueue_->index.insert(event);
-  std::erase_if(blockEventsToReschedule_, [key](const BlockEvent &event) {
-    return chunkKey(event.pos.x >> 4, event.pos.z >> 4) == key;
-  });
+  if (blockEventQueue_)
+    blockEventQueue_->eraseInChunk(key);
   clearChunkBlockEntities(*resident);
   const std::vector<Entity *> chunkEntities =
       entitiesInSectionRange(x, x, z, z);

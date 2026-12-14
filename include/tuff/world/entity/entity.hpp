@@ -858,8 +858,7 @@ protected:
   void syncSectionHardCollider() noexcept;
 
 private:
-  friend struct EntitySectionBucket;
-  friend class EntitySectionStorage;
+  friend struct WorldEntitySpatialTraits;
   friend class EntitySectionManager;
   friend class World;
   EntitySectionManager *levelCallback_ = nullptr;

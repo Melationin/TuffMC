@@ -1,4 +1,5 @@
 #include "world/entity/internal.hpp"
+#include "tuff/simulation/entity_tick_pass.hpp"
 #include "tuff/world/entity/entity_event.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
@@ -1214,123 +1215,163 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
   return result;
 }
 
-namespace {
-void tickPassengerEntity(World &world, Entity &vehicle, Entity &passenger) {
-  if (passenger.isRemoved() || passenger.getVehicle().get() != &vehicle) {
-    passenger.stopRiding();
-    return;
-  }
-  // Matches ServerLevel.tickPassenger (ServerLevel.java:826-841):
-  // riding players always tick; non-player passengers are gated solely on
-  // entityTickList membership (and live vehicle check above), without an extra
-  // chunk/position-readiness gate.
-  if (!passenger.isPlayer() &&
-      !world.entitySectionManager().tickList().contains(passenger.id)) {
-    return;
-  }
-  const Vec3 previousPosition = passenger.position;
-  passenger.setOldPosAndRot();
-  ++passenger.tickCount;
-  passenger.rideTick(world);
-  passenger.syncDataFields();
-  if (!passenger.isRemoved()) {
-    world.synchronizeEntityAfterMove(passenger, previousPosition);
-  }
-  for (const auto &child : passenger.getPassengers()) {
-    if (child)
-      tickPassengerEntity(world, passenger, *child);
-  }
-}
-} // namespace
+struct WorldEntityTickHooks {
+  World &world;
+  bool prevInTickEntities = false;
 
-void World::tickEntities() {
-  struct TickEntitiesGuard {
-    World &world;
-    bool prev;
-    ~TickEntitiesGuard() {
-      world.inTickEntities_ = prev;
+  void onPassBegin() noexcept {
+    prevInTickEntities = world.inTickEntities_;
+    world.inTickEntities_ = true;
+  }
+
+  void onPassEnd() noexcept {
+    world.inTickEntities_ = prevInTickEntities;
+  }
+
+  void onPassSweep() {
+    if (world.entityManager_->consumePendingSweep()) {
+      std::erase_if(world.entities,
+                    [this](const std::shared_ptr<Entity> &entity) {
+                      if (!entity || entity->isRemoved()) {
+                        if (entity && entity->isPlayer())
+                          world.playerGrid_.remove(*entity);
+                        return true;
+                      }
+                      return false;
+                    });
     }
-  } guard{*this, inTickEntities_};
-  inTickEntities_ = true;
-  entityManager_->tickList().forEach([this](Entity &entity) {
-    if (entity.isRemoved())
-      return;
+  }
+
+  bool isRemoved(const Entity &entity) const { return entity.isRemoved(); }
+
+  bool isFrozen(const Entity &entity) const {
     // TickRateManager.isEntityFrozen (TickRateManager.java:63-65):
     // When frozen (!runsNormally_), only players and entities carrying a player
     // passenger tick normally.
-    if (!runsNormally_ && !entity.isPlayer() &&
-        entity.countPlayerPassengers() <= 0) {
-      return;
-    }
-    const int chunkX = blockToSection(entity.position.x);
-    const int chunkZ = blockToSection(entity.position.z);
-    const Pos blockPos{static_cast<int>(std::floor(entity.position.x)),
-                       static_cast<int>(std::floor(entity.position.y)),
-                       static_cast<int>(std::floor(entity.position.z))};
+    return !world.runsNormally_ && !entity.isPlayer() &&
+           entity.countPlayerPassengers() <= 0;
+  }
+
+  bool canCheckDespawn(const Entity &entity) const {
     // Managed ticketed-chunk visibility gating (PersistentEntitySectionManager.java:75-102,
     // 150-168; ServerLevel.java:2004-2010): when explicit section visibility is
     // not installed and WorldChunkManager drives ticking via
     // entityTickPositionReady, tracked non-player entities in non-entity-ticking
     // chunks are not ticking-eligible and must not run checkDespawn().
-    if (!entity.isPlayer() &&
-        !entityManager_->hasExplicitChunkVisibility(chunkX, chunkZ) &&
-        observers().entityTickPositionReady &&
-        !observers().entityTickPositionReady(blockPos)) {
-      return;
+    if (entity.isPlayer())
+      return true;
+    const int chunkX = blockToSection(entity.position.x);
+    const int chunkZ = blockToSection(entity.position.z);
+    if (!world.entityManager_->hasExplicitChunkVisibility(chunkX, chunkZ) &&
+        world.observers().entityTickPositionReady) {
+      const Pos blockPos{static_cast<int>(std::floor(entity.position.x)),
+                         static_cast<int>(std::floor(entity.position.y)),
+                         static_cast<int>(std::floor(entity.position.z))};
+      return world.observers().entityTickPositionReady(blockPos);
     }
+    return true;
+  }
+
+  void checkDespawn(Entity &entity) const {
     // 源码对照 `ServerLevel.java:420-421`：`entityTickList.forEach` 在
     // position-readiness 与 `tickNonPassenger` 之前先对活跃刻列表中的实体执行 `checkDespawn`。
-    entity.checkDespawn(*this);
-    if (entity.isRemoved())
-      return;
+    entity.checkDespawn(world);
+  }
+
+  bool canTickEntity(const Entity &entity) const {
     // ServerLevel.java:423: ServerPlayer is exempt from chunk-loaded and
     // inEntityTickingRange / position-readiness gating.
-    if (!entity.isPlayer()) {
-      // Entity-ticking visibility belongs to the X/Z chunk, including sections
-      // above/below build height. isLoaded(BlockPos) also bounds Y and would
-      // freeze falling entities before they can reach Entity.onBelowWorld.
-      if (!isChunkLoaded(chunkX, chunkZ))
-        return;
-      if (observers().entityTickPositionReady &&
-          !observers().entityTickPositionReady(blockPos)) {
-        return;
-      }
+    if (entity.isPlayer())
+      return true;
+    const int chunkX = blockToSection(entity.position.x);
+    const int chunkZ = blockToSection(entity.position.z);
+    // Entity-ticking visibility belongs to the X/Z chunk, including sections
+    // above/below build height. isLoaded(BlockPos) also bounds Y and would
+    // freeze falling entities before they can reach Entity.onBelowWorld.
+    if (!world.isChunkLoaded(chunkX, chunkZ))
+      return false;
+    if (world.observers().entityTickPositionReady) {
+      const Pos blockPos{static_cast<int>(std::floor(entity.position.x)),
+                         static_cast<int>(std::floor(entity.position.y)),
+                         static_cast<int>(std::floor(entity.position.z))};
+      if (!world.observers().entityTickPositionReady(blockPos))
+        return false;
     }
+    return true;
+  }
+
+  bool shouldSkipBecauseRiding(Entity &entity) const {
     // ServerLevel.java:424-431: skip root tick when riding a live vehicle that
     // still tracks this passenger; clear stale vehicle references otherwise.
     if (const auto vehicle = entity.getVehicle()) {
       if (!vehicle->isRemoved() && vehicle->hasPassenger(entity))
-        return;
+        return true;
       entity.stopRiding();
     }
-    const Vec3 previousPosition = entity.position;
+    return false;
+  }
+
+  Vec3 capturePreTickState(const Entity &entity) const noexcept {
+    return entity.position;
+  }
+
+  void prepareTick(Entity &entity) const {
     entity.setOldPosAndRot();
     ++entity.tickCount;
+  }
+
+  void tickEntity(Entity &entity) const {
     // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
-    entity.tick(*this);
-    entity.syncDataFields();
+    entity.tick(world);
+  }
+
+  void syncEntityData(Entity &entity) const { entity.syncDataFields(); }
+
+  void afterRootTick(Entity &entity, const Vec3 &previousPosition) const {
+    // 兜底同步：罕见绕过 `setPos` 直接改写 `position` 或标志位的路径。
+    world.entityManager_->updateEntity(entity);
+    if (world.observers().managedEntityMutationObserver && !entity.isPlayer()) {
+      world.observers().managedEntityMutationObserver(
+          previousPosition, entity.position, entity.uuid, false);
+    }
+  }
+
+  int entityId(const Entity &entity) const noexcept { return entity.id; }
+
+  bool isExemptFromTickListGate(const Entity &entity) const noexcept {
+    return entity.isPlayer();
+  }
+
+  bool isRidingVehicle(const Entity &passenger,
+                       const Entity &vehicle) const {
+    // Matches ServerLevel.tickPassenger (ServerLevel.java:826-841):
+    // riding players always tick; non-player passengers are gated solely on
+    // entityTickList membership (and live vehicle check), without an extra
+    // chunk/position-readiness gate.
+    return passenger.getVehicle().get() == &vehicle;
+  }
+
+  void stopRiding(Entity &entity) const { entity.stopRiding(); }
+
+  void rideTickEntity(Entity &passenger) const { passenger.rideTick(world); }
+
+  void afterPassengerTick(Entity &passenger,
+                          const Vec3 &previousPosition) const {
+    world.synchronizeEntityAfterMove(passenger, previousPosition);
+  }
+
+  template <class Visitor>
+  void forEachPassenger(Entity &entity, Visitor &&visitor) const {
     for (const auto &passenger : entity.getPassengers()) {
       if (passenger)
-        tickPassengerEntity(*this, entity, *passenger);
+        visitor(*passenger);
     }
-    // 兜底同步：罕见绕过 `setPos` 直接改写 `position` 或标志位的路径。
-    if (!entity.isRemoved()) {
-      entityManager_->updateEntity(entity);
-      if (observers().managedEntityMutationObserver && !entity.isPlayer())
-        observers().managedEntityMutationObserver(previousPosition, entity.position,
-                                      entity.uuid, false);
-    }
-  });
-  if (entityManager_->consumePendingSweep()) {
-    std::erase_if(entities, [this](const std::shared_ptr<Entity> &entity) {
-      if (!entity || entity->isRemoved()) {
-        if (entity && entity->isPlayer())
-          playerGrid_.remove(*entity);
-        return true;
-      }
-      return false;
-    });
   }
+};
+static_assert(EntityTickPassHooks<WorldEntityTickHooks, Entity>);
+
+void World::tickEntities() {
+  runEntityTickPass(entityManager_->tickList(), WorldEntityTickHooks{*this});
 }
 template <class OnHit>
 bool World::visitBlockCollisions(const Aabb &box, double shrinkEps,

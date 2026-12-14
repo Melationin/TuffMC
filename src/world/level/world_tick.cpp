@@ -756,13 +756,21 @@ void World::tick(bool runsNormally) {
     // ServerLevel.tick: blockTicks.tick(gameTime, 65536, this::tickBlock).
     // LevelTicks collects the due ticks first, then runs them; ticks scheduled
     // during execution stay pending for the next tick.
-    tickQueue_->tick(*this, time_, 65536,
+    auto tickReady = [this](Pos headPos) -> TickReadyStatus {
+      if (!isChunkLoaded(headPos.x >> 4, headPos.z >> 4))
+        return TickReadyStatus::NotLoaded;
+      if (observers().blockTickPositionReady &&
+          !observers().blockTickPositionReady(headPos))
+        return TickReadyStatus::Deferred;
+      return TickReadyStatus::Ready;
+    };
+    tickQueue_->tick(time_, 65536, tickReady,
                      [this](Pos pos, const Block *block) {
                        tickBlockAt(pos, block);
                      });
     // ServerLevel.tick: fluidTicks.tick(gameTime, 65536, this::tickFluid) runs
     // right after blockTicks and before ChunkSource.tick, with its own budget.
-    fluidTickQueue_->tick(*this, time_, 65536,
+    fluidTickQueue_->tick(time_, 65536, tickReady,
                           [this](Pos pos, const Fluid *fluid) {
                             tickFluidAt(pos, fluid);
                           });

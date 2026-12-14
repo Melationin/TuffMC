@@ -1,14 +1,16 @@
 #include "tuff/world/item/item.hpp"
-#include "tuff/world/block/block_tags.hpp"
-#include "tuff/world/entity/entity.hpp"
-#include "tuff/world/item/enchantment.hpp"
-#include "tuff/world/item/item_tags.hpp"
-#include "tuff/world/loot/loot_table.hpp"
-#include "tuff/world/loot/loot_table_registry.hpp"
+#include "world/item/items_internal.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <deque>
 #include <limits>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <unordered_map>
+#include <utility>
 
 namespace tuff {
 namespace detail {
@@ -16,11 +18,44 @@ const nbt::Tag &itemPrototypeData();
 }
 namespace {
 
+using item_internal::canonicalId;
+using item_internal::extraComponentCompound;
+using item_internal::kToolComponent;
+using item_internal::resolveTool;
+using item_internal::toolDefaultSpeed;
+
+// Generated metadata views point at literals. Runtime callers can pass views
+// into temporary buffers, so own their backing strings beside the stable Item.
+struct DynamicItem {
+  std::string primaryBlock, wallBlock, spawnEntity, useRemainder;
+  std::string craftingRemainder, repairMaterial;
+  Item item;
+
+  DynamicItem(std::string name, ItemMetadata meta)
+      : primaryBlock(meta.primaryBlockName), wallBlock(meta.wallBlockName),
+        spawnEntity(meta.spawnEntityType), useRemainder(meta.useRemainderItem),
+        craftingRemainder(meta.craftingRemainderItem),
+        repairMaterial(meta.repairMaterial), item(std::move(name), [&] {
+          meta.primaryBlockName = primaryBlock;
+          meta.wallBlockName = wallBlock;
+          meta.spawnEntityType = spawnEntity;
+          meta.useRemainderItem = useRemainder;
+          meta.craftingRemainderItem = craftingRemainder;
+          meta.repairMaterial = repairMaterial;
+          return meta;
+        }()) {}
+};
+
 struct ItemRegistryStorage {
-  std::vector<const Item *> byId;
-  phmap::flat_hash_map<std::string, const Item *, AnkerlStringHash,
-                       std::equal_to<>>
+  std::vector<Item *> byId;
+  std::vector<Item *> ordered;
+  // Single-element insertion must leave the name index intact on bad_alloc.
+  std::unordered_map<std::string, const Item *, AnkerlStringHash,
+                     std::equal_to<>>
       byName;
+  std::vector<ItemBinderFn> binders;
+  std::deque<std::unique_ptr<DynamicItem>> owned;
+  std::optional<std::vector<const Item *>> snapshot;
 };
 
 ItemRegistryStorage &registryStorage() {
@@ -28,13 +63,7 @@ ItemRegistryStorage &registryStorage() {
   return *storage;
 }
 
-std::string canonicalId(std::string_view name) {
-  if (name.empty())
-    return {};
-  if (name.find(':') != std::string_view::npos)
-    return std::string(name);
-  return std::string("minecraft:") + std::string(name);
-}
+std::atomic<detail::ItemCustomDataParserFn> gCustomDataParser{nullptr};
 
 std::shared_ptr<ItemComponentData> cloneOrCreateComponents(const ItemStack &s) {
   if (s.components)
@@ -133,28 +162,12 @@ const nbt::Tag *prototypeComponent(const Item &item, std::string_view key) {
   return data.get("common")->get(key);
 }
 
-const nbt::Tag *extraComponentCompound(const ItemStack &stack,
-                                       const std::string &key) {
-  if (!stack.components)
-    return nullptr;
-  const auto it = stack.components->extraComponents.find(key);
-  return it != stack.components->extraComponents.end() && it->second.isCompound()
-             ? &it->second
-             : nullptr;
-}
-
-const std::string kToolComponent = "minecraft:tool";
 const std::string kWeaponComponent = "minecraft:weapon";
 
 int nonNegativeInt(const nbt::Tag &tag, std::string_view key, int fallback) {
   return static_cast<int>(std::clamp<std::int64_t>(
       nbt_util::getInt(tag, key).value_or(fallback), 0,
       std::numeric_limits<int>::max()));
-}
-
-float toolDefaultSpeed(const nbt::Tag &tool) {
-  return static_cast<float>(
-      nbt_util::getReal(tool, "default_mining_speed").value_or(1.0));
 }
 
 int toolMiningWear(const nbt::Tag &tool) {
@@ -318,8 +331,10 @@ void normalizeComponentPatchForItem(ItemComponentData &data, const Item *item) {
   normalizeComponentPatch(data);
   if (auto it = data.extraComponents.find("minecraft:custom_data");
       it != data.extraComponents.end() && it->second.isString()) {
-    if (auto parsed = detail::parseItemCustomData(it->second.asStringView()))
-      it->second = std::move(*parsed);
+    if (const auto parser = gCustomDataParser.load(std::memory_order_acquire)) {
+      if (auto parsed = parser(it->second.asStringView()))
+        it->second = std::move(*parsed);
+    }
   }
   if (data.damage > 0)
     data.hasExplicitDamage = false;
@@ -448,16 +463,96 @@ std::size_t blockToItemEntryCount() noexcept;
 void forEachBlockToItemEntry(
     void (*fn)(std::string_view blockName, const Item *item, void *ctx),
     void *ctx);
+
+void registerItemCustomDataParser(ItemCustomDataParserFn fn) noexcept {
+  gCustomDataParser.store(fn, std::memory_order_release);
+}
+
+std::vector<Item *> snapshotMutableItems() {
+  std::scoped_lock lock(tablesMutex());
+  return registryStorage().ordered;
+}
 } // namespace detail
 
-Item::Item(std::string name, ItemMetadata meta)
-    : name_(std::move(name)), meta_(meta) {
+void registerItemBinder(ItemBinderFn fn) {
+  if (!fn)
+    return;
+  std::scoped_lock lock(detail::tablesMutex());
   auto &storage = registryStorage();
-  if (storage.byId.size() <= meta_.id)
-    storage.byId.resize(meta_.id + 1, nullptr);
+  if (std::find(storage.binders.begin(), storage.binders.end(), fn) !=
+      storage.binders.end()) {
+    return;
+  }
+  storage.binders.push_back(fn);
+  try {
+    const std::size_t existingCount = storage.ordered.size();
+    for (std::size_t i = 0; i < existingCount; ++i)
+      fn(*storage.ordered[i]);
+  } catch (...) {
+    std::erase(storage.binders, fn);
+    throw;
+  }
+}
+
+std::vector<const Item *> registeredItems() {
+  std::scoped_lock lock(detail::tablesMutex());
+  const auto &ordered = registryStorage().ordered;
+  return {ordered.begin(), ordered.end()};
+}
+
+Item::Item(std::string name, ItemMetadata meta)
+    : name_(canonicalId(name)), meta_(meta) {
+  std::scoped_lock lock(detail::tablesMutex());
+  auto &storage = registryStorage();
+  const auto checkAvailable = [&] {
+    if (name_.empty() || storage.byName.contains(name_))
+      throw std::invalid_argument("empty or duplicate item name");
+    if (meta_.id < storage.byId.size() && storage.byId[meta_.id])
+      throw std::invalid_argument("duplicate item id");
+  };
+  checkAvailable();
+
+  // Bind before publication: even reentrant snapshots cannot capture a
+  // partially constructed item. Nested binders also apply to this item once.
+  for (std::size_t i = 0; i < storage.binders.size(); ++i)
+    storage.binders[i](*this);
+  checkAvailable();
+
+  const auto oldSize = storage.byId.size();
+  if (oldSize <= meta_.id)
+    storage.byId.resize(meta_.id + 1u, nullptr);
+  try {
+    storage.ordered.push_back(this);
+    try {
+      storage.byName.emplace(name_, this);
+    } catch (...) {
+      storage.ordered.pop_back();
+      throw;
+    }
+  } catch (...) {
+    storage.byId.resize(oldSize);
+    throw;
+  }
   storage.byId[meta_.id] = this;
-  storage.byName.emplace(name_, this);
-  detail::bindItemBehaviours(*this);
+}
+
+Item::~Item() {
+  // Also covers legacy scoped construction and failure to commit ownership.
+  std::scoped_lock lock(detail::tablesMutex());
+  auto &storage = registryStorage();
+  storage.byId[meta_.id] = nullptr;
+  storage.byName.erase(name_);
+  std::erase(storage.ordered, this);
+  if (storage.snapshot)
+    std::erase(*storage.snapshot, this);
+}
+
+const Item &registerDynamicItem(std::string name, ItemMetadata meta) {
+  std::scoped_lock lock(detail::tablesMutex());
+  auto owner = std::make_unique<DynamicItem>(std::move(name), meta);
+  const Item &item = owner->item;
+  registryStorage().owned.push_back(std::move(owner));
+  return item;
 }
 
 std::string_view Item::shortName() const noexcept {
@@ -489,44 +584,6 @@ std::span<const ToolRuleDef> Item::toolRules() const {
     return {};
   return detail::allItemToolRules().subspan(meta_.toolRuleOffset,
                                             meta_.toolRuleCount);
-}
-
-float Item::destroySpeed(const BlockState &state,
-                         const WorldTagBundle *tags) const {
-  const WorldTagBundle &bundle = tags ? *tags : *vanillaTagBundle();
-  for (const ToolRuleDef &rule : toolRules()) {
-    if (!rule.hasSpeed)
-      continue;
-    const bool matches =
-        rule.isTag
-            ? bundle.blocks.contains(rule.target, state.block().index())
-                  .value_or(false)
-            : (state.name() == rule.target);
-    if (matches)
-      return rule.speed;
-  }
-  return 1.0f;
-}
-
-bool Item::isCorrectToolForDrops(const BlockState &state,
-                                 const WorldTagBundle *tags) const {
-  const WorldTagBundle &bundle = tags ? *tags : *vanillaTagBundle();
-  for (const ToolRuleDef &rule : toolRules()) {
-    if (rule.correctForDrops < 0)
-      continue;
-    const bool matches =
-        rule.isTag
-            ? bundle.blocks.contains(rule.target, state.block().index())
-                  .value_or(false)
-            : (state.name() == rule.target);
-    if (matches)
-      return rule.correctForDrops != 0;
-  }
-  return false;
-}
-
-bool Item::hasTag(std::string_view tag) const {
-  return itemHasTag(*this, tag).value_or(false);
 }
 
 bool ItemComponentData::isComponentRemoved(
@@ -614,27 +671,31 @@ const Item *itemByName(std::string_view name) {
   if (name.empty())
     return nullptr;
   const std::string key = canonicalId(name);
+  std::scoped_lock lock(detail::tablesMutex());
   const auto &m = registryStorage().byName;
   const auto it = m.find(key);
   return it == m.end() ? nullptr : it->second;
 }
 
 const Item *itemById(std::uint16_t id) {
+  std::scoped_lock lock(detail::tablesMutex());
   const auto &v = registryStorage().byId;
   return id < v.size() ? v[id] : nullptr;
 }
 
 const std::vector<const Item *> &allItems() {
-  static const std::vector<const Item *> list = [] {
+  std::scoped_lock lock(detail::tablesMutex());
+  auto &storage = registryStorage();
+  if (!storage.snapshot) {
     std::vector<const Item *> out;
-    out.reserve(registryStorage().byId.size());
-    for (const Item *ptr : registryStorage().byId) {
+    out.reserve(storage.byId.size());
+    for (const Item *ptr : storage.byId) {
       if (ptr)
         out.push_back(ptr);
     }
-    return out;
-  }();
-  return list;
+    storage.snapshot.emplace(std::move(out));
+  }
+  return *storage.snapshot;
 }
 
 const Item *itemForBlock(const Block &block) {
@@ -746,34 +807,6 @@ bool ItemStack::isUnbreakable() const {
          components->unbreakable;
 }
 
-bool ItemStack::hurtAndBreak(int amount, bool instabuild) {
-  return hurtAndBreak(amount, instabuild, nullptr);
-}
-
-bool ItemStack::hurtAndBreak(int amount, bool instabuild, Random *random) {
-  if (instabuild || amount == 0 || !isDamageableItem())
-    return false;
-  if (amount > 0) {
-    amount = EnchantmentHelper::processDurabilityChange(*this, amount, random);
-    if (amount <= 0)
-      return false;
-  }
-  const int limit = maxDamage();
-  const auto nextDamage = static_cast<int>(std::clamp<std::int64_t>(
-      static_cast<std::int64_t>(damageValue()) + amount, 0, limit));
-  if (nextDamage == limit) {
-    --count;
-    if (count <= 0) {
-      *this = {};
-      return true;
-    }
-    *this = withItemDamage(std::move(*this), 0);
-    return true;
-  }
-  *this = withItemDamage(std::move(*this), nextDamage);
-  return false;
-}
-
 bool ItemStack::isSameItem(const ItemStack &other) const {
   if (empty() && other.empty())
     return true;
@@ -786,29 +819,6 @@ bool ItemStack::isSameItemSameComponents(const ItemStack &other) const {
   if (empty() || other.empty() || item_ != other.item_)
     return false;
   return effectiveComponentsEqualForItem(item_, components, other.components);
-}
-
-bool ItemStack::isValidRepairItem(const ItemStack &repairItem) const {
-  if (empty() || repairItem.empty() || !item_)
-    return false;
-  if (components && components->isComponentRemoved("minecraft:repairable"))
-    return false;
-  const std::string_view mat = item_->repairMaterial();
-  if (mat.empty())
-    return false;
-  if (mat.front() == '#')
-    return itemHasTag(repairItem.id(), mat).value_or(false);
-  return repairItem.is(mat);
-}
-
-float ItemStack::destroySpeed(const BlockState &state,
-                              const WorldTagBundle *tags) const {
-  return itemDestroySpeed(*this, state, tags);
-}
-
-bool ItemStack::isCorrectToolForDrops(const BlockState &state,
-                                      const WorldTagBundle *tags) const {
-  return itemIsCorrectToolForDrops(*this, state, tags);
 }
 
 int ItemStack::fuelBurnTime() const { return itemFuelBurnTime(*this); }
@@ -856,83 +866,6 @@ ItemStack itemStack(const Item *item, int count) {
   return ItemStack(item, count);
 }
 
-namespace {
-
-struct EffectiveTool {
-  const Item *item = nullptr;
-  const nbt::Tag *override = nullptr;
-};
-
-EffectiveTool resolveTool(const ItemStack &stack) {
-  if (stack.empty() || itemIsComponentRemoved(stack, kToolComponent))
-    return {};
-  return {stack.item(), extraComponentCompound(stack, kToolComponent)};
-}
-
-bool matchesToolRule(const nbt::Tag &rule, const BlockState &state,
-                     const WorldTagBundle *tags) {
-  const nbt::Tag *blocks = nbt_util::getField(rule, "blocks");
-  if (!blocks)
-    return false;
-  const auto matchesBlock = [&state, tags](const nbt::Tag &idTag) {
-    std::string_view id = idTag.asStringView();
-    if (id.empty())
-      return false;
-    if (id.front() == '#') {
-      id.remove_prefix(1);
-      const WorldTagBundle &bundle = tags ? *tags : *vanillaTagBundle();
-      return bundle.blocks.contains(id, state.block().index()).value_or(false);
-    }
-    if (id.find(':') == std::string_view::npos)
-      return state.name().starts_with("minecraft:") && state.name().substr(10) == id;
-    return state.name() == id;
-  };
-  return blocks->isList()
-             ? std::any_of(blocks->asList().begin(), blocks->asList().end(),
-                           matchesBlock)
-             : matchesBlock(*blocks);
-}
-
-template <typename ReadField>
-auto firstToolRuleValue(const nbt::Tag &tool, const BlockState &state,
-                        const WorldTagBundle *tags, ReadField readField) {
-  using Result = decltype(readField(tool));
-  if (const auto *rules = tool.get("rules"); rules && rules->isList()) {
-    for (const auto &rule : rules->asList()) {
-      if (const auto value = readField(rule);
-          value && matchesToolRule(rule, state, tags)) {
-        return value;
-      }
-    }
-  }
-  return Result{};
-}
-
-} // namespace
-
-float itemDestroySpeed(const ItemStack &stack, const BlockState &state,
-                       const WorldTagBundle *tags) {
-  const auto tool = resolveTool(stack);
-  if (!tool.override)
-    return tool.item ? tool.item->destroySpeed(state, tags) : 1.0f;
-  const auto speed = firstToolRuleValue(
-      *tool.override, state, tags, [](const nbt::Tag &rule) {
-        return nbt_util::getReal(rule, "speed");
-      });
-  return speed ? static_cast<float>(*speed) : toolDefaultSpeed(*tool.override);
-}
-
-bool itemIsCorrectToolForDrops(const ItemStack &stack, const BlockState &state,
-                               const WorldTagBundle *tags) {
-  const auto tool = resolveTool(stack);
-  if (!tool.override)
-    return tool.item && tool.item->isCorrectToolForDrops(state, tags);
-  return firstToolRuleValue(
-             *tool.override, state, tags, [](const nbt::Tag &rule) {
-               return nbt_util::getBool(rule, "correct_for_drops");
-             }).value_or(false);
-}
-
 int effectiveToolDamagePerBlock(const ItemStack &stack) {
   const auto tool = resolveTool(stack);
   if (tool.override)
@@ -953,31 +886,6 @@ int effectiveWeaponDamagePerAttack(const ItemStack &stack) {
   if (const auto *weapon = extraComponentCompound(stack, kWeaponComponent))
     return weaponMeleeWear(*weapon);
   return stack.item()->weaponDamagePerAttack();
-}
-
-std::vector<ItemStack> blockDropsForTool(const BlockState &state,
-                                         const ItemStack &tool) {
-  if (state.isAir() || state.is(Blocks::WATER) || state.is(Blocks::LAVA) ||
-      state.is(Blocks::MOVING_PISTON) || state.is(Blocks::PISTON_HEAD) ||
-      state.is(Blocks::BEDROCK) || state.is(Blocks::FIRE) ||
-      state.is(Blocks::SOUL_FIRE) || state.is(Blocks::NETHER_PORTAL) ||
-      state.is(Blocks::END_PORTAL) || state.is(Blocks::END_GATEWAY))
-    return {};
-  if (state.is(Blocks::TNT) && unstableOf(state))
-    return {};
-
-  if (!blockCanHarvestWithTool(state, tool))
-    return {};
-
-  const LootTable *table = findBlockLootTable(state.name());
-  if (!table)
-    return {};
-  Random fallbackRandom(0x4C4F4F54ULL);
-  LootParams params;
-  params.blockState = state;
-  params.tool = &tool;
-  params.legacyRandom = &fallbackRandom;
-  return table->getRandomItems(params);
 }
 
 int itemFuelBurnTime(const ItemStack &stack) {

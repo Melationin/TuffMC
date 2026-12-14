@@ -663,55 +663,6 @@ void Entity::onInsideBubbleColumn(World &, bool dragDown) {
   deltaMovement.y = yd;
   resetFallDistance();
 }
-namespace {
-Vec3 collideWithShapes(Vec3 movement, const Aabb &box,
-                       const std::vector<ShapeBox> &colliders) {
-  if (colliders.empty())
-    return movement;
-  Vec3 resolved;
-  auto step = [&](int axis, double value) {
-    if (value == 0.0)
-      return;
-    const double result =
-        collideAxis(axis, box.move(resolved.x, resolved.y, resolved.z),
-                    colliders, value);
-    if (axis == 0)
-      resolved.x = result;
-    else if (axis == 1)
-      resolved.y = result;
-    else
-      resolved.z = result;
-  };
-  // Direction.axisStepOrder: Y first, then the larger horizontal component.
-  step(1, movement.y);
-  if (std::abs(movement.x) < std::abs(movement.z)) {
-    step(2, movement.z);
-    step(0, movement.x);
-  } else {
-    step(0, movement.x);
-    step(2, movement.z);
-  }
-  return resolved;
-}
-std::vector<float> collectCandidateStepUpHeights(
-    const Aabb &box, const std::vector<ShapeBox> &colliders,
-    float maxStepHeight, float stepHeightToSkip) {
-  std::vector<float> candidates;
-  candidates.reserve(8);
-  for (const auto &c : colliders) {
-    for (double coord : {c.y0, c.y1}) {
-      const float rel = static_cast<float>(coord - box.minY);
-      if (rel >= 0.0f && rel != stepHeightToSkip && rel <= maxStepHeight) {
-        if (std::find(candidates.begin(), candidates.end(), rel) ==
-            candidates.end())
-          candidates.push_back(rel);
-      }
-    }
-  }
-  std::sort(candidates.begin(), candidates.end());
-  return candidates;
-}
-} // namespace
 Vec3 Entity::collide(World &world, Vec3 movement) {
   if (movement.x == 0.0 && movement.y == 0.0 && movement.z == 0.0)
     return movement;

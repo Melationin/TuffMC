@@ -217,20 +217,11 @@ inline PoiTypeId fastPoiTypeForState(BlockState::Id stateId) noexcept {
 // 快速判断区块区段调色板中是否含任何 POI 方块，用于在地形对账时整段短路跳过无 POI 区段。
 bool paletteHasAnyPoi(std::span<const BlockState::Id> palette) noexcept;
 
-// 针对局部坐标键与区块 64 位键的混合哈希器，避免连续坐标在开放寻址表中产生聚集冲突。
+// 针对局部坐标键的混合哈希器，避免连续坐标在开放寻址表中产生聚集冲突。
 struct Uint16Hash {
   std::uint64_t operator()(std::uint16_t value) const noexcept {
     std::uint64_t h = static_cast<std::uint64_t>(value) * 0x9E3779B97F4A7C15ULL;
     return h ^ (h >> 32);
-  }
-};
-
-struct ChunkKeyHash {
-  std::uint64_t operator()(std::uint64_t key) const noexcept {
-    key += 0x9E3779B97F4A7C15ULL;
-    key = (key ^ (key >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    key = (key ^ (key >> 27)) * 0x94D049BB133111EBULL;
-    return key ^ (key >> 31);
   }
 };
 

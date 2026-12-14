@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -112,9 +113,33 @@ void bindStorageCommandBlockBehaviours(Block &block);
 void bindStorageStructureBlockBehaviours(Block &block);
 void bindTestBlockBehaviours(Block &block);
 std::uint32_t internState(const Block *block);
+std::vector<Block *> snapshotMutableBlocks();
+// One recursive lock orders both registries, including lookup from binders.
+// Install behaviour writers at startup, before unsynchronised gameplay reads.
+std::recursive_mutex &tablesMutex();
 struct Tables;
 Tables &tables();
 } // namespace detail
+
+// 阶段 B 方块行为装配回调：由上层玩法系统按原版顺序注册（线程安全且幂等）。
+// 注册时会对所有已注册方块立即回放，并记录到全局列表中自动应用于后续动态创建的占位方块。
+using BlockBinderFn = void (*)(Block &);
+void registerBlockBinder(BlockBinderFn fn);
+std::vector<const Block *> registeredBlocks();
+
+template <typename Fn> void forEachRegisteredBlock(Fn &&fn) {
+  for (const Block *block : registeredBlocks()) {
+    if (block)
+      fn(*block);
+  }
+}
+
+template <typename Fn> void forEachMutableBlock(Fn &&fn) {
+  for (Block *block : detail::snapshotMutableBlocks()) {
+    if (block)
+      fn(*block);
+  }
+}
 
 // 返回全局 `minecraft:air` 单例；用于默认构造状态或寄存器尚未就绪时的回退。
 const Block &airBlock();
@@ -742,6 +767,9 @@ public:
   bool isWaterloggedHost() const { return hasClassFlag(BlockClassFlag::WaterloggedHost); }
   bool hasBlockEntity() const { return hasClassFlag(BlockClassFlag::HasBlockEntity); }
   BlockEntityType blockEntityType() const noexcept { return blockEntityType_; }
+  void setBlockEntityType(BlockEntityType type) noexcept {
+    blockEntityType_ = type;
+  }
   bool isIronBars() const { return hasClassFlag(BlockClassFlag::IronBars); }
   bool isWool() const { return hasClassFlag(BlockClassFlag::Wool); }
   // 对应 `LiquidBlockContainer`：即使方块满足或跨越 `blocksMotion`，仍可独立容纳自身流体
@@ -749,13 +777,23 @@ public:
   bool isLiquidContainer() const { return metadata_.liquidContainer; }
   const BlockLightProperties &lightProperties(std::uint32_t variant) const;
   const BlockBehaviours &behaviours() const { return behaviours_; }
+  BlockBehaviours &mutableBehaviours() noexcept { return behaviours_; }
   const BlockSignalBehaviours &signalBehaviours() const {
+    return signalBehaviours_;
+  }
+  BlockSignalBehaviours &mutableSignalBehaviours() noexcept {
     return signalBehaviours_;
   }
   const BlockEntityBehaviours &entityBehaviours() const {
     return entityBehaviours_;
   }
+  BlockEntityBehaviours &mutableEntityBehaviours() noexcept {
+    return entityBehaviours_;
+  }
   const BlockInteractionBehaviours &interactionBehaviours() const {
+    return interactionBehaviours_;
+  }
+  BlockInteractionBehaviours &mutableInteractionBehaviours() noexcept {
     return interactionBehaviours_;
   }
   void onPlace(World &world, Pos pos, const BlockState &state,
@@ -882,11 +920,11 @@ private:
   bool wall_ = false;
   bool coralFan_ = false;
   bool coralWallFan_ = false;
-  BlockEntityType blockEntityType_{};
-  BlockBehaviours behaviours_{};
-  BlockSignalBehaviours signalBehaviours_{};
-  BlockEntityBehaviours entityBehaviours_{};
-  BlockInteractionBehaviours interactionBehaviours_{};
+  mutable BlockEntityType blockEntityType_{};
+  mutable BlockBehaviours behaviours_{};
+  mutable BlockSignalBehaviours signalBehaviours_{};
+  mutable BlockEntityBehaviours entityBehaviours_{};
+  mutable BlockInteractionBehaviours interactionBehaviours_{};
   std::vector<BlockLightProperties> lightProperties_;
 };
 static_assert(!std::is_polymorphic_v<Block>, "Block must stay zero-vtable");

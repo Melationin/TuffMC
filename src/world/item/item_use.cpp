@@ -1,4 +1,5 @@
 #include "tuff/world/item/item_use.hpp"
+#include "world/gameplay_bindings.hpp"
 #include "tuff/world/item/item_combat_use.hpp"
 #include "tuff/world/item/item_special_use.hpp"
 #include "tuff/core/shapes.hpp"
@@ -39,6 +40,10 @@
 #include <unordered_set>
 
 namespace tuff {
+
+namespace {
+const detail::GameplayBindingsAutoRegister kGameplayBindings;
+} // namespace
 
 ItemUseResult spearUse(World &world, const Item &item, ItemStack &stack,
                        const ItemUseParams &params);

@@ -704,213 +704,268 @@ void World::wakeHopperItemWatchers(Vec3 pos) {
   }
 }
 
-bool World::setBlock(Pos p, BlockState state, int flags, int limit) {
-  if (p.y < minY_ || p.y >= maxY_)
-    return false;
-  const int targetCx = chunkIndex(p.x);
-  const int targetCz = chunkIndex(p.z);
-  Chunk *changedChunk = chunkAt(targetCx, targetCz);
-  if (!changedChunk)
-    return false;
-  const int targetSi = sectionIndex(p.y);
-  Section &targetSection = changedChunk->sections[targetSi];
-  const int localIndex =
-      ((p.y & 15) << 8) | ((p.z & 15) << 4) | (p.x & 15);
-  const BlockState old = targetSection.hasOnlyAir()
-                             ? airState()
-                             : BlockState::fromId(targetSection.get(localIndex));
-  if (old == state)
-    return false;
-  targetSection.set(localIndex, state.id(), /*compact=*/true,
-                    directResizeMutex(*changedChunk));
-  noteClimbableBlockChange(old, state);
-  const std::uint64_t changedKey = chunkKey(targetCx, targetCz);
-  if (targetSection.storagePtr() != nullptr)
-    markSectionDirtyForCompaction(*changedChunk, changedKey, targetSi);
-  updateChunkRandomTickMask(*changedChunk, changedKey, targetSi,
-                            targetSection.isRandomlyTicking());
-  if (poiStorage_ &&
-      (fastPoiTypeForState(old.id()) != PoiTypeId::None ||
-       fastPoiTypeForState(state.id()) != PoiTypeId::None)) {
-    poiStorage_->onBlockStateChange(PoiPos{p.x, p.y, p.z}, old.id(), state.id());
-  }
-  if (observers().managedBlockMutationObserver)
-    observers().managedBlockMutationObserver(p, old, state);
-  if (!changedChunk->heightmaps.initialized())
-    changedChunk->heightmaps.init(minY_, sectionCount() * 16);
-  // The regular 16-aligned layout keeps section grouping and local indices in
-  // a fixed relationship. Walk it once for all four maps: empty sections are
-  // skipped by their header and non-empty sections expose only the target
-  // column through Section::get. The unaligned contract keeps the existing
-  // per-cell path because its y&15 local index does not match section bases.
-  auto &heightmaps = changedChunk->heightmaps;
-  if ((minY_ & 15) != 0) {
-    const int chunkX = chunkIndex(p.x), chunkZ = chunkIndex(p.z);
-    heightmaps.update(p.x & 15, p.y, p.z & 15, state,
-                      [this, chunkX, chunkZ](int x, int y, int z) {
-                        return getBlock(
-                            {chunkX * 16 + x, y, chunkZ * 16 + z});
-                      });
-  } else {
-    heightmaps.updateFromColumn(
-        p.x & 15, p.y, p.z & 15, state,
-        [this, changedChunk](int localX, int startY, int localZ,
-                            const std::array<bool, 4> &needed) {
-          std::array<int, 4> firstAvailable;
-          firstAvailable.fill(minY_);
-          std::array<bool, 4> pending = needed;
-          int remaining = 0;
-          for (bool value : pending)
-            remaining += value ? 1 : 0;
-          if (remaining == 0 || startY < minY_)
-            return firstAvailable;
+struct WorldBlockMutationHooks {
+  using Chunk = World::Chunk;
+  using Section = World::Section;
+  World &world;
 
-          auto &hmStats = diagnostics().heightmapScanStats;
-          HeightmapScanStats *stats = hmStats.enabled ? &hmStats : nullptr;
-          if (stats)
-            ++stats->scans;
-          const int column = ((localZ & 15) << 4) | (localX & 15);
-          for (int sectionY = sectionIndex(startY);
-               sectionY >= 0 && startY >= minY_ && remaining != 0;
-               --sectionY) {
+  std::optional<BlockState> writeBlockState(Pos p, const BlockState &state) const {
+    if (p.y < world.minY_ || p.y >= world.maxY_)
+      return std::nullopt;
+    const int targetCx = world.chunkIndex(p.x);
+    const int targetCz = world.chunkIndex(p.z);
+    Chunk *changedChunk = world.chunkAt(targetCx, targetCz);
+    if (!changedChunk)
+      return std::nullopt;
+    const int targetSi = world.sectionIndex(p.y);
+    Section &targetSection = changedChunk->sections[targetSi];
+    const int localIndex =
+        ((p.y & 15) << 8) | ((p.z & 15) << 4) | (p.x & 15);
+    const BlockState old = targetSection.hasOnlyAir()
+                               ? airState()
+                               : BlockState::fromId(targetSection.get(localIndex));
+    if (old == state)
+      return std::nullopt;
+    targetSection.set(localIndex, state.id(), /*compact=*/true,
+                      world.directResizeMutex(*changedChunk));
+    return old;
+  }
+
+  BlockState getBlock(Pos p) const { return world.getBlock(p); }
+
+  void onBlockReplaced(Pos p, const BlockState &old, const BlockState &state,
+                       int flags) const {
+    const int targetCx = world.chunkIndex(p.x);
+    const int targetCz = world.chunkIndex(p.z);
+    Chunk *changedChunk = world.chunkAt(targetCx, targetCz);
+    if (!changedChunk)
+      return;
+    const int targetSi = world.sectionIndex(p.y);
+    Section &targetSection = changedChunk->sections[targetSi];
+    world.noteClimbableBlockChange(old, state);
+    const std::uint64_t changedKey = world.chunkKey(targetCx, targetCz);
+    if (targetSection.storagePtr() != nullptr)
+      world.markSectionDirtyForCompaction(*changedChunk, changedKey, targetSi);
+    world.updateChunkRandomTickMask(*changedChunk, changedKey, targetSi,
+                                    targetSection.isRandomlyTicking());
+    if (world.poiStorage_ &&
+        (fastPoiTypeForState(old.id()) != PoiTypeId::None ||
+         fastPoiTypeForState(state.id()) != PoiTypeId::None)) {
+      world.poiStorage_->onBlockStateChange(PoiPos{p.x, p.y, p.z}, old.id(),
+                                            state.id());
+    }
+    if (world.observers().managedBlockMutationObserver) {
+      world.observers().managedBlockMutationObserver(p, old, state);
+      // 观察者回调可能改变区块表状态：重新查询并校验区块身份，防止悬空或写入被替换的新区块。
+      Chunk *afterObserver = world.chunkAt(targetCx, targetCz);
+      if (afterObserver != changedChunk)
+        return;
+    }
+    if (!changedChunk->heightmaps.initialized())
+      changedChunk->heightmaps.init(world.minY_, world.sectionCount() * 16);
+    // The regular 16-aligned layout keeps section grouping and local indices in
+    // a fixed relationship. Walk it once for all four maps: empty sections are
+    // skipped by their header and non-empty sections expose only the target
+    // column through Section::get. The unaligned contract keeps the existing
+    // per-cell path because its y&15 local index does not match section bases.
+    auto &heightmaps = changedChunk->heightmaps;
+    if ((world.minY_ & 15) != 0) {
+      const int chunkX = world.chunkIndex(p.x);
+      const int chunkZ = world.chunkIndex(p.z);
+      heightmaps.update(p.x & 15, p.y, p.z & 15, state,
+                        [this, chunkX, chunkZ](int x, int y, int z) {
+                          return world.getBlock(
+                              {chunkX * 16 + x, y, chunkZ * 16 + z});
+                        });
+    } else {
+      heightmaps.updateFromColumn(
+          p.x & 15, p.y, p.z & 15, state,
+          [this, changedChunk](int localX, int startY, int localZ,
+                               const std::array<bool, 4> &needed) {
+            std::array<int, 4> firstAvailable;
+            firstAvailable.fill(world.minY_);
+            std::array<bool, 4> pending = needed;
+            int remaining = 0;
+            for (bool value : pending)
+              remaining += value ? 1 : 0;
+            if (remaining == 0 || startY < world.minY_)
+              return firstAvailable;
+
+            auto &hmStats = world.diagnostics().heightmapScanStats;
+            HeightmapScanStats *stats = hmStats.enabled ? &hmStats : nullptr;
             if (stats)
-              ++stats->visitedSections;
-            const Section &section = changedChunk->sections[sectionY];
-            const int sectionBase = minY_ + sectionY * 16;
-            if (section.hasOnlyAir()) {
+              ++stats->scans;
+            const int column = ((localZ & 15) << 4) | (localX & 15);
+            for (int sectionY = world.sectionIndex(startY);
+                 sectionY >= 0 && startY >= world.minY_ && remaining != 0;
+                 --sectionY) {
               if (stats)
-                ++stats->skippedSections;
-              startY = sectionBase - 1;
-              continue;
-            }
-            for (; startY >= sectionBase && startY >= minY_ && remaining != 0;
-                 --startY) {
-              if (stats)
-                ++stats->readCells;
-              const BlockState below = BlockState::fromId(
-                  section.get(((startY & 15) << 8) | column));
-              const auto matches = ChunkHeightmaps::matchesFinalMaps(below);
-              for (std::size_t i = 0; i < pending.size(); ++i) {
-                if (pending[i] && matches[i]) {
-                  firstAvailable[i] = startY + 1;
-                  pending[i] = false;
-                  --remaining;
+                ++stats->visitedSections;
+              const Section &section = changedChunk->sections[sectionY];
+              const int sectionBase = world.minY_ + sectionY * 16;
+              if (section.hasOnlyAir()) {
+                if (stats)
+                  ++stats->skippedSections;
+                startY = sectionBase - 1;
+                continue;
+              }
+              for (; startY >= sectionBase && startY >= world.minY_ &&
+                     remaining != 0;
+                   --startY) {
+                if (stats)
+                  ++stats->readCells;
+                const BlockState below = BlockState::fromId(
+                    section.get(((startY & 15) << 8) | column));
+                const auto matches = ChunkHeightmaps::matchesFinalMaps(below);
+                for (std::size_t i = 0; i < pending.size(); ++i) {
+                  if (pending[i] && matches[i]) {
+                    firstAvailable[i] = startY + 1;
+                    pending[i] = false;
+                    --remaining;
+                  }
                 }
               }
             }
-          }
-          return firstAvailable;
-        });
-  }
-  if (lightService_ &&
-      lightOptical_->classForState(old.id()) !=
-          lightOptical_->classForState(state.id())) {
-    changedChunk->persistedLight.reset();
-    const LightCellUpdate update{p.x, p.y, p.z, state.id()};
-    if (inWorldTick_) {
-      pendingLightCells_.push_back(update);
-      if (!changedChunk->hasPendingLightCell) {
-        changedChunk->hasPendingLightCell = true;
-        pendingLightChunkKeys_.push_back(
-            chunkKey(chunkIndex(p.x), chunkIndex(p.z)));
-      }
-    } else {
-      const std::uint64_t seq = lightService_->reportBlockCell(update);
-      if (seq > 0)
-        changedChunk->requiredLightGeneration =
-            std::max(changedChunk->requiredLightGeneration, seq);
+            return firstAvailable;
+          });
     }
-  }
-  const auto isCopperChestBlock = [](const Block &b) noexcept {
-    return b.is(Blocks::COPPER_CHEST) || b.is(Blocks::EXPOSED_COPPER_CHEST) ||
-           b.is(Blocks::WEATHERED_COPPER_CHEST) ||
-           b.is(Blocks::OXIDIZED_COPPER_CHEST) ||
-           b.is(Blocks::WAXED_COPPER_CHEST) ||
-           b.is(Blocks::WAXED_EXPOSED_COPPER_CHEST) ||
-           b.is(Blocks::WAXED_WEATHERED_COPPER_CHEST) ||
-           b.is(Blocks::WAXED_OXIDIZED_COPPER_CHEST);
-  };
-  const bool keepBlockEntity =
-      old.sameBlock(state) ||
-      (isCopperChestBlock(old.block()) && isCopperChestBlock(state.block())) ||
-      (hasTag(state, BlockTag::CopperGolemStatues) &&
-       hasTag(old, BlockTag::CopperGolemStatues));
-  if (!keepBlockEntity && !changedChunk->blockEntities.empty()) {
-    if (auto it = changedChunk->blockEntities.find(p);
-        it != changedChunk->blockEntities.end()) {
-      std::shared_ptr<BlockEntity> be = std::move(it->second);
-      changedChunk->blockEntities.erase(it);
-      if (be) {
-        const BlockEntityTypeDesc &desc = blockEntityTypeDesc(be->type);
-        if (desc.unregisterTicker)
-          desc.unregisterTicker(*this, p);
-        if (desc.preRemoveSideEffects)
-          desc.preRemoveSideEffects(*this, p, old, *be, !(flags & 256));
-        be->removed = true;
-        if (desc.onDetach)
-          desc.onDetach(*this, *be);
-        if (desc.notifyMutation)
-          desc.notifyMutation(*this, p);
+    if (world.lightService_ &&
+        world.lightOptical_->classForState(old.id()) !=
+            world.lightOptical_->classForState(state.id())) {
+      changedChunk->persistedLight.reset();
+      const LightCellUpdate update{p.x, p.y, p.z, state.id()};
+      if (world.inWorldTick_) {
+        world.pendingLightCells_.push_back(update);
+        if (!changedChunk->hasPendingLightCell) {
+          changedChunk->hasPendingLightCell = true;
+          world.pendingLightChunkKeys_.push_back(
+              world.chunkKey(world.chunkIndex(p.x), world.chunkIndex(p.z)));
+        }
+      } else {
+        const std::uint64_t seq = world.lightService_->reportBlockCell(update);
+        if (seq > 0)
+          changedChunk->requiredLightGeneration =
+              std::max(changedChunk->requiredLightGeneration, seq);
       }
     }
+    const auto isCopperChestBlock = [](const Block &b) noexcept {
+      return b.is(Blocks::COPPER_CHEST) ||
+             b.is(Blocks::EXPOSED_COPPER_CHEST) ||
+             b.is(Blocks::WEATHERED_COPPER_CHEST) ||
+             b.is(Blocks::OXIDIZED_COPPER_CHEST) ||
+             b.is(Blocks::WAXED_COPPER_CHEST) ||
+             b.is(Blocks::WAXED_EXPOSED_COPPER_CHEST) ||
+             b.is(Blocks::WAXED_WEATHERED_COPPER_CHEST) ||
+             b.is(Blocks::WAXED_OXIDIZED_COPPER_CHEST);
+    };
+    const bool keepBlockEntity =
+        old.sameBlock(state) ||
+        (isCopperChestBlock(old.block()) &&
+         isCopperChestBlock(state.block())) ||
+        (world.hasTag(state, BlockTag::CopperGolemStatues) &&
+         world.hasTag(old, BlockTag::CopperGolemStatues));
+    if (!keepBlockEntity && !changedChunk->blockEntities.empty()) {
+      if (auto it = changedChunk->blockEntities.find(p);
+          it != changedChunk->blockEntities.end()) {
+        std::shared_ptr<BlockEntity> be = std::move(it->second);
+        changedChunk->blockEntities.erase(it);
+        if (be) {
+          const BlockEntityTypeDesc &desc = blockEntityTypeDesc(be->type);
+          if (desc.unregisterTicker)
+            desc.unregisterTicker(world, p);
+          if (desc.preRemoveSideEffects)
+            desc.preRemoveSideEffects(
+                world, p, old, *be,
+                !(flags & BlockUpdateFlags::kSkipBlockEntitySideEffects));
+          be->removed = true;
+          if (desc.onDetach)
+            desc.onDetach(world, *be);
+          if (desc.notifyMutation)
+            desc.notifyMutation(world, p);
+        }
+      }
+    }
   }
-  if ((!old.sameBlock(state) || state.block().isRail()) && (flags & (1 | 64))) {
-    if (!old.isAir())
-      old.block().affectNeighborsAfterRemoval(*this, p, old, (flags & 64) != 0);
+
+  void affectNeighborsAfterRemoval(Pos p, const BlockState &old,
+                                   bool movedByPiston) const {
+    old.block().affectNeighborsAfterRemoval(world, p, old, movedByPiston);
   }
-  if (!getBlock(p).sameBlock(state))
-    return false;
-  if (insideFluidTick_)
-    ++fluidWrites_;
-  if (!(flags & 512)) {
+
+  void onBlockWriteCommitted(Pos, const BlockState &, const BlockState &,
+                             int) const {
+    if (world.insideFluidTick_)
+      ++world.fluidWrites_;
+  }
+
+  void onPlace(Pos p, const BlockState &state, const BlockState &old,
+               bool movedByPiston) const {
     // LevelChunk.java:339-341: every write that survives the type check runs
     // onPlace, whatever the old block was. LiquidBlock.onPlace has no
     // same-type early return, so re-levelling water onto water (level 0 -> 1)
     // requests a fresh tick too; the sink's (pos, fluid) dedupe then decides.
-    if (!state.isAir())
-      state.block().onPlace(*this, p, state, old, (flags & 64) != 0);
+    state.block().onPlace(world, p, state, old, movedByPiston);
   }
-  // LevelChunk.java:344-356: 只要新状态带方块实体，原版就无条件创建
-  // (if (state.hasBlockEntity()) { ... newBlockEntity ... })，与 flags 无关。
-  // 这里按 AutoEnsureOnPlace 门控（Unknown 与未实现的类型不建空壳），
-  // 并且只在「当前还没有同类型存活实体」时创建：既有容器族在自己的 onPlace
-  // 里已经建过 BE（chestOnPlace / furnaceOnPlace / hopperOnPlace ...），
-  // 重复走 ensureBlockEntity 的「已存在」分支会再次触发 onBlockStateUpdated
-  // （漏斗会重新注册 ticker），那样会动到既有更新顺序，因此必须跳过。
-  const BlockEntityType stateBeType = blockEntityTypeForBlock(state);
-  if (blockEntityTypeDesc(stateBeType).autoEnsureOnPlace()) {
-    bool alreadyPresent = false;
-    if (p.y >= minY_ && p.y < maxY_) {
-      Chunk *beChunk = findChunkForBlockEntity(chunkIndex(p.x), chunkIndex(p.z));
-      if (beChunk && !beChunk->blockEntities.empty()) {
-        auto beIt = beChunk->blockEntities.find(p);
-        if (beIt != beChunk->blockEntities.end() && beIt->second &&
-            !beIt->second->removed && beIt->second->type == stateBeType) {
-          alreadyPresent = true;
-          beIt->second->cachedState = state;
+
+  void onPostPlace(Pos p, const BlockState &old, const BlockState &state,
+                   int) const {
+    // LevelChunk.java:344-356: 只要新状态带方块实体，原版就无条件创建
+    // (if (state.hasBlockEntity()) { ... newBlockEntity ... })，与 flags 无关。
+    // 这里按 AutoEnsureOnPlace 门控（Unknown 与未实现的类型不建空壳），
+    // 并且只在「当前还没有同类型存活实体」时创建：既有容器族在自己的 onPlace
+    // 里已经建过 BE（chestOnPlace / furnaceOnPlace / hopperOnPlace ...），
+    // 重复走 ensureBlockEntity 的「已存在」分支会再次触发 onBlockStateUpdated
+    // （漏斗会重新注册 ticker），那样会动到既有更新顺序，因此必须跳过。
+    const BlockEntityType stateBeType = blockEntityTypeForBlock(state);
+    if (blockEntityTypeDesc(stateBeType).autoEnsureOnPlace()) {
+      bool alreadyPresent = false;
+      if (p.y >= world.minY_ && p.y < world.maxY_) {
+        Chunk *beChunk = world.findChunkForBlockEntity(
+            world.chunkIndex(p.x), world.chunkIndex(p.z));
+        if (beChunk && !beChunk->blockEntities.empty()) {
+          auto beIt = beChunk->blockEntities.find(p);
+          if (beIt != beChunk->blockEntities.end() && beIt->second &&
+              !beIt->second->removed && beIt->second->type == stateBeType) {
+            alreadyPresent = true;
+            beIt->second->cachedState = state;
+          }
         }
       }
+      if (!alreadyPresent)
+        world.ensureBlockEntity(p, state);
     }
-    if (!alreadyPresent)
-      ensureBlockEntity(p, state);
+    if (old != state)
+      world.wakeHopperBlockWatchers(p);
   }
-  if (old != state)
-    wakeHopperBlockWatchers(p);
-  if (getBlock(p) == state) {
-    if ((flags & 2) && observers().blockUpdateObserver)
-      observers().blockUpdateObserver(p, state, flags);
-    if (flags & 1) {
-      updateNeighborsAt(p, old.block());
-      if (state.block().hasAnalogOutputSignal())
-        updateNeighbourForOutputSignal(p, state.block());
-    }
-    if (!(flags & 16) && limit > 0) {
-      updateIndirectNeighbourShapes(p, old, flags & ~33, limit - 1);
-      updateNeighbourShapes(p, state, flags & ~33, limit - 1);
-      updateIndirectNeighbourShapes(p, state, flags & ~33, limit - 1);
-    }
+
+  void notifyBlockChanged(Pos p, const BlockState &state, int flags) const {
+    if (world.observers().blockUpdateObserver)
+      world.observers().blockUpdateObserver(p, state, flags);
   }
-  return true;
+
+  void updateNeighborsAt(Pos p, const Block &block) const {
+    world.updateNeighborsAt(p, block);
+  }
+
+  void updateNeighbourForOutputSignal(Pos p, const Block &block) const {
+    world.updateNeighbourForOutputSignal(p, block);
+  }
+
+  void updateIndirectNeighbourShapes(Pos p, const BlockState &state, int flags,
+                                     int limit) const {
+    world.updateIndirectNeighbourShapes(p, state, flags, limit);
+  }
+
+  void updateNeighbourShapes(Pos p, const BlockState &state, int flags,
+                             int limit) const {
+    world.updateNeighbourShapes(p, state, flags, limit);
+  }
+};
+static_assert(BlockMutationHooks<WorldBlockMutationHooks>);
+
+bool World::setBlock(Pos p, BlockState state, int flags, int limit) {
+  WorldBlockMutationHooks hooks{*this};
+  return executeSetBlock(hooks, p, state, flags, limit);
 }
 std::optional<BlockState> World::coralPlacementState(Pos pos,
                                                      const BlockState &selected,
@@ -926,7 +981,7 @@ std::optional<BlockState> World::coralPlacementState(Pos pos,
     name.replace(floor, 10, "_coral_wall_fan");
   }
   // BaseCoralPlantTypeBlock.getStateForPlacement (which BaseCoralWallFanBlock
-  // inherits) reads the fluid of the cell being filled and waterlogs the fan for
+  // inherits) reads the fluid of the cell being filled and waterlogs the fan fo
   // FluidTags.WATER && isFull() -- BaseCoralPlantTypeBlock.java:57-62. That is a
   // TAG test, not the exact-source test the rails and the walls use: falling
   // water[level=8] decodes to the flowing identity with amount 8 and still
@@ -969,40 +1024,76 @@ BlockState World::updateFromNeighbourShapes(Pos p, const BlockState &input) {
   }
   return state;
 }
-void World::updateOrDestroy(Pos p, const BlockState &oldState,
-                            const BlockState &newState, int flags, int limit) {
-  if (oldState == newState)
-    return;
-  if (newState.isAir()) {
-    // Level.destroyBlock resolves the actual current state, which can differ
-    // from the earlier shape result after nested piston callbacks.
-    auto current = getBlock(p);
-    if (current.isAir())
-      return;
-    if (!(flags & 32)) {
-      dropBlockLoot(p, current);
+struct WorldUpdateOrDestroyHooks {
+  World &world;
+
+  BlockState getBlock(Pos p) const { return world.getBlock(p); }
+
+  void destroyBlockFromShape(Pos p, const BlockState &current, int flags,
+                             int limit) const {
+    if (!(flags & BlockUpdateFlags::kSuppressDrops)) {
+      world.dropBlockLoot(p, current);
     }
     // TODO: experience drops.
-    // Level.destroyBlock writes the position's fluid legacy block, not air
+    // Level.destroyBlock writes the position's fluid legacy block, not ai
     // (Level.java:288,298): a waterlogged host that fails its shape update
     // leaves its water behind, and a broken liquid leaves the same fluid.
     const FluidState fluidState = fluidStateOf(current);
-    if (setBlock(p, fluidState.getType().createLegacyBlock(fluidState), 3,
-                 limit)) {
-      gameEvent(GameEventId::BlockDestroy, p, GameEventContext::of(current));
+    if (world.setBlock(p, fluidState.getType().createLegacyBlock(fluidState),
+                       BlockUpdateFlags::kAll, limit)) {
+      world.gameEvent(GameEventId::BlockDestroy, p,
+                      GameEventContext::of(current));
     }
-  } else
-    setBlock(p, newState, flags & ~32, limit);
+  }
+
+  void setBlock(Pos p, const BlockState &state, int flags, int limit) const {
+    world.setBlock(p, state, flags, limit);
+  }
+};
+static_assert(UpdateOrDestroyHooks<WorldUpdateOrDestroyHooks>);
+
+void World::updateOrDestroy(Pos p, const BlockState &oldState,
+                            const BlockState &newState, int flags, int limit) {
+  WorldUpdateOrDestroyHooks hooks{*this};
+  executeUpdateOrDestroy(hooks, p, oldState, newState, flags, limit);
 }
 void World::neighborShapeChanged(Pos p, Direction d, Pos neighbor,
                                  const BlockState &state, int flags,
                                  int limit) {
   shapeUpdate(p, d, neighbor, state, flags, limit);
 }
+struct WorldNeighborHooks {
+  World &world;
+
+  void executeSimpleNeighbor(Pos pos, const BlockRef &source) const {
+    world.executeNeighbor(pos, world.getBlock(pos), source, false);
+  }
+
+  void executeFullNeighbor(Pos pos, const BlockState &capturedState,
+                           const BlockRef &source, bool movedByPiston) const {
+    world.executeNeighbor(pos, capturedState, source, movedByPiston);
+  }
+
+  void executeShapeUpdate(Pos pos, Direction direction, Pos neighborPos,
+                          const BlockState &neighborState, int flags,
+                          int limit) const {
+    const auto state = world.getBlock(pos);
+    if (world.traceUpdates)
+      world.log.push_back({"shape", pos, directionName(direction)});
+    const auto next =
+        world.updateShapeState(pos, state, direction, neighborPos, neighborState);
+    world.updateOrDestroy(pos, state, next, flags, limit);
+  }
+
+  void onUpdateLimitExceeded(Pos pos) const {
+    world.log.push_back({"neighbor_update_limit", pos, ""});
+  }
+};
+
 void World::updateNeighbourShapes(Pos p, const BlockState &state, int flags,
                                   int limit) {
-  for (auto d : shapeOrder)
-    shapeUpdate(p.relative(d), opposite(d), p, state, flags, limit);
+  WorldNeighborHooks hooks{*this};
+  neighborUpdater_->updateNeighboursShape(hooks, p, state, flags, limit);
 }
 void World::updateIndirectNeighbourShapes(Pos p, const BlockState &state,
                                          int flags, int limit) {
@@ -1012,149 +1103,36 @@ void World::affectNeighborsAfterRemoval(Pos p, const BlockState &state,
                                         bool movedByPiston) {
   state.block().affectNeighborsAfterRemoval(*this, p, state, movedByPiston);
 }
-struct NeighborUpdater {
-  struct Update {
-    enum class Kind { Simple, Full, Multi, Shape } kind;
-    Pos pos;
-    // 更新队列条目仅保存源方块的轻量身份句柄（`BlockRef`），而非持有字符串拷贝。
-    BlockRef source;
-    std::optional<Direction> skip;
-    int index = 0;
-    Direction direction = Direction::Down;
-    BlockState neighbor;
-    BlockState capturedState;
-    bool movedByPiston = false;
-    Pos neighborPos;
-    int flags = 0, limit = 0;
-  };
-  int maxUpdates = 0;
-  int updateCount = 0;
-  std::vector<Update> stack, added;
-
-  void enqueue(World &world, Update u) {
-    const bool running = updateCount > 0;
-    const bool tooMany = maxUpdates >= 0 && updateCount >= maxUpdates;
-    ++updateCount;
-    if (!tooMany) {
-      if (running)
-        added.push_back(std::move(u));
-      else
-        stack.push_back(std::move(u));
-    } else if (updateCount - 1 == maxUpdates) {
-      world.log.push_back({"neighbor_update_limit", u.pos, ""});
-    }
-    if (!running)
-      runUpdates(world);
-  }
-
-  void runUpdates(World &world) {
-    try {
-      while (!stack.empty() || !added.empty()) {
-        for (auto it = added.rbegin(); it != added.rend(); ++it)
-          stack.push_back(std::move(*it));
-        added.clear();
-        while (added.empty()) {
-          const bool more = runNext(world, stack.back());
-          if (!more) {
-            stack.pop_back();
-            break;
-          }
-        }
-      }
-    } catch (...) {
-      stack.clear();
-      added.clear();
-      updateCount = 0;
-      throw;
-    }
-    stack.clear();
-    added.clear();
-    updateCount = 0;
-  }
-
-  bool runNext(World &world, Update &u) {
-    if (u.kind == Update::Kind::Simple) {
-      world.executeNeighbor(u.pos, world.getBlock(u.pos), u.source, false);
-      return false;
-    }
-    if (u.kind == Update::Kind::Full) {
-      world.executeNeighbor(u.pos, u.capturedState, u.source,
-                            u.movedByPiston);
-      return false;
-    }
-    if (u.kind == Update::Kind::Multi) {
-      while (u.index < 6 && u.skip && neighborOrder[u.index] == *u.skip)
-        ++u.index;
-      if (u.index >= 6)
-        return false;
-      const auto p = u.pos.relative(neighborOrder[u.index++]);
-      auto src = u.source;
-      while (u.index < 6 && u.skip && neighborOrder[u.index] == *u.skip)
-        ++u.index;
-      const bool more = u.index < 6;
-      world.executeNeighbor(p, world.getBlock(p), src, false);
-      return more;
-    }
-    const auto state = world.getBlock(u.pos);
-    if (world.traceUpdates)
-      world.log.push_back({"shape", u.pos, directionName(u.direction)});
-    const auto next = world.updateShapeState(u.pos, state, u.direction,
-                                             u.neighborPos, u.neighbor);
-    world.updateOrDestroy(u.pos, state, next, u.flags, u.limit);
-    return false;
-  }
-};
-
 void World::NeighborUpdaterDeleter::operator()(
-    NeighborUpdater *p) const noexcept {
+    CollectingNeighborUpdater *p) const noexcept {
   delete p;
 }
 
-std::unique_ptr<NeighborUpdater, World::NeighborUpdaterDeleter>
+std::unique_ptr<CollectingNeighborUpdater, World::NeighborUpdaterDeleter>
 World::makeNeighborUpdater(int maxUpdates) {
-  auto updater = std::unique_ptr<NeighborUpdater, NeighborUpdaterDeleter>(
-      new NeighborUpdater{});
-  updater->maxUpdates = maxUpdates;
-  return updater;
+  return std::unique_ptr<CollectingNeighborUpdater, NeighborUpdaterDeleter>(
+      new CollectingNeighborUpdater(maxUpdates));
 }
 
 void World::neighborChanged(Pos p, const BlockRef &source) {
-  NeighborUpdater::Update u{};
-  u.kind = NeighborUpdater::Update::Kind::Simple;
-  u.pos = p;
-  u.source = source;
-  neighborUpdater_->enqueue(*this, std::move(u));
+  WorldNeighborHooks hooks{*this};
+  neighborUpdater_->simpleNeighborUpdate(hooks, p, source);
 }
 void World::neighborChanged(const BlockState &state, Pos p,
                             const BlockRef &source, bool movedByPiston) {
-  NeighborUpdater::Update u{};
-  u.kind = NeighborUpdater::Update::Kind::Full;
-  u.pos = p;
-  u.source = source;
-  u.capturedState = state;
-  u.movedByPiston = movedByPiston;
-  neighborUpdater_->enqueue(*this, std::move(u));
+  WorldNeighborHooks hooks{*this};
+  neighborUpdater_->fullNeighborUpdate(hooks, state, p, source, movedByPiston);
 }
 void World::updateNeighborsAt(Pos p, const BlockRef &source,
                               std::optional<Direction> skip) {
-  NeighborUpdater::Update u{};
-  u.kind = NeighborUpdater::Update::Kind::Multi;
-  u.pos = p;
-  u.source = source;
-  u.skip = skip;
-  neighborUpdater_->enqueue(*this, std::move(u));
+  WorldNeighborHooks hooks{*this};
+  neighborUpdater_->multiNeighborUpdate(hooks, p, source, skip);
 }
 void World::shapeUpdate(Pos p, Direction d, Pos neighborPos,
                         const BlockState &neighbor, int flags, int limit) {
-  NeighborUpdater::Update u{};
-  u.kind = NeighborUpdater::Update::Kind::Shape;
-  u.pos = p;
-  u.direction = d;
-  u.neighborPos = neighborPos;
-  u.neighbor = neighbor;
-  u.flags = flags;
-  u.limit = limit;
-  neighborUpdater_->enqueue(*this, std::move(u));
+  WorldNeighborHooks hooks{*this};
+  neighborUpdater_->shapeUpdate(hooks, p, d, neighborPos, neighbor, flags,
+                                limit);
 }
 void World::executeNeighbor(Pos p, const BlockState &state,
                             const BlockRef &source, bool movedByPiston) {

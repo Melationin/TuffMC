@@ -1,4 +1,5 @@
 #include "tuff/world/block/block_transform.hpp"
+#include "world/gameplay_bindings.hpp"
 
 #include "tuff/world/level/engine_types.hpp"
 #include "tuff/world/levelgen/structure.hpp"
@@ -8,6 +9,7 @@
 
 namespace tuff {
 namespace {
+const detail::GameplayBindingsAutoRegister kGameplayBindings;
 
 // 对应 Rotation.rotate(Direction)：Y 轴朝向不随绕 Y 旋转改变。
 Direction rotateHorizontal(Direction d, Rotation rotation) noexcept {

@@ -1,6 +1,7 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/core/shapes.hpp"
+#include "tuff/simulation/simple_entity_kernels.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
@@ -183,125 +184,138 @@ bool FallingBlockEntity::causeFallDamage(World &world, double fallDist,
 }
 
 void FallingBlockEntity::tick(World &world) {
-  if (isAirState(blockState)) {
-    discard();
-    return;
-  }
-  handlePortal(world);
-  ++time;
-  if (!isNoGravity())
-    deltaMovement.y -= 0.04;
-  move(world, deltaMovement);
-  applyEffectsFromBlocks(world);
-  if (isRemoved())
-    return;
-  Pos pos{static_cast<int>(std::floor(position.x)),
-          static_cast<int>(std::floor(position.y)),
-          static_cast<int>(std::floor(position.z))};
-  const bool isConcrete = isConcretePowderState(world, blockState);
-  bool stuckInWater =
-      isConcrete &&
-      entity_internal::isWaterFluidState(fluidStateOf(world.getBlock(pos)));
-  if (isConcrete && deltaMovement.lengthSqr() > 1.0) {
-    // Matches FallingBlockEntity.java:166-173: combined COLLIDER + SOURCE_ONLY clip
-    // so an earlier dry solid collider wins over a later water source.
-    const auto hit = world.clipBlockAndSourceFluid(oldPosition, position, this);
-    if (hit.hit &&
-        entity_internal::isWaterFluidState(fluidStateOf(world.getBlock(hit.pos)))) {
-      pos = hit.pos;
-      stuckInWater = true;
-    }
-  }
-  if (!onGround && !stuckInWater) {
-    if ((time > 100 && (pos.y <= world.minY() || pos.y >= world.maxY())) ||
-        time > 600) {
-      if (dropItem && world.rules.entityDrops)
-        spawnAtLocation(world, itemStack(blockItem(blockState), 1));
-      discard();
-    }
-  } else {
-    auto current = world.getBlock(pos);
-    deltaMovement = deltaMovement.multiply(0.7, -0.5, 0.7);
-    if (!current.is(Blocks::MOVING_PISTON)) {
-      const auto callOnBrokenAfterFall = [&]() {
-        // Matches FallingBlockEntity.callOnBrokenAfterFall (FallingBlockEntity.java:245-249),
-        // AnvilBlock.onBrokenAfterFall (AnvilBlock.java:92-97),
-        // PointedDripstoneBlock.onBrokenAfterFall (PointedDripstoneBlock.java:284-289),
-        // and BrushableBlock.onBrokenAfterFall (BrushableBlock.java:94-99).
-        if (isAnvilBlock(blockState)) {
-          if (!isSilent())
-            world.levelEvent(1029, pos, 0);
-        } else if (blockState.is(Blocks::POINTED_DRIPSTONE)) {
-          if (!isSilent())
-            world.levelEvent(1045, pos, 0);
-        } else if (blockState.is(Blocks::SUSPICIOUS_SAND) ||
-                   blockState.is(Blocks::SUSPICIOUS_GRAVEL)) {
-          const Aabb box = boundingBox();
-          const Vec3 center{(box.minX + box.maxX) * 0.5,
-                            (box.minY + box.maxY) * 0.5,
-                            (box.minZ + box.maxZ) * 0.5};
-          const Pos centerPos{static_cast<int>(std::floor(center.x)),
-                              static_cast<int>(std::floor(center.y)),
-                              static_cast<int>(std::floor(center.z))};
-          world.levelEventBlockState(2001, centerPos, blockState);
-          world.gameEvent(GameEventId::BlockDestroy, center,
-                          GameEventContext::of(this, blockState));
+  struct WorldFallingBlockHooks {
+    World &world;
+    FallingBlockEntity &self;
+    bool isConcrete = false;
+    BlockState placedState;
+
+    bool isBlockStateAir() const { return isAirState(self.blockState); }
+    void discard() { self.discard(); }
+    void handlePortal() { self.handlePortal(world); }
+    int incrementTime() { return ++self.time; }
+    bool isNoGravity() const { return self.isNoGravity(); }
+    Vec3 &deltaMovement() { return self.deltaMovement; }
+    void move(const Vec3 &movement) { self.move(world, movement); }
+    void applyEffectsFromBlocks() { self.applyEffectsFromBlocks(world); }
+    bool isRemoved() const { return self.isRemoved(); }
+    Vec3 position() const { return self.position; }
+
+    bool checkConcreteWaterContact(Pos &pos) {
+      isConcrete = isConcretePowderState(world, self.blockState);
+      bool stuckInWater =
+          isConcrete &&
+          entity_internal::isWaterFluidState(fluidStateOf(world.getBlock(pos)));
+      if (isConcrete && self.deltaMovement.lengthSqr() > 1.0) {
+        // Matches FallingBlockEntity.java:166-173: combined COLLIDER + SOURCE_ONLY clip
+        // so an earlier dry solid collider wins over a later water source.
+        const auto hit =
+            world.clipBlockAndSourceFluid(self.oldPosition, self.position, &self);
+        if (hit.hit && entity_internal::isWaterFluidState(
+                           fluidStateOf(world.getBlock(hit.pos)))) {
+          pos = hit.pos;
+          stuckInWater = true;
         }
-      };
-      if (!cancelDrop) {
-        bool mayReplace = isReplaceable(current);
-        bool wouldContinueFalling =
-            ::tuff::isFree(world,
-                           world.getBlock(pos.relative(Direction::Down))) &&
-            (!isConcrete || !stuckInWater);
-        bool wouldSurvive =
-            canSurvive(world, pos, blockState) && !wouldContinueFalling;
-        if (mayReplace && wouldSurvive) {
-          BlockState finalState = blockState;
-          if (finalState.getView("waterlogged", "") == "false" &&
-              fluidStateOf(world.getBlock(pos)).is(Fluids::water())) {
-            finalState = finalState.with("waterlogged", "true");
-          }
-          // Matches FallingBlockEntity.tick (FallingBlockEntity.java:197-220):
-          // install the falling state first with normal updates, then invoke
-          // Fallable.onLand (ConcretePowderBlock.onLand) with the captured
-          // replaced state.
-          if (world.setBlock(pos, finalState, 3)) {
-            if (world.observers().fallingBlockLandObserver)
-              world.observers().fallingBlockLandObserver(id, pos,
-                                                         world.getBlock(pos));
-            discard();
-            if (isAnvilBlock(finalState)) {
-              world.log.push_back({"anvil_land", pos, finalState.name()});
-              if (!isSilent())
-                world.levelEvent(1031, pos, 0);
-            } else if (isConcrete &&
-                       touchesWaterForConcrete(world, pos, current)) {
-              world.setBlock(pos, solidifiedConcreteState(finalState), 3);
-            }
-            if (blockData.has_value())
-              restoreFallingBlockData(world, pos, finalState, *blockData);
-          } else if (dropItem && world.rules.entityDrops) {
-            discard();
-            callOnBrokenAfterFall();
-            spawnAtLocation(world, itemStack(blockItem(blockState), 1));
-          }
-        } else {
-          discard();
-          if (dropItem && world.rules.entityDrops) {
-            callOnBrokenAfterFall();
-            spawnAtLocation(world, itemStack(blockItem(blockState), 1));
-          }
-        }
-      } else {
-        if (isAnvilBlock(blockState))
-          world.log.push_back({"anvil_broken", pos, blockState.name()});
-        discard();
-        callOnBrokenAfterFall();
+      }
+      return stuckInWater;
+    }
+
+    bool isOnGround() const { return self.onGround; }
+    int minY() const { return world.minY(); }
+    int maxY() const { return world.maxY(); }
+
+    void dropIfAllowed() {
+      if (self.dropItem && world.rules.entityDrops)
+        self.spawnAtLocation(world, itemStack(blockItem(self.blockState), 1));
+    }
+
+    BlockState getBlock(Pos pos) const { return world.getBlock(pos); }
+    bool isCancelDrop() const { return self.cancelDrop; }
+
+    bool canPlaceAt(Pos pos, const BlockState &current,
+                    bool stuckInWater) const {
+      const bool mayReplace = isReplaceable(current);
+      const bool wouldContinueFalling =
+          ::tuff::isFree(world,
+                         world.getBlock(pos.relative(Direction::Down))) &&
+          (!isConcrete || !stuckInWater);
+      const bool wouldSurvive =
+          canSurvive(world, pos, self.blockState) && !wouldContinueFalling;
+      return mayReplace && wouldSurvive;
+    }
+
+    bool placeLandedBlock(Pos pos, const BlockState &current) {
+      (void)current;
+      placedState = self.blockState;
+      if (placedState.getView("waterlogged", "") == "false" &&
+          fluidStateOf(world.getBlock(pos)).is(Fluids::water())) {
+        placedState = placedState.with("waterlogged", "true");
+      }
+      // Matches FallingBlockEntity.tick (FallingBlockEntity.java:197-220):
+      // install the falling state first with normal updates, then invoke
+      // Fallable.onLand (ConcretePowderBlock.onLand) with the captured
+      // replaced state.
+      if (!world.setBlock(pos, placedState, 3))
+        return false;
+      if (world.observers().fallingBlockLandObserver)
+        world.observers().fallingBlockLandObserver(self.id, pos,
+                                                   world.getBlock(pos));
+      return true;
+    }
+
+    void onLanded(Pos pos, const BlockState &current) {
+      if (isAnvilBlock(placedState)) {
+        world.log.push_back({"anvil_land", pos, placedState.name()});
+        if (!self.isSilent())
+          world.levelEvent(1031, pos, 0);
+      } else if (isConcrete && touchesWaterForConcrete(world, pos, current)) {
+        world.setBlock(pos, solidifiedConcreteState(placedState), 3);
+      }
+      if (self.blockData.has_value())
+        restoreFallingBlockData(world, pos, placedState, *self.blockData);
+    }
+
+    bool shouldDropItem() const {
+      return self.dropItem && world.rules.entityDrops;
+    }
+
+    void onBrokenAfterFall(Pos pos) {
+      // Matches FallingBlockEntity.callOnBrokenAfterFall (FallingBlockEntity.java:245-249),
+      // AnvilBlock.onBrokenAfterFall (AnvilBlock.java:92-97),
+      // PointedDripstoneBlock.onBrokenAfterFall (PointedDripstoneBlock.java:284-289),
+      // and BrushableBlock.onBrokenAfterFall (BrushableBlock.java:94-99).
+      if (isAnvilBlock(self.blockState)) {
+        if (!self.isSilent())
+          world.levelEvent(1029, pos, 0);
+      } else if (self.blockState.is(Blocks::POINTED_DRIPSTONE)) {
+        if (!self.isSilent())
+          world.levelEvent(1045, pos, 0);
+      } else if (self.blockState.is(Blocks::SUSPICIOUS_SAND) ||
+                 self.blockState.is(Blocks::SUSPICIOUS_GRAVEL)) {
+        const Aabb box = self.boundingBox();
+        const Vec3 center{(box.minX + box.maxX) * 0.5,
+                          (box.minY + box.maxY) * 0.5,
+                          (box.minZ + box.maxZ) * 0.5};
+        const Pos centerPos{static_cast<int>(std::floor(center.x)),
+                            static_cast<int>(std::floor(center.y)),
+                            static_cast<int>(std::floor(center.z))};
+        world.levelEventBlockState(2001, centerPos, self.blockState);
+        world.gameEvent(GameEventId::BlockDestroy, center,
+                        GameEventContext::of(&self, self.blockState));
       }
     }
-  }
-  deltaMovement = deltaMovement * 0.98;
+
+    void dropItemNow() {
+      self.spawnAtLocation(world, itemStack(blockItem(self.blockState), 1));
+    }
+
+    void onCancelDropBeforeDiscard(Pos pos) {
+      if (isAnvilBlock(self.blockState))
+        world.log.push_back({"anvil_broken", pos, self.blockState.name()});
+    }
+  };
+  static_assert(FallingBlockStepHooks<WorldFallingBlockHooks>);
+  stepFallingBlock(WorldFallingBlockHooks{world, *this, false, BlockState{}});
 }
 
 int FallingBlockEntity::addEntityPacketData(BlockStateIdFn stateIdOf,

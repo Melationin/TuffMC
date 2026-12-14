@@ -6,6 +6,7 @@
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
 #include "tuff/core/shapes.hpp"
+#include "tuff/simulation/redstone_core_pack.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/block/rail.hpp"
@@ -93,33 +94,20 @@ void bigDripleafEntityInside(World &world, Pos pos, const BlockState &state,
 // callbacks can invoke `World::observerNotify` without widening `World`'s API.
 struct WorldBehaviours {
   static void observerOnPlace(World &world, Pos p, const BlockState &state,
-                              const BlockState &oldState, bool) {
-    if (!oldState.sameBlock(state) && poweredOf(state) &&
-        !world.hasScheduledTick(p, state.block())) {
-      const BlockState next =
-          state.with(PropertyKind::Powered, std::uint8_t{0});
-      world.setBlock(p, next, 18);
-      world.observerNotify(p, next);
-    }
+                              const BlockState &oldState, bool movedByPiston) {
+    tuff::redstone_core::observerOnPlace(world, p, state, oldState,
+                                         movedByPiston);
   }
 
   static void observerAffectRemoval(World &world, Pos p,
-                                    const BlockState &state, bool) {
-    if (poweredOf(state) && world.hasScheduledTick(p, state.block()))
-      world.observerNotify(
-          p, state.with(PropertyKind::Powered, std::uint8_t{0}));
+                                    const BlockState &state,
+                                    bool movedByPiston) {
+    tuff::redstone_core::observerAffectRemoval(world, p, state, movedByPiston);
   }
 
   static void observerTick(World &world, Pos pos, const BlockState &s,
                            Random &) {
-    const bool on = poweredOf(s);
-    world.setBlock(pos,
-                   s.with(PropertyKind::Powered,
-                          on ? std::uint8_t{0} : std::uint8_t{1}),
-                   2);
-    if (!on)
-      world.scheduleTick(pos, s.block(), 2);
-    world.observerNotify(pos, s);
+    tuff::redstone_core::observerTick(world, pos, s);
   }
 };
 
@@ -391,14 +379,9 @@ void tntNeighborChanged(World &world, Pos p, const BlockState &,
 }
 
 void redstoneLampNeighborChanged(World &world, Pos p, const BlockState &state,
-                                 const BlockRef &, bool) {
-  const bool lit = litOf(state);
-  if (lit != world.hasNeighborSignal(p)) {
-    if (lit)
-      world.scheduleTick(p, state.block(), 4);
-    else
-      world.setBlock(p, state.with(PropertyKind::Lit, std::uint8_t{1}), 2);
-  }
+                                 const BlockRef &source, bool movedByPiston) {
+  tuff::redstone_core::redstoneLampNeighborChanged(world, p, state, source,
+                                                   movedByPiston);
 }
 
 bool noteBlockWorksAbove(const BlockState &state) noexcept {
@@ -466,11 +449,10 @@ BlockState pistonHeadUpdateShape(World &world, Pos, const BlockState &state,
 }
 
 BlockState observerUpdateShape(World &world, Pos p, const BlockState &state,
-                               Direction direction, Pos, const BlockState &) {
-  if (directionOf(state, Direction::South) == direction && !poweredOf(state) &&
-      !world.hasScheduledTick(p, state.block()))
-    world.scheduleTick(p, state.block(), 2);
-  return state;
+                               Direction direction, Pos neighborPos,
+                               const BlockState &neighbor) {
+  return tuff::redstone_core::observerUpdateShape(world, p, state, direction,
+                                                  neighborPos, neighbor);
 }
 
 BlockState netherPortalUpdateShape(World &world, Pos p, const BlockState &state,
@@ -516,8 +498,7 @@ BlockState noteBlockUpdateShape(World &world, Pos p, const BlockState &state,
 
 // ---- scheduled tick & triggerEvent ----
 void redstoneLampTick(World &world, Pos pos, const BlockState &s, Random &) {
-  if (litOf(s) && !world.hasNeighborSignal(pos))
-    world.setBlock(pos, s.with("lit", "false"), 2);
+  tuff::redstone_core::redstoneLampTick(world, pos, s);
 }
 
 bool isLightningRodBlock(const Block &block) {

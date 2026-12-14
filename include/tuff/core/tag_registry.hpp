@@ -102,6 +102,12 @@ public:
   CompiledTagRegistry(std::span<const std::string_view> builtinTagNames,
                       EntriesMap resolvedEntries, std::uint32_t maxElemIndex,
                       IndexResolver indexResolver);
+  CompiledTagRegistry(const CompiledTagRegistry &other);
+  CompiledTagRegistry &operator=(const CompiledTagRegistry &other);
+  // Moved-from registries behave like default-constructed empty registries.
+  CompiledTagRegistry(CompiledTagRegistry &&other);
+  CompiledTagRegistry &operator=(CompiledTagRegistry &&other);
+  ~CompiledTagRegistry() = default;
 
   // O(1) dense bitset check for built-in enum slots `0..N-1` (or custom slots `>= N`).
   bool contains(std::uint16_t tagSlot, std::uint32_t elemIdx) const noexcept {
@@ -147,6 +153,9 @@ private:
   std::uint16_t tagCount_ = 0;
   std::uint32_t maxElemIndex_ = 0;
   IndexResolver indexResolver_ = nullptr;
+
+  void rebuildSlotMembers();
+  void swap(CompiledTagRegistry &other);
 };
 
 struct WorldTagBundle {

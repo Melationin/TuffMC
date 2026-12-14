@@ -1,4 +1,5 @@
 #include "tuff/core/shapes.hpp"
+#include "world/gameplay_bindings.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/entity/entity.hpp"
@@ -6,57 +7,14 @@
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/item.hpp"
+#include "world/block/block_state_info.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <string>
 namespace tuff {
-#include "generated/block_shapes.inc"
 namespace {
-constexpr std::size_t kRandomTickFlagCount = std::size(kStateBasicInfo);
-consteval std::array<std::uint8_t, kRandomTickFlagCount> makeRandomTickFlags() {
-  std::array<std::uint8_t, kRandomTickFlagCount> flags{};
-  for (std::size_t i = 0; i < kRandomTickFlagCount; ++i)
-    flags[i] = static_cast<std::uint8_t>(kStateBasicInfo[i].flags & 1u);
-  return flags;
-}
-inline constexpr auto kRandomTickFlags = makeRandomTickFlags();
-consteval std::array<std::uint8_t, kRandomTickFlagCount>
-makeCollisionKindFlags() {
-  std::array<std::uint8_t, kRandomTickFlagCount> flags{};
-  for (std::size_t i = 0; i < kRandomTickFlagCount; ++i) {
-    const ShapeSpan span = kBlockShapeSpans[kStateBasicInfo[i].collisionShape];
-    if (span.count == 0u) {
-      flags[i] = static_cast<std::uint8_t>(BlockCollisionKind::Empty);
-      continue;
-    }
-    bool oversized = false;
-    for (std::uint16_t j = 0; j < span.count; ++j) {
-      const ShapeBox &b = kBlockShapeBoxes[span.offset + j];
-      if (b.x0 < 0.0 || b.y0 < 0.0 || b.z0 < 0.0 || b.x1 > 16.0 ||
-          b.y1 > 16.0 || b.z1 > 16.0) {
-        oversized = true;
-        break;
-      }
-    }
-    if (oversized) {
-      flags[i] = static_cast<std::uint8_t>(BlockCollisionKind::Oversized);
-      continue;
-    }
-    if (span.count == 1u) {
-      const ShapeBox &b = kBlockShapeBoxes[span.offset];
-      if (b.x0 <= 0.0 && b.y0 <= 0.0 && b.z0 <= 0.0 && b.x1 >= 16.0 &&
-          b.y1 >= 16.0 && b.z1 >= 16.0) {
-        flags[i] = static_cast<std::uint8_t>(BlockCollisionKind::FullCube);
-        continue;
-      }
-    }
-    flags[i] = static_cast<std::uint8_t>(BlockCollisionKind::Partial);
-  }
-  return flags;
-}
-constinit auto gCollisionKindStorage = makeCollisionKindFlags();
-
+const detail::GameplayBindingsAutoRegister kGameplayBindings;
 // ---------------------------------------------------------------------------
 // `CollisionContext` 依赖的 26.1 形状常量
 // ---------------------------------------------------------------------------
@@ -136,7 +94,11 @@ bool canEntityWalkOnPowderSnow(const Entity &entity) {
 
 // 形状覆写表按方块索引寻址（方块身份等同于 `Block::index()`）。
 // `detail::bindBlockShapeBehaviours` 逐方块写入，此后只读。
-std::vector<BlockShapeBehaviours> gBlockShapeBehaviours;
+// A binder in another translation unit may run before this file's initializers.
+std::vector<BlockShapeBehaviours> &shapeBindings() {
+  static std::vector<BlockShapeBehaviours> bindings;
+  return bindings;
+}
 BlockShapeBehaviours gEmptyBlockShapeBehaviours;
 } // namespace
 
@@ -144,23 +106,19 @@ BlockShapeBehaviours gEmptyBlockShapeBehaviours;
 // `nullptr` 的空表，等价于「该方块没有覆写」。
 const BlockShapeBehaviours &blockShapeBehaviours(const Block &block) {
   const std::size_t index = static_cast<std::size_t>(block.index());
-  if (index < gBlockShapeBehaviours.size())
-    return gBlockShapeBehaviours[index];
+  const auto &bindings = shapeBindings();
+  if (index < bindings.size())
+    return bindings[index];
   return gEmptyBlockShapeBehaviours;
 }
 
 namespace detail {
-const std::uint8_t *const gRandomTickStateFlags = kRandomTickFlags.data();
-const std::uint32_t gRandomTickStateCount =
-    static_cast<std::uint32_t>(kRandomTickFlags.size());
-const std::uint8_t *const gCollisionKindFlags = gCollisionKindStorage.data();
-const std::uint32_t gCollisionKindCount =
-    static_cast<std::uint32_t>(gCollisionKindStorage.size());
 void bindBlockShapeBehaviours(Block &block) {
   const std::size_t index = static_cast<std::size_t>(block.index());
-  if (index >= gBlockShapeBehaviours.size())
-    gBlockShapeBehaviours.resize(index + 1);
-  BlockShapeBehaviours &b = gBlockShapeBehaviours[index];
+  auto &bindings = shapeBindings();
+  if (index >= bindings.size())
+    bindings.resize(index + 1);
+  BlockShapeBehaviours &b = bindings[index];
 
   // ---- ScaffoldingBlock（`ScaffoldingBlock.java:140-149`）----
   if (block.is(Blocks::SCAFFOLDING)) {
@@ -253,13 +211,7 @@ void bindBlockShapeBehaviours(Block &block) {
 
   // ---- ShulkerBoxBlock（`ShulkerBoxBlock.java:144-155`）----
   if (block.isShulkerBox()) {
-    const std::uint32_t first = block.firstState();
-    const std::uint32_t end = std::min(
-        first + block.stateCount(),
-        static_cast<std::uint32_t>(gCollisionKindStorage.size()));
-    for (std::uint32_t id = first; id < end; ++id)
-      gCollisionKindStorage[id] =
-          static_cast<std::uint8_t>(BlockCollisionKind::Dynamic);
+    markDynamicCollisionStateRange(block.firstState(), block.stateCount());
     b.getShape = [](World &world, Pos pos, const BlockState &state,
                     const CollisionContext &) -> VoxelShape {
       return shulkerBoxCollisionShape(world, pos, state);
@@ -271,26 +223,7 @@ void bindBlockShapeBehaviours(Block &block) {
     return;
   }
 }
-
-void markDynamicCollisionStateRange(std::uint32_t first, std::uint32_t count) {
-  const std::uint32_t end =
-      std::min(first + count, static_cast<std::uint32_t>(gCollisionKindStorage.size()));
-  for (std::uint32_t id = first; id < end; ++id)
-    gCollisionKindStorage[id] = static_cast<std::uint8_t>(BlockCollisionKind::Dynamic);
-}
 } // namespace detail
-bool stateIsRandomlyTicking(const BlockState &state) {
-  return state.isSchemaState() && state.id() < std::size(kStateBasicInfo) &&
-         (kStateBasicInfo[state.id()].flags & 1u) != 0;
-}
-bool stateBlocksMotion(const BlockState &state) {
-  return state.isSchemaState() && state.id() < std::size(kStateBasicInfo) &&
-         (kStateBasicInfo[state.id()].flags & 2u) != 0;
-}
-bool stateIsRedstoneConductor(const BlockState &state) {
-  return state.isSchemaState() && state.id() < std::size(kStateBasicInfo) &&
-         (kStateBasicInfo[state.id()].flags & 4u) != 0;
-}
 bool blocksMotion(const BlockState &state) {
   if (state.isSchemaState())
     return stateBlocksMotion(state);
@@ -316,231 +249,12 @@ bool blocksMotion(const BlockState &state) {
 }
 namespace {
 bool wall(const BlockState &s) { return isWallBlock(s); }
-[[maybe_unused]] ShapeBox orient(ShapeBox b, Direction d) {
-  // Rotate north-facing shape around block center.
-  switch (d) {
-  case Direction::North:
-    return b;
-  case Direction::South:
-    return {16 - b.x1, b.y0, 16 - b.z1, 16 - b.x0, b.y1, 16 - b.z0};
-  case Direction::East:
-    return {16 - b.z1, b.y0, b.x0, 16 - b.z0, b.y1, b.x1};
-  case Direction::West:
-    return {b.z0, b.y0, 16 - b.x1, b.z1, b.y1, 16 - b.x0};
-  case Direction::Up:
-    return {b.x0, 16 - b.z1, b.y0, b.x1, 16 - b.z0, b.y1};
-  case Direction::Down:
-    return {b.x0, b.z0, 16 - b.y1, b.x1, b.z1, 16 - b.y0};
-  }
-  return b;
-}
-struct Rect {
-  double a, b, c, d;
-};
-std::vector<Rect> face(const VoxelShape &shape, Direction d) {
-  std::vector<Rect> r;
-  for (auto b : shape) {
-    switch (d) {
-    case Direction::Down:
-      if (b.y0 <= 0 && b.y1 > 0)
-        r.push_back({b.x0, b.z0, b.x1, b.z1});
-      break;
-    case Direction::Up:
-      if (b.y0 < 16 && b.y1 >= 16)
-        r.push_back({b.x0, b.z0, b.x1, b.z1});
-      break;
-    case Direction::North:
-      if (b.z0 <= 0 && b.z1 > 0)
-        r.push_back({b.x0, b.y0, b.x1, b.y1});
-      break;
-    case Direction::South:
-      if (b.z0 < 16 && b.z1 >= 16)
-        r.push_back({b.x0, b.y0, b.x1, b.y1});
-      break;
-    case Direction::West:
-      if (b.x0 <= 0 && b.x1 > 0)
-        r.push_back({b.z0, b.y0, b.z1, b.y1});
-      break;
-    case Direction::East:
-      if (b.x0 < 16 && b.x1 >= 16)
-        r.push_back({b.z0, b.y0, b.z1, b.y1});
-      break;
-    }
-  }
-  return r;
-}
-bool covers(const std::vector<Rect> &rs, Rect target) {
-  if (rs.empty())
-    return false;
-  if (rs.size() == 1) {
-    const auto &r = rs.front();
-    return r.a <= target.a && r.b <= target.b && r.c >= target.c &&
-           r.d >= target.d;
-  }
-  std::vector<double> xs{target.a, target.c}, ys{target.b, target.d};
-  for (auto r : rs) {
-    xs.push_back(std::clamp(r.a, target.a, target.c));
-    xs.push_back(std::clamp(r.c, target.a, target.c));
-    ys.push_back(std::clamp(r.b, target.b, target.d));
-    ys.push_back(std::clamp(r.d, target.b, target.d));
-  }
-  std::sort(xs.begin(), xs.end());
-  std::sort(ys.begin(), ys.end());
-  for (size_t i = 1; i < xs.size(); ++i)
-    for (size_t j = 1; j < ys.size(); ++j) {
-      if (xs[i] == xs[i - 1] || ys[j] == ys[j - 1])
-        continue;
-      double x = (xs[i] + xs[i - 1]) / 2, y = (ys[j] + ys[j - 1]) / 2;
-      bool hit = false;
-      for (auto r : rs)
-        if (x >= r.a && x <= r.c && y >= r.b && y <= r.d) {
-          hit = true;
-          break;
-        }
-      if (!hit)
-        return false;
-    }
-  return true;
-}
-bool sturdyShape(const VoxelShape &shape, Direction d, SupportType type) {
-  if (shape.empty())
-    return false;
-  if (type == SupportType::Full) {
-    if (shape.size() != 1)
-      return covers(face(shape, d), {0, 0, 16, 16});
-    const auto &b = shape.front();
-    switch (d) {
-    case Direction::Down:
-      return b.y0 <= 0 && b.y1 > 0 && b.x0 <= 0 && b.z0 <= 0 &&
-             b.x1 >= 16 && b.z1 >= 16;
-    case Direction::Up:
-      return b.y0 < 16 && b.y1 >= 16 && b.x0 <= 0 && b.z0 <= 0 &&
-             b.x1 >= 16 && b.z1 >= 16;
-    case Direction::North:
-      return b.z0 <= 0 && b.z1 > 0 && b.x0 <= 0 && b.y0 <= 0 &&
-             b.x1 >= 16 && b.y1 >= 16;
-    case Direction::South:
-      return b.z0 < 16 && b.z1 >= 16 && b.x0 <= 0 && b.y0 <= 0 &&
-             b.x1 >= 16 && b.y1 >= 16;
-    case Direction::West:
-      return b.x0 <= 0 && b.x1 > 0 && b.z0 <= 0 && b.y0 <= 0 &&
-             b.z1 >= 16 && b.y1 >= 16;
-    case Direction::East:
-      return b.x0 < 16 && b.x1 >= 16 && b.z0 <= 0 && b.y0 <= 0 &&
-             b.z1 >= 16 && b.y1 >= 16;
-    }
-    return false;
-  }
-  const auto rects = face(shape, d);
-  if (type == SupportType::Center)
-    return covers(rects, {7, 7, 9, 9});
-  return covers(rects, {0, 0, 16, 2}) && covers(rects, {0, 14, 16, 16}) &&
-         covers(rects, {0, 2, 2, 14}) && covers(rects, {14, 2, 16, 14});
-}
-const std::array<Direction, 4> dirs{Direction::North, Direction::East,
-                                    Direction::South, Direction::West};
-Rect wallTest(Direction d) {
-  switch (d) {
-  case Direction::North:
-    return {7, 0, 9, 9};
-  case Direction::South:
-    return {7, 7, 9, 16};
-  case Direction::West:
-    return {0, 7, 9, 9};
-  default:
-    return {7, 7, 16, 9};
-  }
-}
-} // namespace
-
-VoxelShape spanToShape(std::uint16_t spanIndex) {
-  const ShapeSpan span = kBlockShapeSpans[spanIndex];
-  VoxelShape out;
-  out.reserve(span.count);
-  for (std::uint16_t i = 0; i < span.count; ++i)
-    out.push_back(kBlockShapeBoxes[span.offset + i]);
-  return out;
-}
-
-// 碰撞形状按 ShapeSpan 去重：所有 schema 状态共享同一组不可变 VoxelShape，
-// 首次访问时一次性建表，之后只读，避免多线程 lazy 构造争用全局容器。
-namespace {
-std::vector<VoxelShape> buildCollisionSpanShapes() {
-  std::vector<VoxelShape> shapes(std::size(kBlockShapeSpans));
-  for (std::size_t i = 0; i < shapes.size(); ++i)
-    shapes[i] = spanToShape(static_cast<std::uint16_t>(i));
-  return shapes;
-}
-const std::vector<VoxelShape> &collisionSpanShapes() {
-  static const std::vector<VoxelShape> shapes = buildCollisionSpanShapes();
-  return shapes;
-}
 const VoxelShape &fullCubeShape() {
   static const VoxelShape shape{ShapeBox{0.0, 0.0, 0.0, 16.0, 16.0, 16.0}};
   return shape;
 }
-} // namespace
-
-VoxelShape computeStateShape(const BlockState &s) {
-  if (s.isSchemaState() && s.id() < std::size(kStateBasicInfo))
-    return spanToShape(kStateBasicInfo[s.id()].collisionShape);
-  return {{0, 0, 0, 16, 16, 16}};
-}
-VoxelShape outlineShape(const BlockState &s) {
-  if (s.isSchemaState() && s.id() < std::size(kStateBasicInfo))
-    return spanToShape(kStateBasicInfo[s.id()].outlineShape);
-  return collisionShape(s);
-}
-const VoxelShape &collisionShape(const BlockState &s) {
-  const auto id = static_cast<std::size_t>(s.id());
-  if (s.isSchemaState() && id < std::size(kStateBasicInfo)) {
-    const std::uint16_t span = kStateBasicInfo[id].collisionShape;
-    const auto &shapes = collisionSpanShapes();
-    if (span < shapes.size())
-      return shapes[span];
-  }
-  return fullCubeShape();
-}
-namespace {
-// 活塞动态形状与 `CollisionContext` 无关（`PistonMovingBlockEntity.getCollisionShape`
-// 只读进度与方向），因此两条入口共用同一段实现。
 VoxelShape movingPistonCollisionShape(World &w, Pos p) {
-  auto e = w.pistonEntityAt(p);
-  if (!e)
-    return {};
-  VoxelShape result;
-  if (w.pistonNoClip && e->progress < 1.0f &&
-      e->movementDirection() == *w.pistonNoClip) {
-    // PistonMovingBlockEntity.getCollisionShape's NOCLIP branch: a piston base
-    // being retracted still exposes its extended head shape, while moved blocks
-    // expose nothing so the pushed entity can travel through the moving space.
-    if (!e->extending && e->source &&
-        (e->movedState.is(Blocks::PISTON) ||
-         e->movedState.is(Blocks::STICKY_PISTON)))
-      result = collisionShape(e->movedState.with("extended", "true"));
-    return result;
-  }
-  if (!e->extending && e->source &&
-      (e->movedState.is(Blocks::PISTON) || e->movedState.is(Blocks::STICKY_PISTON)))
-    result = collisionShape(e->movedState.with("extended", "true"));
-  auto moved =
-      e->source
-          ? defaultState("piston_head")
-                .with("facing", directionName(e->direction))
-                .with("short", (e->extending != (1.0f - e->progress < 0.25f))
-                                   ? "true"
-                                   : "false")
-          : e->movedState;
-  const auto &parts = collisionShape(moved);
-  result.reserve(result.size() + parts.size());
-  double offset = (e->extending ? e->progress - 1.0 : 1.0 - e->progress) * 16;
-  auto next = p.relative(e->direction);
-  double dx = (next.x - p.x) * offset, dy = (next.y - p.y) * offset,
-         dz = (next.z - p.z) * offset;
-  for (auto b : parts)
-    result.push_back(
-        {b.x0 + dx, b.y0 + dy, b.z0 + dz, b.x1 + dx, b.y1 + dy, b.z1 + dz});
-  return result;
+  return movingPistonCollisionShapeT(w, p);
 }
 } // namespace
 
@@ -601,16 +315,6 @@ VoxelShape shulkerBoxSupportShape(World &w, Pos p, const BlockState &s) {
 }
 } // namespace
 
-bool faceSturdy(const BlockState &s, Direction d, SupportType type) {
-  // 26.1 LeavesBlock.getBlockSupportShape returns Shapes.empty().
-  if (s.block().isLeaves())
-    return false;
-  // 26.1 MudBlock.getBlockSupportShape / SoulSandBlock.getBlockSupportShape
-  // return Shapes.block() even though their collision shape is 14px tall.
-  if (s.is(Blocks::MUD) || s.is(Blocks::SOUL_SAND))
-    return true;
-  return sturdyShape(collisionShape(s), d, type);
-}
 bool faceSturdy(World &w, Pos p, const BlockState &s, Direction d,
                 SupportType type) {
   if (s.block().isLeaves())
@@ -715,47 +419,6 @@ BlockState computeStairShape(World &w, Pos p, const BlockState &s,
 }
 } // namespace
 
-bool isIronBarsBlock(const BlockState &s) {
-  return s.block().isIronBars();
-}
-
-bool isExceptionForConnection(const BlockState &s) {
-  return s.block().isLeaves() || s.is(Blocks::BARRIER) ||
-         s.is(Blocks::CARVED_PUMPKIN) || s.is(Blocks::JACK_O_LANTERN) ||
-         s.is(Blocks::MELON) || s.is(Blocks::PUMPKIN) ||
-         s.block().isShulkerBox();
-}
-
-bool isCopperGrate(const Block &block) {
-  return block.is(Blocks::COPPER_GRATE) ||
-         block.is(Blocks::EXPOSED_COPPER_GRATE) ||
-         block.is(Blocks::WEATHERED_COPPER_GRATE) ||
-         block.is(Blocks::OXIDIZED_COPPER_GRATE) ||
-         block.is(Blocks::WAXED_COPPER_GRATE) ||
-         block.is(Blocks::WAXED_EXPOSED_COPPER_GRATE) ||
-         block.is(Blocks::WAXED_WEATHERED_COPPER_GRATE) ||
-         block.is(Blocks::WAXED_OXIDIZED_COPPER_GRATE);
-}
-
-bool isStainedGlass(const Block &block) {
-  return block.is(Blocks::WHITE_STAINED_GLASS) ||
-         block.is(Blocks::ORANGE_STAINED_GLASS) ||
-         block.is(Blocks::MAGENTA_STAINED_GLASS) ||
-         block.is(Blocks::LIGHT_BLUE_STAINED_GLASS) ||
-         block.is(Blocks::YELLOW_STAINED_GLASS) ||
-         block.is(Blocks::LIME_STAINED_GLASS) ||
-         block.is(Blocks::PINK_STAINED_GLASS) ||
-         block.is(Blocks::GRAY_STAINED_GLASS) ||
-         block.is(Blocks::LIGHT_GRAY_STAINED_GLASS) ||
-         block.is(Blocks::CYAN_STAINED_GLASS) ||
-         block.is(Blocks::PURPLE_STAINED_GLASS) ||
-         block.is(Blocks::BLUE_STAINED_GLASS) ||
-         block.is(Blocks::BROWN_STAINED_GLASS) ||
-         block.is(Blocks::GREEN_STAINED_GLASS) ||
-         block.is(Blocks::RED_STAINED_GLASS) ||
-         block.is(Blocks::BLACK_STAINED_GLASS);
-}
-
 bool isSuffocating(const World &world, Pos pos, const BlockState &state) {
   if (state.isAir())
     return false;
@@ -795,14 +458,6 @@ bool isSuffocating(const World &world, Pos pos, const BlockState &state) {
          shape.front().z1 >= 16.0;
 }
 
-bool fenceGateConnectsToDirection(const BlockState &s, Direction d) {
-  if (!isFenceGate(s) || !isHorizontalDir(d))
-    return false;
-  const auto gateFacing = directionFromString(s.getView("facing", "north"));
-  return (gateFacing == Direction::North || gateFacing == Direction::South) !=
-         (d == Direction::North || d == Direction::South);
-}
-
 BlockState wallUpdateShape(World &w, Pos p, const BlockState &s,
                            Direction changed) {
   return wallUpdateShape(w, p, s, changed, w.getBlock(p.relative(changed)));
@@ -810,43 +465,7 @@ BlockState wallUpdateShape(World &w, Pos p, const BlockState &s,
 BlockState wallUpdateShape(World &w, Pos p, const BlockState &s,
                            Direction changed,
                            const BlockState &capturedNeighbor) {
-  if (changed == Direction::Down)
-    return s;
-  bool connections[4];
-  for (int i = 0; i < 4; ++i) {
-    auto d = dirs[i];
-    auto n = changed == d ? capturedNeighbor : w.getBlock(p.relative(d));
-    const bool connects =
-        wall(n) || fenceGateConnectsToDirection(n, d) || isIronBarsBlock(n) ||
-        (!isExceptionForConnection(n) &&
-         faceSturdy(w, p.relative(d), n, opposite(d)));
-    connections[i] =
-        changed == d ? connects : s.getView(directionName(d), "none") != "none";
-  }
-  auto above = changed == Direction::Up ? capturedNeighbor
-                                        : w.getBlock(p.relative(Direction::Up));
-  VoxelShape movingCoverage;
-  const auto &aboveShape = above.is(Blocks::MOVING_PISTON)
-                               ? (movingCoverage = collisionShape(
-                                      w, p.relative(Direction::Up), above),
-                                  movingCoverage)
-                               : collisionShape(above);
-  auto coverage = face(aboveShape, Direction::Down);
-  BlockState out = s;
-  for (int i = 0; i < 4; ++i)
-    out = out.with(directionName(dirs[i]),
-                   connections[i]
-                       ? (covers(coverage, wallTest(dirs[i])) ? "tall" : "low")
-                       : "none");
-  bool n = connections[0], e = connections[1], south = connections[2],
-       west = connections[3];
-  bool corner = (!n && !e && !south && !west) || (n != south) || (e != west);
-  bool high = (out.getView("north") == "tall" && out.getView("south") == "tall") ||
-              (out.getView("east") == "tall" && out.getView("west") == "tall");
-  bool post = (wall(above) && above.getView("up", "true") == "true") || corner ||
-              (!high && (w.hasTag(above, BlockTag::WallPostOverride) ||
-                         covers(coverage, {7, 7, 9, 9})));
-  return out.with("up", post ? "true" : "false");
+  return wallUpdateShapeT(w, p, s, changed, capturedNeighbor);
 }
 
 BlockState fenceUpdateShape(World &w, Pos p, const BlockState &s,

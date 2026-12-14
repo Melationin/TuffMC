@@ -1,0 +1,540 @@
+#include "tuff/core/allocator.hpp"
+#include "tuff/core/pos.hpp"
+#include "tuff/simulation/fixed_grid_world.hpp"
+#include "tuff/simulation/redstone_core_pack.hpp"
+#include "tuff/simulation/world_eater_pack.hpp"
+#include "tuff/world/block/block.hpp"
+
+#include <cassert>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+using namespace tuff;
+
+namespace {
+
+// 1. FixedGridWorld type traits and RedstoneCoreWorld concept verification.
+static_assert(!std::is_copy_constructible_v<FixedGridWorld<16, 16>>);
+static_assert(!std::is_copy_assignable_v<FixedGridWorld<16, 16>>);
+static_assert(!std::is_move_constructible_v<FixedGridWorld<16, 16>>);
+static_assert(!std::is_move_assignable_v<FixedGridWorld<16, 16>>);
+static_assert(redstone_core::RedstoneCoreWorld<FixedGridWorld<16, 16>>);
+static_assert(redstone_core::RedstoneCoreWorld<FixedGridWorld<256, 256>>);
+
+struct ValidCoreWorldMock {
+  bool setBlock(Pos, const BlockState &, int) { return true; }
+  bool hasScheduledTick(Pos, const Block &) const { return false; }
+  void scheduleTick(Pos, const Block &, int) {}
+  void neighborChanged(Pos, const Block &) {}
+  void updateNeighborsAt(Pos, const Block &, std::optional<Direction>) {}
+  bool hasNeighborSignal(Pos) const { return false; }
+};
+static_assert(redstone_core::RedstoneCoreWorld<ValidCoreWorldMock>);
+
+struct DeletedMutableOverloadCoreWorldMock {
+  bool setBlock(const Pos &, const BlockState &, const int &) { return true; }
+  bool setBlock(Pos &, BlockState &, int &) = delete;
+  bool hasScheduledTick(const Pos &, const Block &) const { return false; }
+  bool hasScheduledTick(Pos &, Block &) const = delete;
+  void scheduleTick(const Pos &, const Block &, const int &) {}
+  void scheduleTick(Pos &, Block &, int &) = delete;
+  void neighborChanged(const Pos &, const Block &) {}
+  void neighborChanged(Pos &, Block &) = delete;
+  void updateNeighborsAt(const Pos &, const Block &,
+                         const std::optional<Direction> &) {}
+  void updateNeighborsAt(Pos &, Block &,
+                         std::optional<Direction> &) = delete;
+  bool hasNeighborSignal(const Pos &) const { return false; }
+  bool hasNeighborSignal(Pos &) const = delete;
+  bool hasNeighborSignal(const Pos &) = delete;
+};
+static_assert(
+    redstone_core::RedstoneCoreWorld<DeletedMutableOverloadCoreWorldMock>);
+
+struct BadMutablePosCoreWorld : ValidCoreWorldMock {
+  bool setBlock(Pos &, const BlockState &, int) { return true; }
+};
+static_assert(!redstone_core::RedstoneCoreWorld<BadMutablePosCoreWorld>);
+
+struct BadMutableStateCoreWorld : ValidCoreWorldMock {
+  bool setBlock(Pos, BlockState &, int) { return true; }
+};
+static_assert(!redstone_core::RedstoneCoreWorld<BadMutableStateCoreWorld>);
+
+struct BadMutableBlockCoreWorld : ValidCoreWorldMock {
+  bool hasScheduledTick(Pos, Block &) const { return false; }
+};
+static_assert(!redstone_core::RedstoneCoreWorld<BadMutableBlockCoreWorld>);
+
+struct BadMutableDelayCoreWorld : ValidCoreWorldMock {
+  void scheduleTick(Pos, const Block &, int &) {}
+};
+static_assert(!redstone_core::RedstoneCoreWorld<BadMutableDelayCoreWorld>);
+
+struct BadMutableSkipCoreWorld : ValidCoreWorldMock {
+  void updateNeighborsAt(Pos, const Block &, std::optional<Direction> &) {}
+};
+static_assert(!redstone_core::RedstoneCoreWorld<BadMutableSkipCoreWorld>);
+
+struct BadNonConstSignalCoreWorld : ValidCoreWorldMock {
+  bool hasNeighborSignal(Pos) { return false; }
+};
+static_assert(!redstone_core::RedstoneCoreWorld<BadNonConstSignalCoreWorld>);
+
+struct BadReturnHasScheduledTickCoreWorld : ValidCoreWorldMock {
+  void hasScheduledTick(Pos, const Block &) const {}
+};
+static_assert(
+    !redstone_core::RedstoneCoreWorld<BadReturnHasScheduledTickCoreWorld>);
+
+struct BadReturnSetBlockCoreWorld : ValidCoreWorldMock {
+  void setBlock(Pos, const BlockState &, int) {}
+};
+static_assert(!redstone_core::RedstoneCoreWorld<BadReturnSetBlockCoreWorld>);
+
+void testConceptInstantiation() {
+  ValidCoreWorldMock mock;
+  BlockBehaviourTable<ValidCoreWorldMock> table;
+  redstone_core::registerRedstoneCorePack(table);
+  table.finalize();
+  assert(table.supportOf(Blocks::AIR) == BehaviourSupport::NoOverride);
+  assert(table.supportOf(Blocks::STONE) == BehaviourSupport::NoOverride);
+  assert(table.supportOf(Blocks::REDSTONE_BLOCK) ==
+         BehaviourSupport::Implemented);
+  assert(table.supportOf(Blocks::REDSTONE_LAMP) ==
+         BehaviourSupport::Implemented);
+  assert(table.supportOf(Blocks::OBSERVER) == BehaviourSupport::Implemented);
+  assert(table.getSignal(mock, {0, 0, 0}, Blocks::REDSTONE_BLOCK.defaultState(),
+                         Direction::North) == 15);
+
+  // Instantiate and invoke every callback against the strict const/deleted-overload mock
+  // so concept-vs-template-body mismatches fail to compile.
+  DeletedMutableOverloadCoreWorldMock strictMock;
+  BlockBehaviourTable<DeletedMutableOverloadCoreWorldMock> strictTable;
+  redstone_core::registerRedstoneCorePack(strictTable);
+  strictTable.finalize();
+
+  const BlockState litLamp =
+      Blocks::REDSTONE_LAMP.defaultState().with(PropertyKind::Lit, std::uint8_t{1});
+  const BlockState obsPowered =
+      Blocks::OBSERVER.defaultState()
+          .with("facing", "west")
+          .with(PropertyKind::Powered, std::uint8_t{1});
+  strictTable.neighborChanged(strictMock, {0, 0, 0}, litLamp, Blocks::STONE, false);
+  strictTable.tick(strictMock, {0, 0, 0}, litLamp);
+  strictTable.onPlace(strictMock, {0, 0, 0}, obsPowered, airState(), false);
+  strictTable.affectNeighborsAfterRemoval(strictMock, {0, 0, 0}, obsPowered,
+                                          false);
+  (void)strictTable.updateShape(strictMock, {0, 0, 0}, obsPowered,
+                                Direction::West, {1, 0, 0}, airState());
+  strictTable.tick(strictMock, {0, 0, 0}, obsPowered);
+}
+
+void testLargeGridBoundsAndNegativeOrigin() {
+  assert(fixedGridWorldApiVersion() == 1);
+
+  bool threwInvalidY = false;
+  try {
+    FixedGridWorld<16, 16> bad(32, 32);
+  } catch (const std::invalid_argument &) {
+    threwInvalidY = true;
+  }
+  assert(threwInvalidY);
+
+  // 16x16 chunk span (256x256x64 = 4,194,304 cells) instantiates cleanly.
+  FixedGridWorld<256, 256> largeGrid(0, 64, 0, 0);
+  redstone_core::registerRedstoneCorePack(largeGrid.behaviours());
+  largeGrid.finalizeBehaviours();
+  assert(largeGrid.sizeX() == 256);
+  assert(largeGrid.sizeZ() == 256);
+  assert(largeGrid.height() == 64);
+  assert(largeGrid.inBounds({0, 0, 0}));
+  assert(largeGrid.inBounds({255, 63, 255}));
+  assert(!largeGrid.inBounds({256, 0, 0}));
+  assert(!largeGrid.inBounds({0, 64, 0}));
+  assert(largeGrid.setBlock({255, 10, 255}, Blocks::STONE.defaultState()));
+  assert(largeGrid.getBlock({255, 10, 255}).is(Blocks::STONE));
+
+  // Negative origin [-8, 8) x [0, 32) x [-8, 8).
+  FixedGridWorld<16, 16> negGrid(0, 32, -8, -8);
+  redstone_core::registerRedstoneCorePack(negGrid.behaviours());
+  negGrid.finalizeBehaviours();
+  assert(negGrid.inBounds({-8, 0, -8}));
+  assert(negGrid.inBounds({7, 31, 7}));
+  assert(!negGrid.inBounds({-9, 0, 0}));
+  assert(!negGrid.inBounds({8, 0, 0}));
+  assert(!negGrid.inBounds({0, -1, 0}));
+  assert(!negGrid.inBounds({0, 32, 0}));
+
+  assert(negGrid.getBlock({-9, 0, 0}).isAir());
+  assert(!negGrid.rawSetBlock({-9, 0, 0}, Blocks::STONE.defaultState()));
+  assert(!negGrid.setBlock({-9, 0, 0}, Blocks::STONE.defaultState()));
+  assert(negGrid.rawSetBlock({-8, 5, -8}, Blocks::STONE.defaultState()));
+  assert(negGrid.getBlock({-8, 5, -8}).is(Blocks::STONE));
+}
+
+void testRedstoneLampSemantics() {
+  FixedGridWorld<32, 32> world(0, 32, -8, -8);
+  redstone_core::registerRedstoneCorePack(world.behaviours());
+  world.finalizeBehaviours();
+
+  const Pos lampPos{0, 10, 0};
+  const Pos powerPos{1, 10, 0};
+
+  assert(world.setBlock(lampPos, Blocks::REDSTONE_LAMP.defaultState()));
+  assert(!litOf(world.getBlock(lampPos)));
+
+  // Powering turns the lamp on immediately.
+  assert(world.setBlock(powerPos, Blocks::REDSTONE_BLOCK.defaultState()));
+  assert(litOf(world.getBlock(lampPos)));
+  assert(!world.hasScheduledTick(lampPos, Blocks::REDSTONE_LAMP));
+
+  // Unpowering schedules a 4-tick turn-off.
+  assert(world.setBlock(powerPos, airState()));
+  assert(litOf(world.getBlock(lampPos)));
+  assert(world.hasScheduledTick(lampPos, Blocks::REDSTONE_LAMP));
+
+  for (int i = 0; i < 3; ++i) {
+    world.tick();
+    assert(litOf(world.getBlock(lampPos)));
+  }
+  world.tick();
+  assert(!litOf(world.getBlock(lampPos)));
+
+  // Re-powering during the 4-tick delay keeps the lamp lit.
+  assert(world.setBlock(powerPos, Blocks::REDSTONE_BLOCK.defaultState()));
+  assert(litOf(world.getBlock(lampPos)));
+  assert(world.setBlock(powerPos, airState())); // t=4 -> schedules for t=8
+  assert(world.hasScheduledTick(lampPos, Blocks::REDSTONE_LAMP));
+  world.tick(); // t=5
+  world.tick(); // t=6
+  assert(world.setBlock(powerPos, Blocks::REDSTONE_BLOCK.defaultState()));
+  world.tick(); // t=7
+  world.tick(); // t=8: scheduled tick runs, sees neighbor signal -> stays lit.
+  assert(litOf(world.getBlock(lampPos)));
+
+  // Re-unpowering does NOT reset an already-pending scheduled tick.
+  assert(world.setBlock(powerPos, airState())); // t=8 -> schedules for t=12
+  assert(world.hasScheduledTick(lampPos, Blocks::REDSTONE_LAMP));
+  world.tick(); // t=9
+  world.tick(); // t=10
+  assert(world.setBlock(powerPos, Blocks::REDSTONE_BLOCK.defaultState()));
+  assert(world.setBlock(powerPos, airState())); // already scheduled for t=12
+  world.tick();                                 // t=11
+  assert(litOf(world.getBlock(lampPos)));
+  world.tick(); // t=12: turns off without waiting until t=14.
+  assert(!litOf(world.getBlock(lampPos)));
+}
+
+void testObserverChainConductorVsTransparent() {
+  FixedGridWorld<64, 64> world(0, 32, -8, -8);
+  redstone_core::registerRedstoneCorePack(world.behaviours());
+  world.finalizeBehaviours();
+
+  const BlockState obsWest =
+      Blocks::OBSERVER.defaultState().with("facing", "west");
+
+  // Conductor branch (z = 0): trigger(0) -> obs1(1) -> obs2(2) -> stone(3) -> lamp(3, 10, 1)
+  assert(world.setBlock({1, 10, 0}, obsWest));
+  assert(world.setBlock({2, 10, 0}, obsWest));
+  assert(world.setBlock({3, 10, 0}, Blocks::STONE.defaultState()));
+  assert(world.setBlock({3, 10, 1}, Blocks::REDSTONE_LAMP.defaultState()));
+
+  // Transparent branch (z = 6): trigger(0) -> obs1(1) -> obs2(2) -> glass(3) -> lamp(3, 10, 7)
+  assert(world.setBlock({1, 10, 6}, obsWest));
+  assert(world.setBlock({2, 10, 6}, obsWest));
+  assert(world.setBlock({3, 10, 6}, Blocks::GLASS.defaultState()));
+  assert(world.setBlock({3, 10, 7}, Blocks::REDSTONE_LAMP.defaultState()));
+
+  // Place triggers in front of obs1 on both branches.
+  assert(world.setBlock({0, 10, 0}, Blocks::STONE.defaultState()));
+  assert(world.setBlock({0, 10, 6}, Blocks::STONE.defaultState()));
+
+  bool conductorLampLit = false;
+  bool glassLampLit = false;
+  for (int t = 1; t <= 12; ++t) {
+    world.tick();
+    conductorLampLit = conductorLampLit || litOf(world.getBlock({3, 10, 1}));
+    glassLampLit = glassLampLit || litOf(world.getBlock({3, 10, 7}));
+    if (t == 6) {
+      // obs1 turns on at t=2, schedules obs2; obs2 turns on at t=4, off at t=6.
+      // Wait: at t=4 obs2 powers STONE, lighting conductor lamp immediately at t=4.
+      assert(conductorLampLit);
+      assert(!glassLampLit);
+    }
+  }
+  assert(conductorLampLit);
+  assert(!glassLampLit);
+  assert(!litOf(world.getBlock({3, 10, 1})));
+}
+
+void testObserverPoweredPlacementAndRemovalBoundary() {
+  FixedGridWorld<32, 32> world(0, 32, -8, -8);
+  redstone_core::registerRedstoneCorePack(world.behaviours());
+  world.finalizeBehaviours();
+
+  const Pos triggerPos{0, 10, 0};
+  const Pos obsPos{1, 10, 0};
+  const Pos backPos{2, 10, 0};
+  const BlockState obsWest =
+      Blocks::OBSERVER.defaultState().with("facing", "west");
+  const BlockState obsWestPowered =
+      obsWest.with(PropertyKind::Powered, std::uint8_t{1});
+
+  // 1. Placing powered=true observer resets it to powered=false and notifies back
+  //    via observerNotify (neighborChanged(backPos) + updateNeighborsAt(backPos, skip=West)).
+  world.traceUpdates = true;
+  assert(world.setBlock(obsPos, obsWestPowered));
+  assert(!poweredOf(world.getBlock(obsPos)));
+
+  bool sawBackNeighbor = false;
+  bool sawWestSkip = false;
+  for (const auto &entry : world.log) {
+    if (entry.kind == "neighbor" && entry.detail == "minecraft:observer") {
+      if (entry.pos == backPos) {
+        sawBackNeighbor = true;
+      }
+      if (entry.pos == backPos.relative(Direction::West)) {
+        sawWestSkip = true;
+      }
+    }
+  }
+  assert(sawBackNeighbor);
+  assert(!sawWestSkip);
+
+  // 2. Compare breaking an unpowered observer vs a powered observer with a
+  //    pending off-tick: only the powered+scheduled case triggers
+  //    observerAffectRemoval -> observerNotify(backPos), adding an extra
+  //    neighbor update at backPos AND propagating to backPos's neighbors
+  //    (e.g. backNorth) strictly before backPos's shape update.
+  const Pos backNorth = backPos.relative(Direction::North);
+  auto countNeighborHits = [](const std::vector<GridTraceEntry> &entries,
+                              Pos target) {
+    int hits = 0;
+    for (const auto &entry : entries) {
+      if (entry.kind == "neighbor" && entry.pos == target &&
+          entry.detail == "minecraft:observer") {
+        ++hits;
+      }
+    }
+    return hits;
+  };
+
+  // Baseline: break unpowered observer (observerAffectRemoval must NOT fire).
+  assert(world.getBlock(obsPos) == obsWest);
+  assert(world.setBlock(backPos, Blocks::STONE.defaultState()));
+  world.log.clear();
+  assert(world.removeBlock(obsPos));
+  assert(countNeighborHits(world.log, backPos) == 1);
+  assert(countNeighborHits(world.log, backNorth) == 0);
+
+  // Powered + pending tick case: observerAffectRemoval MUST fire before shape.
+  assert(world.setBlock(obsPos, obsWest));
+  assert(world.setBlock(backPos, obsWest));
+  assert(world.setBlock(triggerPos, Blocks::STONE.defaultState()));
+  world.tick();
+  world.tick(); // obsPos is now powered=true with pending off-tick at t+2.
+  assert(poweredOf(world.getBlock(obsPos)));
+  assert(world.hasScheduledTick(obsPos, Blocks::OBSERVER));
+
+  world.log.clear();
+  assert(world.removeBlock(obsPos));
+  assert(world.hasScheduledTick(backPos, Blocks::OBSERVER));
+  assert(countNeighborHits(world.log, backPos) == 2);
+  assert(countNeighborHits(world.log, backNorth) == 1);
+
+  int removalBackNorthIdx = -1;
+  int firstBackShapeIdx = -1;
+  for (int i = 0; i < static_cast<int>(world.log.size()); ++i) {
+    const auto &entry = world.log[static_cast<std::size_t>(i)];
+    if (removalBackNorthIdx < 0 && entry.kind == "neighbor" &&
+        entry.pos == backNorth && entry.detail == "minecraft:observer") {
+      removalBackNorthIdx = i;
+    }
+    if (firstBackShapeIdx < 0 && entry.kind == "shape" &&
+        entry.pos == backPos) {
+      firstBackShapeIdx = i;
+    }
+  }
+  assert(removalBackNorthIdx >= 0);
+  assert(firstBackShapeIdx > removalBackNorthIdx);
+}
+
+void testUnavailableBlockThrows() {
+  FixedGridWorld<16, 16> world(0, 16, 0, 0);
+  redstone_core::registerRedstoneCorePack(world.behaviours());
+  world.finalizeBehaviours();
+
+  assert(world.unavailablePolicy() == UnavailableBehaviourPolicy::Throw);
+  bool threwOnSetBlock = false;
+  try {
+    world.setBlock({1, 1, 1}, Blocks::PISTON.defaultState());
+  } catch (const std::logic_error &) {
+    threwOnSetBlock = true;
+  }
+  assert(threwOnSetBlock);
+  assert(world.getBlock({1, 1, 1}).isAir());
+
+  // Even if injected via rawSetBlock, querying signal on it must throw under Throw policy.
+  assert(world.rawSetBlock({2, 2, 2}, Blocks::PISTON.defaultState()));
+  bool threwOnSignal = false;
+  try {
+    (void)world.hasNeighborSignal({2, 2, 3});
+  } catch (const std::logic_error &) {
+    threwOnSignal = true;
+  }
+  assert(threwOnSignal);
+
+  // Replacing an injected unsupported block via setBlock must pre-check old.block()
+  // before mutating cells_, leaving PISTON intact when throwing.
+  bool threwOnReplaceUnsupported = false;
+  try {
+    world.setBlock({2, 2, 2}, Blocks::STONE.defaultState());
+  } catch (const std::logic_error &) {
+    threwOnReplaceUnsupported = true;
+  }
+  assert(threwOnReplaceUnsupported);
+  assert(world.getBlock({2, 2, 2}).is(Blocks::PISTON));
+}
+
+void testReviewRegressionBoundsEventsAndGuards() {
+  // 1. Packable 26/12-bit coordinate bounds are enforced at construction.
+  auto expectInvalidGrid = [](int minY, int maxY, int ox, int oz) {
+    bool threw = false;
+    try {
+      FixedGridWorld<16, 16> bad(minY, maxY, ox, oz);
+      (void)bad;
+    } catch (const std::invalid_argument &) {
+      threw = true;
+    }
+    assert(threw);
+  };
+  expectInvalidGrid(-2049, 0, 0, 0);
+  expectInvalidGrid(0, 2049, 0, 0);
+  expectInvalidGrid(0, 16, std::numeric_limits<int>::max(), 0);
+  expectInvalidGrid(0, 16, 0, std::numeric_limits<int>::min());
+  expectInvalidGrid(0, 16, (1 << 25) - 10, 0); // originX + 15 exceeds 26-bit max
+
+  // 2. Extreme out-of-bounds signal queries must not overflow int.
+  FixedGridWorld<16, 16> world(0, 16, 0, 0);
+  redstone_core::registerRedstoneCorePack(world.behaviours());
+  world.finalizeBehaviours();
+  assert(!world.hasNeighborSignal({std::numeric_limits<int>::max(), 0, 0}));
+  assert(!world.hasNeighborSignal({std::numeric_limits<int>::min(), 0, 0}));
+  assert(!world.hasNeighborSignal({0, std::numeric_limits<int>::min(), 0}));
+  assert(!world.hasNeighborSignal({0, std::numeric_limits<int>::max(), 0}));
+  assert(!world.hasNeighborSignal({0, 0, std::numeric_limits<int>::max()}));
+  assert(!world.hasNeighborSignal({0, 0, std::numeric_limits<int>::min()}));
+
+  // 3. Out-of-bounds or empty-block blockEvent is rejected immediately.
+  world.blockEvent({-1, 0, 0}, Blocks::REDSTONE_LAMP, 1, 2);
+  world.blockEvent({16, 0, 0}, Blocks::REDSTONE_LAMP, 1, 2);
+  world.blockEvent({0, 0, 0}, BlockRef{}, 1, 2);
+  assert(world.blockEventCount() == 0);
+  world.tick();
+  assert(world.blockEventCount() == 0);
+
+  // 4. Re-entrant tick() from inside a scheduled tick throws without incrementing time_.
+  FixedGridWorld<16, 16> reentrantWorld(0, 16, 0, 0);
+  redstone_core::registerRedstoneCorePack(reentrantWorld.behaviours());
+  static bool nestedThrew = false;
+  static std::int64_t timeDuringNested = -1;
+  nestedThrew = false;
+  timeDuringNested = -1;
+  BlockSimulationBehaviours<FixedGridWorld<16, 16>> reentrantStone{};
+  reentrantStone.tick = +[](FixedGridWorld<16, 16> &w, Pos,
+                            const BlockState &) {
+    const std::int64_t before = w.gameTime();
+    try {
+      w.tick();
+    } catch (const std::logic_error &) {
+      nestedThrew = true;
+    }
+    timeDuringNested = w.gameTime();
+    assert(timeDuringNested == before);
+  };
+  reentrantWorld.behaviours().registerBlock(
+      Blocks::STONE, reentrantStone, BehaviourRegistrationMode::AllowOverride);
+  reentrantWorld.finalizeBehaviours();
+  assert(reentrantWorld.setBlock({1, 1, 1}, Blocks::STONE.defaultState()));
+  reentrantWorld.scheduleTick({1, 1, 1}, Blocks::STONE, 1);
+  reentrantWorld.tick();
+  assert(nestedThrew);
+  assert(timeDuringNested == 1);
+  assert(reentrantWorld.gameTime() == 1);
+
+  // 5. gameTime overflow protection & scheduleTick saturation at INT64_MAX.
+  world.setGameTime(std::numeric_limits<std::int64_t>::max());
+  world.scheduleTick({1, 1, 1}, Blocks::REDSTONE_LAMP, 10);
+  const auto ticks = world.scheduledTicks();
+  assert(ticks.size() == 1);
+  assert(ticks[0].trigger == std::numeric_limits<std::int64_t>::max());
+  bool threwOverflow = false;
+  try {
+    world.tick();
+  } catch (const std::overflow_error &) {
+    threwOverflow = true;
+  }
+  assert(threwOverflow);
+  assert(world.gameTime() == std::numeric_limits<std::int64_t>::max());
+}
+
+void testWorldEaterPackStandalonePistonRailMinecartTnt() {
+  FixedGridWorld<32, 32> world(0, 32, 0, 0);
+  world_eater_pack::registerWorldEaterPack(world.behaviours());
+  world.finalizeBehaviours();
+
+  // 1. Sticky piston pushes a slime block + stone block, then retracts slime block.
+  const BlockState stickyEast =
+      Blocks::STICKY_PISTON.defaultState().with("facing", "east");
+  assert(world.setBlock({5, 5, 5}, stickyEast));
+  assert(world.setBlock({6, 5, 5}, Blocks::SLIME_BLOCK.defaultState()));
+  assert(world.setBlock({7, 5, 5}, Blocks::SMOOTH_STONE.defaultState()));
+  assert(world.setBlock({4, 5, 5}, Blocks::REDSTONE_BLOCK.defaultState()));
+  for (int i = 0; i < 4; ++i)
+    world.tick();
+  assert(world.getBlock({5, 5, 5}).is(Blocks::STICKY_PISTON));
+  assert(extendedOf(world.getBlock({5, 5, 5})));
+  assert(world.getBlock({6, 5, 5}).is(Blocks::PISTON_HEAD));
+  assert(world.getBlock({7, 5, 5}).is(Blocks::SLIME_BLOCK));
+  assert(world.getBlock({8, 5, 5}).is(Blocks::SMOOTH_STONE));
+
+  // Retract
+  assert(world.setBlock({4, 5, 5}, airState()));
+  for (int i = 0; i < 4; ++i)
+    world.tick();
+  assert(!extendedOf(world.getBlock({5, 5, 5})));
+  assert(world.getBlock({6, 5, 5}).is(Blocks::SLIME_BLOCK));
+  assert(world.getBlock({7, 5, 5}).is(Blocks::SMOOTH_STONE));
+
+  // 2. Minecart on detector rail activates rail and primes adjacent TNT.
+  assert(world.setBlock({15, 4, 15}, Blocks::SMOOTH_STONE.defaultState()));
+  assert(world.setBlock({15, 5, 15}, Blocks::DETECTOR_RAIL.defaultState()));
+  assert(world.setBlock({16, 5, 15}, Blocks::TNT.defaultState()));
+  world.addGridEntity(GridEntity::makeMinecart({15.5, 5.0625, 15.5}));
+  world.tick();
+  assert(poweredOf(world.getBlock({15, 5, 15})));
+  assert(world.getBlock({16, 5, 15}).isAir());
+  assert(world.gridEntityCount() == 2); // minecart + primed TNT
+}
+
+} // namespace
+
+int main() {
+  testConceptInstantiation();
+  testLargeGridBoundsAndNegativeOrigin();
+  testRedstoneLampSemantics();
+  testObserverChainConductorVsTransparent();
+  testObserverPoweredPlacementAndRemovalBoundary();
+  testUnavailableBlockThrows();
+  testReviewRegressionBoundsEventsAndGuards();
+  testWorldEaterPackStandalonePistonRailMinecartTnt();
+  std::cout << "standalone_fixed_grid_world_test passed\n";
+  return 0;
+}

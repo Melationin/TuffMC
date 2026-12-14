@@ -1,4 +1,5 @@
 #include "tuff/world/block/block.hpp"
+#include "world/gameplay_bindings.hpp"
 #include "tuff/world/block/block_drops.hpp"
 #include "tuff/world/block/block_leaves.hpp"
 #include "tuff/world/block/block_transform.hpp"
@@ -9,6 +10,9 @@
 #include "world/block/blocks/block_families_internal.hpp"
 
 namespace tuff {
+namespace {
+const detail::GameplayBindingsAutoRegister kGameplayBindings;
+} // namespace
 namespace detail {
 
 void bindBlockBehaviours(Block &block) {

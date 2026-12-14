@@ -1,11 +1,14 @@
 #include "world/block/redstone/internal.hpp"
+#include "world/gameplay_bindings.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
+#include "tuff/simulation/redstone_core_pack.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/entity.hpp"
 
 namespace tuff {
 namespace {
+const detail::GameplayBindingsAutoRegister kGameplayBindings;
 
 using redstone_detail::faceAttachedConnectedDirection;
 using redstone_detail::isWireConnected;
@@ -64,12 +67,9 @@ int constAnalogOutput(World &, Pos, const BlockState &, Direction) {
   return Value;
 }
 
-int observerGetSignal(const World &, Pos, const BlockState &state,
+int observerGetSignal(const World &world, Pos pos, const BlockState &state,
                       Direction direction) {
-  return (poweredOf(state) &&
-          directionOf(state, Direction::South) == direction)
-             ? 15
-             : 0;
+  return tuff::redstone_core::observerGetSignal(world, pos, state, direction);
 }
 
 int poweredUpDirectSignal(const World &, Pos, const BlockState &state,
@@ -164,10 +164,8 @@ namespace detail {
 void bindRedstoneBehaviours(Block &block) {
   auto &s = block.signalBehaviours_;
   if (&block == &Blocks::REDSTONE_BLOCK) {
-    s.isSignalSource = &alwaysSignalSource;
-    s.getSignal = [](const World &, Pos, const BlockState &, Direction) {
-      return 15;
-    };
+    s.isSignalSource = &tuff::redstone_core::redstoneBlockIsSignalSource<World>;
+    s.getSignal = &tuff::redstone_core::redstoneBlockGetSignal<World>;
   } else if (&block == &Blocks::REDSTONE_WIRE) {
     s.isSignalSource = [](const World &w, const BlockState &) {
       return w.wireShouldSignal();
@@ -217,7 +215,7 @@ void bindRedstoneBehaviours(Block &block) {
     s.isSignalSource = &alwaysSignalSource;
     s.getSignal = &powerPropertyGetSignal;
   } else if (&block == &Blocks::OBSERVER) {
-    s.isSignalSource = &alwaysSignalSource;
+    s.isSignalSource = &tuff::redstone_core::observerIsSignalSource<World>;
     s.getSignal = s.getDirectSignal = &observerGetSignal;
   } else if (&block == &Blocks::DETECTOR_RAIL) {
     s.isSignalSource = &alwaysSignalSource;

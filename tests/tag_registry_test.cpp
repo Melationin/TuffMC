@@ -29,13 +29,90 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace tuff;
 
 namespace {
+
+CompiledTagRegistry makeTestRegistry() {
+  constexpr std::string_view builtin[] = {"minecraft:test"};
+  auto resolve = [](std::string_view name) noexcept -> std::optional<std::uint32_t> {
+    if (name == "minecraft:stone")
+      return 65u;
+    return std::nullopt;
+  };
+  return CompiledTagRegistry(builtin,
+                             {{"minecraft:test", {"minecraft:stone"}},
+                              {"custom:long_tag_name", {"custom:member"}}},
+                             128u, resolve);
+}
+
+void checkTestRegistry(const CompiledTagRegistry &registry) {
+  assert(registry.tagCount() == 2 && registry.builtinTagCount() == 1);
+  assert(registry.maxElemIndex() == 128 && registry.wordsPerTag() == 2);
+  assert(registry.containsByName("#test", "minecraft:stone") == true);
+  assert(registry.contains(std::uint16_t{0}, 65));
+  assert(registry.members(std::uint16_t{0}) ==
+         std::vector<std::string_view>{"minecraft:stone"});
+  assert(registry.members("custom:long_tag_name") ==
+         std::vector<std::string_view>{"custom:member"});
+}
+
+void checkEmptyRegistry(const CompiledTagRegistry &registry) {
+  assert(registry.entries().empty() && registry.tagCount() == 0);
+  assert(registry.builtinTagCount() == 0 && registry.maxElemIndex() == 0);
+  assert(registry.wordsPerTag() == 0 && !registry.hasTag("test"));
+  assert(registry.members(std::uint16_t{0}).empty());
+  assert(!registry.contains(std::uint16_t{0}, 65));
+  assert(!registry.containsByName("test", "minecraft:stone").has_value());
+}
+
+void testTagRegistryCopyAfterSourceDestroyed() {
+  std::optional<CompiledTagRegistry> copy;
+  CompiledTagRegistry assigned;
+  {
+    const auto source = makeTestRegistry();
+    copy.emplace(source);
+    assigned = source;
+    assert(copy->members("test").front().data() !=
+           source.members("test").front().data());
+  }
+  checkTestRegistry(*copy);
+  copy.reset();
+  checkTestRegistry(assigned);
+}
+
+void testTagRegistryMoveAndReuseSource() {
+  auto source = makeTestRegistry();
+  {
+    CompiledTagRegistry moved(std::move(source));
+    checkEmptyRegistry(source);
+    checkTestRegistry(moved);
+    source = moved;
+    auto target = makeTestRegistry();
+    target = std::move(moved);
+    checkEmptyRegistry(moved);
+    checkTestRegistry(target);
+    moved = makeTestRegistry();
+    checkTestRegistry(moved);
+  }
+  checkTestRegistry(source);
+}
+
+void testTagRegistrySelfAssignment() {
+  auto registry = makeTestRegistry();
+  auto &alias = registry;
+  registry = alias;
+  checkTestRegistry(registry);
+  registry = std::move(alias);
+  checkTestRegistry(registry);
+}
 
 void writeFile(const std::filesystem::path &path, const std::string &content) {
   std::filesystem::create_directories(path.parent_path());
@@ -867,6 +944,9 @@ void testWave2BlockTagMigrations() {
 } // namespace
 
 int main() {
+  testTagRegistryCopyAfterSourceDestroyed();
+  testTagRegistryMoveAndReuseSource();
+  testTagRegistrySelfAssignment();
   testVanillaCountsAndMembers();
   testDatapackReloadAcrossAllFiveTypes();
   testCopperFamilyCompleteness();

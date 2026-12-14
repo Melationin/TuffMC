@@ -24,10 +24,16 @@ namespace tuff {
 struct BlockEntityTickManager;
 struct DamageSource;
 struct DataPackState;
-struct EntitySectionBucket;
+class Entity;
+struct WorldEntitySpatialTraits;
+template <class E, class Traits> struct EntitySectionBucketOf;
+template <class E, class Traits> class EntitySectionStorageOf;
+using EntitySectionBucket =
+    EntitySectionBucketOf<Entity, WorldEntitySpatialTraits>;
+using EntitySectionStorage =
+    EntitySectionStorageOf<Entity, WorldEntitySpatialTraits>;
 enum class EntitySectionFlag : std::uint8_t;
 class EntitySectionManager;
-class EntitySectionStorage;
 struct ExplosionWorkspace;
 class GameEventDispatcher;
 enum class GameEventId : std::uint8_t;
@@ -35,7 +41,7 @@ struct GameEventContext;
 struct LightChunkInput;
 class LivingEntity;
 class LootTableRegistry;
-struct NeighborUpdater;
+class CollectingNeighborUpdater;
 class PeriodicCleanupManager;
 class RecipeRegistry;
 class Raid;
@@ -1379,18 +1385,20 @@ private:
                                         std::string &reason) const;
 
   // 对应 `ServerLevel.blockEvents`（`ObjectLinkedOpenHashSet`）与重调度列表。
-  struct BlockEventQueue;
   std::unique_ptr<BlockEventQueue> blockEventQueue_;
-  std::vector<BlockEvent> blockEventsToReschedule_;
   std::int64_t nextSubTickCount();
 
   struct NeighborUpdaterDeleter {
-    void operator()(NeighborUpdater *p) const noexcept;
+    void operator()(CollectingNeighborUpdater *p) const noexcept;
   };
-  static std::unique_ptr<NeighborUpdater, NeighborUpdaterDeleter>
+  static std::unique_ptr<CollectingNeighborUpdater, NeighborUpdaterDeleter>
   makeNeighborUpdater(int maxUpdates);
-  friend struct NeighborUpdater;
-  std::unique_ptr<NeighborUpdater, NeighborUpdaterDeleter> neighborUpdater_;
+  friend struct WorldNeighborHooks;
+  friend struct WorldBlockMutationHooks;
+  friend struct WorldUpdateOrDestroyHooks;
+  friend struct WorldEntityTickHooks;
+  std::unique_ptr<CollectingNeighborUpdater, NeighborUpdaterDeleter>
+      neighborUpdater_;
 
   std::unique_ptr<WorldDiagnostics> diagnostics_;
   std::unique_ptr<BlockEntityTickManager> blockEntityTickers_;

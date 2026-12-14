@@ -1,4 +1,5 @@
 #include "tuff/world/item/item_nbt_codec.hpp"
+#include "world/gameplay_bindings.hpp"
 #include "tuff/commands/command_arguments.hpp"
 
 // `ItemComponentData` 的完整定义在 `item.hpp` 中（后者 include 本文件的头以复用编码器），
@@ -25,6 +26,7 @@ std::optional<nbt::Tag> detail::parseItemCustomData(std::string_view snbt) {
 }
 
 namespace {
+const detail::GameplayBindingsAutoRegister kGameplayBindings;
 
 /// 补齐 `minecraft:` 命名空间前缀，与物品/附魔/药水 ID 的规范化口径保持一致。
 std::string canonicalId(std::string_view name) {

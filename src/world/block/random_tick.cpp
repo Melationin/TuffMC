@@ -1,4 +1,5 @@
 #include "tuff/world/block/random_tick.hpp"
+#include "world/gameplay_bindings.hpp"
 #include "tuff/world/block/block_eyeblossom.hpp"
 #include "tuff/world/block/block_leaves.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
@@ -7,6 +8,7 @@
 
 namespace tuff {
 namespace {
+const detail::GameplayBindingsAutoRegister kGameplayBindings;
 
 RandomTickResult leavesRandomTick(RandomTickAccess &level, Pos pos,
                                   const BlockState &state, Random &random) {

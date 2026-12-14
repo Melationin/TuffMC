@@ -20,8 +20,14 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include "tuff/core/flat_hash_map.hpp"
+#include "tuff/core/geometry.hpp"
+#include "tuff/core/pos.hpp"
+#include "tuff/simulation/block_event.hpp"
+#include "tuff/simulation/scheduled_tick.hpp"
 #include "tuff/world/biome/biome_registry.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/chunk/paletted_container.hpp"
@@ -29,7 +35,6 @@
 #include "tuff/world/level/dimension.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/fluid/fluid.hpp"
-#include "tuff/core/flat_hash_map.hpp"
 #include "tuff/world/chunk/heightmap.hpp"
 #include "tuff/world/light/light.hpp"
 #include "tuff/world/entity/mob_category.hpp"
@@ -37,16 +42,10 @@
 #include "tuff/world/level/poi.hpp"
 
 namespace tuff {
-// 六向方位枚举：严格保持与 `Facing` 相同的 `Down..East` 顺序，使 `directionOf()`
-// 可直接重解释属性位域值而不经过字符串解析。
-enum class Direction { Down, Up, North, South, West, East };
 enum class PortalKind : std::uint8_t { NetherPortal = 0, EndPortal = 1, EndGateway = 2 };
-Direction opposite(Direction d);
 enum class Rotation { None, Clockwise90, Clockwise180, Counterclockwise90 };
 // 对应 `RotatedPillarBlock.rotatePillar`；传入状态必须拥有 `axis` 属性。
 BlockState rotatePillar(BlockState state, Rotation rotation);
-Direction directionFromString(std::string_view s);
-std::string directionName(Direction d);
 // 由于 `Facing` 与 `Direction` 共享 `Down..East` 枚举序，可直接从 `BlockState::packed()`
 // 零开销转换，省去按属性名解析字符串的成本。
 inline Direction directionOf(const BlockState &state,
@@ -56,48 +55,6 @@ inline Direction directionOf(const BlockState &state,
 }
 // 补全默认 `"minecraft:"` 命名空间的规范资源定位符。
 std::string canonicalName(std::string name);
-// 三维整格方块坐标（对应原版 `BlockPos`）。
-struct Pos {
-  int x = 0, y = 0, z = 0;
-  auto operator<=>(const Pos &) const = default;
-  // 相邻格（对应 BlockPos.relative）。红石/形状更新热路径每次更新都要调用多次，
-  // 因此内联在头文件里，避免每 tick 上百万次跨 TU 调用。
-  Pos relative(Direction d) const {
-    switch (d) {
-    case Direction::Down:
-      return {x, y - 1, z};
-    case Direction::Up:
-      return {x, y + 1, z};
-    case Direction::North:
-      return {x, y, z - 1};
-    case Direction::South:
-      return {x, y, z + 1};
-    case Direction::West:
-      return {x - 1, y, z};
-    case Direction::East:
-      return {x + 1, y, z};
-    }
-    return *this;
-  }
-};
-// 与计划刻哈希键保持一致的坐标混合哈希：低位直接决定哈希桶索引，
-// 因此通过三路大素数乘法异或链与高低位折叠打散相邻方块坐标，减少桶碰撞。
-struct PosHash {
-  std::uint64_t operator()(const Pos &p) const noexcept {
-    std::uint64_t hash =
-        static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.x)) *
-        0x9E3779B97F4A7C15ull;
-    hash ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.y)) *
-            0xC2B2AE3D27D4EB4Full;
-    hash ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.z)) *
-            0x165667B19E3779F9ull;
-    return hash ^ (hash >> 32);
-  }
-};
-// 以 `Pos` 为键的扁平开放寻址哈希表：原版中 `LevelChunk.blockEntities` 与
-// `tickersInLevel` 使用 `Object2ObjectOpenHashMap` 而非有序树映射，使用 `FlatHashMap`
-// 可避免红黑树节点堆分配并提升热路径局部性。
-template <class T> using PosMap = FlatHashMap<Pos, T, PosHash>;
 // 兼容 `java.util.Random` 的 48 位线性同余随机数流。原版 `ServerLevel.random` 使用遗留
 // `RandomSource`；本类按原版源码结构实现，但逐事件精确随机序列不作为跨端兼容硬性要求
 // （参见 `docs/entities.md`）。
@@ -120,192 +77,6 @@ public:
 private:
   std::uint32_t next(int bits);
   std::uint64_t state_ = 0;
-};
-// 双精度三维向量：用于实体位置、速度、射线检测与位移计算（对应原版 `Vec3`）。
-struct Vec3 {
-  double x = 0, y = 0, z = 0;
-  Vec3 operator+(const Vec3 &) const;
-  Vec3 operator-(const Vec3 &) const;
-  Vec3 operator*(double) const;
-  Vec3 &operator+=(const Vec3 &);
-  double lengthSqr() const;
-  double length() const;
-  double horizontalDistanceSqr() const;
-  double horizontalDistance() const;
-  Vec3 normalize() const;
-  Vec3 multiply(double x, double y, double z) const;
-  Vec3 with(double x, double y, double z) const;
-  bool isFinite() const;
-};
-// 方块体素盒（以 0..16 像素为单位的局部坐标表示单个长方体）。
-struct ShapeBox {
-  double x0, y0, z0, x1, y1, z1;
-  friend bool operator==(const ShapeBox &, const ShapeBox &) = default;
-};
-// 组合体素形状（由若干 `ShapeBox` 组成，对应原版 `VoxelShape`）。
-// 内联存储至多 2 个 `ShapeBox`（零堆分配），仅当盒子数 > 2 时才退回 `overflow_` 堆向量。
-class VoxelShape {
-public:
-  using value_type = ShapeBox;
-  using size_type = std::size_t;
-  using reference = ShapeBox &;
-  using const_reference = const ShapeBox &;
-  using iterator = ShapeBox *;
-  using const_iterator = const ShapeBox *;
-
-  static constexpr std::uint8_t kOverflowCount = 255;
-
-  VoxelShape() noexcept = default;
-  VoxelShape(std::initializer_list<ShapeBox> init) {
-    if (init.size() <= 2) {
-      count_ = static_cast<std::uint8_t>(init.size());
-      std::size_t i = 0;
-      for (const ShapeBox &box : init)
-        inlineBoxes_[i++] = box;
-    } else {
-      overflow_.assign(init.begin(), init.end());
-      count_ = kOverflowCount;
-    }
-  }
-  VoxelShape(const VoxelShape &other)
-      : count_(other.count_), inlineBoxes_(other.inlineBoxes_) {
-    if (other.count_ == kOverflowCount)
-      overflow_ = other.overflow_;
-  }
-  VoxelShape(VoxelShape &&other) noexcept
-      : count_(other.count_), inlineBoxes_(other.inlineBoxes_) {
-    if (other.count_ == kOverflowCount)
-      overflow_ = std::move(other.overflow_);
-    other.count_ = 0;
-  }
-  VoxelShape &operator=(const VoxelShape &other) {
-    if (this == &other)
-      return *this;
-    if (other.count_ == kOverflowCount) {
-      overflow_ = other.overflow_;
-      count_ = kOverflowCount;
-    } else {
-      inlineBoxes_ = other.inlineBoxes_;
-      count_ = other.count_;
-      if (!overflow_.empty())
-        overflow_.clear();
-    }
-    return *this;
-  }
-  VoxelShape &operator=(VoxelShape &&other) noexcept {
-    if (this == &other)
-      return *this;
-    if (other.count_ == kOverflowCount) {
-      overflow_ = std::move(other.overflow_);
-      count_ = kOverflowCount;
-    } else {
-      inlineBoxes_ = other.inlineBoxes_;
-      count_ = other.count_;
-      if (!overflow_.empty())
-        overflow_.clear();
-    }
-    other.count_ = 0;
-    return *this;
-  }
-  ~VoxelShape() = default;
-
-  bool empty() const noexcept { return count_ == 0; }
-  std::size_t size() const noexcept {
-    return count_ == kOverflowCount ? overflow_.size()
-                                    : static_cast<std::size_t>(count_);
-  }
-
-  ShapeBox *data() noexcept {
-    return count_ == kOverflowCount ? overflow_.data() : inlineBoxes_.data();
-  }
-  const ShapeBox *data() const noexcept {
-    return count_ == kOverflowCount ? overflow_.data() : inlineBoxes_.data();
-  }
-
-  iterator begin() noexcept { return data(); }
-  iterator end() noexcept { return data() + size(); }
-  const_iterator begin() const noexcept { return data(); }
-  const_iterator end() const noexcept { return data() + size(); }
-  const_iterator cbegin() const noexcept { return data(); }
-  const_iterator cend() const noexcept { return data() + size(); }
-
-  ShapeBox &operator[](std::size_t i) noexcept { return data()[i]; }
-  const ShapeBox &operator[](std::size_t i) const noexcept { return data()[i]; }
-
-  ShapeBox &front() noexcept { return data()[0]; }
-  const ShapeBox &front() const noexcept { return data()[0]; }
-  ShapeBox &back() noexcept { return data()[size() - 1]; }
-  const ShapeBox &back() const noexcept { return data()[size() - 1]; }
-
-  void push_back(const ShapeBox &box) {
-    if (count_ < 2) {
-      inlineBoxes_[count_++] = box;
-    } else if (count_ == 2) {
-      if (overflow_.capacity() < 3)
-        overflow_.reserve(4);
-      overflow_.push_back(inlineBoxes_[0]);
-      overflow_.push_back(inlineBoxes_[1]);
-      overflow_.push_back(box);
-      count_ = kOverflowCount;
-    } else {
-      overflow_.push_back(box);
-    }
-  }
-
-  void emplace_back(double x0, double y0, double z0, double x1, double y1,
-                    double z1) {
-    push_back(ShapeBox{x0, y0, z0, x1, y1, z1});
-  }
-
-  void reserve(std::size_t n) {
-    if (count_ == kOverflowCount || n > 2)
-      overflow_.reserve(n);
-  }
-
-  void clear() noexcept {
-    count_ = 0;
-    if (!overflow_.empty())
-      overflow_.clear();
-  }
-
-  bool usesHeap() const noexcept { return count_ == kOverflowCount; }
-
-  bool operator==(const VoxelShape &other) const noexcept {
-    const std::size_t n = size();
-    if (n != other.size())
-      return false;
-    const ShapeBox *a = data();
-    const ShapeBox *b = other.data();
-    for (std::size_t i = 0; i < n; ++i) {
-      if (!(a[i] == b[i]))
-        return false;
-    }
-    return true;
-  }
-
-private:
-  std::uint8_t count_ = 0;
-  std::array<ShapeBox, 2> inlineBoxes_{};
-  std::vector<ShapeBox> overflow_;
-};
-// 世界坐标轴对齐包围盒（对应原版 `AABB`，用于实体碰撞箱与空间相交查询）。
-struct Aabb {
-  double minX = 0, minY = 0, minZ = 0, maxX = 0, maxY = 0, maxZ = 0;
-  static Aabb ofSize(Vec3 center, double width, double height);
-  static Aabb ofSize(Vec3 center, double dx, double dy, double dz);
-  Aabb move(double x, double y, double z) const;
-  Aabb move(const Vec3 &v) const { return move(v.x, v.y, v.z); }
-  Aabb expandTowards(const Vec3 &) const;
-  Aabb inflate(double x, double y, double z) const;
-  Aabb inflate(double amount) const;
-  Aabb deflate(double amount) const;
-  bool intersects(const Aabb &) const;
-  bool intersects(Pos pos) const;
-  bool contains(Vec3 point) const;
-  Vec3 getCenter() const;
-  double getXsize() const { return maxX - minX; }
-  double getYsize() const { return maxY - minY; }
-  double getZsize() const { return maxZ - minZ; }
 };
 // 实体姿态枚举，数值与原版 26.1 协议元数据保持一致。
 enum class Pose : std::uint8_t {
@@ -515,39 +286,10 @@ struct ItemType {
 };
 const std::vector<ItemType> &itemRegistry();
 const ItemType *itemType(const std::string &name);
-// 计划刻条目（对应原版 `ScheduledTick`）：按目标刻 `trigger`、优先级 `priority` 与全局单调序号 `order` 排序。
-struct ScheduledTick {
-  Pos pos;
-  BlockRef block;
-  std::int64_t trigger = 0;
-  int priority = 0;
-  std::int64_t order = 0;
-  bool operator==(const ScheduledTick &) const = default;
-};
 // 单区块的方块/流体计划刻快照，供区块序列化/反序列化（`ChunkTickSnapshot`）使用。
 struct ChunkTickSnapshot {
   std::vector<ScheduledTick> blockTicks;
   std::vector<std::pair<ScheduledTick, FluidRef>> fluidTicks;
-};
-// 对应原版 `ScheduledTick.DRAIN_ORDER` 与 `ScheduledTick.INTRA_TICK_DRAIN_ORDER`：
-// 两者均实现为最小堆反向比较器（因为 `std::priority_queue` 将“较大元素”置于堆顶）。
-// `DrainOrder` 在跨刻队列中按 `(trigger, priority, order)` 排出到期刻；
-// `IntraOrder` 则在已归入当前刻的同刻容器内仅按 `(priority, order)` 排出。
-struct ScheduledTickDrainOrder {
-  bool operator()(const ScheduledTick &a, const ScheduledTick &b) const;
-};
-struct ScheduledTickIntraOrder {
-  bool operator()(const ScheduledTick &a, const ScheduledTick &b) const;
-};
-// 方块事件队列条目（对应原版 `BlockEventData`，如活塞伸/缩、音符盒发声）。
-struct BlockEvent {
-  Pos pos;
-  BlockRef block;
-  int type = 0, data = 0;
-  bool operator==(const BlockEvent &) const = default;
-};
-struct BlockEventHash {
-  std::size_t operator()(const BlockEvent &event) const;
 };
 // 调试/诊断事件日志条目。
 struct LogEntry {
@@ -640,12 +382,8 @@ struct ChunkSnapshot {
   std::vector<SectionSnapshot> sections;
   std::vector<ChunkBlockEntitySnapshot> blockEntities;
 };
-// 原版 `LevelTicks<ScheduledTick>` 按已加载区块分别维护计划刻容器；`ServerLevel` 分别为
-// `Block` 与 `Fluid` 各持有一个实例，因此将队列抽象为按目标类型参数化的模板。
-// 完整定义放在 `engine` 实现文件中，头文件仅做前置声明以供 `World` 的 `unique_ptr` 成员使用，
-// 避免将复杂内部堆/哈希结构暴露给所有包含 `engine.hpp` 的编译单元。
-template <class Target> struct ChunkTicksOf;
 template <class Target> struct TickQueueOf;
+class BlockEventQueue;
 using BlockTickQueue = TickQueueOf<Block>;
 using FluidTickQueue = TickQueueOf<Fluid>;
 

@@ -86,7 +86,7 @@ if(TUFF_ALLOCATOR STREQUAL "jemalloc")
   target_include_directories(tuff_allocator PUBLIC "${JEMALLOC_INCLUDE_DIR}")
   target_link_libraries(tuff_allocator PUBLIC "${JEMALLOC_LIBRARY}")
   if(WIN32)
-    # jemalloc's generated Windows header defaults to dllimport even for
+    # jemalloc's generated Windows header defaults to dllimport even fo
     # vcpkg's static package; its documented override is JEMALLOC_EXPORT.
     target_compile_definitions(tuff_allocator PUBLIC JEMALLOC_EXPORT=)
     target_link_libraries(tuff_allocator PUBLIC psapi)
@@ -94,16 +94,91 @@ if(TUFF_ALLOCATOR STREQUAL "jemalloc")
 elseif(NOT TUFF_ALLOCATOR STREQUAL "system")
   message(FATAL_ERROR "Unknown allocator: ${TUFF_ALLOCATOR}")
 endif()
-add_library(tuff_core
-  src/core/tag_registry.cpp
+add_library(tuff_block_data STATIC
   src/world/block/state.cpp
-  src/world/biome/biome_registry.cpp
-  src/world/chunk/chunk_section.cpp
   src/world/block/blocks.cpp
-  src/world/block/block_tags.cpp
-  src/world/block/copper_family.cpp
+  src/world/block/block_state_info.cpp
+  src/world/light/optical.cpp
+  src/core/nbt.cpp
+)
+set_source_files_properties(src/world/light/optical.cpp PROPERTIES
+  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/light_metadata.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/generated/light_occlusion.inc")
+set_source_files_properties(src/world/block/blocks.cpp PROPERTIES
+  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/blocks_registry.inc"
+  SKIP_PRECOMPILE_HEADERS ON)
+set_source_files_properties(src/world/block/block_state_info.cpp PROPERTIES
+  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/block_shapes.inc")
+target_include_directories(tuff_block_data PUBLIC include PRIVATE src)
+target_include_directories(tuff_block_data SYSTEM PUBLIC vendor vendor/lz4)
+target_compile_definitions(tuff_block_data PUBLIC TUFF_MAX_WORLD_HEIGHT=${TUFF_MAX_WORLD_HEIGHT})
+target_link_libraries(tuff_block_data PUBLIC ZLIB::ZLIB Threads::Threads)
+set_target_properties(tuff_block_data PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+if(MSVC)
+  target_compile_options(tuff_block_data PRIVATE /W4 /utf-8)
+else()
+  target_compile_options(tuff_block_data PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_library(tuff_item_data STATIC
   src/world/item/items.cpp
   src/world/item/items_registry.cpp
+)
+set_source_files_properties(src/world/item/items.cpp PROPERTIES
+  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/tuff/world/item/items_decl.inc")
+set_source_files_properties(src/world/item/items_registry.cpp PROPERTIES
+  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/tuff/world/item/items_decl.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/generated/items_registry.inc"
+  SKIP_PRECOMPILE_HEADERS ON)
+target_include_directories(tuff_item_data PUBLIC include PRIVATE src)
+target_link_libraries(tuff_item_data PUBLIC tuff_block_data)
+set_target_properties(tuff_item_data PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+if(MSVC)
+  target_compile_options(tuff_item_data PRIVATE /W4 /utf-8)
+else()
+  target_compile_options(tuff_item_data PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_library(tuff_scheduling STATIC
+  src/simulation/scheduled_tick.cpp
+  src/simulation/block_event.cpp
+)
+target_include_directories(tuff_scheduling PUBLIC include)
+target_link_libraries(tuff_scheduling PUBLIC tuff_block_data)
+set_target_properties(tuff_scheduling PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+if(MSVC)
+  target_compile_options(tuff_scheduling PRIVATE /W4 /utf-8)
+else()
+  target_compile_options(tuff_scheduling PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_library(tuff_simulation STATIC
+  src/core/geometry.cpp
+  src/simulation/block_mutation.cpp
+  src/simulation/collision_kernel.cpp
+  src/simulation/entity_spatial_index.cpp
+  src/simulation/entity_tick_pass.cpp
+  src/simulation/fixed_grid_world.cpp
+  src/simulation/neighbor_updater.cpp
+  src/simulation/rail_core.cpp
+  src/simulation/shapes_core.cpp
+  src/simulation/simple_entity_kernels.cpp
+)
+target_include_directories(tuff_simulation PUBLIC include PRIVATE src)
+target_link_libraries(tuff_simulation PUBLIC tuff_scheduling)
+set_target_properties(tuff_simulation PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+if(MSVC)
+  target_compile_options(tuff_simulation PRIVATE /W4 /utf-8)
+else()
+  target_compile_options(tuff_simulation PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_library(tuff_core
+  src/core/tag_registry.cpp
+  src/world/biome/biome_registry.cpp
+  src/world/chunk/chunk_section.cpp
+  src/world/block/block_tags.cpp
+  src/world/block/copper_family.cpp
+  src/world/gameplay_bindings.cpp
+  src/world/item/items_gameplay.cpp
   src/world/item/item_nbt_codec.cpp
   src/world/item/item_tags.cpp
   src/world/item/item_use.cpp
@@ -117,7 +192,6 @@ add_library(tuff_core
   src/world/block/random_tick.cpp
   src/world/fluid/fluid.cpp
   src/world/fluid/fluid_flow.cpp
-  src/world/light/optical.cpp
   src/world/light/chunk_input.cpp
   src/world/light/snapshot.cpp
   src/world/light/common.cpp
@@ -276,7 +350,6 @@ add_library(tuff_core
   src/world/block/redstone/controls.cpp
   src/world/block/redstone/consumers.cpp
   src/core/shapes.cpp
-  src/core/nbt.cpp
   src/core/json.cpp
   src/core/asset_locator.cpp
   src/world/level/saved_data.cpp
@@ -343,16 +416,9 @@ add_library(tuff_core
   vendor/lz4/lz4.c
   vendor/lz4/xxhash.c
   vendor/yyjson/yyjson.c)
-set_source_files_properties(src/world/light/optical.cpp PROPERTIES
-  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/light_metadata.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/generated/light_occlusion.inc")
-set_source_files_properties(src/world/block/blocks.cpp PROPERTIES
-  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/blocks_registry.inc"
-  SKIP_PRECOMPILE_HEADERS ON)
-set_source_files_properties(src/world/item/items.cpp PROPERTIES
-  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/tuff/world/item/items_decl.inc")
-set_source_files_properties(src/world/item/items_registry.cpp PROPERTIES
-  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/tuff/world/item/items_decl.inc;${CMAKE_CURRENT_SOURCE_DIR}/src/generated/items_registry.inc"
-  SKIP_PRECOMPILE_HEADERS ON)
+if(MSVC)
+  set_source_files_properties(src/world/storage/world_compat.cpp PROPERTIES COMPILE_OPTIONS "/FImap")
+endif()
 # Static registry tables (1,168 Block + 1,506 Item global constructors, zero
 # hot-path runtime methods): compiling at -O0 avoids GCC/Clang quadratic/cubic
 # optimizer passes on the giant static-init function (~180s -> ~12s) with zero
@@ -378,7 +444,7 @@ target_compile_definitions(tuff_core
   PRIVATE
     TUFF_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
     TUFF_ASSETS_DIR_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/assets")
-target_link_libraries(tuff_core PUBLIC ZLIB::ZLIB Threads::Threads)
+target_link_libraries(tuff_core PUBLIC tuff_simulation tuff_scheduling tuff_item_data tuff_block_data ZLIB::ZLIB Threads::Threads)
 if(MSVC)
   target_compile_options(tuff_core PRIVATE /W4 /utf-8)
 else()
@@ -433,6 +499,8 @@ option(TUFF_BENCHMARK_COUNT_ALLOCATIONS "Count global new allocations in the tic
 if(TUFF_BUILD_BENCHMARKS)
   add_executable(tuff_tick_benchmark benchmarks/tick_benchmark.cpp)
   target_link_libraries(tuff_tick_benchmark PRIVATE tuff_core)
+  add_executable(tuff_world_eater_grid_benchmark benchmarks/world_eater_grid_benchmark.cpp)
+  target_link_libraries(tuff_world_eater_grid_benchmark PRIVATE tuff_core tuff_allocator)
   add_executable(tuff_fluid_perf_benchmark benchmarks/fluid_perf_benchmark.cpp)
   target_link_libraries(tuff_fluid_perf_benchmark PRIVATE tuff_core tuff_allocator)
   add_executable(tuff_block_light_benchmark benchmarks/block_light_benchmark.cpp)
@@ -494,6 +562,211 @@ if(WIN32 AND TUFF_BUILD_CLIENT)
   elseif(MINGW)
     target_link_options(tuff_client PRIVATE -municode)
   endif()
+endif()
+option(TUFF_BUILD_VK_CLIENT "Build the Vulkan 1.3 GPU-driven world renderer" OFF)
+if(WIN32 AND TUFF_BUILD_VK_CLIENT)
+  if(DEFINED ENV{VULKAN_SDK} AND EXISTS "$ENV{VULKAN_SDK}/Include/vulkan/vulkan.h")
+    set(TUFF_VULKAN_SDK "$ENV{VULKAN_SDK}")
+  elseif(EXISTS "D:/VulkanSDK/1.4.321.1/Include/vulkan/vulkan.h")
+    set(TUFF_VULKAN_SDK "D:/VulkanSDK/1.4.321.1")
+  else()
+    message(FATAL_ERROR "Vulkan SDK not found. Set VULKAN_SDK or install to D:/VulkanSDK/1.4.321.1.")
+  endif()
+  file(TO_CMAKE_PATH "${TUFF_VULKAN_SDK}" TUFF_VULKAN_SDK)
+  find_program(TUFF_GLSLC_EXECUTABLE NAMES glslc HINTS "${TUFF_VULKAN_SDK}/Bin" REQUIRED)
+
+  include(FetchContent)
+  FetchContent_Declare(
+    imgui
+    URL "https://github.com/ocornut/imgui/archive/refs/tags/v1.91.8.tar.gz"
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  )
+  FetchContent_MakeAvailable(imgui)
+
+  set(TUFF_VK_IMGUI_SOURCES
+    "${imgui_SOURCE_DIR}/imgui.cpp"
+    "${imgui_SOURCE_DIR}/imgui_draw.cpp"
+    "${imgui_SOURCE_DIR}/imgui_tables.cpp"
+    "${imgui_SOURCE_DIR}/imgui_widgets.cpp"
+    "${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp"
+    "${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp"
+  )
+
+  add_executable(tuff_vk_client
+    src/vk_client/main.cpp
+    src/vk_client/win32_window.cpp
+    src/vk_client/assets.cpp
+    src/vk_client/model_baker.cpp
+    src/vk_client/entity_mesher.cpp
+    src/vk_client/world_source.cpp
+    src/vk_client/schematic_loader.cpp
+    src/vk_client/vma_impl.cpp
+    src/vk_client/vk_renderer.cpp
+    src/vk_client/headless_snapshot.cpp
+    src/vk_client/cpu_snapshot.cpp
+    src/vk_client/svg_exporter.cpp
+    src/core/nbt.cpp
+    src/world/chunk/region.cpp
+    vendor/lz4/lz4.c
+    vendor/lz4/xxhash.c
+    ${TUFF_VK_IMGUI_SOURCES}
+  )
+  target_include_directories(tuff_vk_client PRIVATE include src)
+  target_include_directories(tuff_vk_client SYSTEM PRIVATE
+    vendor
+    vendor/lz4
+    "${TUFF_VULKAN_SDK}/Include"
+    "${imgui_SOURCE_DIR}"
+    "${imgui_SOURCE_DIR}/backends"
+  )
+  target_compile_definitions(tuff_vk_client PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+    VK_USE_PLATFORM_WIN32_KHR
+    TUFF_MAX_WORLD_HEIGHT=${TUFF_MAX_WORLD_HEIGHT}
+    TUFF_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
+  )
+  target_link_libraries(tuff_vk_client PRIVATE
+    ZLIB::ZLIB
+    Threads::Threads
+    tuff_allocator
+    "${TUFF_VULKAN_SDK}/Lib/vulkan-1.lib"
+    user32
+    gdi32
+    shell32
+    ole32
+    comdlg32
+    windowscodecs
+    psapi
+  )
+  if(EXISTS "C:/vcpkg/vcpkg/installed/x64-windows-static/include/zlib-ng.h" AND
+     EXISTS "C:/vcpkg/vcpkg/installed/x64-windows-static/lib/zlibstatic-ng.lib")
+    target_include_directories(tuff_vk_client SYSTEM PRIVATE "C:/vcpkg/vcpkg/installed/x64-windows-static/include")
+    target_compile_definitions(tuff_vk_client PRIVATE TUFF_USE_ZLIB_NG=1)
+    target_link_libraries(tuff_vk_client PRIVATE "C:/vcpkg/vcpkg/installed/x64-windows-static/lib/zlibstatic-ng.lib")
+    message(STATUS "tuff_vk_client: using SIMD-accelerated zlib-ng")
+  endif()
+  if(MSVC)
+    target_compile_options(tuff_vk_client PRIVATE /W4 /utf-8)
+    set_source_files_properties(src/vk_client/vma_impl.cpp ${TUFF_VK_IMGUI_SOURCES}
+      PROPERTIES COMPILE_OPTIONS "/W0;/utf-8")
+  elseif(MINGW)
+    target_link_options(tuff_vk_client PRIVATE -municode)
+  endif()
+
+  set(TUFF_VK_SHADERS
+    mesh_section.comp
+    mesh_lod_section.comp
+    cull_sections.comp
+    cull_lod_sections.comp
+    hiz_build.comp
+    sort_translucent.comp
+    sort_translucent_faces.comp
+    sort_custom_translucent_faces.comp
+    terrain.vert
+    terrain.mesh
+    terrain_custom.vert
+    terrain_custom_inst.vert
+    terrain_lod.vert
+    terrain_opaque.frag
+    terrain_cutout.frag
+    terrain_lod_cutout.frag
+    terrain.frag
+    ssao.vert
+    ssao.frag
+    raymarch.frag
+    raymarch_snapshot.comp
+    sky.vert
+    sky.frag
+    debug_lines.vert
+    debug_lines.frag
+    entity_instanced.vert
+    entity_instanced.frag
+  )
+  set(TUFF_VK_SPV_DIR "${CMAKE_CURRENT_BINARY_DIR}/vk_shaders")
+  set(TUFF_VK_SPV_OUTPUTS)
+  foreach(_vk_shader IN LISTS TUFF_VK_SHADERS)
+    set(_vk_src "${CMAKE_CURRENT_SOURCE_DIR}/src/vk_client/shaders/${_vk_shader}")
+    set(_vk_dst "${TUFF_VK_SPV_DIR}/${_vk_shader}.spv")
+    add_custom_command(
+      OUTPUT "${_vk_dst}"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${TUFF_VK_SPV_DIR}"
+      COMMAND "${TUFF_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O "${_vk_src}" -o "${_vk_dst}"
+      DEPENDS "${_vk_src}"
+      COMMENT "Compiling Vulkan 1.3 SPIR-V shader ${_vk_shader}"
+      VERBATIM
+    )
+    list(APPEND TUFF_VK_SPV_OUTPUTS "${_vk_dst}")
+  endforeach()
+  add_custom_target(tuff_vk_client_shaders
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:tuff_vk_client>/shaders"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${TUFF_VK_SPV_DIR}" "$<TARGET_FILE_DIR:tuff_vk_client>/shaders"
+    DEPENDS ${TUFF_VK_SPV_OUTPUTS}
+    VERBATIM
+  )
+  add_dependencies(tuff_vk_client tuff_vk_client_shaders)
+
+  # TuffMC C++ Online Client v1 (pure Vulkan 1.3 rasterization + hardware-instanced entities + Creative Inventory + tuff_core)
+  add_executable(tuff_cpp_client
+    src/vk_client/client_main.cpp
+    src/vk_client/win32_window.cpp
+    src/vk_client/assets.cpp
+    src/vk_client/model_baker.cpp
+    src/vk_client/entity_mesher.cpp
+    src/vk_client/schematic_loader.cpp
+    src/vk_client/tuff_world_bridge.cpp
+    src/vk_client/creative_inventory_ui.cpp
+    src/vk_client/vma_impl.cpp
+    src/vk_client/vk_renderer.cpp
+    vendor/lz4/lz4.c
+    vendor/lz4/xxhash.c
+    ${TUFF_VK_IMGUI_SOURCES}
+  )
+  target_include_directories(tuff_cpp_client PRIVATE include src)
+  target_include_directories(tuff_cpp_client SYSTEM PRIVATE
+    vendor
+    vendor/lz4
+    "${TUFF_VULKAN_SDK}/Include"
+    "${imgui_SOURCE_DIR}"
+    "${imgui_SOURCE_DIR}/backends"
+  )
+  target_compile_definitions(tuff_cpp_client PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+    VK_USE_PLATFORM_WIN32_KHR
+    TUFF_MAX_WORLD_HEIGHT=${TUFF_MAX_WORLD_HEIGHT}
+    TUFF_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
+  )
+  target_link_libraries(tuff_cpp_client PRIVATE
+    tuff_core
+    tuff_allocator
+    ZLIB::ZLIB
+    Threads::Threads
+    "${TUFF_VULKAN_SDK}/Lib/vulkan-1.lib"
+    user32
+    gdi32
+    shell32
+    ole32
+    comdlg32
+    windowscodecs
+    psapi
+  )
+  if(EXISTS "C:/vcpkg/vcpkg/installed/x64-windows-static/include/zlib-ng.h" AND
+     EXISTS "C:/vcpkg/vcpkg/installed/x64-windows-static/lib/zlibstatic-ng.lib")
+    target_include_directories(tuff_cpp_client SYSTEM PRIVATE "C:/vcpkg/vcpkg/installed/x64-windows-static/include")
+    target_compile_definitions(tuff_cpp_client PRIVATE TUFF_USE_ZLIB_NG=1)
+    target_link_libraries(tuff_cpp_client PRIVATE "C:/vcpkg/vcpkg/installed/x64-windows-static/lib/zlibstatic-ng.lib")
+  endif()
+  if(MSVC)
+    target_compile_options(tuff_cpp_client PRIVATE /W4 /utf-8)
+    set_source_files_properties(src/vk_client/vma_impl.cpp ${TUFF_VK_IMGUI_SOURCES}
+      PROPERTIES COMPILE_OPTIONS "/W0;/utf-8")
+  endif()
+  add_dependencies(tuff_cpp_client tuff_vk_client_shaders)
 endif()
 include(CTest)
 option(TUFF_BUILD_VANILLA_SERVER "Build the protocol 775 native server (tuff_server)" ON)
@@ -702,6 +975,105 @@ if(TUFF_BUILD_VANILLA_SERVER)
   endif()
 endif()
 if(BUILD_TESTING)
+  add_executable(standalone_registry_link_test tests/standalone_registry_link_test.cpp)
+  target_link_libraries(standalone_registry_link_test PRIVATE tuff_item_data tuff_block_data tuff_allocator)
+  set_target_properties(standalone_registry_link_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  if(MSVC)
+    target_compile_options(standalone_registry_link_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(standalone_registry_link_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME standalone_registry_link COMMAND standalone_registry_link_test)
+
+  add_executable(standalone_scheduling_test tests/standalone_scheduling_test.cpp)
+  target_link_libraries(standalone_scheduling_test PRIVATE tuff_scheduling tuff_allocator)
+  set_target_properties(standalone_scheduling_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  if(MSVC)
+    target_compile_options(standalone_scheduling_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(standalone_scheduling_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME standalone_scheduling COMMAND standalone_scheduling_test)
+
+  add_executable(standalone_neighbor_updater_test tests/standalone_neighbor_updater_test.cpp)
+  target_link_libraries(standalone_neighbor_updater_test PRIVATE tuff_simulation tuff_allocator)
+  set_target_properties(standalone_neighbor_updater_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  if(MSVC)
+    target_compile_options(standalone_neighbor_updater_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(standalone_neighbor_updater_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME standalone_neighbor_updater COMMAND standalone_neighbor_updater_test)
+
+  add_executable(standalone_block_mutation_test tests/standalone_block_mutation_test.cpp)
+  target_link_libraries(standalone_block_mutation_test PRIVATE tuff_simulation tuff_allocator)
+  set_target_properties(standalone_block_mutation_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  if(MSVC)
+    target_compile_options(standalone_block_mutation_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(standalone_block_mutation_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME standalone_block_mutation COMMAND standalone_block_mutation_test)
+
+  add_executable(standalone_entity_tick_test tests/standalone_entity_tick_test.cpp)
+  target_link_libraries(standalone_entity_tick_test PRIVATE tuff_simulation tuff_allocator)
+  set_target_properties(standalone_entity_tick_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  if(MSVC)
+    target_compile_options(standalone_entity_tick_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(standalone_entity_tick_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME standalone_entity_tick COMMAND standalone_entity_tick_test)
+
+  add_executable(standalone_collision_test tests/standalone_collision_test.cpp)
+  target_link_libraries(standalone_collision_test PRIVATE tuff_simulation tuff_allocator)
+  set_target_properties(standalone_collision_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  if(MSVC)
+    target_compile_options(standalone_collision_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(standalone_collision_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME standalone_collision COMMAND standalone_collision_test)
+
+  add_executable(standalone_entity_spatial_test tests/standalone_entity_spatial_test.cpp)
+  target_link_libraries(standalone_entity_spatial_test PRIVATE tuff_simulation tuff_allocator)
+  set_target_properties(standalone_entity_spatial_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  if(MSVC)
+    target_compile_options(standalone_entity_spatial_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(standalone_entity_spatial_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME standalone_entity_spatial COMMAND standalone_entity_spatial_test)
+
+  add_executable(standalone_simple_entities_test tests/standalone_simple_entities_test.cpp)
+  target_link_libraries(standalone_simple_entities_test PRIVATE tuff_simulation tuff_allocator)
+  set_target_properties(standalone_simple_entities_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  if(MSVC)
+    target_compile_options(standalone_simple_entities_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(standalone_simple_entities_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME standalone_simple_entities COMMAND standalone_simple_entities_test)
+
+  add_executable(standalone_fixed_grid_world_test tests/standalone_fixed_grid_world_test.cpp)
+  target_link_libraries(standalone_fixed_grid_world_test PRIVATE tuff_simulation tuff_allocator)
+  set_target_properties(standalone_fixed_grid_world_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  if(MSVC)
+    target_compile_options(standalone_fixed_grid_world_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(standalone_fixed_grid_world_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME standalone_fixed_grid_world COMMAND standalone_fixed_grid_world_test)
+
+  add_executable(fixed_grid_differential_test tests/fixed_grid_differential_test.cpp)
+  target_link_libraries(fixed_grid_differential_test PRIVATE tuff_core tuff_simulation tuff_allocator)
+  if(MSVC)
+    target_compile_options(fixed_grid_differential_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(fixed_grid_differential_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME fixed_grid_differential COMMAND fixed_grid_differential_test)
+
   add_executable(block_tags_tests tests/block_tags_tests.cpp)
   target_link_libraries(block_tags_tests PRIVATE tuff_core tuff_allocator)
   if(MSVC)

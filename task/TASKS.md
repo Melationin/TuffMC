@@ -1388,3 +1388,32 @@
   - `tuff_player_roam_benchmark --players 10 --sweep 40 --sample-every 10 --threads 8 --compression deflate --pregen`：预生成 `15,125` 块耗时 **`19.61 s`**，`verified_light_on=257/257`，3 趟漫游 `25.1 s`，稳态 `je_alloc=529.9 MB`、`RSS=650.3 MB`、`HWM=1083.4 MB`，`close_ok=1 unsaved=0 world_chunks=0 holders=0`。
 - **兼容性边界**：属于 **26.1 源码对照 + C++ 全量回归测试（172/172 CTest）+ 吞吐/漫游压测**；未运行真实 26.1 服务端差分测试与 TSAN。
 - **Commit**：见本次提交 hash。
+
+
+---
+
+### 2026-12-15 — 模拟内核独立编译解耦（阶段 1–4 + 实体 E1–E4 + 世吞模板包与 `FixedGridWorld` 双后端验证）
+
+- **范围**：将 TuffMC 核心模拟底座从 `tuff_core`（`World` / `ChunkMap` / `WorldGen` / `LightService` / `Mob` / `Loot` / `Protocol`）中分层拆出为可独立编译的静态库链（`tuff_block_data` → `tuff_item_data` / `tuff_scheduling` → `tuff_simulation`），并经 `gpt-6.3-astra` 分阶段复查收敛全部 P0/P1/P2 问题：
+  1. **阶段 1（方块/物品纯数据表解耦）**：剥离 `Block`/`Item` 静态注册期反向拉取 `tuff_core` 玩法绑定的链路，抽出 `tuff_block_data`（`block_state_info.{hpp,cpp}`）与 `tuff_item_data`（`items_gameplay.cpp` / `gameplay_bindings.{hpp,cpp}`）。
+  2. **阶段 2（调度与方块事件队列）**：抽出零 `World` 依赖的 `tuff_scheduling`（`pos.hpp`、`scheduled_tick.{hpp,cpp}`、`tick_queue.hpp`、`block_event.{hpp,cpp}`、`block_event_queue.hpp`）。
+  3. **阶段 3A / 3B（邻居更新、19 步方块写入与三态行为表）**：抽出 `CollectingNeighborUpdater`、`executeSetBlock` / `executeUpdateOrDestroy` 与零虚表 `BlockBehaviourTable<W>` 至 `tuff_simulation`。
+  4. **实体 E1–E4（实体调度、几何碰撞、SoA 空间索引、简单实体内核）**：抽出 `EntityTickListOf<E>` / `entity_tick_pass`、`geometry.{hpp,cpp}` / `collision_kernel`、`EntitySectionBucketOf` / `EntitySectionStorageOf`（保留 SoA 位平面与延迟压缩安全）、以及 `stepPrimedTnt` / `stepItemEntity` / `stepFallingBlock` 共享步进内核。
+  5. **阶段 4 + 世吞模板包（`FixedGridWorld` 示例宿主与共享模板内核）**：抽出 `redstone_core_pack.hpp`、`shapes_core.{hpp,cpp}`、`piston_core.hpp`、`rail_core.{hpp,cpp}`、`grid_entities.hpp`、`world_eater_pack.hpp` 与 16×16×16 分块平铺的 `FixedGridWorld<SizeX, SizeZ>`；原 `World` 侧 `shapes.cpp` / `piston.cpp` / `rail.cpp` / `mechanism_and_misc_blocks.cpp` 直接转发同一份模板真源。
+- **源码依据**：对齐 Minecraft Java Edition 26.1 `LevelTicks`、`CollectingNeighborUpdater`、`Level.setBlock` 19 步写入、`EntityTickList`、`EntitySectionStorage`、`PistonStructureResolver` / `PistonBaseBlock` / `PistonMovingBlockEntity`、`BaseRailBlock` / `DetectorRailBlock` / `PoweredRailBlock`、`OldMinecartBehavior`、`ServerExplosion`、`PrimedTnt` / `ItemEntity` / `FallingBlockEntity`。
+- **新增/改动文件**：
+  - `CMakeLists.txt`、`include/tuff/core/{pos,geometry,hash,shapes,tag_registry}.hpp`、`src/core/{geometry,shapes,tag_registry}.cpp`
+  - `include/tuff/simulation/*`、`src/simulation/*`
+  - `src/world/block/block_state_info.{hpp,cpp}`、`src/world/gameplay_bindings.{hpp,cpp}`、`src/world/item/{items_gameplay.cpp,items_internal.hpp}` 及 `World` 侧转发改造文件
+  - 新增 9 个独立链接单测（`standalone_*_test.cpp`）、双后端差分测试（`tests/fixed_grid_differential_test.cpp`）与 800×800 世吞双后端基准（`benchmarks/world_eater_grid_benchmark.cpp`）
+- **构建、测试与基准结果**：
+  - WSL 全量构建 360 个目标通过（0 错误）；`nm -C` 验证 `libtuff_simulation.a`（62 KB）与 `standalone_fixed_grid_world_test`（6.81 MB raw / 6.55 MB stripped，相对 `tuff_tick_benchmark` 30.90 MB 下降 78.0%）均 **0 `tuff_core` 符号泄漏**。
+  - 全量 CTest：**182/182 全部通过（25.35 s）**。
+  - `tuff_creeper_cramming_benchmark`：无性能回退（`n=1000: 4.65 ms` / `n=2000: 16.33 ms` / `n=3000: 45.16 ms`，快于重构前基线）。
+  - 800×800 世吞（1000 刻、无光照、3 轮独立运行）：
+    - `FixedGridWorld<864, 864>`：均值 **`1.62 ms/tick`**（~615 TPS，中位 `1.34 ms`，P99 **`5.03 ms`**）；
+    - 完整 `World`（`tuff_tick_benchmark`）：均值 `2.76 ms/tick`（中位 `2.02 ms`，P99 `16.56 ms`），加速 **1.70×**；
+    - `tick=250 / 500 / 750 / 1000` 四个检查点的方块全图、计划刻队列、方块事件、实体数（1197）与移动活塞数（2003）**100% 逐比特一致**。
+- **明确没做**：其余大多数原版方块家族（红石粉/火把/中继器/比较器、容器/漏斗/发射器/投掷器、门/活板门/栅栏/楼梯、流体、植物/火/幽匿/铜等）尚未批量模板化解耦，留待后续分阶段推进；底层网络线协议 `tuff_wire` 与 `tuff_block_data` 按需子集裁剪暂未拆分。
+- **兼容性边界**：属于 **26.1 源码对照 + C++ 全量回归测试（182/182 CTest）+ `World` / `FixedGridWorld` 双后端逐比特差分**；未运行真实 Minecraft Java 26.1 服务端在线差分。
+- **Commit**：见本次提交 hash。

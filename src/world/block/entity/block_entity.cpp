@@ -1,4 +1,5 @@
 #include "tuff/world/block/entity/block_entity.hpp"
+#include "world/gameplay_bindings.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
@@ -28,6 +29,9 @@
 #include <vector>
 
 namespace tuff {
+namespace {
+const detail::GameplayBindingsAutoRegister kGameplayBindings;
+} // namespace
 
 namespace detail {
 const nbt::Tag &itemPrototypeData();

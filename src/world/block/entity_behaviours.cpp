@@ -1,4 +1,5 @@
 #include "tuff/world/block/block.hpp"
+#include "world/gameplay_bindings.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
@@ -16,6 +17,10 @@
 #include <string>
 
 namespace tuff {
+
+namespace {
+const detail::GameplayBindingsAutoRegister kGameplayBindings;
+} // namespace
 
 LivingEntity *explosionBlockIndirectSource(World &world,
                                            const ExplosionHitContext &ctx);

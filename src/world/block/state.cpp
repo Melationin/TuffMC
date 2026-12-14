@@ -1,6 +1,4 @@
-#include "tuff/world/level/world.hpp"
-#include "tuff/core/shapes.hpp"
-
+#include "tuff/world/block/block.hpp"
 #include "tuff/world/block/block_nbt_codec.hpp"
 
 #include <algorithm>
@@ -32,12 +30,13 @@ namespace tuff::detail {
 // registry id indexes the table directly.
 struct Tables {
   Tables() { states.reserve(32768); }
-  std::vector<const Block *> blocks;
+  std::vector<Block *> blocks;
   std::vector<BlockState> states;
   phmap::flat_hash_map<std::string_view, const Block *, AnkerlStringHash>
       byName;
   std::deque<Block> owned; // blocks registered after startup (imported names)
   phmap::flat_hash_map<BlockState::Id, Extension> extensions;
+  std::vector<BlockBinderFn> binders;
 };
 
 std::recursive_mutex &tablesMutex() {
@@ -614,17 +613,14 @@ void registerBlock(Block &block) {
                                       block.definition_.packedOf(variant)));
   gStateData = table.states.data();
   gStateCount = static_cast<std::uint32_t>(table.states.size());
-  if (name == "minecraft:moving_piston")
-    markDynamicCollisionStateRange(block.firstState_, block.stateCount_);
-  bindBlockEntityType(block);
-  bindBlockBehaviours(block);
-  bindRandomTickBehaviour(block);
-  bindRedstoneBehaviours(block);
-  bindEntityBlockBehaviours(block);
-  bindInteractionBehaviours(block);
-  // 形状覆写槽位放在 `shapes.hpp` 的 `BlockShapeBehaviours` 里（`block.hpp` 不能
-  // 依赖 `VoxelShape`），因此必须在所有 `bind*` 之后单独绑定。
-  bindBlockShapeBehaviours(block);
+  const std::vector<BlockBinderFn> binders = table.binders;
+  for (BlockBinderFn fn : binders)
+    fn(block);
+}
+
+std::vector<Block *> snapshotMutableBlocks() {
+  std::scoped_lock lock(tablesMutex());
+  return tables().blocks;
 }
 
 std::uint32_t internState(const Block *block) {
@@ -646,6 +642,33 @@ const BlockLightProperties &Block::lightProperties(
 
 const BlockLightProperties &lightPropertiesOf(const BlockState &state) {
   return state.block().lightProperties(state.variant());
+}
+
+void registerBlockBinder(BlockBinderFn fn) {
+  if (!fn)
+    return;
+  std::scoped_lock lock(detail::tablesMutex());
+  auto &table = detail::tables();
+  if (std::find(table.binders.begin(), table.binders.end(), fn) !=
+      table.binders.end()) {
+    return;
+  }
+  table.binders.push_back(fn);
+  try {
+    const std::size_t existingCount = table.blocks.size();
+    for (std::size_t i = 0; i < existingCount; ++i)
+      fn(*table.blocks[i]);
+  } catch (...) {
+    // A nested registration may have appended a different binder.
+    std::erase(table.binders, fn);
+    throw;
+  }
+}
+
+std::vector<const Block *> registeredBlocks() {
+  std::scoped_lock lock(detail::tablesMutex());
+  const auto &blocks = detail::tables().blocks;
+  return {blocks.begin(), blocks.end()};
 }
 
 const Block *findBlockByName(std::string_view name) {
@@ -795,6 +818,7 @@ bool isSupportedBlock(const std::string &name) {
 std::size_t registeredStateCount() { return detail::gStateCount; }
 
 const std::vector<BlockRegistration> &blockRegistry() {
+  std::scoped_lock lock(detail::tablesMutex());
   static const std::vector<BlockRegistration> entries = [] {
     std::vector<BlockRegistration> result;
     for (const Block *block : detail::tables().blocks)

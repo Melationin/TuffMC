@@ -6,6 +6,7 @@
 // - 成员 `scheduler_`：按需启用的多线程世界生成调度器，直接共享同一张 `holders_` 表。
 
 #include "parallel_hashmap/phmap.h"
+#include "tuff/core/pos.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/chunk/chunk_section.hpp"
 #include "tuff/world/chunk/heightmap.hpp"
@@ -46,11 +47,6 @@ struct WorldGenSchedulerConfig {
   bool encodeResidencyRoot = true;      // false = skip encoding ProtoChunk -> nbt::RootTag on FULL completion (WorldChunkManager snapshots WorldChunk directly on save)
 };
 } // namespace worldgen
-
-inline std::uint64_t packChunkKey(int x, int z) noexcept {
-  return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
-         static_cast<std::uint32_t>(z);
-}
 
 inline ChunkTicketPos unpackChunkKey(std::uint64_t key) noexcept {
   return ChunkTicketPos{

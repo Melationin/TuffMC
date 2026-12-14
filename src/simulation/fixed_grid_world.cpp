@@ -1,0 +1,14 @@
+#include "tuff/simulation/fixed_grid_world.hpp"
+#include "tuff/simulation/redstone_core_pack.hpp"
+
+namespace tuff {
+
+static_assert(redstone_core::RedstoneCoreWorld<FixedGridWorld<16, 16>>);
+static_assert(sizeof(GridTraceEntry) > 0);
+static_assert(requires(BlockBehaviourTable<FixedGridWorld<16, 16>> &table) {
+  redstone_core::registerRedstoneCorePack(table);
+});
+
+int fixedGridWorldApiVersion() noexcept { return 1; }
+
+} // namespace tuff

@@ -12,7 +12,7 @@
 #include <string_view>
 #include <utility>
 
-#include "world/light/common.hpp"
+#include "tuff/core/hash.hpp"
 
 namespace tuff {
 namespace {
@@ -136,6 +136,17 @@ bool faceUnionCovers(std::span<const LightFaceRect> first,
   return true;
 }
 
+struct OpticalUInt64Hash {
+  std::size_t operator()(std::uint64_t x) const noexcept {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return static_cast<std::size_t>(x);
+  }
+};
+
 } // namespace
 
 namespace detail {
@@ -200,7 +211,7 @@ LightOpticalTable::LightOpticalTable() {
     for (std::size_t i = 0; i < unsupportedBlocks.size() && i < 40; ++i)
       std::fprintf(stderr, "  %s\n", unsupportedBlocks[i]->name().c_str());
   }
-  phmap::flat_hash_map<std::uint64_t, std::uint8_t, light_internal::UInt64Hash>
+  phmap::flat_hash_map<std::uint64_t, std::uint8_t, OpticalUInt64Hash>
       byOptics;
   for (BlockState::Id stateId = 0; stateId < detail::gStateCount; ++stateId) {
     const BlockState state = BlockState::fromId(stateId);

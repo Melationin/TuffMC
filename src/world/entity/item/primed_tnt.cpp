@@ -1,5 +1,6 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
+#include "tuff/simulation/simple_entity_kernels.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -60,42 +61,48 @@ LivingEntity *PrimedTnt::getOwner(World &world) const {
 }
 
 void PrimedTnt::tick(World &world) {
-  handlePortal(world);
-  if (!isNoGravity())
-    deltaMovement.y -= 0.04;
-  move(world, deltaMovement);
-  applyEffectsFromBlocks(world);
-  deltaMovement = deltaMovement * 0.98;
-  if (onGround)
-    deltaMovement = deltaMovement.multiply(0.7, -0.5, 0.7);
-  // World::tickEntities owns both the normal moved notification and the
-  // removal notification after tick(), including a same-tick cross-chunk
-  // disappearance. Notifying here would update the ledger twice.
-  --fuse;
-  if (fuse <= 0) {
-    discard();
-    if (world.rules.tntExplodes) {
-      // Matches PrimedTnt.USED_PORTAL_DAMAGE_CALCULATOR (PrimedTnt.java:41-53, 123-136).
-      static constexpr ExplosionDamageCalculator kUsedPortalDamageCalculator{
-          nullptr,
-          [](void *, const World &, Pos, const BlockState &state,
-             const FluidState &,
-             std::optional<float> defaultResistance) -> std::optional<float> {
-            return state.is(Blocks::NETHER_PORTAL) ? std::nullopt
-                                                   : defaultResistance;
-          },
-          [](void *, const World &, Pos, const BlockState &state,
-             float) -> bool { return !state.is(Blocks::NETHER_PORTAL); },
-      };
-      // Entity.getY(0.0625) scales by the TNT's bounding-box height.
-      world.explode(
-          this, {position.x, position.y + type().height * 0.0625, position.z},
-          explosionPower, false, nullptr, ExplosionInteraction::Tnt,
-          usedPortal ? &kUsedPortalDamageCalculator : nullptr);
+  struct WorldPrimedTntHooks {
+    World &world;
+    PrimedTnt &self;
+
+    void handlePortal() { self.handlePortal(world); }
+    bool isNoGravity() const { return self.isNoGravity(); }
+    Vec3 &deltaMovement() { return self.deltaMovement; }
+    void move(const Vec3 &movement) { self.move(world, movement); }
+    void applyEffectsFromBlocks() { self.applyEffectsFromBlocks(world); }
+    bool isOnGround() const { return self.onGround; }
+    // World::tickEntities owns both the normal moved notification and the
+    // removal notification after tick(), including a same-tick cross-chunk
+    // disappearance. Notifying here would update the ledger twice.
+    int decrementFuse() { return --self.fuse; }
+    void discard() { self.discard(); }
+    void explode() {
+      if (world.rules.tntExplodes) {
+        // Matches PrimedTnt.USED_PORTAL_DAMAGE_CALCULATOR (PrimedTnt.java:41-53, 123-136).
+        static constexpr ExplosionDamageCalculator kUsedPortalDamageCalculator{
+            nullptr,
+            [](void *, const World &, Pos, const BlockState &state,
+               const FluidState &,
+               std::optional<float> defaultResistance) -> std::optional<float> {
+              return state.is(Blocks::NETHER_PORTAL) ? std::nullopt
+                                                     : defaultResistance;
+            },
+            [](void *, const World &, Pos, const BlockState &state,
+               float) -> bool { return !state.is(Blocks::NETHER_PORTAL); },
+        };
+        // Entity.getY(0.0625) scales by the TNT's bounding-box height.
+        world.explode(
+            &self,
+            {self.position.x, self.position.y + self.type().height * 0.0625,
+             self.position.z},
+            self.explosionPower, false, nullptr, ExplosionInteraction::Tnt,
+            self.usedPortal ? &kUsedPortalDamageCalculator : nullptr);
+      }
     }
-  } else {
-    updateFluidInteraction(world);
-  }
+    void updateFluidInteraction() { self.updateFluidInteraction(world); }
+  };
+  static_assert(PrimedTntStepHooks<WorldPrimedTntHooks>);
+  stepPrimedTnt(WorldPrimedTntHooks{world, *this});
 }
 
 void PrimedTnt::addAdditionalSaveData(nbt::Tag &compound) const {

@@ -1,4 +1,5 @@
 #include "world/entity/internal.hpp"
+#include "tuff/simulation/simple_entity_kernels.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/world/item/bundle.hpp"
@@ -48,14 +49,12 @@ void ItemEntity::syncDataFields() {
 }
 
 void ItemEntity::setFluidMovement(double multiplier) {
-  deltaMovement.x *= multiplier;
-  deltaMovement.y += deltaMovement.y < 0.06 ? 5.0e-4 : 0.0;
-  deltaMovement.z *= multiplier;
+  applyItemFluidMovement(deltaMovement, multiplier);
 }
 
 bool ItemEntity::isMergable() const {
-  return !isRemoved() && pickupDelay != 32767 && age != -32768 && age < 6000 &&
-         item.count < item.maxStackSize();
+  return isItemStackMergable(isRemoved(), pickupDelay, age, item.count,
+                             item.maxStackSize());
 }
 
 namespace {
@@ -399,66 +398,61 @@ void ItemEntity::playerTouch(World &world, ServerPlayer &player) {
 }
 
 void ItemEntity::tick(World &world) {
-  if (item.empty()) {
-    discard();
-    return;
-  }
-  baseTick(world);
-  if (isRemoved())
-    return;
-  if (pickupDelay > 0 && pickupDelay != 32767)
-    --pickupDelay;
-  oldPosition = position;
-  if (isInWater(world) && fluidHeight(world, false) > 0.1)
-    setFluidMovement(0.99);
-  else if (isInLava(world) && fluidHeight(world, true) > 0.1)
-    setFluidMovement(0.95);
-  else if (!isNoGravity())
-    deltaMovement.y -= 0.04;
-  if (isRemoved())
-    return;
-  noPhysics = !world.noCollision(boundingBox().deflate(1.0e-7));
-  if (noPhysics)
-    moveTowardsClosestSpace(
-        world, position.x, (boundingBox().minY + boundingBox().maxY) / 2.0,
-        position.z);
-  if (onGround && deltaMovement.horizontalDistanceSqr() <= 1.0e-5 &&
-      (tickCount + id) % 4 != 0) {
-    applyEffectsFromBlocksForLastMovements(world);
-  } else {
-    move(world, deltaMovement);
-    if (position.x != oldPosition.x || position.y != oldPosition.y ||
-        position.z != oldPosition.z)
-      world.wakeHopperItemWatchers(position);
-    applyEffectsFromBlocks(world);
-    if (isRemoved())
-      return;
-    double friction = 0.98;
-    if (onGround) {
-      friction =
-          blockMetadata(
-              world.getBlock(getBlockPosBelowThatAffectsMyMovement(world)))
-              .friction *
-          0.98;
+  struct WorldItemEntityHooks {
+    World &world;
+    ItemEntity &self;
+
+    bool isItemEmpty() const { return self.item.empty(); }
+    void discard() { self.discard(); }
+    void baseTick() { self.baseTick(world); }
+    bool isRemoved() const { return self.isRemoved(); }
+    int &pickupDelay() { return self.pickupDelay; }
+    Vec3 captureOldPosition() {
+      self.oldPosition = self.position;
+      return self.oldPosition;
     }
-    deltaMovement = deltaMovement.multiply(friction, 0.98, friction);
-    if (onGround && deltaMovement.y < 0)
-      deltaMovement.y *= -0.5;
-  }
-  bool moved = static_cast<int>(std::floor(oldPosition.x)) !=
-                   static_cast<int>(std::floor(position.x)) ||
-               static_cast<int>(std::floor(oldPosition.y)) !=
-                   static_cast<int>(std::floor(position.y)) ||
-               static_cast<int>(std::floor(oldPosition.z)) !=
-                   static_cast<int>(std::floor(position.z));
-  int rate = moved ? 2 : 40;
-  if (tickCount % rate == 0 && isMergable())
-    mergeWithNeighbours(world);
-  if (age != -32768)
-    ++age;
-  updateFluidInteraction(world);
-  if (age >= 6000)
-    discard();
+    bool isInWaterAboveThreshold() const {
+      return self.isInWater(world) && self.fluidHeight(world, false) > 0.1;
+    }
+    bool isInLavaAboveThreshold() const {
+      return self.isInLava(world) && self.fluidHeight(world, true) > 0.1;
+    }
+    bool isNoGravity() const { return self.isNoGravity(); }
+    Vec3 &deltaMovement() { return self.deltaMovement; }
+    bool refreshNoPhysics() {
+      self.noPhysics = !world.noCollision(self.boundingBox().deflate(1.0e-7));
+      return self.noPhysics;
+    }
+    void pushOutOfBlocks() {
+      const Aabb box = self.boundingBox();
+      self.moveTowardsClosestSpace(world, self.position.x,
+                                   (box.minY + box.maxY) / 2.0,
+                                   self.position.z);
+    }
+    bool isOnGround() const { return self.onGround; }
+    int tickCount() const { return self.tickCount; }
+    int entityId() const { return self.id; }
+    void applyEffectsFromBlocksForLastMovements() {
+      self.applyEffectsFromBlocksForLastMovements(world);
+    }
+    void move(const Vec3 &movement) { self.move(world, movement); }
+    Vec3 position() const { return self.position; }
+    void onPositionMoved(const Vec3 &pos) {
+      world.wakeHopperItemWatchers(pos);
+    }
+    void applyEffectsFromBlocks() { self.applyEffectsFromBlocks(world); }
+    double groundFriction() const {
+      return blockMetadata(
+                 world.getBlock(self.getBlockPosBelowThatAffectsMyMovement(world)))
+          .friction;
+    }
+    bool isMergable() const { return self.isMergable(); }
+    void mergeWithNeighbours() { self.mergeWithNeighbours(world); }
+    int &age() { return self.age; }
+    void updateFluidInteraction() { self.updateFluidInteraction(world); }
+  };
+  static_assert(ItemEntityStepHooks<WorldItemEntityHooks>);
+  stepItemEntity(WorldItemEntityHooks{world, *this});
 }
 
 void ItemEntity::addAdditionalSaveData(nbt::Tag &compound) const {
