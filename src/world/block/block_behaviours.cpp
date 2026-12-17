@@ -15,6 +15,24 @@ const detail::GameplayBindingsAutoRegister kGameplayBindings;
 } // namespace
 namespace detail {
 
+void bindBlockTransformOverrides(Block &block) {
+  auto &b = block.behaviours_;
+  if (block.isStairs()) {
+    b.rotate = &stairsRotate;
+    b.mirror = &stairsMirror;
+  } else if (block.isDoor()) {
+    b.rotate = &doorRotate;
+    b.mirror = &doorMirror;
+  } else if (block.isTrapdoor() || block.isFenceGate()) {
+    b.rotate = &horizontalRotate;
+    b.mirror = &horizontalMirror;
+  } else if (block.isFence() || block.isWall() || block.isIronBars()) {
+    b.rotate = &crossCollisionRotate;
+    b.mirror = &crossCollisionMirror;
+  }
+  // 其余方块沿用 bindBlockBehaviours 里登记的默认通用变换。
+}
+
 void bindBlockBehaviours(Block &block) {
   auto &b = block.behaviours_;
   if (block.isLeaves()) {

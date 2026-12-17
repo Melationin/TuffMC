@@ -1,4 +1,6 @@
 #include "tuff/world/block/entity/containers.hpp"
+#include "world/block/blocks/mechanism_world_traits.hpp"
+#include "tuff/simulation/blocks/mechanism_misc_core.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/block/bonemeal.hpp"
 #include "tuff/world/block/copper_family.hpp"
@@ -1171,19 +1173,6 @@ void attachSleepWatchers(World &world, Pos pos,
   if (!src.valid() && !aboveState.is(Blocks::COMPOSTER) &&
       !doesAboveBlockBlockHopperSuck(world, abovePos, aboveState)) {
     registerHopperSuckItemWatchers(world, pos, hopper);
-  }
-}
-
-void updateHopperEnabledState(World &world, Pos pos, const BlockState &state) {
-  const bool shouldBeEnabled = !world.hasNeighborSignal(pos);
-  const bool currentlyEnabled = state.getView("enabled", "true") == "true";
-  if (shouldBeEnabled != currentlyEnabled) {
-    world.setBlock(pos, state.with("enabled", shouldBeEnabled ? "true" : "false"),
-                   2);
-  }
-  if (auto hopper = hopperEntityAt(world, pos)) {
-    if (shouldBeEnabled)
-      hopper->wake(world);
   }
 }
 
@@ -2610,40 +2599,10 @@ void chestAffectRemoval(World &world, Pos pos, const BlockState &state,
 }
 
 BlockState chestUpdateShape(World &world, Pos pos, const BlockState &state,
-                            Direction direction, Pos,
+                            Direction direction, Pos neighborPos,
                             const BlockState &neighbor) {
-  if (waterloggedOf(state))
-    world.scheduleFluidTick(pos, Fluids::water(), 5);
-  BlockState updated = state;
-  const bool isHorizontal =
-      direction == Direction::North || direction == Direction::South ||
-      direction == Direction::West || direction == Direction::East;
-  if (canChestsConnect(world, state, neighbor) && isHorizontal) {
-    const std::string_view neighbourType = neighbor.getView("type", "single");
-    if (state.getView("type", "single") == "single" &&
-        neighbourType != "single" &&
-        state.getView("facing") == neighbor.getView("facing") &&
-        chestConnectedDirection(neighbor) == opposite(direction)) {
-      updated = state.with("type", neighbourType == "left" ? "right" : "left");
-    }
-  } else if (state.getView("type", "single") != "single" &&
-             chestConnectedDirection(state) == direction) {
-    updated = state.with("type", "single");
-  }
-  if (world.hasTag(state, BlockTag::CopperChests) &&
-      world.hasTag(neighbor, BlockTag::CopperChests)) {
-    if (updated.getView("type", "single") != "single" &&
-        chestConnectedDirection(updated) == direction) {
-      BlockState synced = neighbor.block().defaultState();
-      for (const auto &prop :
-           updated.block().stateDefinition().properties()) {
-        if (synced.hasProperty(prop.name()))
-          synced = synced.with(prop.name(), updated.getView(prop.name()));
-      }
-      return synced;
-    }
-  }
-  return updated;
+  return mechanism_sim::chestUpdateShapeT(world, pos, state, direction,
+                                          neighborPos, neighbor);
 }
 
 void chestTick(World &world, Pos pos, const BlockState &state, Random &) {
@@ -2715,16 +2674,9 @@ void dispenserAffectRemoval(World &world, Pos pos, const BlockState &state,
 }
 
 void dispenserNeighborChanged(World &world, Pos pos, const BlockState &state,
-                              const BlockRef &, bool) {
-  const bool powered = world.hasNeighborSignal(pos) ||
-                       world.hasNeighborSignal(pos.relative(Direction::Up));
-  const bool triggered = state.getView("triggered", "false") == "true";
-  if (powered && !triggered) {
-    world.scheduleTick(pos, state.block(), 4);
-    world.setBlock(pos, state.with("triggered", "true"), 2);
-  } else if (!powered && triggered) {
-    world.setBlock(pos, state.with("triggered", "false"), 2);
-  }
+                              const BlockRef &source, bool movedByPiston) {
+  mechanism_sim::dispenserNeighborChangedT(world, pos, state, source,
+                                           movedByPiston);
 }
 
 namespace {
@@ -4581,21 +4533,9 @@ void crafterAffectRemoval(World &world, Pos pos, const BlockState &state, bool) 
 }
 
 void crafterNeighborChanged(World &world, Pos pos, const BlockState &state,
-                            const BlockRef &, bool) {
-  const bool shouldTrigger = world.hasNeighborSignal(pos);
-  const bool isTriggered = state.getView("triggered", "false") == "true";
-  auto crafter = crafterEntityAt(world, pos);
-  if (shouldTrigger && !isTriggered) {
-    world.scheduleTick(pos, state.block(), 4);
-    world.setBlock(pos, state.with("triggered", "true"), 2);
-    if (crafter)
-      crafter->triggered = true;
-  } else if (!shouldTrigger && isTriggered) {
-    world.setBlock(
-        pos, state.with("triggered", "false").with("crafting", "false"), 2);
-    if (crafter)
-      crafter->triggered = false;
-  }
+                            const BlockRef &source, bool movedByPiston) {
+  mechanism_sim::crafterNeighborChangedT(world, pos, state, source,
+                                         movedByPiston);
 }
 
 void crafterTick(World &world, Pos pos, const BlockState &state, Random &) {
@@ -4642,10 +4582,8 @@ void crafterServerTick(World &world, Pos pos, const BlockState &state,
 }
 
 void hopperOnPlace(World &world, Pos pos, const BlockState &state,
-                   const BlockState &oldState, bool) {
-  ensureContainerBlockEntity(world, pos, state);
-  if (!oldState.sameBlock(state))
-    updateHopperEnabledState(world, pos, state);
+                   const BlockState &oldState, bool movedByPiston) {
+  mechanism_sim::hopperOnPlaceT(world, pos, state, oldState, movedByPiston);
 }
 
 void hopperAffectRemoval(World &world, Pos pos, const BlockState &state, bool) {
@@ -4653,10 +4591,9 @@ void hopperAffectRemoval(World &world, Pos pos, const BlockState &state, bool) {
 }
 
 void hopperNeighborChanged(World &world, Pos pos, const BlockState &state,
-                           const BlockRef &, bool) {
-  updateHopperEnabledState(world, pos, state);
-  if (auto hopper = hopperEntityAt(world, pos))
-    hopper->wake(world);
+                           const BlockRef &source, bool movedByPiston) {
+  mechanism_sim::hopperNeighborChangedT(world, pos, state, source,
+                                        movedByPiston);
 }
 
 void hopperEntityInside(World &world, Pos pos, const BlockState &state,
@@ -4676,16 +4613,12 @@ void hopperEntityInside(World &world, Pos pos, const BlockState &state,
 }
 
 void composterOnPlace(World &world, Pos pos, const BlockState &state,
-                      const BlockState &, bool) {
-  if (composterLevelOf(state) == 7)
-    world.scheduleTick(pos, state.block(), 20);
+                      const BlockState &oldState, bool movedByPiston) {
+  mechanism_sim::composterOnPlaceT(world, pos, state, oldState, movedByPiston);
 }
 
 void composterTick(World &world, Pos pos, const BlockState &state, Random &) {
-  if (composterLevelOf(state) == 7) {
-    world.setBlock(pos, state.with("level", "8"), 3);
-    world.updateNeighbourForOutputSignal(pos, state.block());
-  }
+  mechanism_sim::composterTickT(world, pos, state);
 }
 
 bool isCompostableItem(std::string_view itemId) {

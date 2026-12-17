@@ -6,10 +6,10 @@
 // 不能靠通用推断。
 #include "world/block/block_transform_overrides.hpp"
 
-#include "world/level/internal.hpp"
+#include "tuff/core/pos.hpp"
+#include "tuff/world/block/block.hpp"
 #include "tuff/world/block/block_transform.hpp"
 
-#include <string>
 #include <string_view>
 
 namespace tuff {
@@ -19,6 +19,12 @@ BlockState blockTransformRotateGeneric(const BlockState &input,
 BlockState blockTransformMirrorGeneric(const BlockState &input, Mirror mirror);
 } // namespace detail
 namespace {
+
+Direction facingDirectionOf(const BlockState &state,
+                              Direction fallback = Direction::North) noexcept {
+  return static_cast<Direction>(
+      facingOf(state, static_cast<Facing>(fallback)));
+}
 
 void setShape(BlockState &state, std::string_view shape) {
   const Property *prop = state.block().stateDefinition().find("shape");
@@ -40,9 +46,13 @@ void setHinge(BlockState &state, std::string_view hinge) {
   state = state.with(std::string_view("hinge"), hinge);
 }
 
+} // namespace
+
+namespace detail {
+
 // 对应 StairBlock.rotate：只旋转 FACING。
 BlockState stairsRotate(const BlockState &state, Rotation rotation) {
-  const Direction f = directionOf(state, Direction::North);
+  const Direction f = facingDirectionOf(state, Direction::North);
   const Direction next = rotateDirection(f, rotation);
   return state.with(std::string_view("facing"), directionName(next));
 }
@@ -54,7 +64,7 @@ BlockState stairsRotate(const BlockState &state, Rotation rotation) {
 //                                INNER_* 与 STRAIGHT 保持不变（原版的非对称点）。
 //   其它情况落到 super.mirror，即通用 facing 镜像。
 BlockState stairsMirror(const BlockState &state, Mirror mirror) {
-  const Direction facing = directionOf(state, Direction::North);
+  const Direction facing = facingDirectionOf(state, Direction::North);
   const std::string_view shape = state.getView("shape", "straight");
   const bool facingZ =
       facing == Direction::North || facing == Direction::South;
@@ -80,12 +90,12 @@ BlockState stairsMirror(const BlockState &state, Mirror mirror) {
     // STRAIGHT / INNER_LEFT / INNER_RIGHT 保持不变。
     return next;
   }
-  return detail::blockTransformMirrorGeneric(state, mirror);
+  return blockTransformMirrorGeneric(state, mirror);
 }
 
 // 对应 DoorBlock.rotate：只旋转 FACING。
 BlockState doorRotate(const BlockState &state, Rotation rotation) {
-  const Direction f = directionOf(state, Direction::North);
+  const Direction f = facingDirectionOf(state, Direction::North);
   const Direction next = rotateDirection(f, rotation);
   return state.with(std::string_view("facing"), directionName(next));
 }
@@ -95,7 +105,7 @@ BlockState doorRotate(const BlockState &state, Rotation rotation) {
 BlockState doorMirror(const BlockState &state, Mirror mirror) {
   if (mirror == Mirror::None)
     return state;
-  const Direction facing = directionOf(state, Direction::North);
+  const Direction facing = facingDirectionOf(state, Direction::North);
   auto next = doorRotate(state, mirrorRotationOf(facing, mirror));
   const std::string_view hinge = next.getView("hinge", "left");
   setHinge(next, hinge == "left" ? "right" : "left");
@@ -106,47 +116,27 @@ BlockState doorMirror(const BlockState &state, Mirror mirror) {
 // 与通用实现一致；这里显式登记以固定“族级覆写先于通用层”的顺序，
 // 并避免将来通用层改动时静默改变这两族的行为。
 BlockState horizontalRotate(const BlockState &state, Rotation rotation) {
-  const Direction f = directionOf(state, Direction::North);
+  const Direction f = facingDirectionOf(state, Direction::North);
   const Direction next = rotateDirection(f, rotation);
   return state.with(std::string_view("facing"), directionName(next));
 }
 
 BlockState horizontalMirror(const BlockState &state, Mirror mirror) {
-  const Direction facing = directionOf(state, Direction::North);
+  const Direction facing = facingDirectionOf(state, Direction::North);
   return horizontalRotate(state, mirrorRotationOf(facing, mirror));
 }
 
 // 对应 CrossCollisionBlock.rotate/mirror（栅栏 / 墙 / 铁栏杆共用）。
 BlockState crossCollisionRotate(const BlockState &state, Rotation rotation) {
-  return detail::blockTransformRotateGeneric(state, rotation);
+  return blockTransformRotateGeneric(state, rotation);
 }
 
 BlockState crossCollisionMirror(const BlockState &state, Mirror mirror) {
   if (mirror == Mirror::None)
     return state;
-  return detail::blockTransformMirrorGeneric(state, mirror);
+  return blockTransformMirrorGeneric(state, mirror);
 }
 
-} // namespace
-
-namespace detail {
-void bindBlockTransformOverrides(Block &block) {
-  auto &b = block.behaviours_;
-  if (block.isStairs()) {
-    b.rotate = &stairsRotate;
-    b.mirror = &stairsMirror;
-  } else if (block.isDoor()) {
-    b.rotate = &doorRotate;
-    b.mirror = &doorMirror;
-  } else if (block.isTrapdoor() || block.isFenceGate()) {
-    b.rotate = &horizontalRotate;
-    b.mirror = &horizontalMirror;
-  } else if (block.isFence() || block.isWall() || block.isIronBars()) {
-    b.rotate = &crossCollisionRotate;
-    b.mirror = &crossCollisionMirror;
-  }
-  // 其余方块沿用 bindBlockBehaviours 里登记的默认通用变换。
-}
 } // namespace detail
 
 } // namespace tuff

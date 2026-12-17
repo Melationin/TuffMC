@@ -4,7 +4,9 @@
 
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
+#include "world/block/blocks/building_world_traits.hpp"
 #include "tuff/core/shapes.hpp"
+#include "tuff/simulation/blocks/sign_and_copper_core.hpp"
 #include "tuff/world/block/copper_family.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/mob.hpp"
@@ -24,12 +26,8 @@ namespace tuff {
 namespace {
 
 // ---------------------------------------------------------------------------
-// 通用几何与水淹辅助
+// 通用几何与角度辅助
 // ---------------------------------------------------------------------------
-bool isBlockSolidForSign(const BlockState &state) {
-  return blocksMotion(state) || state.block().metadata().forceSolid;
-}
-
 bool isHorizontalDir(Direction d) noexcept {
   return d == Direction::North || d == Direction::South ||
          d == Direction::West || d == Direction::East;
@@ -88,14 +86,6 @@ int rotationSegmentCardinalAxis(int segment) noexcept {
   if (segment == 4 || segment == 12)
     return 0; // East / West -> X
   return -1;
-}
-
-void scheduleWaterloggedFluidTick(World &world, Pos pos,
-                                  const BlockState &state) {
-  if (waterloggedOf(state)) {
-    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
-                            Fluids::water().tickDelay());
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -159,32 +149,27 @@ const Block *wallHangingSignForCeiling(const Block &ceiling) {
   return it != kMap.end() ? it->second : nullptr;
 }
 
-bool standingSignCanSurvive(World &world, Pos pos, const BlockState &) {
-  return isBlockSolidForSign(world.getBlock(pos.relative(Direction::Down)));
+bool standingSignCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return building_sim::standingSignCanSurviveT(world, pos, state);
 }
 
 BlockState standingSignUpdateShape(World &world, Pos pos,
                                    const BlockState &state, Direction direction,
-                                   Pos, const BlockState &) {
-  scheduleWaterloggedFluidTick(world, pos, state);
-  return (direction == Direction::Down &&
-          !standingSignCanSurvive(world, pos, state))
-             ? airState()
-             : state;
+                                   Pos neighborPos,
+                                   const BlockState &neighbor) {
+  return building_sim::standingSignUpdateShapeT(world, pos, state, direction,
+                                                neighborPos, neighbor);
 }
 
 bool wallSignCanSurvive(World &world, Pos pos, const BlockState &state) {
-  const Direction facing = directionOf(state, Direction::North);
-  return isBlockSolidForSign(world.getBlock(pos.relative(opposite(facing))));
+  return building_sim::wallSignCanSurviveT(world, pos, state);
 }
 
 BlockState wallSignUpdateShape(World &world, Pos pos, const BlockState &state,
-                               Direction direction, Pos, const BlockState &) {
-  scheduleWaterloggedFluidTick(world, pos, state);
-  return (opposite(direction) == directionOf(state, Direction::North) &&
-          !wallSignCanSurvive(world, pos, state))
-             ? airState()
-             : state;
+                               Direction direction, Pos neighborPos,
+                               const BlockState &neighbor) {
+  return building_sim::wallSignUpdateShapeT(world, pos, state, direction,
+                                            neighborPos, neighbor);
 }
 
 std::optional<BlockState>
@@ -231,69 +216,32 @@ standingSignGetStateForPlacement(World &world, const Block &block,
   return std::nullopt;
 }
 
-bool ceilingHangingSignCanSurvive(World &world, Pos pos, const BlockState &) {
-  const Pos abovePos = pos.relative(Direction::Up);
-  const BlockState aboveState = world.getBlock(abovePos);
-  // 26.1 `CeilingHangingSignBlock` 与 `WallHangingSignBlock` 无碰撞体积但覆写了
-  // `getBlockSupportShape` 返回轮廓，使其底面始终满足 `SupportType.CENTER`。
-  if (world.hasBlockTag(aboveState, "minecraft:all_hanging_signs")
-          .value_or(false)) {
-    return true;
-  }
-  if (aboveState.block().isLeaves())
-    return false;
-  return faceSturdy(world, abovePos, aboveState, Direction::Down,
-                    SupportType::Center);
+bool ceilingHangingSignCanSurvive(World &world, Pos pos,
+                                  const BlockState &state) {
+  return building_sim::ceilingHangingSignCanSurviveT(world, pos, state);
 }
 
 BlockState ceilingHangingSignUpdateShape(World &world, Pos pos,
                                          const BlockState &state,
-                                         Direction direction, Pos,
-                                         const BlockState &) {
-  scheduleWaterloggedFluidTick(world, pos, state);
-  return (direction == Direction::Up &&
-          !ceilingHangingSignCanSurvive(world, pos, state))
-             ? airState()
-             : state;
-}
-
-bool wallHangingSignCanAttachTo(World &world, Pos attachPos,
-                                Direction attachFace, Direction selfFacing) {
-  const BlockState attachState = world.getBlock(attachPos);
-  if (world.hasBlockTag(attachState, "minecraft:wall_hanging_signs")
-          .value_or(false)) {
-    return axisOfDir(directionOf(attachState, Direction::North)) ==
-           axisOfDir(selfFacing);
-  }
-  if (attachState.block().isLeaves())
-    return false;
-  return faceSturdy(world, attachPos, attachState, attachFace,
-                    SupportType::Full);
+                                         Direction direction, Pos neighborPos,
+                                         const BlockState &neighbor) {
+  return building_sim::ceilingHangingSignUpdateShapeT(
+      world, pos, state, direction, neighborPos, neighbor);
 }
 
 // 对应 `WallHangingSignBlock.canPlace`（`WallHangingSignBlock.java:108-119`）。
 // 注意：26.1 原版 `WallHangingSignBlock` **未覆写** `canSurvive`（继承 `BlockBehaviour` 返回 true），
 // 因此已放置的墙挂牌在侧面方块被拆掉后不会自动掉落；仅在放置阶段校验 `canPlace`。
 bool wallHangingSignCanPlace(World &world, Pos pos, const BlockState &state) {
-  const Direction facing = directionOf(state, Direction::North);
-  const Direction cw = detail::clockwise(facing);
-  const Direction ccw = detail::counterClockwise(facing);
-  return wallHangingSignCanAttachTo(world, pos.relative(cw), ccw, facing) ||
-         wallHangingSignCanAttachTo(world, pos.relative(ccw), cw, facing);
+  return building_sim::wallHangingSignCanPlaceT(world, pos, state);
 }
 
 BlockState wallHangingSignUpdateShape(World &world, Pos pos,
                                       const BlockState &state,
-                                      Direction direction, Pos,
-                                      const BlockState &) {
-  scheduleWaterloggedFluidTick(world, pos, state);
-  const Direction cw =
-      detail::clockwise(directionOf(state, Direction::North));
-  if (axisOfDir(direction) == axisOfDir(cw) &&
-      !state.block().canSurvive(world, pos, state)) {
-    return airState();
-  }
-  return state;
+                                      Direction direction, Pos neighborPos,
+                                      const BlockState &neighbor) {
+  return building_sim::wallHangingSignUpdateShapeT(world, pos, state, direction,
+                                                   neighborPos, neighbor);
 }
 
 std::optional<BlockState>
@@ -393,10 +341,11 @@ copperGolemStatueGetStateForPlacement(World &world, const Block &block,
 }
 
 BlockState copperGolemStatueUpdateShape(World &world, Pos pos,
-                                        const BlockState &state, Direction, Pos,
-                                        const BlockState &) {
-  scheduleWaterloggedFluidTick(world, pos, state);
-  return state;
+                                        const BlockState &state, Direction dir,
+                                        Pos neighborPos,
+                                        const BlockState &neighbor) {
+  return building_sim::copperGolemStatueUpdateShapeT(world, pos, state, dir,
+                                                     neighborPos, neighbor);
 }
 
 bool isAxeStack(const ItemStack *held) noexcept {
@@ -485,26 +434,22 @@ lightningRodGetStateForPlacement(World &world, const Block &block,
 }
 
 void lightningRodOnPlace(World &world, Pos pos, const BlockState &state,
-                         const BlockState &oldState, bool) {
-  if (!state.sameBlock(oldState) && poweredOf(state) &&
-      !world.hasScheduledTick(pos, state.block())) {
-    world.scheduleTick(pos, state.block(), 8);
-  }
+                         const BlockState &oldState, bool movedByPiston) {
+  building_sim::lightningRodOnPlaceT(world, pos, state, oldState,
+                                     movedByPiston);
 }
 
 void lightningRodAffectRemoval(World &world, Pos pos, const BlockState &state,
-                               bool) {
-  if (poweredOf(state)) {
-    const Direction front = opposite(directionOf(state, Direction::Up));
-    world.updateNeighborsAt(pos.relative(front), state.block());
-  }
+                               bool movedByPiston) {
+  building_sim::lightningRodAffectRemovalT(world, pos, state, movedByPiston);
 }
 
 BlockState lightningRodUpdateShape(World &world, Pos pos,
-                                   const BlockState &state, Direction, Pos,
-                                   const BlockState &) {
-  scheduleWaterloggedFluidTick(world, pos, state);
-  return state;
+                                   const BlockState &state, Direction dir,
+                                   Pos neighborPos,
+                                   const BlockState &neighbor) {
+  return building_sim::lightningRodUpdateShapeT(world, pos, state, dir,
+                                                neighborPos, neighbor);
 }
 
 } // namespace

@@ -56,6 +56,9 @@ template <class W> struct BlockSimulationBehaviours {
   using GetDirectSignalFn = int (*)(const W &world, Pos pos,
                                     const BlockState &state,
                                     Direction direction);
+  using GetAnalogOutputSignalFn = int (*)(W &world, Pos pos,
+                                          const BlockState &state,
+                                          Direction direction);
 
   OnPlaceFn onPlace = nullptr;
   AffectRemovalFn affectNeighborsAfterRemoval = nullptr;
@@ -67,6 +70,7 @@ template <class W> struct BlockSimulationBehaviours {
   IsSignalSourceFn isSignalSource = nullptr;
   GetSignalFn getSignal = nullptr;
   GetDirectSignalFn getDirectSignal = nullptr;
+  GetAnalogOutputSignalFn getAnalogOutputSignal = nullptr;
   BehaviourSupport support = BehaviourSupport::Unavailable;
 
   [[nodiscard]] constexpr bool hasAnyCallback() const noexcept {
@@ -74,7 +78,8 @@ template <class W> struct BlockSimulationBehaviours {
            neighborChanged != nullptr || updateShape != nullptr ||
            updateIndirectNeighbourShapes != nullptr || tick != nullptr ||
            triggerEvent != nullptr || isSignalSource != nullptr ||
-           getSignal != nullptr || getDirectSignal != nullptr;
+           getSignal != nullptr || getDirectSignal != nullptr ||
+           getAnalogOutputSignal != nullptr;
   }
 };
 
@@ -318,6 +323,22 @@ public:
     return (entry.support == BehaviourSupport::Implemented &&
             entry.getDirectSignal != nullptr)
                ? entry.getDirectSignal(world, pos, state, direction)
+               : 0;
+  }
+
+  [[nodiscard]] bool hasAnalogOutputSignal(const Block &block) const noexcept {
+    const auto &entry = entryFor(block);
+    return entry.support == BehaviourSupport::Implemented &&
+           entry.getAnalogOutputSignal != nullptr;
+  }
+
+  [[nodiscard]] int getAnalogOutputSignal(
+      W &world, Pos pos, const BlockState &state, Direction direction,
+      UnavailableBehaviourPolicy policy = UnavailableBehaviourPolicy::Throw) const {
+    const auto &entry = resolveForDispatch(state.block(), policy);
+    return (entry.support == BehaviourSupport::Implemented &&
+            entry.getAnalogOutputSignal != nullptr)
+               ? entry.getAnalogOutputSignal(world, pos, state, direction)
                : 0;
   }
 

@@ -224,31 +224,7 @@ void bindBlockShapeBehaviours(Block &block) {
   }
 }
 } // namespace detail
-bool blocksMotion(const BlockState &state) {
-  if (state.isSchemaState())
-    return stateBlocksMotion(state);
-  if (blockMetadata(state).forceSolid || state.block().isFenceGate())
-    return true;
-  // TODO: forceSolidOff has no registered user yet.
-  const VoxelShape &shape = collisionShape(state);
-  if (shape.empty())
-    return false;
-  double x0 = 16.0, y0 = 16.0, z0 = 16.0, x1 = 0.0, y1 = 0.0, z1 = 0.0;
-  for (const ShapeBox &box : shape) {
-    x0 = std::min(x0, box.x0);
-    y0 = std::min(y0, box.y0);
-    z0 = std::min(z0, box.z0);
-    x1 = std::max(x1, box.x1);
-    y1 = std::max(y1, box.y1);
-    z1 = std::max(z1, box.z1);
-  }
-  const double xs = (x1 - x0) / 16.0;
-  const double ys = (y1 - y0) / 16.0;
-  const double zs = (z1 - z0) / 16.0;
-  return (xs + ys + zs) / 3.0 >= 0.7291666666666666 || ys >= 1.0;
-}
 namespace {
-bool wall(const BlockState &s) { return isWallBlock(s); }
 const VoxelShape &fullCubeShape() {
   static const VoxelShape shape{ShapeBox{0.0, 0.0, 0.0, 16.0, 16.0, 16.0}};
   return shape;
@@ -348,76 +324,6 @@ bool coralCanSurvive(World &w, Pos p, const BlockState &state) {
   const auto support = p.relative(opposite(facing));
   return faceSturdy(w, support, w.getBlock(support), facing);
 }
-namespace {
-bool isHorizontalDir(Direction d) {
-  return d == Direction::North || d == Direction::South ||
-         d == Direction::East || d == Direction::West;
-}
-
-int horizontalAxis(Direction d) {
-  return (d == Direction::East || d == Direction::West) ? 0
-         : (d == Direction::North || d == Direction::South) ? 2
-                                                            : 1;
-}
-
-Direction counterClockWise(Direction d) {
-  switch (d) {
-  case Direction::North:
-    return Direction::West;
-  case Direction::West:
-    return Direction::South;
-  case Direction::South:
-    return Direction::East;
-  case Direction::East:
-    return Direction::North;
-  default:
-    return d;
-  }
-}
-
-BlockState computeStairShape(World &w, Pos p, const BlockState &s,
-                             Direction *overrideDir,
-                             const BlockState *overrideState) {
-  const auto neighborAt = [&](Direction d) -> BlockState {
-    if (overrideDir && overrideState && d == *overrideDir)
-      return *overrideState;
-    return w.getBlock(p.relative(d));
-  };
-  const Direction facing = directionFromString(s.getView("facing", "north"));
-  const auto half = s.getView("half", "bottom");
-  const auto canTakeShape = [&](Direction neighbourDir) {
-    const BlockState ns = neighborAt(neighbourDir);
-    return !ns.block().isStairs() ||
-           directionFromString(ns.getView("facing", "north")) != facing ||
-           ns.getView("half", "bottom") != half;
-  };
-  const BlockState behindState = neighborAt(facing);
-  if (behindState.block().isStairs() &&
-      half == behindState.getView("half", "bottom")) {
-    const Direction behindFacing =
-        directionFromString(behindState.getView("facing", "north"));
-    if (horizontalAxis(behindFacing) != horizontalAxis(facing) &&
-        canTakeShape(opposite(behindFacing))) {
-      return s.with("shape", behindFacing == counterClockWise(facing)
-                                 ? "outer_left"
-                                 : "outer_right");
-    }
-  }
-  const BlockState frontState = neighborAt(opposite(facing));
-  if (frontState.block().isStairs() &&
-      half == frontState.getView("half", "bottom")) {
-    const Direction frontFacing =
-        directionFromString(frontState.getView("facing", "north"));
-    if (horizontalAxis(frontFacing) != horizontalAxis(facing) &&
-        canTakeShape(frontFacing)) {
-      return s.with("shape", frontFacing == counterClockWise(facing)
-                                 ? "inner_left"
-                                 : "inner_right");
-    }
-  }
-  return s.with("shape", "straight");
-}
-} // namespace
 
 bool isSuffocating(const World &world, Pos pos, const BlockState &state) {
   if (state.isAir())
@@ -470,55 +376,33 @@ BlockState wallUpdateShape(World &w, Pos p, const BlockState &s,
 
 BlockState fenceUpdateShape(World &w, Pos p, const BlockState &s,
                             Direction changed) {
-  return fenceUpdateShape(w, p, s, changed, w.getBlock(p.relative(changed)));
+  return fenceUpdateShapeT(w, p, s, changed);
 }
 
 BlockState fenceUpdateShape(World &w, Pos p, const BlockState &s,
                             Direction changed,
                             const BlockState &capturedNeighbor) {
-  if (!isHorizontalDir(changed))
-    return s;
-  const bool sameFence =
-      w.hasBlockTag(capturedNeighbor, "minecraft:fences").value_or(false) &&
-      w.hasBlockTag(capturedNeighbor, "minecraft:wooden_fences").value_or(false) ==
-          w.hasBlockTag(s, "minecraft:wooden_fences").value_or(false);
-  const bool gate =
-      fenceGateConnectsToDirection(capturedNeighbor, opposite(changed));
-  const bool solid =
-      !isExceptionForConnection(capturedNeighbor) &&
-      faceSturdy(w, p.relative(changed), capturedNeighbor, opposite(changed));
-  return s.with(directionName(changed),
-                (sameFence || gate || solid) ? "true" : "false");
+  return fenceUpdateShapeT(w, p, s, changed, capturedNeighbor);
 }
 
 BlockState ironBarsUpdateShape(World &w, Pos p, const BlockState &s,
                                Direction changed) {
-  return ironBarsUpdateShape(w, p, s, changed, w.getBlock(p.relative(changed)));
+  return ironBarsUpdateShapeT(w, p, s, changed);
 }
 
 BlockState ironBarsUpdateShape(World &w, Pos p, const BlockState &s,
                                Direction changed,
                                const BlockState &capturedNeighbor) {
-  if (!isHorizontalDir(changed))
-    return s;
-  const bool wallAttach =
-      w.hasBlockTag(capturedNeighbor, "minecraft:walls").value_or(wall(capturedNeighbor));
-  const bool attach =
-      isIronBarsBlock(capturedNeighbor) || wallAttach ||
-      (!isExceptionForConnection(capturedNeighbor) &&
-       faceSturdy(w, p.relative(changed), capturedNeighbor, opposite(changed)));
-  return s.with(directionName(changed), attach ? "true" : "false");
+  return ironBarsUpdateShapeT(w, p, s, changed, capturedNeighbor);
 }
 
 BlockState stairUpdateShape(World &w, Pos p, const BlockState &s) {
-  return computeStairShape(w, p, s, nullptr, nullptr);
+  return stairUpdateShapeT(w, p, s);
 }
 
 BlockState stairUpdateShape(World &w, Pos p, const BlockState &s,
                             Direction changed,
                             const BlockState &capturedNeighbor) {
-  if (!isHorizontalDir(changed))
-    return s;
-  return computeStairShape(w, p, s, &changed, &capturedNeighbor);
+  return stairUpdateShapeT(w, p, s, changed, capturedNeighbor);
 }
 } // namespace tuff

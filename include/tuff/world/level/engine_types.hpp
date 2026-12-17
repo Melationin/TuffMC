@@ -43,7 +43,6 @@
 
 namespace tuff {
 enum class PortalKind : std::uint8_t { NetherPortal = 0, EndPortal = 1, EndGateway = 2 };
-enum class Rotation { None, Clockwise90, Clockwise180, Counterclockwise90 };
 // 对应 `RotatedPillarBlock.rotatePillar`；传入状态必须拥有 `axis` 属性。
 BlockState rotatePillar(BlockState state, Rotation rotation);
 // 由于 `Facing` 与 `Direction` 共享 `Down..East` 枚举序，可直接从 `BlockState::packed()`

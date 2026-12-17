@@ -5,8 +5,15 @@
 
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
+#include "world/block/blocks/fluid_env_world_traits.hpp"
+#include "world/block/blocks/mechanism_world_traits.hpp"
 #include "tuff/core/shapes.hpp"
+#include "tuff/simulation/blocks/aquatic_core.hpp"
+#include "tuff/simulation/blocks/dripstone_core.hpp"
+#include "tuff/simulation/blocks/mechanism_misc_core.hpp"
+#include "tuff/simulation/redstone/controls_core.hpp"
 #include "tuff/simulation/redstone_core_pack.hpp"
+#include "world/block/redstone/world_traits.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/block/rail.hpp"
@@ -36,36 +43,7 @@ namespace tuff {
 namespace detail {
 
 void cauldronReceiveDrip(World &world, Pos pos, const Fluid &fluid) {
-  const BlockState state = world.getBlock(pos);
-  if (state.is(Blocks::CAULDRON)) {
-    if (fluid.is(Fluids::water())) {
-      const BlockState next =
-          Blocks::WATER_CAULDRON.defaultState().with("level", "1");
-      world.setBlock(pos, next, 3);
-      world.gameEvent(GameEventId::BlockChange, pos,
-                      GameEventContext::of(next));
-      world.levelEvent(LevelEvents::SOUND_DRIP_WATER_INTO_CAULDRON, pos, 0);
-    } else if (fluid.is(Fluids::lava())) {
-      const BlockState next = Blocks::LAVA_CAULDRON.defaultState();
-      world.setBlock(pos, next, 3);
-      world.gameEvent(GameEventId::BlockChange, pos,
-                      GameEventContext::of(next));
-      world.levelEvent(LevelEvents::SOUND_DRIP_LAVA_INTO_CAULDRON, pos, 0);
-    }
-    return;
-  }
-  if (state.is(Blocks::WATER_CAULDRON) && fluid.is(Fluids::water())) {
-    const int level =
-        static_cast<int>(propertyValue(state, PropertyKind::Level, 1));
-    if (level < 3) {
-      const BlockState next =
-          state.with("level", detail::intDigitView(level + 1));
-      world.setBlock(pos, next, 3);
-      world.gameEvent(GameEventId::BlockChange, pos,
-                      GameEventContext::of(next));
-      world.levelEvent(LevelEvents::SOUND_DRIP_WATER_INTO_CAULDRON, pos, 0);
-    }
-  }
+  mechanism_sim::cauldronReceiveDripT(world, pos, fluid);
 }
 
 void bigDripleafOnProjectileHit(World &world, Pos pos, const BlockState &state) {
@@ -422,17 +400,8 @@ void pistonNeighborChangedHook(World &world, Pos p, const BlockState &state,
 }
 
 void bellNeighborChanged(World &world, Pos pos, const BlockState &state,
-                         const BlockRef &, bool) {
-  const bool signal = world.hasNeighborSignal(pos);
-  if (signal != poweredOf(state)) {
-    if (signal)
-      bellAttemptToRing(world, pos, state, std::nullopt);
-    world.setBlock(
-        pos,
-        state.with(PropertyKind::Powered,
-                   signal ? std::uint8_t{1} : std::uint8_t{0}),
-        3);
-  }
+                         const BlockRef &source, bool movedByPiston) {
+  mechanism_sim::bellNeighborChangedT(world, pos, state, source, movedByPiston);
 }
 
 // ---- updateShape ----
@@ -456,19 +425,10 @@ BlockState observerUpdateShape(World &world, Pos p, const BlockState &state,
 }
 
 BlockState netherPortalUpdateShape(World &world, Pos p, const BlockState &state,
-                                   Direction direction, Pos,
+                                   Direction direction, Pos neighborPos,
                                    const BlockState &neighbor) {
-  const BlockAxis updateAxis = axisOfDirection(direction);
-  const PortalAxis portalAxis = portalAxisOfState(state);
-  const BlockAxis portalBlockAxis =
-      portalAxis == PortalAxis::X ? BlockAxis::X : BlockAxis::Z;
-  const bool wrongAxis =
-      portalBlockAxis != updateAxis && isHorizontalDirection(direction);
-  if (!wrongAxis && !neighbor.is(Blocks::NETHER_PORTAL) &&
-      !PortalShape::findAnyShape(world, p, portalAxis).isComplete()) {
-    return airState();
-  }
-  return state;
+  return mechanism_sim::netherPortalUpdateShapeT(world, p, state, direction,
+                                                 neighborPos, neighbor);
 }
 
 BlockState noteBlockUpdateShape(World &world, Pos p, const BlockState &state,
@@ -507,182 +467,27 @@ bool isLightningRodBlock(const Block &block) {
 
 void lightningRodTick(World &world, Pos pos, const BlockState &state,
                       Random &) {
-  world.setBlock(pos, state.with(PropertyKind::Powered, std::uint8_t{0}), 3);
-  const Direction front = opposite(directionOf(state));
-  world.updateNeighborsAt(pos.relative(front), state.block());
-}
-
-float tripwireDetachPitchUnit(Pos pos, std::int64_t gameTime) noexcept {
-  std::uint64_t x = static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.x)) |
-                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.y)) << 21) |
-                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.z)) << 42);
-  x ^= static_cast<std::uint64_t>(gameTime) * 0x9E3779B97F4A7C15ULL;
-  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-  x ^= (x >> 31);
-  return static_cast<float>((x >> 40) & 0xFFFFFFu) / static_cast<float>(1u << 24);
-}
-
-void emitTripwireHookState(World &world, Pos pos, bool attached, bool powered,
-                           bool wasAttached, bool wasPowered) {
-  if (powered && !wasPowered) {
-    world.playSound("minecraft:block.tripwire.click_on", SoundSource::Blocks,
-                    pos, 0.4f, 0.6f);
-    world.gameEvent(GameEventId::BlockActivate, pos);
-  } else if (!powered && wasPowered) {
-    world.playSound("minecraft:block.tripwire.click_off", SoundSource::Blocks,
-                    pos, 0.4f, 0.5f);
-    world.gameEvent(GameEventId::BlockDeactivate, pos);
-  } else if (attached && !wasAttached) {
-    world.playSound("minecraft:block.tripwire.attach", SoundSource::Blocks, pos,
-                    0.4f, 0.7f);
-    world.gameEvent(GameEventId::BlockAttach, pos);
-  } else if (!attached && wasAttached) {
-    const float pitch =
-        1.2f / (tripwireDetachPitchUnit(pos, world.gameTime()) * 0.2f + 0.9f);
-    world.playSound("minecraft:block.tripwire.detach", SoundSource::Blocks, pos,
-                    0.4f, pitch);
-    world.gameEvent(GameEventId::BlockDetach, pos);
-  }
-}
-
-void tripWireHookNotifyNeighbors(World &world, const Block &block, Pos pos,
-                                 Direction dir) {
-  const Direction front = opposite(dir);
-  world.updateNeighborsAt(pos, block);
-  world.updateNeighborsAt(pos.relative(front), block);
-}
-
-void tripWireHookOnRemoved(const BlockState &state, World &world, Pos pos) {
-  const bool attached = propertyValue(state, PropertyKind::Attached, 0) != 0;
-  const bool powered = propertyValue(state, PropertyKind::Powered, 0) != 0;
-  if (attached || powered) {
-    tripWireHookCalculateState(world, pos, state, /*isBeingDestroyed=*/true,
-                               /*canUpdate=*/false, -1, std::nullopt);
-  }
-  if (powered) {
-    tripWireHookNotifyNeighbors(world, state.block(), pos, directionOf(state));
-  }
+  mechanism_sim::lightningRodTickT(world, pos, state);
 }
 
 void tripWireHookCalculateStateImpl(
     World &world, Pos pos, const BlockState &state, bool isBeingDestroyed,
     bool canUpdate, int wireSource,
     const std::optional<BlockState> &wireSourceState) {
-  if (!state.hasProperty("facing"))
-    return;
-  const Direction direction = directionOf(state);
-  if (!isHorizontalDirection(direction))
-    return;
-  const bool wasAttached = propertyValue(state, PropertyKind::Attached, 0) != 0;
-  const bool wasPowered = propertyValue(state, PropertyKind::Powered, 0) != 0;
-  const Block &block = state.block();
-  bool attached = !isBeingDestroyed;
-  bool powered = false;
-  int receiverPos = 0;
-  std::array<std::optional<BlockState>, 42> wireStates{};
-  const auto step = [&pos, direction](int n) {
-    Pos p = pos;
-    for (int k = 0; k < n; ++k)
-      p = p.relative(direction);
-    return p;
-  };
-
-  for (int i = 1; i < 42; ++i) {
-    const Pos testPos = step(i);
-    BlockState wireState = world.getBlock(testPos);
-    if (wireState.is(Blocks::TRIPWIRE_HOOK)) {
-      if (directionOf(wireState) == opposite(direction))
-        receiverPos = i;
-      break;
-    }
-    if (!wireState.is(Blocks::TRIPWIRE) && i != wireSource) {
-      wireStates[static_cast<std::size_t>(i)].reset();
-      attached = false;
-    } else {
-      if (i == wireSource && wireSourceState.has_value())
-        wireState = *wireSourceState;
-      const bool wireArmed =
-          propertyValue(wireState, PropertyKind::Disarmed, 0) == 0;
-      const bool wirePowered =
-          propertyValue(wireState, PropertyKind::Powered, 0) != 0;
-      powered |= wireArmed && wirePowered;
-      wireStates[static_cast<std::size_t>(i)] = wireState;
-      if (i == wireSource) {
-        world.scheduleTick(pos, block, 10);
-        attached &= wireArmed;
-      }
-    }
-  }
-
-  attached = attached && receiverPos > 1;
-  powered = powered && attached;
-  const BlockState newState =
-      block.defaultState()
-          .with(PropertyKind::Attached,
-                attached ? std::uint8_t{1} : std::uint8_t{0})
-          .with(PropertyKind::Powered,
-                powered ? std::uint8_t{1} : std::uint8_t{0});
-  if (receiverPos > 0) {
-    const Pos testPos = step(receiverPos);
-    const Direction oppositeDir = opposite(direction);
-    world.setBlock(
-        testPos,
-        newState.with(PropertyKind::Facing,
-                      static_cast<std::uint8_t>(oppositeDir)),
-        3);
-    tripWireHookNotifyNeighbors(world, block, testPos, oppositeDir);
-    if (!world.getBlock(pos).is(Blocks::TRIPWIRE_HOOK)) {
-      tripWireHookOnRemoved(newState, world, pos);
-      return;
-    }
-    emitTripwireHookState(world, testPos, attached, powered, wasAttached,
-                          wasPowered);
-  }
-  emitTripwireHookState(world, pos, attached, powered, wasAttached, wasPowered);
-  if (!isBeingDestroyed) {
-    world.setBlock(pos,
-                   newState.with(PropertyKind::Facing,
-                                 static_cast<std::uint8_t>(direction)),
-                   3);
-    if (canUpdate)
-      tripWireHookNotifyNeighbors(world, block, pos, direction);
-  }
-  if (wasAttached != attached) {
-    for (int i = 1; i < receiverPos; ++i) {
-      const auto &wireData = wireStates[static_cast<std::size_t>(i)];
-      if (!wireData.has_value())
-        continue;
-      const Pos testPos = step(i);
-      const BlockState testPosState = world.getBlock(testPos);
-      if (testPosState.is(Blocks::TRIPWIRE) ||
-          testPosState.is(Blocks::TRIPWIRE_HOOK)) {
-        world.setBlock(testPos,
-                       wireData->with(PropertyKind::Attached,
-                                      attached ? std::uint8_t{1}
-                                               : std::uint8_t{0}),
-                       3);
-      }
-    }
-  }
+  redstone_sim::tripWireHookCalculateStateT(world, pos, state, isBeingDestroyed,
+                                            canUpdate, wireSource,
+                                            wireSourceState);
 }
 
 bool tripWireHookCanSurvive(World &world, Pos pos, const BlockState &state) {
-  const Direction dir = directionOf(state);
-  if (!isHorizontalDirection(dir))
-    return false;
-  const Pos rel = pos.relative(opposite(dir));
-  return faceSturdy(world, rel, world.getBlock(rel), dir, SupportType::Full);
+  return redstone_sim::tripWireHookCanSurviveT(world, pos, state);
 }
 
 BlockState tripWireHookUpdateShape(World &world, Pos pos, const BlockState &state,
-                                   Direction direction, Pos,
-                                   const BlockState &) {
-  if (opposite(direction) == directionOf(state) &&
-      !tripWireHookCanSurvive(world, pos, state)) {
-    return airState();
-  }
-  return state;
+                                   Direction direction, Pos neighborPos,
+                                   const BlockState &neighbor) {
+  return redstone_sim::tripWireHookUpdateShapeT(world, pos, state, direction,
+                                                neighborPos, neighbor);
 }
 
 std::optional<BlockState>
@@ -703,20 +508,17 @@ tripWireHookGetStateForPlacement(World &world, const Block &block,
 }
 
 void tripWireHookSetPlacedBy(World &world, Pos pos, const BlockState &state) {
-  tripWireHookCalculateState(world, pos, state, /*isBeingDestroyed=*/false,
-                             /*canUpdate=*/false, -1, std::nullopt);
+  redstone_sim::tripWireHookSetPlacedByT(world, pos, state);
 }
 
 void tripWireHookAffectRemoval(World &world, Pos pos, const BlockState &state,
                                bool movedByPiston) {
-  if (!movedByPiston)
-    tripWireHookOnRemoved(state, world, pos);
+  redstone_sim::tripWireHookAffectRemovalT(world, pos, state, movedByPiston);
 }
 
 void tripWireHookTick(World &world, Pos pos, const BlockState &state,
                       Random &) {
-  tripWireHookCalculateState(world, pos, state, /*isBeingDestroyed=*/false,
-                             /*canUpdate=*/true, -1, std::nullopt);
+  redstone_sim::tripWireHookTickT(world, pos, state);
 }
 
 std::optional<std::string_view> noteBlockInstrumentSound(Instrument inst,
@@ -1090,119 +892,18 @@ RandomTickResult netherPortalRandomTick(RandomTickAccess &level, Pos pos,
   return spawned ? RandomTickResult::Applied : RandomTickResult::Unsupported;
 }
 
-// ---- SnifferEggBlock ----
-float wrapDegreesMiscF(float deg) noexcept {
-  float v = std::fmod(deg, 360.0f);
-  if (v >= 180.0f)
-    v -= 360.0f;
-  if (v < -180.0f)
-    v += 360.0f;
-  return v;
-}
-
-bool snifferEggHatchBoost(const World &world, Pos pos) {
-  return world
-      .hasBlockTag(world.getBlock(pos.relative(Direction::Down)),
-                   "minecraft:sniffer_egg_hatch_boost")
-      .value_or(false);
-}
-
 void snifferEggOnPlace(World &world, Pos pos, const BlockState &state,
-                       const BlockState &, bool) {
-  const bool boosted = snifferEggHatchBoost(world, pos);
-  if (boosted) {
-    world.levelEvent(LevelEvents::PARTICLES_EGG_CRACK, pos, 0);
-  }
-  const int hatchTime = boosted ? 12000 : 24000;
-  const int progressionTickDelay = hatchTime / 3;
-  world.gameEvent(GameEventId::BlockPlace, pos, GameEventContext::of(state));
-  world.scheduleTick(pos, state.block(),
-                     progressionTickDelay + world.random.nextInt(300));
+                       const BlockState &oldState, bool movedByPiston) {
+  mechanism_sim::snifferEggOnPlaceT(world, pos, state, oldState, movedByPiston);
 }
 
-void snifferEggTick(World &world, Pos pos, const BlockState &state,
-                    Random &random) {
-  const int hatch = detail::parseIntProp(state, "hatch", 0);
-  if (hatch < 2) {
-    world.playSound("minecraft:block.sniffer_egg.crack", SoundSource::Blocks,
-                    pos, 0.7f, 0.9f + random.nextFloat() * 0.2f);
-    world.setBlock(pos, state.with("hatch", std::to_string(hatch + 1)), 2);
-  } else {
-    world.playSound("minecraft:block.sniffer_egg.hatch", SoundSource::Blocks,
-                    pos, 0.7f, 0.9f + random.nextFloat() * 0.2f);
-    detail::destroyBlockWithFluidFallback(world, pos, false);
-    if (auto sniffer = createMob(world, "minecraft:sniffer")) {
-      const float yaw = wrapDegreesMiscF(world.random.nextFloat() * 360.0f);
-      sniffer->setAge(Sniffer::kBabyStartAge);
-      sniffer->setSpawnReason(EntitySpawnReason::Breeding);
-      sniffer->setPos(pos.x + 0.5, pos.y + 0.5, pos.z + 0.5);
-      sniffer->oldPosition = sniffer->position;
-      sniffer->yaw = yaw;
-      sniffer->oldYaw = yaw;
-      sniffer->pitch = 0.0f;
-      sniffer->oldPitch = 0.0f;
-      sniffer->setYHeadRot(yaw);
-      sniffer->yHeadRotO = yaw;
-      sniffer->yBodyRot = yaw;
-      sniffer->yBodyRotO = yaw;
-      world.addEntity(std::move(sniffer));
-    }
-  }
+void snifferEggTick(World &world, Pos pos, const BlockState &state, Random &) {
+  mechanism_sim::snifferEggTickT(world, pos, state);
 }
 
 // ---- DriedGhastBlock ----
-float driedGhastDirectionYRot(Direction dir) noexcept {
-  switch (dir) {
-  case Direction::North:
-    return 180.0f;
-  case Direction::South:
-    return 0.0f;
-  case Direction::West:
-    return 90.0f;
-  case Direction::East:
-    return -90.0f;
-  default:
-    return 0.0f;
-  }
-}
-
 void driedGhastTick(World &world, Pos pos, const BlockState &state, Random &) {
-  const int hydration = detail::parseIntProp(state, "hydration", 0);
-  if (waterloggedOf(state)) {
-    if (hydration < 3) {
-      world.playSound("minecraft:block.dried_ghast.transition",
-                      SoundSource::Blocks, pos, 1.0f, 1.0f);
-      world.setBlock(pos, state.with("hydration", std::to_string(hydration + 1)),
-                     2);
-      world.gameEvent(GameEventId::BlockChange, pos,
-                      GameEventContext::of(state));
-    } else {
-      world.removeBlock(pos, false);
-      if (auto ghastling = createMob(world, "minecraft:happy_ghast")) {
-        const float rot =
-            driedGhastDirectionYRot(directionOf(state, Direction::North));
-        ghastling->setBaby(true);
-        ghastling->setSpawnReason(EntitySpawnReason::Breeding);
-        ghastling->setPos(pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5);
-        ghastling->oldPosition = ghastling->position;
-        ghastling->yaw = rot;
-        ghastling->oldYaw = rot;
-        ghastling->pitch = 0.0f;
-        ghastling->oldPitch = 0.0f;
-        ghastling->setYHeadRot(rot);
-        ghastling->yHeadRotO = rot;
-        ghastling->yBodyRot = rot;
-        ghastling->yBodyRotO = rot;
-        world.addEntity(ghastling);
-        world.playEntitySound("minecraft:entity.ghastling.spawn",
-                              SoundSource::Blocks, *ghastling, 1.0f, 1.0f);
-      }
-    }
-  } else if (hydration > 0) {
-    world.setBlock(pos, state.with("hydration", std::to_string(hydration - 1)),
-                   2);
-    world.gameEvent(GameEventId::BlockChange, pos, GameEventContext::of(state));
-  }
+  mechanism_sim::driedGhastTickT(world, pos, state);
 }
 
 std::optional<BlockState>
@@ -1482,192 +1183,47 @@ bool cauldronUseItemOn(World &world, Pos pos, const BlockState &state,
   return cauldronUseItemOnImpl(world, pos, state, ctx, false);
 }
 
-bool dripCanDripThroughWorld(World &world, Pos pos, const BlockState &s) {
-  if (s.isAir())
-    return true;
-  if (isSolidRenderState(s))
-    return false;
-  if (!fluidStateOf(s).isEmpty())
-    return false;
-  const VoxelShape shape = collisionShape(world, pos, s);
-  for (const ShapeBox &b : shape) {
-    if (b.x1 > 6.0 && b.x0 < 10.0 && b.y1 > 0.0 && b.y0 < 16.0 &&
-        b.z1 > 6.0 && b.z0 < 10.0) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool dripCanDripState(const BlockState &s) {
-  return s.is(Blocks::POINTED_DRIPSTONE) &&
-         s.getView("vertical_direction") == "down" &&
-         s.getView("thickness") == "tip" && s.getView("waterlogged") != "true";
-}
-
 void cauldronTick(World &world, Pos pos, const BlockState &state, Random &) {
-  // Find stalactite tip within 1..10 blocks above cauldron.
-  std::optional<Pos> tipPos;
-  Pos cur = pos;
-  for (int i = 1; i < 11; ++i) {
-    cur = cur.relative(Direction::Up);
-    if (!detail::isInsideWorldY(world, cur.y))
-      return;
-    const BlockState s = world.getBlock(cur);
-    if (dripCanDripState(s)) {
-      tipPos = cur;
-      break;
-    }
-    if (!dripCanDripThroughWorld(world, cur, s))
-      return;
-  }
-  if (!tipPos)
-    return;
-
-  // Walk up from tip along downward pointed_dripstone to find root block.
-  std::optional<Pos> rootPos;
-  Pos r = *tipPos;
-  for (int i = 1; i < 11; ++i) {
-    r = r.relative(Direction::Up);
-    if (!detail::isInsideWorldY(world, r.y))
-      return;
-    const BlockState rs = world.getBlock(r);
-    if (!rs.is(Blocks::POINTED_DRIPSTONE) ||
-        rs.getView("vertical_direction") != "down") {
-      rootPos = r;
-      break;
-    }
-  }
-  if (!rootPos)
-    return;
-
-  const Pos abovePos = rootPos->relative(Direction::Up);
-  const BlockState aboveState = world.getBlock(abovePos);
-  const FluidState aboveFs = fluidStateOf(aboveState);
-  const Fluid &fluid =
-      (aboveState.is(Blocks::MUD) && !world.dimension().waterEvaporates)
-          ? Fluids::water()
-          : aboveFs.getType();
-  const bool canFill = fluid.is(Fluids::water()) ||
-                       (fluid.is(Fluids::lava()) && state.is(Blocks::CAULDRON));
-  if (canFill)
-    detail::cauldronReceiveDrip(world, pos, fluid);
+  mechanism_sim::cauldronTickT(world, pos, state);
 }
 
 // ---- Wave 4: BubbleColumn, Water (26.1 LiquidBlock bubble check), Ice, Snow ----
-bool bubbleColumnCanOccupyLocal(const BlockState &occupyState) {
-  if (occupyState.is(Blocks::BUBBLE_COLUMN))
-    return true;
-  const FluidState fluid = fluidStateOf(occupyState);
-  return fluidHasTag(fluid.getType(), FluidTag::Water) &&
-         isLiquidBlock(occupyState) && fluid.isSource() &&
-         fluid.getAmount() >= 8;
-}
-
-void bubbleColumnUpdateColumnLocal(World &world, Pos occupyAt) {
-  const BlockState occupyState = world.getBlock(occupyAt);
-  if (!bubbleColumnCanOccupyLocal(occupyState))
-    return;
-  const BlockState belowState = world.getBlock(occupyAt.relative(Direction::Down));
-  BlockState columnState;
-  if (belowState.is(Blocks::BUBBLE_COLUMN)) {
-    columnState = belowState;
-  } else if (world
-                 .hasBlockTag(belowState,
-                              "minecraft:enables_bubble_column_push_up")
-                 .value_or(false)) {
-    columnState = Blocks::BUBBLE_COLUMN.defaultState().with(PropertyKind::Drag,
-                                                            std::uint8_t{0});
-  } else if (world
-                 .hasBlockTag(belowState,
-                              "minecraft:enables_bubble_column_drag_down")
-                 .value_or(false)) {
-    columnState = Blocks::BUBBLE_COLUMN.defaultState().with(PropertyKind::Drag,
-                                                            std::uint8_t{1});
-  } else {
-    columnState = occupyState.is(Blocks::BUBBLE_COLUMN)
-                      ? Blocks::WATER.defaultState()
-                      : occupyState;
-  }
-  world.setBlock(occupyAt, columnState, 2);
-  Pos pos = occupyAt.relative(Direction::Up);
-  while (bubbleColumnCanOccupyLocal(world.getBlock(pos))) {
-    if (!world.setBlock(pos, columnState, 2))
-      return;
-    pos = pos.relative(Direction::Up);
-  }
-}
-
-bool bubbleColumnCanSurvive(World &world, Pos pos, const BlockState &) {
-  const BlockState below = world.getBlock(pos.relative(Direction::Down));
-  return below.is(Blocks::BUBBLE_COLUMN) ||
-         world.hasBlockTag(below, "minecraft:enables_bubble_column_push_up")
-             .value_or(false) ||
-         world.hasBlockTag(below, "minecraft:enables_bubble_column_drag_down")
-             .value_or(false);
+bool bubbleColumnCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return aquatic_sim::bubbleColumnCanSurviveT(world, pos, state);
 }
 
 BlockState bubbleColumnUpdateShape(World &world, Pos pos, const BlockState &state,
-                                   Direction direction, Pos,
+                                   Direction direction, Pos neighborPos,
                                    const BlockState &neighbor) {
-  world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
-                          Fluids::water().tickDelay());
-  if (!bubbleColumnCanSurvive(world, pos, state) ||
-      direction == Direction::Down ||
-      (direction == Direction::Up && !neighbor.is(Blocks::BUBBLE_COLUMN) &&
-       bubbleColumnCanOccupyLocal(neighbor))) {
-    world.scheduleTick(pos, Blocks::BUBBLE_COLUMN, 5);
-  }
-  return state;
-}
-
-bool waterShouldBubbleColumnOccupy(const BlockState &state) {
-  const FluidState fs = fluidStateOf(state);
-  return fluidHasTag(fs.getType(), FluidTag::Water) && fs.isSource() &&
-         fs.isFull();
-}
-
-void waterTryScheduleBubbleColumn(World &world, Pos pos,
-                                  const BlockState &stateBelow) {
-  if (world.hasBlockTag(stateBelow, "minecraft:enables_bubble_column_drag_down")
-          .value_or(false) ||
-      world.hasBlockTag(stateBelow, "minecraft:enables_bubble_column_push_up")
-          .value_or(false)) {
-    world.scheduleTick(pos, Blocks::WATER, 20);
-  }
+  return aquatic_sim::bubbleColumnUpdateShapeT(world, pos, state, direction,
+                                               neighborPos, neighbor);
 }
 
 void waterOnPlaceWithBubble(World &world, Pos pos, const BlockState &state,
-                            const BlockState &, bool) {
-  liquidOnPlace(world, pos, state);
-  if (waterShouldBubbleColumnOccupy(state))
-    waterTryScheduleBubbleColumn(world, pos,
-                                 world.getBlock(pos.relative(Direction::Down)));
+                            const BlockState &oldState, bool movedByPiston) {
+  aquatic_sim::waterOnPlaceWithBubbleT(world, pos, state, oldState,
+                                       movedByPiston);
 }
 
 void waterNeighborChangedWithBubble(World &world, Pos pos,
-                                    const BlockState &state, const BlockRef &,
-                                    bool) {
-  liquidNeighborChanged(world, pos, state);
-  if (waterShouldBubbleColumnOccupy(state))
-    waterTryScheduleBubbleColumn(world, pos,
-                                 world.getBlock(pos.relative(Direction::Down)));
+                                    const BlockState &state,
+                                    const BlockRef &source,
+                                    bool movedByPiston) {
+  aquatic_sim::waterNeighborChangedWithBubbleT(world, pos, state, source,
+                                               movedByPiston);
 }
 
 BlockState waterUpdateShapeWithBubble(World &world, Pos pos,
                                       const BlockState &state,
-                                      Direction direction, Pos,
+                                      Direction direction, Pos neighborPos,
                                       const BlockState &neighbor) {
-  liquidUpdateShape(world, pos, state, neighbor);
-  if (direction == Direction::Down && waterShouldBubbleColumnOccupy(state))
-    waterTryScheduleBubbleColumn(world, pos, neighbor);
-  return state;
+  return aquatic_sim::waterUpdateShapeWithBubbleT(world, pos, state, direction,
+                                                  neighborPos, neighbor);
 }
 
 void waterTickWithBubble(World &world, Pos pos, const BlockState &state,
                          Random &) {
-  if (waterShouldBubbleColumnOccupy(state))
-    bubbleColumnUpdateColumnLocal(world, pos);
+  aquatic_sim::waterTickWithBubbleT(world, pos, state);
 }
 
 bool toolHasEnchantmentTag(const ItemStack &tool, std::string_view tag) {
@@ -1697,84 +1253,15 @@ void icePlayerDestroy(World &world, Pos pos, const BlockState &,
     world.setBlock(pos, Blocks::WATER.defaultState(), 3);
 }
 
-bool collisionTopFaceIsFull(World &world, Pos pos, const BlockState &state) {
-  // Matches Block.isFaceFull(state.getCollisionShape(level, pos), Direction.UP)
-  // (SnowLayerBlock.java:84): tests the collision shape directly so leaves
-  // (empty support shape, full-cube collision shape) support snow layers.
-  const VoxelShape shape = collisionShape(world, pos, state);
-  if (shape.empty())
-    return false;
-  if (shape.size() == 1) {
-    const ShapeBox &b = shape.front();
-    return b.y0 < 16.0 && b.y1 >= 16.0 && b.x0 <= 0.0 && b.z0 <= 0.0 &&
-           b.x1 >= 16.0 && b.z1 >= 16.0;
-  }
-  struct FaceRect {
-    double a, b, c, d;
-  };
-  std::vector<FaceRect> rects;
-  rects.reserve(shape.size());
-  for (const ShapeBox &b : shape) {
-    if (b.y0 < 16.0 && b.y1 >= 16.0)
-      rects.push_back({b.x0, b.z0, b.x1, b.z1});
-  }
-  if (rects.empty())
-    return false;
-  if (rects.size() == 1) {
-    const FaceRect &r = rects.front();
-    return r.a <= 0.0 && r.b <= 0.0 && r.c >= 16.0 && r.d >= 16.0;
-  }
-  std::vector<double> xs{0.0, 16.0};
-  std::vector<double> zs{0.0, 16.0};
-  for (const FaceRect &r : rects) {
-    xs.push_back(std::clamp(r.a, 0.0, 16.0));
-    xs.push_back(std::clamp(r.c, 0.0, 16.0));
-    zs.push_back(std::clamp(r.b, 0.0, 16.0));
-    zs.push_back(std::clamp(r.d, 0.0, 16.0));
-  }
-  std::sort(xs.begin(), xs.end());
-  std::sort(zs.begin(), zs.end());
-  for (std::size_t i = 1; i < xs.size(); ++i) {
-    for (std::size_t j = 1; j < zs.size(); ++j) {
-      if (xs[i] == xs[i - 1] || zs[j] == zs[j - 1])
-        continue;
-      const double x = (xs[i] + xs[i - 1]) * 0.5;
-      const double z = (zs[j] + zs[j - 1]) * 0.5;
-      bool hit = false;
-      for (const FaceRect &r : rects) {
-        if (x >= r.a && x <= r.c && z >= r.b && z <= r.d) {
-          hit = true;
-          break;
-        }
-      }
-      if (!hit)
-        return false;
-    }
-  }
-  return true;
-}
-
-bool snowCanSurvive(World &world, Pos pos, const BlockState &) {
-  const Pos belowPos = pos.relative(Direction::Down);
-  const BlockState below = world.getBlock(belowPos);
-  if (world.hasBlockTag(below, "minecraft:cannot_support_snow_layer")
-          .value_or(false)) {
-    return false;
-  }
-  if (world.hasBlockTag(below, "minecraft:support_override_snow_layer")
-          .value_or(false)) {
-    return true;
-  }
-  if (below.is(Blocks::SNOW) &&
-      propertyValue(below, PropertyKind::Layers, 1) == 8) {
-    return true;
-  }
-  return collisionTopFaceIsFull(world, belowPos, below);
+bool snowCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return mechanism_sim::snowCanSurviveT(world, pos, state);
 }
 
 BlockState snowUpdateShape(World &world, Pos pos, const BlockState &state,
-                           Direction, Pos, const BlockState &) {
-  return snowCanSurvive(world, pos, state) ? state : airState();
+                           Direction direction, Pos neighborPos,
+                           const BlockState &neighbor) {
+  return mechanism_sim::snowUpdateShapeT(world, pos, state, direction,
+                                         neighborPos, neighbor);
 }
 
 bool snowCanBeReplaced(const BlockState &state, const BlockPlaceContext &ctx) {
@@ -1798,24 +1285,8 @@ snowGetStateForPlacement(World &world, const Block &block,
 }
 
 // ---- Wave 4: Dripleaves & PointedDripstone ----
-void bigDripleafResetTilt(World &world, Pos pos, const BlockState &state) {
-  const int previousTilt =
-      static_cast<int>(propertyValue(state, PropertyKind::Tilt, 0));
-  world.setBlock(pos, state.with(PropertyKind::Tilt, std::uint8_t{0}), 2);
-  if (previousTilt != 0) {
-    world.gameEvent(GameEventId::BlockChange, pos);
-    const float pitch = 0.8f + world.random.nextFloat() * 0.4f;
-    world.playSound("minecraft:block.big_dripleaf.tilt_up", SoundSource::Blocks,
-                    pos, 1.0f, pitch);
-  }
-}
-
-bool bigDripleafCanSurvive(World &world, Pos pos, const BlockState &) {
-  const BlockState below = world.getBlock(pos.relative(Direction::Down));
-  return below.is(Blocks::BIG_DRIPLEAF) ||
-         below.is(Blocks::BIG_DRIPLEAF_STEM) ||
-         world.hasBlockTag(below, "minecraft:supports_big_dripleaf")
-             .value_or(false);
+bool bigDripleafCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return aquatic_sim::bigDripleafCanSurviveT(world, pos, state);
 }
 
 std::optional<BlockState>
@@ -1833,67 +1304,32 @@ bigDripleafGetStateForPlacement(World &world, const Block &block,
 }
 
 BlockState bigDripleafUpdateShape(World &world, Pos pos, const BlockState &state,
-                                  Direction direction, Pos,
+                                  Direction direction, Pos neighborPos,
                                   const BlockState &neighbor) {
-  if (direction == Direction::Down && !bigDripleafCanSurvive(world, pos, state))
-    return airState();
-  if (waterloggedOf(state))
-    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
-                            Fluids::water().tickDelay());
-  if (direction == Direction::Up && neighbor.is(Blocks::BIG_DRIPLEAF)) {
-    return Blocks::BIG_DRIPLEAF_STEM.defaultState()
-        .with("waterlogged", waterloggedOf(state) ? "true" : "false")
-        .with("facing", state.getView("facing"));
-  }
-  return state;
+  return aquatic_sim::bigDripleafUpdateShapeT(world, pos, state, direction,
+                                              neighborPos, neighbor);
 }
 
 void bigDripleafNeighborChanged(World &world, Pos pos, const BlockState &state,
-                                const BlockRef &, bool) {
-  if (world.hasNeighborSignal(pos))
-    bigDripleafResetTilt(world, pos, state);
+                                const BlockRef &source, bool movedByPiston) {
+  aquatic_sim::bigDripleafNeighborChangedT(world, pos, state, source,
+                                           movedByPiston);
 }
 
 bool bigDripleafStemCanSurviveLocal(World &world, Pos pos, const BlockState &) {
-  const BlockState below = world.getBlock(pos.relative(Direction::Down));
-  const BlockState above = world.getBlock(pos.relative(Direction::Up));
-  const bool belowOk =
-      below.is(Blocks::BIG_DRIPLEAF_STEM) ||
-      world.hasBlockTag(below, "minecraft:supports_big_dripleaf")
-          .value_or(false);
-  const bool aboveOk =
-      above.is(Blocks::BIG_DRIPLEAF_STEM) || above.is(Blocks::BIG_DRIPLEAF);
-  return belowOk && aboveOk;
+  return aquatic_sim::bigDripleafStemCanSurviveT(world, pos);
 }
 
 BlockState bigDripleafStemUpdateShape(World &world, Pos pos,
                                       const BlockState &state,
-                                      Direction direction, Pos,
-                                      const BlockState &) {
-  if ((direction == Direction::Down || direction == Direction::Up) &&
-      !bigDripleafStemCanSurviveLocal(world, pos, state)) {
-    world.scheduleTick(pos, state.block(), 1);
-  }
-  if (waterloggedOf(state))
-    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
-                            Fluids::water().tickDelay());
-  return state;
+                                      Direction direction, Pos neighborPos,
+                                      const BlockState &neighbor) {
+  return aquatic_sim::bigDripleafStemUpdateShapeT(world, pos, state, direction,
+                                                  neighborPos, neighbor);
 }
 
 bool smallDripleafCanSurvive(World &world, Pos pos, const BlockState &state) {
-  if (state.getView("half") == "upper") {
-    const BlockState below = world.getBlock(pos.relative(Direction::Down));
-    return below.is(Blocks::SMALL_DRIPLEAF) &&
-           below.getView("half") == "lower";
-  }
-  const BlockState below = world.getBlock(pos.relative(Direction::Down));
-  if (world.hasBlockTag(below, "minecraft:supports_small_dripleaf")
-          .value_or(false)) {
-    return true;
-  }
-  const FluidState atPos = fluidStateOf(world.getBlock(pos));
-  return atPos.isSourceOfType(Fluids::water()) &&
-         world.hasTag(below, BlockTag::SupportsVegetation);
+  return mechanism_sim::smallDripleafCanSurviveT(world, pos, state);
 }
 
 std::optional<BlockState>
@@ -1934,23 +1370,10 @@ void smallDripleafSetPlacedBy(World &world, Pos pos, const BlockState &state) {
 
 BlockState smallDripleafUpdateShape(World &world, Pos pos,
                                     const BlockState &state, Direction direction,
-                                    Pos, const BlockState &neighbor) {
-  if (waterloggedOf(state))
-    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
-                            Fluids::water().tickDelay());
-  const bool isLower = state.getView("half") == "lower";
-  if ((direction == Direction::Up && isLower) ||
-      (direction == Direction::Down && !isLower)) {
-    if (!neighbor.is(Blocks::SMALL_DRIPLEAF) ||
-        neighbor.getView("half") == state.getView("half")) {
-      return airState();
-    }
-  }
-  if (isLower && direction == Direction::Down &&
-      !smallDripleafCanSurvive(world, pos, state)) {
-    return airState();
-  }
-  return state;
+                                    Pos neighborPos,
+                                    const BlockState &neighbor) {
+  return mechanism_sim::smallDripleafUpdateShapeT(world, pos, state, direction,
+                                                  neighborPos, neighbor);
 }
 
 void smallDripleafPlayerWillDestroy(World &world, Pos pos,
@@ -1978,17 +1401,10 @@ void smallDripleafPlayerWillDestroy(World &world, Pos pos,
   }
 }
 
-bool isPointedDripstoneWithDir(const BlockState &state, Direction dir) {
-  return state.is(Blocks::POINTED_DRIPSTONE) &&
-         state.getView("vertical_direction") == directionName(dir);
-}
-
 bool isValidPointedDripstonePlacement(World &world, Pos pos,
                                       Direction tipDirection) {
-  const Pos behindPos = pos.relative(opposite(tipDirection));
-  const BlockState behindState = world.getBlock(behindPos);
-  return faceSturdy(world, behindPos, behindState, tipDirection) ||
-         isPointedDripstoneWithDir(behindState, tipDirection);
+  return dripstone_sim::isValidPointedDripstonePlacementT(world, pos,
+                                                          tipDirection);
 }
 
 std::optional<Direction> calculateDripstoneTipDirection(World &world, Pos pos,
@@ -2003,27 +1419,12 @@ std::optional<Direction> calculateDripstoneTipDirection(World &world, Pos pos,
 std::string_view calculateDripstoneThickness(World &world, Pos pos,
                                              Direction tipDir,
                                              bool mergeOpposingTips) {
-  const Direction baseDir = opposite(tipDir);
-  const BlockState inFront = world.getBlock(pos.relative(tipDir));
-  if (isPointedDripstoneWithDir(inFront, baseDir)) {
-    return (!mergeOpposingTips && inFront.getView("thickness") != "tip_merge")
-               ? "tip"
-               : "tip_merge";
-  }
-  if (!isPointedDripstoneWithDir(inFront, tipDir))
-    return "tip";
-  const std::string_view frontThick = inFront.getView("thickness");
-  if (frontThick == "tip" || frontThick == "tip_merge")
-    return "frustum";
-  const BlockState behind = world.getBlock(pos.relative(baseDir));
-  return !isPointedDripstoneWithDir(behind, tipDir) ? "base" : "middle";
+  return dripstone_sim::calculateDripstoneThicknessT(world, pos, tipDir,
+                                                     mergeOpposingTips);
 }
 
 bool pointedDripstoneCanSurvive(World &world, Pos pos, const BlockState &state) {
-  const Direction tipDir = state.getView("vertical_direction") == "down"
-                               ? Direction::Down
-                               : Direction::Up;
-  return isValidPointedDripstonePlacement(world, pos, tipDir);
+  return dripstone_sim::pointedDripstoneCanSurviveT(world, pos, state);
 }
 
 std::optional<BlockState>
@@ -2053,50 +1454,15 @@ pointedDripstoneGetStateForPlacement(World &world, const Block &block,
 
 BlockState pointedDripstoneUpdateShape(World &world, Pos pos,
                                        const BlockState &state,
-                                       Direction direction, Pos,
-                                       const BlockState &) {
-  if (waterloggedOf(state))
-    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
-                            Fluids::water().tickDelay());
-  if (direction != Direction::Up && direction != Direction::Down)
-    return state;
-  const Direction tipDir = state.getView("vertical_direction") == "down"
-                               ? Direction::Down
-                               : Direction::Up;
-  if (tipDir == Direction::Down && world.hasScheduledTick(pos, state.block()))
-    return state;
-  if (direction == opposite(tipDir) &&
-      !isValidPointedDripstonePlacement(world, pos, tipDir)) {
-    world.scheduleTick(pos, state.block(), tipDir == Direction::Down ? 2 : 1);
-    return state;
-  }
-  const bool mergeOpposing = state.getView("thickness") == "tip_merge";
-  const std::string_view nextThick =
-      calculateDripstoneThickness(world, pos, tipDir, mergeOpposing);
-  return state.with("thickness", nextThick);
+                                       Direction direction, Pos neighborPos,
+                                       const BlockState &neighbor) {
+  return dripstone_sim::pointedDripstoneUpdateShapeT(
+      world, pos, state, direction, neighborPos, neighbor);
 }
 
 void pointedDripstoneTick(World &world, Pos pos, const BlockState &state,
                           Random &) {
-  if (state.getView("vertical_direction") == "up" &&
-      !isValidPointedDripstonePlacement(world, pos, Direction::Up)) {
-    detail::destroyBlockWithFluidFallback(world, pos, true);
-    return;
-  }
-  Pos fallPos = pos;
-  BlockState fallState = state;
-  while (isPointedDripstoneWithDir(fallState, Direction::Down)) {
-    auto *falling = FallingBlockEntity::fall(world, fallPos, fallState);
-    const std::string_view thick = fallState.getView("thickness");
-    if (thick == "tip" || thick == "tip_merge") {
-      const int size = std::max(1 + pos.y - fallPos.y, 6);
-      if (falling)
-        falling->setHurtsEntities(1.0f * static_cast<float>(size), 40);
-      break;
-    }
-    fallPos = fallPos.relative(Direction::Down);
-    fallState = world.getBlock(fallPos);
-  }
+  dripstone_sim::pointedDripstoneTickT(world, pos, state);
 }
 
 // ---- Wave 4: EndPortalFrame, RespawnAnchor, DragonEgg, Misc Special ----
@@ -2415,15 +1781,15 @@ bool respawnAnchorUseWithoutItem(World &world, Pos pos, const BlockState &state,
 }
 
 void dragonEggOnPlace(World &world, Pos pos, const BlockState &state,
-                      const BlockState &oldState, bool) {
-  if (!oldState.sameBlock(state))
-    world.scheduleTick(pos, state.block(), 5);
+                      const BlockState &oldState, bool movedByPiston) {
+  mechanism_sim::dragonEggOnPlaceT(world, pos, state, oldState, movedByPiston);
 }
 
 BlockState dragonEggUpdateShape(World &world, Pos pos, const BlockState &state,
-                                Direction, Pos, const BlockState &) {
-  world.scheduleTick(pos, state.block(), 5);
-  return state;
+                                Direction direction, Pos neighborPos,
+                                const BlockState &neighbor) {
+  return mechanism_sim::dragonEggUpdateShapeT(world, pos, state, direction,
+                                              neighborPos, neighbor);
 }
 
 bool dragonEggUseWithoutItem(World &world, Pos pos, const BlockState &state,
@@ -2552,17 +1918,16 @@ scaffoldingGetStateForPlacement(World &world, const Block &block,
 }
 
 void scaffoldingOnPlace(World &world, Pos pos, const BlockState &state,
-                        const BlockState &, bool) {
-  world.scheduleTick(pos, state.block(), 1);
+                        const BlockState &oldState, bool movedByPiston) {
+  mechanism_sim::scaffoldingOnPlaceT(world, pos, state, oldState,
+                                     movedByPiston);
 }
 
 BlockState scaffoldingUpdateShape(World &world, Pos pos, const BlockState &state,
-                                  Direction, Pos, const BlockState &) {
-  if (waterloggedOf(state))
-    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
-                            Fluids::water().tickDelay());
-  world.scheduleTick(pos, state.block(), 1);
-  return state;
+                                  Direction direction, Pos neighborPos,
+                                  const BlockState &neighbor) {
+  return mechanism_sim::scaffoldingUpdateShapeT(world, pos, state, direction,
+                                                neighborPos, neighbor);
 }
 
 bool scaffoldingCanSurvive(World &world, Pos pos, const BlockState &) {
@@ -2894,10 +2259,8 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
     b.tick = &lightningRodTick;
   } else if (vanillaBlockTagContainsName(BlockTag::CopperGolemStatues,
                                          block.name())) {
-    b.affectNeighborsAfterRemoval = [](World &world, Pos pos,
-                                        const BlockState &state, bool) {
-      world.updateNeighbourForOutputSignal(pos, state.block());
-    };
+    b.affectNeighborsAfterRemoval =
+        &mechanism_sim::copperGolemStatueAffectRemovalT<World>;
   }
 }
 

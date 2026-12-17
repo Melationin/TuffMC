@@ -314,5 +314,6 @@ void cauldronReceiveDrip(World &world, Pos pos, const Fluid &fluid);
 void bigDripleafOnProjectileHit(World &world, Pos pos, const BlockState &state);
 void bigDripleafEntityInside(World &world, Pos pos, const BlockState &state,
                              Entity &entity);
+void turnToDirtWithoutSource(World &world, Pos pos);
 
 } // namespace tuff::detail

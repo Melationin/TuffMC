@@ -4,15 +4,6 @@
 #include <cstdint>
 
 namespace tuff {
-BlockState rotatePillar(BlockState state, Rotation rotation) {
-  if (rotation != Rotation::Clockwise90 &&
-      rotation != Rotation::Counterclockwise90)
-    return state;
-  const auto axis = state.getView("axis");
-  if (axis == "x") return state.with("axis", "z");
-  if (axis == "z") return state.with("axis", "x");
-  return state;
-}
 
 std::uint32_t Random::next(int bits) {
   state_ = (state_ * 0x5deece66dULL + 0xbULL) & ((1ULL << 48) - 1);
@@ -44,8 +35,9 @@ std::int64_t Random::nextLong() {
 }
 float Random::nextFloat() { return next(24) / static_cast<float>(1 << 24); }
 double Random::nextDouble() {
-  return ((static_cast<std::uint64_t>(next(26)) << 27) + next(27)) /
-         static_cast<double>(1ULL << 53);
+  const std::uint64_t hi = next(26);
+  const std::uint64_t lo = next(27);
+  return ((hi << 27) + lo) / static_cast<double>(1ULL << 53);
 }
 Pose poseFromId(int id) {
   if (id < 0 || id > static_cast<int>(Pose::Inhaling))

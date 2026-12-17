@@ -1417,3 +1417,31 @@
 - **明确没做**：其余大多数原版方块家族（红石粉/火把/中继器/比较器、容器/漏斗/发射器/投掷器、门/活板门/栅栏/楼梯、流体、植物/火/幽匿/铜等）尚未批量模板化解耦，留待后续分阶段推进；底层网络线协议 `tuff_wire` 与 `tuff_block_data` 按需子集裁剪暂未拆分。
 - **兼容性边界**：属于 **26.1 源码对照 + C++ 全量回归测试（182/182 CTest）+ `World` / `FixedGridWorld` 双后端逐比特差分**；未运行真实 Minecraft Java 26.1 服务端在线差分。
 - **Commit**：见本次提交 hash。
+
+
+---
+
+### 2026-12-18 — 方块家族、流体与变换模板化解耦（阶段 B1–B5 + 统一 `registerStandardBlocksPack`）
+
+- **范围**：将 TuffMC 绝大部分原版方块家族、流体模型/流向引擎以及方块旋转/镜像变换解耦为面向任意模板宿主 `W`（`World` / `FixedGridWorld` / 自定义轻量世界）的单真源模板包，并合入 `tuff_simulation`，同时保持 `World` 侧转发同一模板真源、无性能回退：
+  1. **阶段 B1（全套红石家族与模拟信号体系）**：新增 `include/tuff/simulation/redstone/{common,wire_core,torch_core,diode_core,controls_core,consumers_core}.hpp` 与 `redstone_full_pack.hpp`；在 `BlockBehaviourTable<W>` 新增 `GetAnalogOutputSignalFn` 与 `block_mutation` 可选比较器输出钩子；覆盖红石粉、火把/墙火把、中继器/比较器、拉杆/按钮/踏板/绊线/绊线钩、红石灯/音符盒/门/活板门/栅栏门/铜灯泡/测重/避雷针/钟等。
+  2. **阶段 B2（建筑结构、几何连结、装饰与铜氧化家族）**：将 `src/world/block/copper_family.cpp` 移入 `tuff_simulation`，将 `blocksMotion` / `fenceUpdateShapeT` / `ironBarsUpdateShapeT` / `stairUpdateShapeT` 抽至 `shapes_core.{hpp,cpp}`；新增 `include/tuff/simulation/blocks/{common,building_core,decor_core,sign_and_copper_core}.hpp` 与 `building_decor_pack.hpp`，覆盖墙/楼梯/栅栏/铁栏杆/玻璃板/台阶/告示牌/悬挂告示牌/蜡烛/蛋糕/箱子/床/地毯/铜族等。
+  3. **阶段 B3（流体模型与流动、火、水生方块、滴水石锥与紫水晶）**：将 `src/world/fluid/fluid.cpp` 移入 `tuff_simulation`（`LavaFluid::randomTick` 拆出至 `tuff_core` 侧 `src/world/fluid/fluid_random_tick.cpp` 并由 `gameplay_bindings.cpp` 绑定）；在 `FixedGridWorld` 新增 `TickQueueOf<Fluid> fluidTicks_`（严格按 26.1 顺序在 `blockTicks_` 后、`runEvents()` 前推进）；新增 `fluid/fluid_flow_core.hpp`、`src/simulation/{fluid_flow_core,fire_core}.cpp`、`blocks/{fire_core,aquatic_core,dripstone_core}.hpp` 与 `fluid_env_pack.hpp`。
+  4. **阶段 B4（农作物、瓜茎、生长植物、普通植物/花卉、树叶与眼眸花）**：新增 `include/tuff/simulation/blocks/{plant_common,crop_and_stem_core,growing_plant_core,plant_and_flora_core,leaves_and_eyeblossom_core}.hpp` 与 `plant_flora_pack.hpp`；同步修复 `grid_entities.hpp` 与 `src/world/level/types.cpp` 中 `Random::nextDouble()` 的 `next(26)`/`next(27)` 未定求值顺序问题。
+  5. **阶段 B5（幽匿族、剩余机关、方块旋转/镜像变换与统一装配入口）**：将 `enum class Rotation` 归口至 `include/tuff/world/block/property.hpp`，将 `src/world/block/block_transform.cpp` 与 `block_transform_overrides.cpp` 移入 `tuff_simulation`；新增 `blocks/{sculk_core,mechanism_misc_core}.hpp`、`mechanism_sculk_pack.hpp` 与一站式 `standard_blocks_pack.hpp`（`registerStandardBlocksPack`）；将 `tests/fixed_grid_differential_test.cpp` 扩充至 9 组 `World` / `FixedGridWorld` 全量差分场景。
+- **源码依据**：对齐 Minecraft Java Edition 26.1 `RedStoneWireBlock` / `RedstoneTorchBlock` / `DiodeBlock` / `ComparatorBlock` / `TripWireHookBlock` / `DoorBlock` / `FenceBlock` / `StairBlock` / `WallBlock` / `WeatheringCopper` / `FlowingFluid` / `WaterFluid` / `LavaFluid` / `FireBlock` / `PointedDripstoneBlock` / `CropBlock` / `StemBlock` / `GrowingPlantBlock` / `LeavesBlock` / `EyeblossomBlock` / `SculkSensorBlock` / `SculkCatalystBlock` / `SculkShriekerBlock` / `Rotation` / `Mirror` 变换。
+- **新增/改动文件**：
+  - `CMakeLists.txt`、`include/tuff/world/block/property.hpp`、`include/tuff/world/fluid/fluid.hpp`、`include/tuff/world/level/engine_types.hpp`
+  - `include/tuff/simulation/{redstone/*,blocks/*,fluid/*,redstone_full_pack.hpp,building_decor_pack.hpp,fluid_env_pack.hpp,plant_flora_pack.hpp,mechanism_sculk_pack.hpp,standard_blocks_pack.hpp,block_behaviour_table.hpp,block_mutation.hpp,fixed_grid_world.hpp,grid_entities.hpp,shapes_core.hpp}`
+  - `src/simulation/{fire_core.cpp,fluid_flow_core.cpp,shapes_core.cpp}`
+  - `src/world/block/{redstone/world_traits.hpp,blocks/*_world_traits.hpp,block_behaviours.cpp,block_transform.cpp,block_transform_overrides.cpp,block_families_internal.hpp,block_leaves.cpp,block_eyeblossom.cpp}` 及 `World` 侧转发改造文件
+  - `src/world/fluid/{fluid.cpp,fluid_flow.cpp,fluid_random_tick.cpp,fluid_world_traits.hpp}`、`src/world/gameplay_bindings.cpp`、`src/world/level/types.cpp`
+  - 新增 5 个独立链接单测（`standalone_redstone_full_test.cpp`、`standalone_building_decor_test.cpp`、`standalone_fluid_env_test.cpp`、`standalone_plant_flora_test.cpp`、`standalone_mechanism_sculk_test.cpp`）并扩展 `tests/fixed_grid_differential_test.cpp`
+- **构建、测试与基准结果**：
+  - WSL 全量构建 **389/389** 目标通过（0 错误）。
+  - 全量 CTest：**187/187 全部通过（100%）**，含 5 个 B1–B5 独立链接单测、`block_transform_tests` 与 9 场景 `fixed_grid_differential_test`。
+  - `nm -C` 符号边界检查：`build/libtuff_simulation.a`（267 KB，对比 `libtuff_core.a` 50 MB）与全部 5 个独立测试可执行文件（6.4–6.8 MB，对比 `tuff_tick_benchmark` 30 MB）均为 **0 `tuff_core` 符号泄漏**。
+  - 800×800 世吞回归基准（500 刻，`FixedGridWorld<864, 864>`）：均值 **`1.377 ms/tick`**（~726 TPS，P99 `4.451 ms`），无性能回退。
+- **明确没做**：容器内部物品传输与方块实体复杂状态（漏斗吸取/传输、熔炉烧炼、发射器/投掷器物品派发）、随机刻生态演化（`randomTick` 仍挂在 `tuff_core`）、玩家右键交互与生物 AI 仍保留在 `tuff_core`；底层网络线协议 `tuff_wire` 尚未拆出。
+- **兼容性边界**：属于 **26.1 源码对照 + C++ 全量回归测试（187/187 CTest）+ `World` / `FixedGridWorld` 9 场景双后端差分**；未运行真实 Minecraft Java 26.1 服务端在线差分。
+- **Commit**：见本次提交 hash。

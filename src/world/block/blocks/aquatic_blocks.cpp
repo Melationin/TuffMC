@@ -3,7 +3,9 @@
 
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
+#include "world/block/blocks/fluid_env_world_traits.hpp"
 #include "tuff/core/shapes.hpp"
+#include "tuff/simulation/blocks/aquatic_core.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/monster.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
@@ -20,169 +22,77 @@ namespace {
 
 // ---- LiquidBlock hooks ----
 void liquidOnPlaceHook(World &world, Pos p, const BlockState &state,
-                       const BlockState &, bool) {
-  liquidOnPlace(world, p, state);
+                       const BlockState &oldState, bool movedByPiston) {
+  aquatic_sim::liquidOnPlaceHookT(world, p, state, oldState, movedByPiston);
 }
 
 void liquidNeighborChangedHook(World &world, Pos p, const BlockState &state,
-                               const BlockRef &, bool) {
-  liquidNeighborChanged(world, p, state);
+                               const BlockRef &source, bool movedByPiston) {
+  aquatic_sim::liquidNeighborChangedHookT(world, p, state, source,
+                                          movedByPiston);
 }
 
 BlockState liquidUpdateShapeHook(World &world, Pos p, const BlockState &state,
-                                 Direction, Pos, const BlockState &neighbor) {
-  liquidUpdateShape(world, p, state, neighbor);
-  return state;
+                                 Direction dir, Pos neighborPos,
+                                 const BlockState &neighbor) {
+  return aquatic_sim::liquidUpdateShapeHookT(world, p, state, dir, neighborPos,
+                                             neighbor);
 }
 
 // ---- FrostedIceBlock ----
-bool frostedIceFewerNeighborsThan(World &world, Pos p, int limit) {
-  int count = 0;
-  for (Direction d : detail::kAllDirections) {
-    if (world.getBlock(p.relative(d)).is(Blocks::FROSTED_ICE)) {
-      if (++count >= limit)
-        return false;
-    }
-  }
-  return true;
-}
-
-void frostedIceMelt(World &world, Pos p) {
-  // Matches IceBlock.melt (IceBlock.java:60-67): evaporate in ultrawarm
-  // dimensions; otherwise replace with water and notify water at pos.
-  if (world.waterEvaporates) {
-    world.removeBlock(p, false);
-  } else {
-    world.setBlock(p, Blocks::WATER.defaultState(), 3);
-    world.neighborChanged(p, Blocks::WATER);
-  }
-}
-
-bool frostedIceSlightlyMelt(World &world, Pos p, const BlockState &state) {
-  const int age = propertyValue(state, PropertyKind::Age, 0);
-  if (age < 3) {
-    world.setBlock(
-        p, state.with(PropertyKind::Age, static_cast<std::uint8_t>(age + 1)),
-        2);
-    return false;
-  }
-  frostedIceMelt(world, p);
-  return true;
-}
-
 void frostedIceOnPlace(World &world, Pos p, const BlockState &state,
-                       const BlockState &, bool) {
-  world.scheduleTick(p, state.block(), 60 + world.random.nextInt(61));
+                       const BlockState &oldState, bool movedByPiston) {
+  aquatic_sim::frostedIceOnPlaceT(world, p, state, oldState, movedByPiston);
 }
 
 // `FrostedIceBlock.tick` 是 26.1 里三个真正消费 `RandomSource` 的 `tick` 覆写
 // 之一（另两个是 `EyeblossomBlock` / `FrogspawnBlock`）。这里改用签名传入的
 // `random`——`World::tickBlockAt` 传的就是 `world.random` 本身，因此数值序列
 // 与改动前逐次调用完全一致（同一对象、同一顺序）。
-void frostedIceTick(World &world, Pos p, const BlockState &state,
-                    Random &random) {
-  if (random.nextInt(3) == 0 ||
-      frostedIceFewerNeighborsThan(world, p, 4)) {
-    const int age = propertyValue(state, PropertyKind::Age, 0);
-    int brightness = 0;
-    if (!world.dimension().hasSkyLight) {
-      brightness = world.blockBrightness(p).value_or(0);
-    } else if (world.skyBrightness(p).has_value() ||
-               world.blockBrightness(p).has_value()) {
-      brightness = world.maxLocalRawBrightness(p, world.skyDarken);
-    } else if (world.canSeeSky(p.relative(Direction::Up))) {
-      brightness = std::max(0, 15 - world.skyDarken);
-    }
-    if (brightness > 11 - age - lightPropertiesOf(state).dampening &&
-        frostedIceSlightlyMelt(world, p, state)) {
-      for (Direction d : detail::kAllDirections) {
-        const Pos np = p.relative(d);
-        const BlockState neighbor = world.getBlock(np);
-        if (neighbor.is(Blocks::FROSTED_ICE) &&
-            !frostedIceSlightlyMelt(world, np, neighbor)) {
-          world.scheduleTick(np, neighbor.block(), 20 + random.nextInt(21));
-        }
-      }
-      return;
-    }
-  }
-  world.scheduleTick(p, state.block(), 20 + random.nextInt(21));
+void frostedIceTick(World &world, Pos p, const BlockState &state, Random &) {
+  aquatic_sim::frostedIceTickT(world, p, state);
 }
 
 void frostedIceNeighborChanged(World &world, Pos p, const BlockState &state,
-                               const BlockRef &source, bool) {
-  if (source.block() == &Blocks::FROSTED_ICE &&
-      frostedIceFewerNeighborsThan(world, p, 2)) {
-    (void)state;
-    frostedIceMelt(world, p);
-  }
+                               const BlockRef &source, bool movedByPiston) {
+  aquatic_sim::frostedIceNeighborChangedT(world, p, state, source,
+                                          movedByPiston);
 }
 
 // ---- Seagrass / TallSeagrass ----
 BlockState seagrassUpdateShape(World &world, Pos p, const BlockState &state,
-                               Direction, Pos, const BlockState &) {
-  const Pos below = p.relative(Direction::Down);
-  const BlockState support = world.getBlock(below);
-  const bool survives =
-      faceSturdy(world, below, support, Direction::Up) &&
-      !world.hasTag(support, BlockTag::CannotSupportSeagrass);
-  if (!survives)
-    return airState();
-  world.scheduleFluidTick(p, FluidRef(Fluids::water()),
-                          Fluids::water().tickDelay());
-  return state;
+                               Direction dir, Pos neighborPos,
+                               const BlockState &neighbor) {
+  return aquatic_sim::seagrassUpdateShapeT(world, p, state, dir, neighborPos,
+                                           neighbor);
 }
 
 BlockState tallSeagrassUpdateShape(World &world, Pos p, const BlockState &state,
-                                   Direction direction, Pos,
+                                   Direction direction, Pos neighborPos,
                                    const BlockState &neighbor) {
-  const bool lower = state.getView("half") == "lower";
-  if (((lower && direction == Direction::Up) ||
-       (!lower && direction == Direction::Down)) &&
-      (!neighbor.is(Blocks::TALL_SEAGRASS) ||
-       neighbor.getView("half") == state.getView("half")))
-    return airState();
-  const Pos below = p.relative(Direction::Down);
-  const BlockState support = world.getBlock(below);
-  const bool survives =
-      lower
-          ? faceSturdy(world, below, support, Direction::Up) &&
-                !world.hasTag(support, BlockTag::CannotSupportSeagrass)
-          : support.is(Blocks::TALL_SEAGRASS) &&
-                support.getView("half") == "lower";
-  return survives ? state : airState();
+  return aquatic_sim::tallSeagrassUpdateShapeT(world, p, state, direction,
+                                               neighborPos, neighbor);
 }
 
 // ---- Coral classification, placement, survival & ticks ----
-// 珊瑚族的注册表分类。26.1 的 `Blocks.java` 里这 40 个珊瑚方块在命名与类标记上完全规则，
-// 不依赖 `block.supported()`，确保切换注册表支持标记前后行为一致：
-//   - `CoralBlock`（5 活）：`<color>_coral_block`
-//   - `CoralPlantBlock` / `BaseCoralPlantBlock`（5 活 + 5 死）：`[dead_]<color>_coral`
-//   - `CoralFanBlock` / `BaseCoralFanBlock`（5 活 + 5 死）：`isCoralFan() && !isCoralWallFan()`
-//   - `CoralWallFanBlock` / `BaseCoralWallFanBlock`（5 活 + 5 死）：`isCoralWallFan()`
 bool isCoralBlockBlock(const Block &block) {
-  return vanillaBlockTagContainsName(BlockTag::CoralBlocks, block.name());
+  return aquatic_sim::isCoralBlockBlock(block);
 }
 
 bool isCoralPlantBlock(const Block &block) {
-  return vanillaBlockTagContainsName(BlockTag::CoralPlants, block.name());
+  return aquatic_sim::isCoralPlantBlock(block);
 }
 
 bool isLiveCoralWallFan(const Block &block) {
-  return vanillaBlockTagContainsName(BlockTag::WallCorals, block.name());
+  return aquatic_sim::isLiveCoralWallFan(block);
 }
 
 bool isLiveCoralFan(const Block &block) {
-  return block.isCoralFan() &&
-         vanillaBlockTagContainsName(BlockTag::Corals, block.name());
+  return aquatic_sim::isLiveCoralFan(block);
 }
 
 bool isDeadCoralPlantBlock(const Block &block) {
-  return &block == &Blocks::DEAD_TUBE_CORAL ||
-         &block == &Blocks::DEAD_BRAIN_CORAL ||
-         &block == &Blocks::DEAD_BUBBLE_CORAL ||
-         &block == &Blocks::DEAD_FIRE_CORAL ||
-         &block == &Blocks::DEAD_HORN_CORAL;
+  return aquatic_sim::isDeadCoralPlantBlock(block);
 }
 
 struct CoralFanPair {
@@ -211,11 +121,7 @@ const Block *wallCoralFanForFloor(const Block &floorBlock) {
 }
 
 bool coralPlantTypeCanSurvive(World &world, Pos pos, const BlockState &state) {
-  const Direction facing = state.block().isCoralWallFan()
-                               ? directionOf(state, Direction::North)
-                               : Direction::Up;
-  const Pos support = pos.relative(opposite(facing));
-  return faceSturdy(world, support, world.getBlock(support), facing);
+  return aquatic_sim::coralPlantTypeCanSurviveT(world, pos, state);
 }
 
 BlockState applyCoralWaterlogging(World &world, Pos pos, BlockState state) {
@@ -226,413 +132,102 @@ BlockState applyCoralWaterlogging(World &world, Pos pos, BlockState state) {
                     wet ? std::uint8_t{1} : std::uint8_t{0});
 }
 
-// 珊瑚活/死变体映射。原版由 `new CoralBlock(deadBlock, ...)` 把死方块存进
-// `deadBlock` 字段；本引擎按 `Blocks` 的命名约定（`<x>` <-> `dead_<x>`）解析。
-const Block *deadCoralVariant(const Block &alive) {
-  const std::string_view shortName = alive.shortName();
-  if (shortName.starts_with("dead_"))
-    return nullptr;
-  std::string deadName("minecraft:dead_");
-  deadName.append(shortName);
-  return findBlockByName(deadName);
-}
-
 bool coralScanForWater(World &world, Pos pos) {
-  for (Direction d : detail::kAllDirections) {
-    if (fluidHasTag(fluidStateOf(world.getBlock(pos.relative(d))).getType(),
-                    FluidTag::Water))
-      return true;
-  }
-  return false;
-}
-
-bool coralPlantScanForWater(World &world, Pos pos, const BlockState &state) {
-  if (waterloggedOf(state))
-    return true;
-  return coralScanForWater(world, pos);
+  return aquatic_sim::coralScanForWaterT(world, pos);
 }
 
 void coralBlockTick(World &world, Pos pos, const BlockState &state, Random &) {
-  if (coralScanForWater(world, pos))
-    return;
-  if (const Block *dead = deadCoralVariant(state.block()))
-    world.setBlock(pos, dead->defaultState(), 2);
-}
-
-void coralPlantOrFanTickBody(World &world, Pos pos, const BlockState &state) {
-  if (coralPlantScanForWater(world, pos, state))
-    return;
-  const Block *dead = deadCoralVariant(state.block());
-  if (!dead)
-    return;
-  world.setBlock(
-      pos,
-      dead->defaultState().with(PropertyKind::Waterlogged, std::uint8_t{0}), 2);
+  aquatic_sim::coralBlockTickT(world, pos, state);
 }
 
 void coralPlantTick(World &world, Pos pos, const BlockState &state, Random &) {
-  coralPlantOrFanTickBody(world, pos, state);
+  aquatic_sim::coralPlantTickT(world, pos, state);
 }
 
 void coralFanTick(World &world, Pos pos, const BlockState &state, Random &) {
-  coralPlantOrFanTickBody(world, pos, state);
+  aquatic_sim::coralFanTickT(world, pos, state);
 }
 
 void coralWallFanTick(World &world, Pos pos, const BlockState &state,
                       Random &) {
-  if (coralPlantScanForWater(world, pos, state))
-    return;
-  const Block *dead = deadCoralVariant(state.block());
-  if (!dead)
-    return;
-  world.setBlock(
-      pos,
-      dead->defaultState()
-          .with(PropertyKind::Waterlogged, std::uint8_t{0})
-          .with(PropertyKind::Facing,
-                static_cast<std::uint8_t>(
-                    propertyValue(state, PropertyKind::Facing, 0))),
-      2);
-}
-
-void tryScheduleCoralDieTick(World &world, Pos pos, const BlockState &state) {
-  if (!coralPlantScanForWater(world, pos, state))
-    world.scheduleTick(pos, state.block(), 60 + world.random.nextInt(40));
+  aquatic_sim::coralWallFanTickT(world, pos, state);
 }
 
 void liveCoralPlantTypeOnPlace(World &world, Pos pos, const BlockState &state,
-                               const BlockState &, bool) {
-  tryScheduleCoralDieTick(world, pos, state);
+                               const BlockState &oldState, bool movedByPiston) {
+  aquatic_sim::liveCoralPlantTypeOnPlaceT(world, pos, state, oldState,
+                                          movedByPiston);
 }
 
 BlockState coralBlockUpdateShape(World &world, Pos pos, const BlockState &state,
-                                 Direction, Pos, const BlockState &) {
-  if (!coralScanForWater(world, pos))
-    world.scheduleTick(pos, state.block(), 60 + world.random.nextInt(40));
-  return state;
+                                 Direction dir, Pos neighborPos,
+                                 const BlockState &neighbor) {
+  return aquatic_sim::coralBlockUpdateShapeT(world, pos, state, dir,
+                                             neighborPos, neighbor);
 }
 
 BlockState coralPlantTypeUpdateShape(World &world, Pos pos,
                                      const BlockState &state,
-                                     Direction direction, Pos,
-                                     const BlockState &) {
-  const Direction supportDirection =
-      state.block().isCoralWallFan() ? opposite(directionOf(state, Direction::North))
-                                     : Direction::Down;
-  if (direction == supportDirection &&
-      !coralPlantTypeCanSurvive(world, pos, state)) {
-    return airState();
-  }
-  if (waterloggedOf(state)) {
-    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
-                            Fluids::water().tickDelay());
-  }
-  if (world.hasTag(state, BlockTag::Corals) ||
-      world.hasTag(state, BlockTag::WallCorals))
-    tryScheduleCoralDieTick(world, pos, state);
-  return state;
+                                     Direction direction, Pos neighborPos,
+                                     const BlockState &neighbor) {
+  return aquatic_sim::coralPlantTypeUpdateShapeT(world, pos, state, direction,
+                                                 neighborPos, neighbor);
 }
 
 // ---- BubbleColumnBlock ----
-bool bubbleColumnCanOccupy(const BlockState &occupyState) {
-  if (occupyState.is(Blocks::BUBBLE_COLUMN))
-    return true;
-  const FluidState fluid = fluidStateOf(occupyState);
-  return fluidHasTag(fluid.getType(), FluidTag::Water) &&
-         isLiquidBlock(occupyState) && fluid.isSource() &&
-         fluid.getAmount() >= 8;
-}
-
-void bubbleColumnUpdateColumn(World &world, Pos occupyAt) {
-  const BlockState occupyState = world.getBlock(occupyAt);
-  if (!bubbleColumnCanOccupy(occupyState))
-    return;
-  const Pos belowPos = occupyAt.relative(Direction::Down);
-  const BlockState belowState = world.getBlock(belowPos);
-  BlockState columnState;
-  if (belowState.is(Blocks::BUBBLE_COLUMN)) {
-    columnState = belowState;
-  } else if (world
-                 .hasBlockTag(belowState,
-                              "minecraft:enables_bubble_column_push_up")
-                 .value_or(false)) {
-    columnState = Blocks::BUBBLE_COLUMN.defaultState().with(PropertyKind::Drag,
-                                                            std::uint8_t{0});
-  } else if (world
-                 .hasBlockTag(belowState,
-                              "minecraft:enables_bubble_column_drag_down")
-                 .value_or(false)) {
-    columnState = Blocks::BUBBLE_COLUMN.defaultState().with(PropertyKind::Drag,
-                                                            std::uint8_t{1});
-  } else {
-    columnState = occupyState.is(Blocks::BUBBLE_COLUMN)
-                      ? Blocks::WATER.defaultState()
-                      : occupyState;
-  }
-  world.setBlock(occupyAt, columnState, 2);
-  Pos pos = occupyAt.relative(Direction::Up);
-  while (bubbleColumnCanOccupy(world.getBlock(pos))) {
-    if (!world.setBlock(pos, columnState, 2))
-      return;
-    pos = pos.relative(Direction::Up);
-  }
-}
-
-void bubbleColumnTick(World &world, Pos pos, const BlockState &, Random &) {
-  bubbleColumnUpdateColumn(world, pos);
+void bubbleColumnTick(World &world, Pos pos, const BlockState &state,
+                      Random &) {
+  aquatic_sim::bubbleColumnTickT(world, pos, state);
 }
 
 // ---- BigDripleaf / BigDripleafStem / SmallDripleaf ----
-int bigDripleafTiltDelay(int tilt) {
-  if (tilt == 1 || tilt == 2) // Tilt.UNSTABLE / Tilt.PARTIAL
-    return 10;
-  if (tilt == 3) // Tilt.FULL
-    return 100;
-  return -1;
-}
-
-float dripleafTiltPitch(Pos pos, std::int64_t gameTime) noexcept {
-  std::uint64_t x = static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.x)) |
-                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.y)) << 21) |
-                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.z)) << 42);
-  x ^= static_cast<std::uint64_t>(gameTime) * 0x9E3779B97F4A7C15ULL;
-  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-  x ^= (x >> 31);
-  const float unit =
-      static_cast<float>((x >> 40) & 0xFFFFFFu) / static_cast<float>(1u << 24);
-  return 0.8f + unit * 0.4f;
-}
-
-void bigDripleafSetTilt(World &world, Pos pos, const BlockState &state,
-                        int tilt) {
-  const int previousTilt =
-      static_cast<int>(propertyValue(state, PropertyKind::Tilt, 0));
-  world.setBlock(
-      pos, state.with(PropertyKind::Tilt, static_cast<std::uint8_t>(tilt)), 2);
-  // `Tilt.UNSTABLE` (1) has `causesVibration == false` in 26.1 `Tilt.java`.
-  if (tilt != 1 && tilt != previousTilt) {
-    world.gameEvent(GameEventId::BlockChange, pos);
-  }
-  if (tilt == 0 && previousTilt != 0) {
-    world.playSound("minecraft:block.big_dripleaf.tilt_up", SoundSource::Blocks,
-                    pos, 1.0f, dripleafTiltPitch(pos, world.gameTime()));
-  } else if (tilt == 2 || tilt == 3) {
-    world.playSound("minecraft:block.big_dripleaf.tilt_down",
-                    SoundSource::Blocks, pos, 1.0f,
-                    dripleafTiltPitch(pos, world.gameTime()));
-  }
-}
-
 void bigDripleafTick(World &world, Pos pos, const BlockState &state, Random &) {
-  if (world.hasNeighborSignal(pos)) {
-    bigDripleafSetTilt(world, pos, state, 0 /* Tilt.NONE */);
-    return;
-  }
-  const int tilt =
-      static_cast<int>(propertyValue(state, PropertyKind::Tilt, 0));
-  if (tilt == 1 /* UNSTABLE */ || tilt == 2 /* PARTIAL */) {
-    const int next = tilt + 1;
-    bigDripleafSetTilt(world, pos, state, next);
-    const int delay = bigDripleafTiltDelay(next);
-    if (delay != -1)
-      world.scheduleTick(pos, state.block(), delay);
-  } else if (tilt == 3 /* FULL */) {
-    bigDripleafSetTilt(world, pos, state, 0 /* Tilt.NONE */);
-  }
+  aquatic_sim::bigDripleafTickT(world, pos, state);
 }
 
-bool bigDripleafStemCanSurvive(World &world, Pos pos) {
-  const BlockState belowState = world.getBlock(pos.relative(Direction::Down));
-  const BlockState aboveState = world.getBlock(pos.relative(Direction::Up));
-  const bool belowOk =
-      belowState.is(Blocks::BIG_DRIPLEAF_STEM) ||
-      world.hasBlockTag(belowState, "minecraft:supports_big_dripleaf")
-          .value_or(false);
-  const bool aboveOk = aboveState.is(Blocks::BIG_DRIPLEAF_STEM) ||
-                       aboveState.is(Blocks::BIG_DRIPLEAF);
-  return belowOk && aboveOk;
-}
-
-void bigDripleafStemTick(World &world, Pos pos, const BlockState &, Random &) {
-  if (!bigDripleafStemCanSurvive(world, pos))
-    detail::destroyBlockWithFluidFallback(world, pos, true);
+void bigDripleafStemTick(World &world, Pos pos, const BlockState &state,
+                         Random &) {
+  aquatic_sim::bigDripleafStemTickT(world, pos, state);
 }
 
 // ---- FrogspawnBlock ----
-bool frogspawnMayPlaceOn(World &world, Pos pos) {
-  const Pos belowPos = pos.relative(Direction::Down);
-  const BlockState belowState = world.getBlock(belowPos);
-  const FluidState belowFluid = fluidStateOf(belowState);
-  const bool supported =
-      belowFluid.isSourceOfType(Fluids::water()) ||
-      world.hasBlockTag(belowState, "minecraft:supports_frogspawn")
-          .value_or(false);
-  return supported && fluidStateOf(world.getBlock(pos)).isEmpty();
-}
-
 void frogspawnOnPlace(World &world, Pos pos, const BlockState &state,
-                      const BlockState &, bool) {
-  const int delay = 3600 + world.random.nextInt(12000 - 3600);
-  world.scheduleTick(pos, state.block(), delay);
+                      const BlockState &oldState, bool movedByPiston) {
+  aquatic_sim::frogspawnOnPlaceT(world, pos, state, oldState, movedByPiston);
 }
 
 BlockState frogspawnUpdateShape(World &world, Pos pos, const BlockState &state,
-                                Direction, Pos, const BlockState &) {
-  return frogspawnMayPlaceOn(world, pos) ? state : airState();
+                                Direction dir, Pos neighborPos,
+                                const BlockState &neighbor) {
+  return aquatic_sim::frogspawnUpdateShapeT(world, pos, state, dir, neighborPos,
+                                            neighbor);
 }
 
 bool frogspawnCanSurvive(World &world, Pos pos, const BlockState &) {
-  return frogspawnMayPlaceOn(world, pos);
+  return aquatic_sim::frogspawnMayPlaceOnT(world, pos);
 }
 
-void frogspawnSpawnTadpoles(World &world, Pos pos, Random &random) {
-  const int tadpoleAmount = 2 + random.nextInt(4);
-  for (int i = 1; i <= tadpoleAmount; ++i) {
-    auto tadpole = createMob(world, "minecraft:tadpole");
-    if (!tadpole)
-      continue;
-    const double xPos =
-        static_cast<double>(pos.x) +
-        std::clamp(random.nextDouble(), static_cast<double>(0.2f),
-                   0.7999999970197678);
-    const double zPos =
-        static_cast<double>(pos.z) +
-        std::clamp(random.nextDouble(), static_cast<double>(0.2f),
-                   0.7999999970197678);
-    const float yRot = static_cast<float>(1 + random.nextInt(360));
-    tadpole->setPos(xPos, static_cast<double>(pos.y) - 0.5, zPos);
-    tadpole->oldPosition = tadpole->position;
-    tadpole->yaw = yRot;
-    tadpole->oldYaw = yRot;
-    tadpole->pitch = 0.0f;
-    tadpole->oldPitch = 0.0f;
-    tadpole->setYHeadRot(yRot);
-    tadpole->yHeadRotO = yRot;
-    tadpole->yBodyRot = yRot;
-    tadpole->yBodyRotO = yRot;
-    tadpole->setPersistenceRequired();
-    tadpole->setSpawnReason(EntitySpawnReason::Breeding);
-    world.addEntity(std::move(tadpole));
-  }
-}
-
-void frogspawnTick(World &world, Pos pos, const BlockState &, Random &random) {
-  if (!frogspawnMayPlaceOn(world, pos)) {
-    detail::destroyBlockWithFluidFallback(world, pos, false);
-    return;
-  }
-  detail::destroyBlockWithFluidFallback(world, pos, false);
-  world.playSound("minecraft:block.frogspawn.hatch", SoundSource::Blocks, pos,
-                  1.0f, 1.0f);
-  frogspawnSpawnTadpoles(world, pos, random);
+void frogspawnTick(World &world, Pos pos, const BlockState &state, Random &) {
+  aquatic_sim::frogspawnTickT(world, pos, state);
 }
 
 // ---- SpongeBlock & WetSpongeBlock ----
-bool spongeRemoveWaterBreadthFirstSearch(World &world, Pos startPos) {
-  struct BfsNode {
-    Pos pos;
-    int depth;
-  };
-  std::deque<BfsNode> queue;
-  phmap::flat_hash_set<Pos, PosHash> visited;
-  queue.push_back({startPos, 0});
-  int count = 0;
-
-  while (!queue.empty()) {
-    const BfsNode node = queue.front();
-    queue.pop_front();
-    if (!visited.insert(node.pos).second)
-      continue;
-
-    bool accept = false;
-    if (node.pos == startPos) {
-      accept = true;
-    } else if (world.isLoaded(node.pos)) {
-      const BlockState state = world.getBlock(node.pos);
-      const FluidState fluid = fluidStateOf(state);
-      if (fluidHasTag(fluid.getType(), FluidTag::Water)) {
-        if (state.is(Blocks::BUBBLE_COLUMN)) {
-          world.setBlock(node.pos, airState(), 11);
-          accept = true;
-        } else if (isLiquidBlock(state)) {
-          world.setBlock(node.pos, airState(), fluid.isSource() ? 11 : 3);
-          accept = true;
-        } else if (state.block().isWaterloggedHost() &&
-                   waterloggedOf(state)) {
-          world.setBlock(
-              node.pos, state.with(PropertyKind::Waterlogged, std::uint8_t{0}),
-              3);
-          if (!state.block().canSurvive(world, node.pos, state)) {
-            detail::destroyBlockWithFluidFallback(world, node.pos, true);
-          }
-          accept = true;
-        } else if (state.is(Blocks::KELP) || state.is(Blocks::KELP_PLANT) ||
-                   state.is(Blocks::SEAGRASS) ||
-                   state.is(Blocks::TALL_SEAGRASS)) {
-          BlockLootOptions opts;
-          std::shared_ptr<BlockEntity> be;
-          if (state.block().hasBlockEntity()) {
-            be = world.getBlockEntity(node.pos);
-            opts.blockEntity = be.get();
-          }
-          world.dropBlockLoot(node.pos, state, opts);
-          world.setBlock(node.pos, airState(), 3);
-          accept = true;
-        }
-      }
-    }
-
-    if (accept) {
-      if (++count >= 65)
-        return count > 1;
-      if (node.depth < 6) {
-        for (Direction dir : detail::kAllDirections) {
-          queue.push_back({node.pos.relative(dir), node.depth + 1});
-        }
-      }
-    }
-  }
-  return count > 1;
-}
-
-void spongeTryAbsorbWater(World &world, Pos pos) {
-  if (spongeRemoveWaterBreadthFirstSearch(world, pos)) {
-    world.setBlock(pos, Blocks::WET_SPONGE.defaultState(), 2);
-    world.playSound("minecraft:block.sponge.absorb", SoundSource::Blocks, pos,
-                    1.0f, 1.0f);
-  }
-}
-
 void spongeOnPlace(World &world, Pos pos, const BlockState &state,
-                   const BlockState &oldState, bool) {
-  if (!oldState.is(state.block()))
-    spongeTryAbsorbWater(world, pos);
+                   const BlockState &oldState, bool movedByPiston) {
+  aquatic_sim::spongeOnPlaceT(world, pos, state, oldState, movedByPiston);
 }
 
-void spongeNeighborChanged(World &world, Pos pos, const BlockState &,
-                           const BlockRef &, bool) {
-  spongeTryAbsorbWater(world, pos);
+void spongeNeighborChanged(World &world, Pos pos, const BlockState &state,
+                           const BlockRef &source, bool movedByPiston) {
+  aquatic_sim::spongeNeighborChangedT(world, pos, state, source, movedByPiston);
 }
 
-void wetSpongeOnPlace(World &world, Pos pos, const BlockState &,
-                      const BlockState &, bool) {
-  if (world.waterEvaporates) {
-    world.setBlock(pos, Blocks::SPONGE.defaultState(), 3);
-    world.levelEvent(LevelEvents::PARTICLES_WATER_EVAPORATING, pos, 0);
-    world.playSound("minecraft:block.wet_sponge.dries", SoundSource::Blocks,
-                    pos, 1.0f, (1.0f + world.random.nextFloat() * 0.2f) * 0.7f);
-  }
+void wetSpongeOnPlace(World &world, Pos pos, const BlockState &state,
+                      const BlockState &oldState, bool movedByPiston) {
+  aquatic_sim::wetSpongeOnPlaceT(world, pos, state, oldState, movedByPiston);
 }
 
 // ---- TurtleEggBlock ----
-bool turtleEggOnSand(const World &world, Pos pos) {
-  return world
-      .hasBlockTag(world.getBlock(pos.relative(Direction::Down)),
-                   "minecraft:sand")
-      .value_or(false);
-}
-
 void turtleEggDecreaseEggs(World &world, Pos pos, const BlockState &state) {
   world.playSound("minecraft:entity.turtle.egg_break", SoundSource::Blocks, pos,
                   0.7f, 0.9f + world.random.nextFloat() * 0.2f);
@@ -667,11 +262,9 @@ void turtleEggDestroyEgg(World &world, const BlockState &state, Pos pos,
   }
 }
 
-void turtleEggOnPlace(World &world, Pos pos, const BlockState &,
-                      const BlockState &, bool) {
-  if (turtleEggOnSand(world, pos)) {
-    world.levelEvent(LevelEvents::PARTICLES_TURTLE_EGG_PLACEMENT, pos, 15);
-  }
+void turtleEggOnPlace(World &world, Pos pos, const BlockState &state,
+                      const BlockState &oldState, bool movedByPiston) {
+  aquatic_sim::turtleEggOnPlaceT(world, pos, state, oldState, movedByPiston);
 }
 
 bool turtleEggCanBeReplaced(const BlockState &state,

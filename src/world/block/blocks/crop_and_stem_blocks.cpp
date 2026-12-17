@@ -3,8 +3,10 @@
 // `FarmlandBlock`、`DirtPathBlock` 行为与随机刻实现。
 
 #include "world/block/blocks/block_families_internal.hpp"
+#include "world/block/blocks/plant_world_traits.hpp"
 
 #include "tuff/core/shapes.hpp"
+#include "tuff/simulation/blocks/crop_and_stem_core.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/mob/illagers.hpp"
 #include "tuff/world/item/item.hpp"
@@ -31,19 +33,20 @@ namespace {
 // 通用支撑 / 耕地 / 土径 / 作物 / 可可豆 / 茎 / 甜浆果辅助
 // ---------------------------------------------------------------------------
 bool cropHasSupportTag(World &world, Pos pos, std::string_view tag) {
-  return world.hasBlockTag(world.getBlock(pos.relative(Direction::Down)), tag)
-      .value_or(false);
+  return plant_sim::cropHasSupportTagT(world, pos, tag);
 }
 
 template <const char *Tag>
-bool cropTaggedCanSurvive(World &world, Pos pos, const BlockState &) {
-  return cropHasSupportTag(world, pos, Tag);
+bool cropTaggedCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return plant_sim::cropTaggedCanSurviveT<World, Tag>(world, pos, state);
 }
 
 template <const char *Tag>
 BlockState cropTaggedUpdateShape(World &world, Pos pos, const BlockState &state,
-                                   Direction, Pos, const BlockState &) {
-  return cropHasSupportTag(world, pos, Tag) ? state : airState();
+                                 Direction dir, Pos neighborPos,
+                                 const BlockState &neighbor) {
+  return plant_sim::cropTaggedUpdateShapeT<World, Tag>(
+      world, pos, state, dir, neighborPos, neighbor);
 }
 
 template <const char *Tag>
@@ -62,18 +65,18 @@ inline constexpr char kTagPumpkinStem[] = "minecraft:supports_pumpkin_stem";
 inline constexpr char kTagMelonStem[] = "minecraft:supports_melon_stem";
 
 bool cropSufficientLight(World &world, Pos pos) {
-  const auto b = world.rawBrightness(pos);
-  return !b || *b >= 8;
+  return plant_sim::cropSufficientLightT(world, pos);
 }
 
-bool cropCanSurvive(World &world, Pos pos, const BlockState &) {
-  return cropSufficientLight(world, pos) &&
-         cropHasSupportTag(world, pos, kTagCrops);
+bool cropCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return plant_sim::cropCanSurviveT(world, pos, state);
 }
 
 BlockState cropUpdateShape(World &world, Pos pos, const BlockState &state,
-                           Direction, Pos, const BlockState &) {
-  return cropCanSurvive(world, pos, state) ? state : airState();
+                           Direction dir, Pos neighborPos,
+                           const BlockState &neighbor) {
+  return plant_sim::cropUpdateShapeT(world, pos, state, dir, neighborPos,
+                                     neighbor);
 }
 
 std::optional<BlockState>
@@ -95,34 +98,14 @@ void cropRavagerEntityInside(World &world, Pos pos, const BlockState &,
 
 // ---- PitcherCropBlock ----
 bool pitcherCropCanSurvive(World &world, Pos pos, const BlockState &state) {
-  if (state.getView("half", "lower") == "upper") {
-    const BlockState below = world.getBlock(pos.relative(Direction::Down));
-    return below.is(Blocks::PITCHER_CROP) &&
-           below.getView("half", "lower") == "lower";
-  }
-  return cropSufficientLight(world, pos) &&
-         cropHasSupportTag(world, pos, kTagCrops);
+  return plant_sim::pitcherCropCanSurviveT(world, pos, state);
 }
 
 BlockState pitcherCropUpdateShape(World &world, Pos pos,
                                   const BlockState &state, Direction direction,
-                                  Pos, const BlockState &neighbor) {
-  const int age = detail::parseIntView(state.getView("age"), 0);
-  if (age >= 3) {
-    const std::string_view half = state.getView("half", "lower");
-    const bool isLower = (half == "lower");
-    if ((direction != Direction::Up && direction != Direction::Down) ||
-        isLower != (direction == Direction::Up) ||
-        (neighbor.is(Blocks::PITCHER_CROP) &&
-         neighbor.getView("half", "lower") != half)) {
-      return (isLower && direction == Direction::Down &&
-              !pitcherCropCanSurvive(world, pos, state))
-                 ? airState()
-                 : state;
-    }
-    return airState();
-  }
-  return pitcherCropCanSurvive(world, pos, state) ? state : airState();
+                                  Pos neighborPos, const BlockState &neighbor) {
+  return plant_sim::pitcherCropUpdateShapeT(world, pos, state, direction,
+                                            neighborPos, neighbor);
 }
 
 std::optional<BlockState>
@@ -193,17 +176,14 @@ bool pitcherCropCanGrowTo(const World &world, Pos lowerPos,
 
 // ---- CocoaBlock ----
 bool cocoaCanSurvive(World &world, Pos pos, const BlockState &state) {
-  const Direction dir = directionFromString(state.getView("facing", "north"));
-  const BlockState support = world.getBlock(pos.relative(dir));
-  return world.hasBlockTag(support, "minecraft:supports_cocoa").value_or(false);
+  return plant_sim::cocoaCanSurviveT(world, pos, state);
 }
 
 BlockState cocoaUpdateShape(World &world, Pos pos, const BlockState &state,
-                            Direction direction, Pos, const BlockState &) {
-  const Direction facing = directionFromString(state.getView("facing", "north"));
-  if (direction == facing && !cocoaCanSurvive(world, pos, state))
-    return airState();
-  return state;
+                            Direction direction, Pos neighborPos,
+                            const BlockState &neighbor) {
+  return plant_sim::cocoaUpdateShapeT(world, pos, state, direction, neighborPos,
+                                      neighbor);
 }
 
 std::optional<BlockState>
@@ -226,13 +206,11 @@ cocoaGetStateForPlacement(World &world, const Block &block,
 template <const Block *FruitBlock, const Block *StemBlockPtr, const char *Tag>
 BlockState attachedStemUpdateShape(World &world, Pos pos,
                                    const BlockState &state,
-                                   Direction direction, Pos,
+                                   Direction direction, Pos neighborPos,
                                    const BlockState &neighbor) {
-  const Direction facing = directionFromString(state.getView("facing", "north"));
-  if (!neighbor.is(*FruitBlock) && direction == facing) {
-    return StemBlockPtr->defaultState().with("age", "7");
-  }
-  return cropHasSupportTag(world, pos, Tag) ? state : airState();
+  return plant_sim::attachedStemUpdateShapeT<World, FruitBlock, StemBlockPtr,
+                                             Tag>(world, pos, state, direction,
+                                                  neighborPos, neighbor);
 }
 
 // ---- FarmlandBlock / DirtPathBlock ----
@@ -268,18 +246,15 @@ void turnToDirt(Entity *sourceEntity, World &world, Pos pos) {
                   GameEventContext::of(sourceEntity, newState));
 }
 
-bool farmlandCanSurvive(World &world, Pos pos, const BlockState &) {
-  const BlockState aboveState = world.getBlock(pos.relative(Direction::Up));
-  return !blocksMotion(aboveState) ||
-         world.hasBlockTag(aboveState, "minecraft:maintains_farmland")
-             .value_or(false);
+bool farmlandCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return plant_sim::farmlandCanSurviveT(world, pos, state);
 }
 
 BlockState farmlandUpdateShape(World &world, Pos pos, const BlockState &state,
-                               Direction direction, Pos, const BlockState &) {
-  if (direction == Direction::Up && !farmlandCanSurvive(world, pos, state))
-    world.scheduleTick(pos, Blocks::FARMLAND, 1);
-  return state;
+                               Direction direction, Pos neighborPos,
+                               const BlockState &neighbor) {
+  return plant_sim::farmlandUpdateShapeT(world, pos, state, direction,
+                                         neighborPos, neighbor);
 }
 
 std::optional<BlockState>
@@ -291,16 +266,15 @@ farmlandGetStateForPlacement(World &world, const Block &block,
              : Blocks::DIRT.defaultState();
 }
 
-bool dirtPathCanSurvive(World &world, Pos pos, const BlockState &) {
-  const BlockState aboveState = world.getBlock(pos.relative(Direction::Up));
-  return !blocksMotion(aboveState) || aboveState.block().isFenceGate();
+bool dirtPathCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return plant_sim::dirtPathCanSurviveT(world, pos, state);
 }
 
 BlockState dirtPathUpdateShape(World &world, Pos pos, const BlockState &state,
-                               Direction direction, Pos, const BlockState &) {
-  if (direction == Direction::Up && !dirtPathCanSurvive(world, pos, state))
-    world.scheduleTick(pos, Blocks::DIRT_PATH, 1);
-  return state;
+                               Direction direction, Pos neighborPos,
+                               const BlockState &neighbor) {
+  return plant_sim::dirtPathUpdateShapeT(world, pos, state, direction,
+                                         neighborPos, neighbor);
 }
 
 std::optional<BlockState>
@@ -349,12 +323,11 @@ void sweetBerryBushEntityInside(World &world, Pos, const BlockState &state,
 // tick 回调
 // ---------------------------------------------------------------------------
 void farmlandTick(World &world, Pos pos, const BlockState &state, Random &) {
-  if (!farmlandCanSurvive(world, pos, state))
-    turnToDirt(nullptr, world, pos);
+  plant_sim::farmlandTickT(world, pos, state);
 }
 
-void dirtPathTick(World &world, Pos pos, const BlockState &, Random &) {
-  turnToDirt(nullptr, world, pos);
+void dirtPathTick(World &world, Pos pos, const BlockState &state, Random &) {
+  plant_sim::dirtPathTickT(world, pos, state);
 }
 
 // ---------------------------------------------------------------------------
@@ -763,6 +736,10 @@ bool sweetBerryBushUseWithoutItem(World &world, Pos pos, const BlockState &state
 } // namespace
 
 namespace detail {
+
+void turnToDirtWithoutSource(World &world, Pos pos) {
+  turnToDirt(nullptr, world, pos);
+}
 
 void bindCropAndStemBehaviours(Block &block, BlockBehaviours &b) {
   static constexpr BlockBehavioursBinderFn kBindCrop =

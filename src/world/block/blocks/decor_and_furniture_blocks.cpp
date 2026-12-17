@@ -4,6 +4,8 @@
 
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
+#include "world/block/blocks/building_world_traits.hpp"
+#include "tuff/simulation/blocks/decor_core.hpp"
 #include "tuff/world/block/copper_family.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/entity/living_entity.hpp"
@@ -22,11 +24,6 @@
 namespace tuff {
 namespace {
 
-constexpr std::array<Direction, 6> kJavaDirectionValues = {
-    Direction::Down,  Direction::Up,   Direction::North,
-    Direction::South, Direction::West, Direction::East,
-};
-
 constexpr std::array<std::string_view, 16> kRotation16Views = {
     "0", "1", "2",  "3",  "4",  "5",  "6",  "7",
     "8", "9", "10", "11", "12", "13", "14", "15",
@@ -37,12 +34,6 @@ std::string_view segmentedAngle16View(float degrees) noexcept {
   const int seg =
       static_cast<int>(std::floor(degrees * (16.0f / 360.0f) + 0.5f)) & 15;
   return kRotation16Views[static_cast<std::size_t>(seg)];
-}
-
-bool canSupportCenter(World &world, Pos supportPos, Direction face) {
-  const BlockState support = world.getBlock(supportPos);
-  return !world.hasTag(support, BlockTag::UnstableBottomCenter) &&
-         faceSturdy(world, supportPos, support, face, SupportType::Center);
 }
 
 template <class EntryT>
@@ -222,15 +213,15 @@ candleGetStateForPlacement(World &world, const Block &block,
   return block.defaultState().with("waterlogged", wet ? "true" : "false");
 }
 
-bool candleCanSurvive(World &world, Pos pos, const BlockState &) {
-  return canSupportCenter(world, pos.relative(Direction::Down), Direction::Up);
+bool candleCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return building_sim::candleCanSurviveT(world, pos, state);
 }
 
 BlockState candleUpdateShape(World &world, Pos pos, const BlockState &state,
-                             Direction, Pos, const BlockState &) {
-  if (waterloggedOf(state))
-    world.scheduleFluidTick(pos, Fluids::water(), 5);
-  return state;
+                             Direction dir, Pos neighborPos,
+                             const BlockState &neighbor) {
+  return building_sim::candleUpdateShapeT(world, pos, state, dir, neighborPos,
+                                          neighbor);
 }
 
 bool candleUseItemOn(World &world, Pos pos, const BlockState &state,
@@ -285,15 +276,15 @@ bool cakeEat(World &world, Pos pos, const BlockState &state,
   return true;
 }
 
-bool cakeCanSurvive(World &world, Pos pos, const BlockState &) {
-  return blocksMotion(world.getBlock(pos.relative(Direction::Down)));
+bool cakeCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return building_sim::cakeCanSurviveT(world, pos, state);
 }
 
 BlockState cakeUpdateShape(World &world, Pos pos, const BlockState &state,
-                           Direction dir, Pos, const BlockState &) {
-  if (dir == Direction::Down && !cakeCanSurvive(world, pos, state))
-    return Blocks::AIR.defaultState();
-  return state;
+                           Direction dir, Pos neighborPos,
+                           const BlockState &neighbor) {
+  return building_sim::cakeUpdateShapeT(world, pos, state, dir, neighborPos,
+                                        neighbor);
 }
 
 bool cakeUseItemOn(World &world, Pos pos, const BlockState &state,
@@ -320,15 +311,15 @@ bool cakeUseWithoutItem(World &world, Pos pos, const BlockState &state,
   return cakeEat(world, pos, state, ctx);
 }
 
-bool candleCakeCanSurvive(World &world, Pos pos, const BlockState &) {
-  return blocksMotion(world.getBlock(pos.relative(Direction::Down)));
+bool candleCakeCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return building_sim::candleCakeCanSurviveT(world, pos, state);
 }
 
 BlockState candleCakeUpdateShape(World &world, Pos pos, const BlockState &state,
-                                 Direction dir, Pos, const BlockState &) {
-  if (dir == Direction::Down && !candleCakeCanSurvive(world, pos, state))
-    return Blocks::AIR.defaultState();
-  return state;
+                                 Direction dir, Pos neighborPos,
+                                 const BlockState &neighbor) {
+  return building_sim::candleCakeUpdateShapeT(world, pos, state, dir,
+                                              neighborPos, neighbor);
 }
 
 bool candleCakeUseItemOn(World &world, Pos pos, const BlockState &state,
@@ -390,29 +381,26 @@ const StandingWallPair *findBannerByStanding(const Block &block) {
   return it != kMap.end() ? it->second : nullptr;
 }
 
-bool bannerCanSurvive(World &world, Pos pos, const BlockState &) {
-  return blocksMotion(world.getBlock(pos.relative(Direction::Down)));
+bool bannerCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return building_sim::bannerCanSurviveT(world, pos, state);
 }
 
 BlockState bannerUpdateShape(World &world, Pos pos, const BlockState &state,
-                             Direction dir, Pos, const BlockState &) {
-  if (dir == Direction::Down && !bannerCanSurvive(world, pos, state))
-    return Blocks::AIR.defaultState();
-  return state;
+                             Direction dir, Pos neighborPos,
+                             const BlockState &neighbor) {
+  return building_sim::bannerUpdateShapeT(world, pos, state, dir, neighborPos,
+                                          neighbor);
 }
 
 bool wallBannerCanSurvive(World &world, Pos pos, const BlockState &state) {
-  const Direction facing = directionOf(state, Direction::North);
-  return blocksMotion(world.getBlock(pos.relative(opposite(facing))));
+  return building_sim::wallBannerCanSurviveT(world, pos, state);
 }
 
 BlockState wallBannerUpdateShape(World &world, Pos pos, const BlockState &state,
-                                 Direction dir, Pos, const BlockState &) {
-  const Direction facing = directionOf(state, Direction::North);
-  if (dir == opposite(facing) && !wallBannerCanSurvive(world, pos, state)) {
-    return Blocks::AIR.defaultState();
-  }
-  return state;
+                                 Direction dir, Pos neighborPos,
+                                 const BlockState &neighbor) {
+  return building_sim::wallBannerUpdateShapeT(world, pos, state, dir,
+                                              neighborPos, neighbor);
 }
 
 std::optional<BlockState>
@@ -452,36 +440,8 @@ standingBannerGetStateForPlacement(World &world, const Block &block,
 }
 
 // ---- ConcretePowderBlock ----
-struct ConcretePowderPair {
-  const Block *powder = nullptr;
-  const Block *concrete = nullptr;
-};
-
-constexpr std::array<ConcretePowderPair, 16> kConcretePowderPairs = {{
-    {&Blocks::WHITE_CONCRETE_POWDER, &Blocks::WHITE_CONCRETE},
-    {&Blocks::ORANGE_CONCRETE_POWDER, &Blocks::ORANGE_CONCRETE},
-    {&Blocks::MAGENTA_CONCRETE_POWDER, &Blocks::MAGENTA_CONCRETE},
-    {&Blocks::LIGHT_BLUE_CONCRETE_POWDER, &Blocks::LIGHT_BLUE_CONCRETE},
-    {&Blocks::YELLOW_CONCRETE_POWDER, &Blocks::YELLOW_CONCRETE},
-    {&Blocks::LIME_CONCRETE_POWDER, &Blocks::LIME_CONCRETE},
-    {&Blocks::PINK_CONCRETE_POWDER, &Blocks::PINK_CONCRETE},
-    {&Blocks::GRAY_CONCRETE_POWDER, &Blocks::GRAY_CONCRETE},
-    {&Blocks::LIGHT_GRAY_CONCRETE_POWDER, &Blocks::LIGHT_GRAY_CONCRETE},
-    {&Blocks::CYAN_CONCRETE_POWDER, &Blocks::CYAN_CONCRETE},
-    {&Blocks::PURPLE_CONCRETE_POWDER, &Blocks::PURPLE_CONCRETE},
-    {&Blocks::BLUE_CONCRETE_POWDER, &Blocks::BLUE_CONCRETE},
-    {&Blocks::BROWN_CONCRETE_POWDER, &Blocks::BROWN_CONCRETE},
-    {&Blocks::GREEN_CONCRETE_POWDER, &Blocks::GREEN_CONCRETE},
-    {&Blocks::RED_CONCRETE_POWDER, &Blocks::RED_CONCRETE},
-    {&Blocks::BLACK_CONCRETE_POWDER, &Blocks::BLACK_CONCRETE},
-}};
-
 const Block *findConcreteForPowder(const Block &powder) {
-  static const auto kMap = buildLookupByBlock<ConcretePowderPair>(
-      std::span<const ConcretePowderPair>(kConcretePowderPairs),
-      [](const ConcretePowderPair &e) { return e.powder; });
-  const auto it = kMap.find(&powder);
-  return it != kMap.end() ? it->second->concrete : nullptr;
+  return building_sim::findConcreteForPowder(powder);
 }
 
 bool canSolidifyFluid(const BlockState &state) {
@@ -489,19 +449,7 @@ bool canSolidifyFluid(const BlockState &state) {
 }
 
 bool concreteTouchesLiquid(World &world, Pos pos) {
-  Pos testPos = pos;
-  for (Direction direction : kJavaDirectionValues) {
-    BlockState blockState = world.getBlock(testPos);
-    if (direction != Direction::Down || canSolidifyFluid(blockState)) {
-      testPos = pos.relative(direction);
-      blockState = world.getBlock(testPos);
-      if (canSolidifyFluid(blockState) &&
-          !faceSturdy(world, testPos, blockState, opposite(direction))) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return building_sim::concretePowderTouchesWaterT(world, pos);
 }
 
 std::optional<BlockState>
@@ -519,12 +467,8 @@ BlockState concretePowderUpdateShape(World &world, Pos pos,
                                      const BlockState &state, Direction dir,
                                      Pos neighborPos,
                                      const BlockState &neighborState) {
-  if (concreteTouchesLiquid(world, pos)) {
-    if (const Block *concrete = findConcreteForPowder(state.block()))
-      return concrete->defaultState();
-  }
-  return detail::fallingBlockUpdateShape(world, pos, state, dir, neighborPos,
-                                         neighborState);
+  return building_sim::concretePowderUpdateShapeT(
+      world, pos, state, dir, neighborPos, neighborState);
 }
 
 // ---- SkullBlock & WallSkullBlock ----
@@ -547,15 +491,8 @@ const StandingWallPair *findSkullByStanding(const Block &block) {
 }
 
 void skullNeighborChanged(World &world, Pos pos, const BlockState &state,
-                          const BlockRef &, bool) {
-  const bool signal = world.hasNeighborSignal(pos);
-  if (signal != poweredOf(state)) {
-    world.setBlock(
-        pos,
-        state.with(PropertyKind::Powered,
-                   signal ? std::uint8_t{1} : std::uint8_t{0}),
-        2);
-  }
+                          const BlockRef &source, bool movedByPiston) {
+  building_sim::skullNeighborChangedT(world, pos, state, source, movedByPiston);
 }
 
 std::optional<BlockState>
@@ -601,22 +538,14 @@ standingSkullGetStateForPlacement(World &world, const Block &block,
 
 // ---- LanternBlock & WeatheringLanternBlock ----
 bool lanternCanSurvive(World &world, Pos pos, const BlockState &state) {
-  const Direction attachDir = (state.getView("hanging", "false") == "true")
-                                  ? Direction::Up
-                                  : Direction::Down;
-  return canSupportCenter(world, pos.relative(attachDir), opposite(attachDir));
+  return building_sim::lanternCanSurviveT(world, pos, state);
 }
 
 BlockState lanternUpdateShape(World &world, Pos pos, const BlockState &state,
-                              Direction dir, Pos, const BlockState &) {
-  if (waterloggedOf(state))
-    world.scheduleFluidTick(pos, Fluids::water(), 5);
-  const Direction attachDir = (state.getView("hanging", "false") == "true")
-                                  ? Direction::Up
-                                  : Direction::Down;
-  if (dir == attachDir && !lanternCanSurvive(world, pos, state))
-    return Blocks::AIR.defaultState();
-  return state;
+                              Direction dir, Pos neighborPos,
+                              const BlockState &neighbor) {
+  return building_sim::lanternUpdateShapeT(world, pos, state, dir, neighborPos,
+                                           neighbor);
 }
 
 std::optional<BlockState>
@@ -651,30 +580,26 @@ const StandingWallPair *findTorchByStanding(const Block &block) {
   return it != kMap.end() ? it->second : nullptr;
 }
 
-bool torchCanSurvive(World &world, Pos pos, const BlockState &) {
-  return canSupportCenter(world, pos.relative(Direction::Down), Direction::Up);
+bool torchCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return building_sim::torchCanSurviveT(world, pos, state);
 }
 
 BlockState torchUpdateShape(World &world, Pos pos, const BlockState &state,
-                            Direction dir, Pos, const BlockState &) {
-  if (dir == Direction::Down && !torchCanSurvive(world, pos, state))
-    return Blocks::AIR.defaultState();
-  return state;
+                            Direction dir, Pos neighborPos,
+                            const BlockState &neighbor) {
+  return building_sim::torchUpdateShapeT(world, pos, state, dir, neighborPos,
+                                         neighbor);
 }
 
 bool wallTorchCanSurvive(World &world, Pos pos, const BlockState &state) {
-  const Direction facing = directionOf(state, Direction::North);
-  const Pos supportPos = pos.relative(opposite(facing));
-  return faceSturdy(world, supportPos, world.getBlock(supportPos), facing);
+  return building_sim::wallTorchCanSurviveT(world, pos, state);
 }
 
 BlockState wallTorchUpdateShape(World &world, Pos pos, const BlockState &state,
-                                Direction dir, Pos, const BlockState &) {
-  const Direction facing = directionOf(state, Direction::North);
-  if (dir == opposite(facing) && !wallTorchCanSurvive(world, pos, state)) {
-    return Blocks::AIR.defaultState();
-  }
-  return state;
+                                Direction dir, Pos neighborPos,
+                                const BlockState &neighbor) {
+  return building_sim::wallTorchUpdateShapeT(world, pos, state, dir,
+                                             neighborPos, neighbor);
 }
 
 std::optional<BlockState>
@@ -714,20 +639,14 @@ standingTorchGetStateForPlacement(World &world, const Block &block,
 
 // ---- LadderBlock ----
 bool ladderCanSurvive(World &world, Pos pos, const BlockState &state) {
-  const Direction facing = directionOf(state, Direction::North);
-  const Pos supportPos = pos.relative(opposite(facing));
-  return faceSturdy(world, supportPos, world.getBlock(supportPos), facing);
+  return building_sim::ladderCanSurviveT(world, pos, state);
 }
 
 BlockState ladderUpdateShape(World &world, Pos pos, const BlockState &state,
-                             Direction dir, Pos, const BlockState &) {
-  const Direction facing = directionOf(state, Direction::North);
-  if (dir == opposite(facing) && !ladderCanSurvive(world, pos, state)) {
-    return Blocks::AIR.defaultState();
-  }
-  if (waterloggedOf(state))
-    world.scheduleFluidTick(pos, Fluids::water(), 5);
-  return state;
+                             Direction dir, Pos neighborPos,
+                             const BlockState &neighbor) {
+  return building_sim::ladderUpdateShapeT(world, pos, state, dir, neighborPos,
+                                          neighbor);
 }
 
 std::optional<BlockState>

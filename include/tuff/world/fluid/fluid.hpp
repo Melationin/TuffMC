@@ -167,6 +167,12 @@ protected:
   LavaFluid(std::string_view name, bool source);
 };
 
+// 允许 `tuff_core` 在不将 `RandomTickAccess` 实现引入 `tuff_simulation` 的前提下
+// 注入 `LavaFluid::randomTick` 的 26.1 原版行为实现。
+using LavaRandomTickFn = RandomTickResult (*)(RandomTickAccess &, const Pos &,
+                                              Random &);
+void setLavaRandomTickHandler(LavaRandomTickFn fn) noexcept;
+
 // 对应 `Fluids.java` 的静态流体字段。
 // 采用函数内局部静态变量而非全局静态对象，确保注册顺序与翻译单元初始化顺序无关。
 namespace Fluids {

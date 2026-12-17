@@ -1,7 +1,9 @@
 // 陆生植物、树苗、菌类、菌岩、覆雪地表、垂悬苍白苔藓与缠根泥土实现。
 
 #include "world/block/blocks/block_families_internal.hpp"
+#include "world/block/blocks/plant_world_traits.hpp"
 #include "tuff/core/shapes.hpp"
+#include "tuff/simulation/blocks/plant_and_flora_core.hpp"
 #include "tuff/world/block/bonemeal.hpp"
 #include "tuff/world/block/random_tick.hpp"
 #include "tuff/world/entity/entity.hpp"
@@ -110,11 +112,10 @@ const FlowerPotEntry *findPotByBlock(const Block &block) noexcept {
 }
 
 BlockState flowerPotUpdateShape(World &world, Pos pos, const BlockState &state,
-                                Direction direction, Pos, const BlockState &) {
-  if (direction == Direction::Down &&
-      !state.block().canSurvive(world, pos, state))
-    return airState();
-  return state;
+                                Direction direction, Pos neighborPos,
+                                const BlockState &neighbor) {
+  return plant_sim::flowerPotUpdateShapeT(world, pos, state, direction,
+                                          neighborPos, neighbor);
 }
 
 bool flowerPotUseItemOn(World &world, Pos pos, const BlockState &state,
@@ -156,20 +157,21 @@ bool flowerPotUseWithoutItem(World &world, Pos pos, const BlockState &state,
 // updateShape / canSurvive / getStateForPlacement 回调（花草 / 簇群 / 双格植物 / 树苗 / 菌类）
 // ---------------------------------------------------------------------------
 bool belowHasSupportTag(World &world, Pos pos, std::string_view tag) {
-  const BlockState support = world.getBlock(pos.relative(Direction::Down));
-  return world.hasBlockTag(support, tag).value_or(false);
+  return plant_sim::belowHasSupportTagT(world, pos, tag);
 }
 
 template <const char *Tag>
-bool taggedSupportCanSurvive(World &world, Pos pos, const BlockState &) {
-  return belowHasSupportTag(world, pos, Tag);
+bool taggedSupportCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return plant_sim::taggedSupportCanSurviveT<World, Tag>(world, pos, state);
 }
 
 template <const char *Tag>
 BlockState taggedSupportUpdateShape(World &world, Pos pos,
-                                    const BlockState &state, Direction, Pos,
-                                    const BlockState &) {
-  return belowHasSupportTag(world, pos, Tag) ? state : airState();
+                                    const BlockState &state, Direction dir,
+                                    Pos neighborPos,
+                                    const BlockState &neighbor) {
+  return plant_sim::taggedSupportUpdateShapeT<World, Tag>(
+      world, pos, state, dir, neighborPos, neighbor);
 }
 
 template <const char *Tag>
@@ -191,20 +193,16 @@ inline constexpr char kTagNetherSprouts[] = "minecraft:supports_nether_sprouts";
 inline constexpr char kTagCrimsonFungus[] = "minecraft:supports_crimson_fungus";
 inline constexpr char kTagWarpedFungus[] = "minecraft:supports_warped_fungus";
 
-bool cactusFlowerCanSurvive(World &world, Pos pos, const BlockState &) {
-  const Pos belowPos = pos.relative(Direction::Down);
-  const BlockState belowState = world.getBlock(belowPos);
-  return world
-             .hasBlockTag(belowState, "minecraft:support_override_cactus_flower")
-             .value_or(false) ||
-         faceSturdy(world, belowPos, belowState, Direction::Up,
-                    SupportType::Center);
+bool cactusFlowerCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return plant_sim::cactusFlowerCanSurviveT(world, pos, state);
 }
 
 BlockState cactusFlowerUpdateShape(World &world, Pos pos,
-                                   const BlockState &state, Direction, Pos,
-                                   const BlockState &) {
-  return cactusFlowerCanSurvive(world, pos, state) ? state : airState();
+                                   const BlockState &state, Direction dir,
+                                   Pos neighborPos,
+                                   const BlockState &neighbor) {
+  return plant_sim::cactusFlowerUpdateShapeT(world, pos, state, dir,
+                                             neighborPos, neighbor);
 }
 
 std::optional<BlockState>
@@ -216,20 +214,15 @@ cactusFlowerGetStateForPlacement(World &world, const Block &block,
              : std::nullopt;
 }
 
-bool lilyPadCanSurvive(World &world, Pos pos, const BlockState &) {
-  const Pos belowPos = pos.relative(Direction::Down);
-  const BlockState belowState = world.getBlock(belowPos);
-  const FluidState belowFluid = fluidStateOf(belowState);
-  const FluidState aboveFluid = fluidStateOf(world.getBlock(pos));
-  return (belowFluid.isSourceOfType(Fluids::water()) ||
-          world.hasBlockTag(belowState, "minecraft:supports_lily_pad")
-              .value_or(false)) &&
-         aboveFluid.isEmpty();
+bool lilyPadCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return plant_sim::lilyPadCanSurviveT(world, pos, state);
 }
 
 BlockState lilyPadUpdateShape(World &world, Pos pos, const BlockState &state,
-                              Direction, Pos, const BlockState &) {
-  return lilyPadCanSurvive(world, pos, state) ? state : airState();
+                              Direction dir, Pos neighborPos,
+                              const BlockState &neighbor) {
+  return plant_sim::lilyPadUpdateShapeT(world, pos, state, dir, neighborPos,
+                                        neighbor);
 }
 
 std::optional<BlockState>
@@ -295,40 +288,28 @@ segmentableGetStateForPlacement(World &world, const Block &block,
 inline constexpr char kPropFlowerAmount[] = "flower_amount";
 inline constexpr char kPropSegmentAmount[] = "segment_amount";
 
-bool leafLitterCanSurvive(World &world, Pos pos, const BlockState &) {
-  const Pos belowPos = pos.relative(Direction::Down);
-  return faceSturdy(world, belowPos, world.getBlock(belowPos), Direction::Up,
-                    SupportType::Full);
+bool leafLitterCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return plant_sim::leafLitterCanSurviveT(world, pos, state);
 }
 
 BlockState leafLitterUpdateShape(World &world, Pos pos, const BlockState &state,
-                                 Direction, Pos, const BlockState &) {
-  return leafLitterCanSurvive(world, pos, state) ? state : airState();
+                                 Direction dir, Pos neighborPos,
+                                 const BlockState &neighbor) {
+  return plant_sim::leafLitterUpdateShapeT(world, pos, state, dir, neighborPos,
+                                           neighbor);
 }
 
 // ---- DoublePlantBlock / TallFlowerBlock ----
 bool doublePlantCanSurvive(World &world, Pos pos, const BlockState &state) {
-  if (state.getView("half", "lower") == "upper") {
-    const BlockState below = world.getBlock(pos.relative(Direction::Down));
-    return below.is(state.block()) && below.getView("half", "lower") == "lower";
-  }
-  return belowHasSupportTag(world, pos, kTagVegetation);
+  return plant_sim::doublePlantCanSurviveT(world, pos, state);
 }
 
 BlockState doublePlantUpdateShape(World &world, Pos pos,
                                   const BlockState &state, Direction direction,
-                                  Pos, const BlockState &neighbor) {
-  const std::string_view half = state.getView("half", "lower");
-  const bool isLower = (half == "lower");
-  if ((direction != Direction::Up && direction != Direction::Down) ||
-      isLower != (direction == Direction::Up) ||
-      (neighbor.is(state.block()) && neighbor.getView("half", "lower") != half)) {
-    return (isLower && direction == Direction::Down &&
-            !doublePlantCanSurvive(world, pos, state))
-               ? airState()
-               : state;
-  }
-  return airState();
+                                  Pos neighborPos,
+                                  const BlockState &neighbor) {
+  return plant_sim::doublePlantUpdateShapeT(world, pos, state, direction,
+                                            neighborPos, neighbor);
 }
 
 std::optional<BlockState>
@@ -384,23 +365,15 @@ void doublePlantPlayerWillDestroy(World &world, Pos pos,
 // ---- MangrovePropaguleBlock / MangroveLeavesBlock ----
 bool mangrovePropaguleCanSurvive(World &world, Pos pos,
                                  const BlockState &state) {
-  if (state.getView("hanging", "false") == "true") {
-    const BlockState above = world.getBlock(pos.relative(Direction::Up));
-    return world
-        .hasBlockTag(above, "minecraft:supports_hanging_mangrove_propagule")
-        .value_or(false);
-  }
-  return belowHasSupportTag(world, pos, "minecraft:supports_mangrove_propagule");
+  return plant_sim::mangrovePropaguleCanSurviveT(world, pos, state);
 }
 
 BlockState mangrovePropaguleUpdateShape(World &world, Pos pos,
-                                        const BlockState &state, Direction, Pos,
-                                        const BlockState &) {
-  if (state.getView("waterlogged", "false") == "true") {
-    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
-                            Fluids::water().tickDelay());
-  }
-  return mangrovePropaguleCanSurvive(world, pos, state) ? state : airState();
+                                        const BlockState &state, Direction dir,
+                                        Pos neighborPos,
+                                        const BlockState &neighbor) {
+  return plant_sim::mangrovePropaguleUpdateShapeT(world, pos, state, dir,
+                                                  neighborPos, neighbor);
 }
 
 std::optional<BlockState>
@@ -429,20 +402,15 @@ bool mangroveLeavesBonemeal(World &world, Pos pos, const BlockState &) {
 }
 
 // ---- MushroomBlock / HugeMushroomBlock / HangingRoots / SporeBlossom ----
-bool mushroomCanSurvive(World &world, Pos pos, const BlockState &) {
-  const BlockState below = world.getBlock(pos.relative(Direction::Down));
-  if (world
-          .hasBlockTag(below, "minecraft:overrides_mushroom_light_requirement")
-          .value_or(false)) {
-    return true;
-  }
-  return world.rawBrightness(pos).value_or(0) < 13 &&
-         isSolidRenderState(below);
+bool mushroomCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return plant_sim::mushroomCanSurviveT(world, pos, state);
 }
 
 BlockState mushroomUpdateShape(World &world, Pos pos, const BlockState &state,
-                               Direction, Pos, const BlockState &) {
-  return mushroomCanSurvive(world, pos, state) ? state : airState();
+                               Direction dir, Pos neighborPos,
+                               const BlockState &neighbor) {
+  return plant_sim::mushroomUpdateShapeT(world, pos, state, dir, neighborPos,
+                                         neighbor);
 }
 
 std::optional<BlockState>
@@ -466,31 +434,23 @@ hugeMushroomGetStateForPlacement(World &world, const Block &block,
   return out;
 }
 
-BlockState hugeMushroomUpdateShape(World &, Pos, const BlockState &state,
-                                   Direction direction, Pos,
+BlockState hugeMushroomUpdateShape(World &world, Pos pos, const BlockState &state,
+                                   Direction direction, Pos neighborPos,
                                    const BlockState &neighbor) {
-  if (neighbor.is(state.block()))
-    return state.with(directionName(direction), "false");
-  return state;
+  return plant_sim::hugeMushroomUpdateShapeT(world, pos, state, direction,
+                                             neighborPos, neighbor);
 }
 
-bool hangingRootsCanSurvive(World &world, Pos pos, const BlockState &) {
-  const Pos abovePos = pos.relative(Direction::Up);
-  return faceSturdy(world, abovePos, world.getBlock(abovePos), Direction::Down,
-                    SupportType::Full);
+bool hangingRootsCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return plant_sim::hangingRootsCanSurviveT(world, pos, state);
 }
 
 BlockState hangingRootsUpdateShape(World &world, Pos pos,
                                    const BlockState &state, Direction direction,
-                                   Pos, const BlockState &) {
-  if (direction == Direction::Up &&
-      !hangingRootsCanSurvive(world, pos, state))
-    return airState();
-  if (state.getView("waterlogged", "false") == "true") {
-    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
-                            Fluids::water().tickDelay());
-  }
-  return state;
+                                   Pos neighborPos,
+                                   const BlockState &neighbor) {
+  return plant_sim::hangingRootsUpdateShapeT(world, pos, state, direction,
+                                             neighborPos, neighbor);
 }
 
 std::optional<BlockState>
@@ -502,21 +462,16 @@ hangingRootsGetStateForPlacement(World &world, const Block &block,
   return detail::applyStandardWaterlogging(world, ctx.targetPos, def);
 }
 
-bool sporeBlossomCanSurvive(World &world, Pos pos, const BlockState &) {
-  const Pos abovePos = pos.relative(Direction::Up);
-  return faceSturdy(world, abovePos, world.getBlock(abovePos), Direction::Down,
-                    SupportType::Center) &&
-         !fluidHasTag(fluidStateOf(world.getBlock(pos)).getType(),
-                      FluidTag::Water);
+bool sporeBlossomCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return plant_sim::sporeBlossomCanSurviveT(world, pos, state);
 }
 
 BlockState sporeBlossomUpdateShape(World &world, Pos pos,
                                    const BlockState &state, Direction direction,
-                                   Pos, const BlockState &) {
-  if (direction == Direction::Up &&
-      !sporeBlossomCanSurvive(world, pos, state))
-    return airState();
-  return state;
+                                   Pos neighborPos,
+                                   const BlockState &neighbor) {
+  return plant_sim::sporeBlossomUpdateShapeT(world, pos, state, direction,
+                                             neighborPos, neighbor);
 }
 
 std::optional<BlockState>
@@ -528,31 +483,20 @@ sporeBlossomGetStateForPlacement(World &world, const Block &block,
              : std::nullopt;
 }
 
-BlockState snowyUpdateShape(World &world, Pos, const BlockState &state,
-                            Direction direction, Pos,
+BlockState snowyUpdateShape(World &world, Pos pos, const BlockState &state,
+                            Direction direction, Pos neighborPos,
                             const BlockState &neighbor) {
-  if (direction == Direction::Up) {
-    const bool snowy =
-        world.hasBlockTag(neighbor, "minecraft:snow").value_or(false);
-    return state.with(PropertyKind::Snowy,
-                      snowy ? std::uint8_t{1} : std::uint8_t{0});
-  }
-  return state;
+  return plant_sim::snowyUpdateShapeT(world, pos, state, direction, neighborPos,
+                                      neighbor);
 }
 
 // ---- HangingMossBlock.java:89 `tick`（pale_hanging_moss）----
-// `MultifaceBlock.canAttachTo(level, Direction.UP, neighbourPos, above)` 的判定是
-// `above.isFaceSturdy(level, neighbourPos, Direction.DOWN)`（上方方块的底面结实），
-// 或上方仍是本方块。
 bool hangingMossCanStayAtPosition(World &world, Pos pos) {
-  const Pos neighbourPos = pos.relative(Direction::Up);
-  const BlockState blockState = world.getBlock(neighbourPos);
-  return faceSturdy(world, neighbourPos, blockState, Direction::Down) ||
-         blockState.is(Blocks::PALE_HANGING_MOSS);
+  return plant_sim::hangingMossCanStayAtPositionT(world, pos);
 }
 
-bool hangingMossCanSurvive(World &world, Pos pos, const BlockState &) {
-  return hangingMossCanStayAtPosition(world, pos);
+bool hangingMossCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return plant_sim::hangingMossCanSurviveT(world, pos, state);
 }
 
 std::optional<BlockState>
@@ -567,18 +511,14 @@ hangingMossGetStateForPlacement(World &world, const Block &block,
 }
 
 BlockState hangingMossUpdateShape(World &world, Pos pos,
-                                  const BlockState &state, Direction, Pos,
-                                  const BlockState &) {
-  if (!hangingMossCanStayAtPosition(world, pos))
-    world.scheduleTick(pos, state.block(), 1);
-  const bool hasMossBelow =
-      world.getBlock(pos.relative(Direction::Down)).is(Blocks::PALE_HANGING_MOSS);
-  return state.with("tip", hasMossBelow ? "false" : "true");
+                                  const BlockState &state, Direction dir,
+                                  Pos neighborPos, const BlockState &neighbor) {
+  return plant_sim::hangingMossUpdateShapeT(world, pos, state, dir, neighborPos,
+                                            neighbor);
 }
 
-void hangingMossTick(World &world, Pos pos, const BlockState &, Random &) {
-  if (!hangingMossCanStayAtPosition(world, pos))
-    detail::destroyBlockWithFluidFallback(world, pos, true);
+void hangingMossTick(World &world, Pos pos, const BlockState &state, Random &) {
+  plant_sim::hangingMossTickT(world, pos, state);
 }
 
 // ---------------------------------------------------------------------------
@@ -1418,39 +1358,16 @@ bool netherrackBonemeal(World &world, Pos pos, const BlockState &) {
 // ---------------------------------------------------------------------------
 bool multifaceCanAttachTo(World &world, Direction dirToNeighbour,
                           Pos neighbourPos, const BlockState &neighbourState) {
-  // Matches 26.1 MultifaceBlock.canAttachTo (MultifaceBlock.java:259-264):
-  // full support shape OR full collision shape (leaves have empty support
-  // shape but full-cube collision shape).
-  return faceSturdy(world, neighbourPos, neighbourState,
-                    opposite(dirToNeighbour), SupportType::Full) ||
-         neighbourState.block().isLeaves();
-}
-
-bool multifaceCanAttachTo(World &world, Pos pos, Direction dirToNeighbour) {
-  const Pos neighbourPos = pos.relative(dirToNeighbour);
-  return multifaceCanAttachTo(world, dirToNeighbour, neighbourPos,
-                              world.getBlock(neighbourPos));
+  return plant_sim::multifaceCanAttachToT(world, dirToNeighbour, neighbourPos,
+                                          neighbourState);
 }
 
 bool multifaceHasFace(const BlockState &state, Direction dir) noexcept {
-  const std::string_view prop = detail::multifaceFacePropertyName(dir);
-  return !prop.empty() && state.getView(prop, "false") == "true";
-}
-
-bool multifaceHasAnyFace(const BlockState &state) noexcept {
-  for (Direction d : detail::kAllDirections) {
-    if (multifaceHasFace(state, d))
-      return true;
-  }
-  return false;
+  return plant_sim::multifaceHasFace(state, dir);
 }
 
 bool multifaceHasAnyVacantFace(const BlockState &state) noexcept {
-  for (Direction d : detail::kAllDirections) {
-    if (!multifaceHasFace(state, d))
-      return true;
-  }
-  return false;
+  return plant_sim::multifaceHasAnyVacantFace(state);
 }
 
 bool multifaceIsValidStateForPlacement(World &world, const Block &block,
@@ -1504,30 +1421,14 @@ bool multifaceCanBeReplaced(const BlockState &state,
 }
 
 bool multifaceCanSurvive(World &world, Pos pos, const BlockState &state) {
-  bool hasAtLeastOneFace = false;
-  for (Direction dir : detail::kAllDirections) {
-    if (multifaceHasFace(state, dir)) {
-      if (!multifaceCanAttachTo(world, pos, dir))
-        return false;
-      hasAtLeastOneFace = true;
-    }
-  }
-  return hasAtLeastOneFace;
+  return plant_sim::multifaceCanSurviveT(world, pos, state);
 }
 
-BlockState multifaceUpdateShape(World &world, Pos, const BlockState &state,
+BlockState multifaceUpdateShape(World &world, Pos pos, const BlockState &state,
                                 Direction dirToNeighbour, Pos neighbourPos,
                                 const BlockState &neighbourState) {
-  if (!multifaceHasAnyFace(state))
-    return airState();
-  if (multifaceHasFace(state, dirToNeighbour) &&
-      !multifaceCanAttachTo(world, dirToNeighbour, neighbourPos,
-                            neighbourState)) {
-    const BlockState removed =
-        state.with(detail::multifaceFacePropertyName(dirToNeighbour), "false");
-    return multifaceHasAnyFace(removed) ? removed : airState();
-  }
-  return state;
+  return plant_sim::multifaceUpdateShapeT(world, pos, state, dirToNeighbour,
+                                          neighbourPos, neighbourState);
 }
 
 struct MultifaceSpreadPos {
@@ -1660,59 +1561,17 @@ bool glowLichenBonemeal(World &world, Pos pos, const BlockState &state) {
 
 // ---- MossyCarpetBlock (minecraft:pale_moss_carpet) ----
 bool mossyCarpetCanSurvive(World &world, Pos pos, const BlockState &state) {
-  const BlockState belowState = world.getBlock(pos.relative(Direction::Down));
-  return state.getView("bottom", "true") == "true"
-             ? !belowState.isAir()
-             : (belowState.is(Blocks::PALE_MOSS_CARPET) &&
-                belowState.getView("bottom", "true") == "true");
+  return plant_sim::mossyCarpetCanSurviveT(world, pos, state);
 }
 
 bool mossyCarpetHasFaces(const BlockState &state) noexcept {
-  if (state.getView("bottom", "true") == "true")
-    return true;
-  for (Direction dir : detail::kHorizontalDirections) {
-    if (state.getView(directionName(dir), "none") != "none")
-      return true;
-  }
-  return false;
-}
-
-bool mossyCarpetCanSupportAtFace(World &world, Pos pos, Direction dir) {
-  return dir == Direction::Up ? false : multifaceCanAttachTo(world, pos, dir);
+  return plant_sim::mossyCarpetHasFaces(state);
 }
 
 BlockState mossyCarpetGetUpdatedState(BlockState state, World &world, Pos pos,
                                       bool createSides) {
-  const bool isBase = state.getView("bottom", "true") == "true";
-  createSides = createSides || isBase;
-  std::optional<BlockState> aboveState;
-  std::optional<BlockState> belowState;
-  for (Direction dir : detail::kHorizontalDirections) {
-    const std::string_view prop = directionName(dir);
-    std::string_view side = "none";
-    if (mossyCarpetCanSupportAtFace(world, pos, dir)) {
-      side = createSides ? "low" : state.getView(prop, "none");
-      if (side == "low") {
-        if (!aboveState)
-          aboveState = world.getBlock(pos.relative(Direction::Up));
-        if (aboveState->is(Blocks::PALE_MOSS_CARPET) &&
-            aboveState->getView(prop, "none") != "none" &&
-            aboveState->getView("bottom", "true") != "true") {
-          side = "tall";
-        }
-        if (!isBase) {
-          if (!belowState)
-            belowState = world.getBlock(pos.relative(Direction::Down));
-          if (belowState->is(Blocks::PALE_MOSS_CARPET) &&
-              belowState->getView(prop, "none") == "none") {
-            side = "none";
-          }
-        }
-      }
-    }
-    state = state.with(prop, side);
-  }
-  return state;
+  return plant_sim::mossyCarpetGetUpdatedStateT(std::move(state), world, pos,
+                                                createSides);
 }
 
 template <typename Fn>
@@ -1760,11 +1619,10 @@ void mossyCarpetSetPlacedBy(World &world, Pos pos, const BlockState &) {
 }
 
 BlockState mossyCarpetUpdateShape(World &world, Pos pos, const BlockState &state,
-                                  Direction, Pos, const BlockState &) {
-  if (!mossyCarpetCanSurvive(world, pos, state))
-    return airState();
-  const BlockState next = mossyCarpetGetUpdatedState(state, world, pos, false);
-  return mossyCarpetHasFaces(next) ? next : airState();
+                                  Direction dir, Pos neighborPos,
+                                  const BlockState &neighbor) {
+  return plant_sim::mossyCarpetUpdateShapeT(world, pos, state, dir, neighborPos,
+                                            neighbor);
 }
 
 bool mossyCarpetIsValidBonemealTarget(const World &world, Pos pos,

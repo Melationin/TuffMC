@@ -1,15 +1,26 @@
 #include "tuff/world/block/block_transform.hpp"
-#include "world/gameplay_bindings.hpp"
-
-#include "tuff/world/level/engine_types.hpp"
-#include "tuff/world/levelgen/structure.hpp"
+#include "tuff/core/pos.hpp"
+#include "tuff/world/block/block.hpp"
+#include "world/block/block_transform_overrides.hpp"
 
 #include <string>
 #include <string_view>
 
 namespace tuff {
+
+BlockState rotatePillar(BlockState state, Rotation rotation) {
+  if (rotation != Rotation::Clockwise90 &&
+      rotation != Rotation::Counterclockwise90)
+    return state;
+  const auto axis = state.getView("axis");
+  if (axis == "x")
+    return state.with("axis", "z");
+  if (axis == "z")
+    return state.with("axis", "x");
+  return state;
+}
+
 namespace {
-const detail::GameplayBindingsAutoRegister kGameplayBindings;
 
 // 对应 Rotation.rotate(Direction)：Y 轴朝向不随绕 Y 旋转改变。
 Direction rotateHorizontal(Direction d, Rotation rotation) noexcept {
@@ -390,18 +401,40 @@ BlockState blockTransformMirrorGeneric(const BlockState &input, Mirror mirror) {
 BlockState blockTransformRotate(const BlockState &input, Rotation rotation) {
   if (rotation == Rotation::None || input.isAir())
     return input;
-  const auto fn = input.block().behaviours().rotate;
+  const Block &blk = input.block();
+  const auto fn = blk.behaviours().rotate;
   if (fn && fn != &blockTransformRotate)
     return fn(input, rotation);
+  if (!fn) {
+    if (blk.isStairs())
+      return detail::stairsRotate(input, rotation);
+    if (blk.isDoor())
+      return detail::doorRotate(input, rotation);
+    if (blk.isTrapdoor() || blk.isFenceGate())
+      return detail::horizontalRotate(input, rotation);
+    if (blk.isFence() || blk.isWall() || blk.isIronBars())
+      return detail::crossCollisionRotate(input, rotation);
+  }
   return detail::blockTransformRotateGeneric(input, rotation);
 }
 
 BlockState blockTransformMirror(const BlockState &input, Mirror mirror) {
   if (mirror == Mirror::None || input.isAir())
     return input;
-  const auto fn = input.block().behaviours().mirror;
+  const Block &blk = input.block();
+  const auto fn = blk.behaviours().mirror;
   if (fn && fn != &blockTransformMirror)
     return fn(input, mirror);
+  if (!fn) {
+    if (blk.isStairs())
+      return detail::stairsMirror(input, mirror);
+    if (blk.isDoor())
+      return detail::doorMirror(input, mirror);
+    if (blk.isTrapdoor() || blk.isFenceGate())
+      return detail::horizontalMirror(input, mirror);
+    if (blk.isFence() || blk.isWall() || blk.isIronBars())
+      return detail::crossCollisionMirror(input, mirror);
+  }
   return detail::blockTransformMirrorGeneric(input, mirror);
 }
 

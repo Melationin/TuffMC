@@ -10,18 +10,22 @@
 #include "tuff/simulation/block_event.hpp"
 #include "tuff/simulation/block_event_queue.hpp"
 #include "tuff/simulation/block_mutation.hpp"
+#include "tuff/simulation/fluid/fluid_flow_core.hpp"
 #include "tuff/simulation/grid_entities.hpp"
 #include "tuff/simulation/neighbor_updater.hpp"
 #include "tuff/simulation/piston_core.hpp"
+#include "tuff/simulation/redstone/common.hpp"
 #include "tuff/simulation/scheduled_tick.hpp"
 #include "tuff/simulation/tick_queue.hpp"
 #include "tuff/world/block/block.hpp"
+#include "tuff/world/fluid/fluid.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -29,6 +33,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace tuff {
@@ -169,15 +174,418 @@ public:
       return isRailBlock(s);
     case BlockTag::Fire:
       return s.is(Blocks::FIRE) || s.is(Blocks::SOUL_FIRE);
+    case BlockTag::Fences:
+      return s.block().isFence();
+    case BlockTag::WoodenFences:
+      return s.block().isFence() && !s.is(Blocks::NETHER_BRICK_FENCE);
+    case BlockTag::Walls:
+      return s.block().isWall();
     case BlockTag::WallPostOverride:
-      return s.block().isSign() || s.block().isBanner() ||
-             s.block().isPressurePlate() || s.is(Blocks::TORCH) ||
-             s.is(Blocks::WALL_TORCH) || s.is(Blocks::REDSTONE_TORCH) ||
-             s.is(Blocks::REDSTONE_WALL_TORCH) || s.is(Blocks::SOUL_TORCH) ||
-             s.is(Blocks::SOUL_WALL_TORCH) || s.is(Blocks::TRIPWIRE);
+      return (s.block().isSign() &&
+              !s.shortName().ends_with("hanging_sign")) ||
+             s.block().isBanner() || s.block().isPressurePlate() ||
+             s.is(Blocks::TORCH) || s.is(Blocks::REDSTONE_TORCH) ||
+             s.is(Blocks::SOUL_TORCH) || s.is(Blocks::COPPER_TORCH) ||
+             s.is(Blocks::TRIPWIRE) || s.is(Blocks::CACTUS_FLOWER);
+    case BlockTag::UnstableBottomCenter:
+      return s.block().isFenceGate();
+    case BlockTag::AllSigns:
+      return s.block().isSign();
+    case BlockTag::AllHangingSigns:
+      return s.block().isSign() && s.shortName().ends_with("_hanging_sign");
+    case BlockTag::WallHangingSigns:
+      return s.block().isSign() &&
+             s.shortName().ends_with("_wall_hanging_sign");
+    case BlockTag::CeilingHangingSigns:
+      return s.block().isSign() && s.shortName().ends_with("_hanging_sign") &&
+             !s.shortName().ends_with("_wall_hanging_sign");
+    case BlockTag::WallSigns:
+      return s.block().isSign() && s.shortName().ends_with("_wall_sign");
+    case BlockTag::StandingSigns:
+      return s.block().isSign() && s.shortName().ends_with("_sign") &&
+             !s.shortName().ends_with("_wall_sign") &&
+             !s.shortName().ends_with("_hanging_sign");
+    case BlockTag::Signs:
+      return s.block().isSign() && !s.shortName().ends_with("_hanging_sign");
+    case BlockTag::Banners:
+      return s.block().isBanner();
+    case BlockTag::Doors:
+      return s.block().isDoor();
+    case BlockTag::WoodenDoors:
+      return s.block().isDoor() && !s.is(Blocks::IRON_DOOR) &&
+             !s.shortName().ends_with("copper_door");
+    case BlockTag::Trapdoors:
+      return s.block().isTrapdoor();
+    case BlockTag::WoodenTrapdoors:
+      return s.block().isTrapdoor() && !s.is(Blocks::IRON_TRAPDOOR) &&
+             !s.shortName().ends_with("copper_trapdoor");
+    case BlockTag::FenceGates:
+      return s.block().isFenceGate();
+    case BlockTag::Lanterns:
+      return s.is(Blocks::LANTERN) || s.is(Blocks::SOUL_LANTERN) ||
+             s.shortName().ends_with("copper_lantern");
+    case BlockTag::CopperGolemStatues:
+      return s.shortName().ends_with("copper_golem_statue");
+    case BlockTag::LightningRods:
+      return s.shortName().ends_with("lightning_rod");
+    case BlockTag::ConcretePowder:
+      return s.shortName().ends_with("_concrete_powder");
+    case BlockTag::Candles:
+      return s.block().isCandle();
+    case BlockTag::CandleCakes:
+      return s.block().isCandleCake();
+    case BlockTag::Buttons:
+      return s.block().isButton();
+    case BlockTag::PressurePlates:
+      return s.block().isPressurePlate();
+    case BlockTag::Slabs:
+      return s.block().isSlab();
+    case BlockTag::Stairs:
+      return s.block().isStairs();
+    case BlockTag::WoolCarpets:
+      return s.block().isCarpet() && !s.is(Blocks::MOSS_CARPET) &&
+             !s.is(Blocks::PALE_MOSS_CARPET);
+    case BlockTag::Beds:
+      return s.block().isBed();
+    case BlockTag::Bars:
+      return s.block().isIronBars() &&
+             (s.is(Blocks::IRON_BARS) || s.shortName().ends_with("copper_bars"));
+    case BlockTag::Leaves:
+      return s.block().isLeaves();
+    case BlockTag::Replaceable:
+      return s.block().metadata().replaceable;
+    case BlockTag::CoralBlocks:
+      return s.is(Blocks::TUBE_CORAL_BLOCK) ||
+             s.is(Blocks::BRAIN_CORAL_BLOCK) ||
+             s.is(Blocks::BUBBLE_CORAL_BLOCK) ||
+             s.is(Blocks::FIRE_CORAL_BLOCK) || s.is(Blocks::HORN_CORAL_BLOCK);
+    case BlockTag::CoralPlants:
+      return s.is(Blocks::TUBE_CORAL) || s.is(Blocks::BRAIN_CORAL) ||
+             s.is(Blocks::BUBBLE_CORAL) || s.is(Blocks::FIRE_CORAL) ||
+             s.is(Blocks::HORN_CORAL);
+    case BlockTag::Corals:
+      return hasTag(s, BlockTag::CoralPlants) ||
+             s.is(Blocks::TUBE_CORAL_FAN) || s.is(Blocks::BRAIN_CORAL_FAN) ||
+             s.is(Blocks::BUBBLE_CORAL_FAN) || s.is(Blocks::FIRE_CORAL_FAN) ||
+             s.is(Blocks::HORN_CORAL_FAN);
+    case BlockTag::WallCorals:
+      return s.is(Blocks::TUBE_CORAL_WALL_FAN) ||
+             s.is(Blocks::BRAIN_CORAL_WALL_FAN) ||
+             s.is(Blocks::BUBBLE_CORAL_WALL_FAN) ||
+             s.is(Blocks::FIRE_CORAL_WALL_FAN) ||
+             s.is(Blocks::HORN_CORAL_WALL_FAN);
+    case BlockTag::InfiniburnOverworld:
+      return s.is(Blocks::NETHERRACK) || s.is(Blocks::MAGMA_BLOCK);
+    case BlockTag::SoulFireBaseBlocks:
+      return s.is(Blocks::SOUL_SAND) || s.is(Blocks::SOUL_SOIL);
+    case BlockTag::Ice:
+      return s.is(Blocks::ICE) || s.is(Blocks::PACKED_ICE) ||
+             s.is(Blocks::BLUE_ICE) || s.is(Blocks::FROSTED_ICE);
+    case BlockTag::Sand:
+      return s.is(Blocks::SAND) || s.is(Blocks::RED_SAND) ||
+             s.is(Blocks::SUSPICIOUS_SAND);
+    case BlockTag::CannotSupportSeagrass:
+      return s.is(Blocks::MAGMA_BLOCK);
+    case BlockTag::CannotSupportKelp:
+      return s.is(Blocks::MAGMA_BLOCK);
+    case BlockTag::EnablesBubbleColumnPushUp:
+      return s.is(Blocks::SOUL_SAND);
+    case BlockTag::EnablesBubbleColumnDragDown:
+      return s.is(Blocks::MAGMA_BLOCK);
+    case BlockTag::SupportsBigDripleaf:
+      return s.is(Blocks::CLAY) || s.is(Blocks::COARSE_DIRT) ||
+             s.is(Blocks::DIRT) || s.is(Blocks::FARMLAND) ||
+             s.is(Blocks::GRASS_BLOCK) || s.is(Blocks::MOSS_BLOCK) ||
+             s.is(Blocks::MUD) || s.is(Blocks::MUDDY_MANGROVE_ROOTS) ||
+             s.is(Blocks::MYCELIUM) || s.is(Blocks::PODZOL) ||
+             s.is(Blocks::ROOTED_DIRT);
+    case BlockTag::SupportsSmallDripleaf:
+      return s.is(Blocks::CLAY) || s.is(Blocks::MOSS_BLOCK);
+    case BlockTag::SnifferEggHatchBoost:
+      return s.is(Blocks::MOSS_BLOCK);
+    case BlockTag::CannotSupportSnowLayer:
+      return s.is(Blocks::BARRIER) || s.is(Blocks::ICE) ||
+             s.is(Blocks::PACKED_ICE);
+    case BlockTag::SupportOverrideSnowLayer:
+      return s.is(Blocks::HONEY_BLOCK) || s.is(Blocks::MUD) ||
+             s.is(Blocks::SOUL_SAND);
+    case BlockTag::Portals:
+      return s.is(Blocks::NETHER_PORTAL) || s.is(Blocks::END_PORTAL) ||
+             s.is(Blocks::END_GATEWAY);
+    case BlockTag::CopperChests:
+      return s.is(Blocks::COPPER_CHEST) ||
+             s.is(Blocks::EXPOSED_COPPER_CHEST) ||
+             s.is(Blocks::WEATHERED_COPPER_CHEST) ||
+             s.is(Blocks::OXIDIZED_COPPER_CHEST) ||
+             s.is(Blocks::WAXED_COPPER_CHEST) ||
+             s.is(Blocks::WAXED_EXPOSED_COPPER_CHEST) ||
+             s.is(Blocks::WAXED_WEATHERED_COPPER_CHEST) ||
+             s.is(Blocks::WAXED_OXIDIZED_COPPER_CHEST);
+    case BlockTag::SupportsFrogspawn:
+      return false;
+    case BlockTag::Dirt:
+      return s.is(Blocks::COARSE_DIRT) || s.is(Blocks::DIRT) ||
+             s.is(Blocks::ROOTED_DIRT);
+    case BlockTag::JungleLogs:
+      return s.is(Blocks::JUNGLE_LOG) || s.is(Blocks::JUNGLE_WOOD) ||
+             s.is(Blocks::STRIPPED_JUNGLE_LOG) ||
+             s.is(Blocks::STRIPPED_JUNGLE_WOOD);
+    case BlockTag::Logs:
+    case BlockTag::PreventsNearbyLeafDecay:
+      return isLogOrStemBlock(s);
+    case BlockTag::Snow:
+      return s.is(Blocks::POWDER_SNOW) || s.is(Blocks::SNOW) ||
+             s.is(Blocks::SNOW_BLOCK);
+    case BlockTag::SupportsVegetation:
+      return isSupportsVegetationBlock(s);
+    case BlockTag::SupportsDryVegetation:
+      return isSupportsVegetationBlock(s) || hasTag(s, BlockTag::Sand) ||
+             isTerracottaBlock(s);
+    case BlockTag::SupportsAzalea:
+    case BlockTag::SupportsMangrovePropagule:
+      return isSupportsVegetationBlock(s) || s.is(Blocks::CLAY);
+    case BlockTag::SupportsWitherRose:
+      return isSupportsVegetationBlock(s) || s.is(Blocks::NETHERRACK) ||
+             s.is(Blocks::SOUL_SAND) || s.is(Blocks::SOUL_SOIL);
+    case BlockTag::SupportsCrimsonRoots:
+    case BlockTag::SupportsWarpedRoots:
+    case BlockTag::SupportsNetherSprouts:
+    case BlockTag::SupportsCrimsonFungus:
+    case BlockTag::SupportsWarpedFungus:
+      return isSupportsVegetationBlock(s) || s.is(Blocks::CRIMSON_NYLIUM) ||
+             s.is(Blocks::WARPED_NYLIUM) || s.is(Blocks::SOUL_SOIL);
+    case BlockTag::SupportsCrops:
+    case BlockTag::SupportsMelonStem:
+    case BlockTag::SupportsPumpkinStem:
+    case BlockTag::GrowsCrops:
+      return s.is(Blocks::FARMLAND);
+    case BlockTag::SupportsNetherWart:
+      return s.is(Blocks::SOUL_SAND);
+    case BlockTag::SupportsCocoa:
+      return hasTag(s, BlockTag::JungleLogs);
+    case BlockTag::SupportsChorusPlant:
+    case BlockTag::SupportsChorusFlower:
+      return s.is(Blocks::END_STONE);
+    case BlockTag::SupportsBamboo:
+      return isSupportsVegetationBlock(s) || hasTag(s, BlockTag::Sand) ||
+             s.is(Blocks::BAMBOO) || s.is(Blocks::BAMBOO_SAPLING) ||
+             s.is(Blocks::GRAVEL) || s.is(Blocks::SUSPICIOUS_GRAVEL);
+    case BlockTag::SupportsCactus:
+      return hasTag(s, BlockTag::Sand);
+    case BlockTag::SupportsSugarCane:
+      return isSupportsVegetationBlock(s) || hasTag(s, BlockTag::Sand);
+    case BlockTag::SupportsSugarCaneAdjacently:
+      return s.is(Blocks::FROSTED_ICE);
+    case BlockTag::SupportsLilyPad:
+      return s.is(Blocks::ICE) || s.is(Blocks::FROSTED_ICE);
+    case BlockTag::SupportsHangingMangrovePropagule:
+      return s.is(Blocks::MANGROVE_LEAVES);
+    case BlockTag::SupportOverrideCactusFlower:
+      return s.is(Blocks::CACTUS) || s.is(Blocks::FARMLAND);
+    case BlockTag::OverridesMushroomLightRequirement:
+      return s.is(Blocks::CRIMSON_NYLIUM) || s.is(Blocks::WARPED_NYLIUM) ||
+             s.is(Blocks::MYCELIUM) || s.is(Blocks::PODZOL);
+    case BlockTag::MaintainsFarmland:
+      return s.block().isFenceGate() || s.is(Blocks::MOVING_PISTON) ||
+             s.is(Blocks::BEETROOTS) || s.is(Blocks::CARROTS) ||
+             s.is(Blocks::POTATOES) || s.is(Blocks::WHEAT) ||
+             s.is(Blocks::TORCHFLOWER) || s.is(Blocks::TORCHFLOWER_CROP) ||
+             s.is(Blocks::PITCHER_CROP) || s.is(Blocks::MELON_STEM) ||
+             s.is(Blocks::PUMPKIN_STEM) ||
+             s.is(Blocks::ATTACHED_MELON_STEM) ||
+             s.is(Blocks::ATTACHED_PUMPKIN_STEM);
+    case BlockTag::Nylium:
+      return s.is(Blocks::CRIMSON_NYLIUM) || s.is(Blocks::WARPED_NYLIUM);
+    case BlockTag::BaseStoneOverworld:
+      return s.is(Blocks::ANDESITE) || s.is(Blocks::DEEPSLATE) ||
+             s.is(Blocks::DIORITE) || s.is(Blocks::GRANITE) ||
+             s.is(Blocks::STONE) || s.is(Blocks::TUFF);
     default:
       return false;
     }
+  }
+
+  [[nodiscard]] std::optional<bool> hasBlockTag(const BlockState &s,
+                                                std::string_view tag) const noexcept {
+    if (tag == "minecraft:rails")
+      return hasTag(s, BlockTag::Rails);
+    if (tag == "minecraft:fire")
+      return hasTag(s, BlockTag::Fire);
+    if (tag == "minecraft:fences")
+      return hasTag(s, BlockTag::Fences);
+    if (tag == "minecraft:wooden_fences")
+      return hasTag(s, BlockTag::WoodenFences);
+    if (tag == "minecraft:walls")
+      return hasTag(s, BlockTag::Walls);
+    if (tag == "minecraft:wall_post_override")
+      return hasTag(s, BlockTag::WallPostOverride);
+    if (tag == "minecraft:unstable_bottom_center")
+      return hasTag(s, BlockTag::UnstableBottomCenter);
+    if (tag == "minecraft:all_signs")
+      return hasTag(s, BlockTag::AllSigns);
+    if (tag == "minecraft:all_hanging_signs")
+      return hasTag(s, BlockTag::AllHangingSigns);
+    if (tag == "minecraft:wall_hanging_signs")
+      return hasTag(s, BlockTag::WallHangingSigns);
+    if (tag == "minecraft:ceiling_hanging_signs")
+      return hasTag(s, BlockTag::CeilingHangingSigns);
+    if (tag == "minecraft:wall_signs")
+      return hasTag(s, BlockTag::WallSigns);
+    if (tag == "minecraft:standing_signs")
+      return hasTag(s, BlockTag::StandingSigns);
+    if (tag == "minecraft:signs")
+      return hasTag(s, BlockTag::Signs);
+    if (tag == "minecraft:banners")
+      return hasTag(s, BlockTag::Banners);
+    if (tag == "minecraft:doors")
+      return hasTag(s, BlockTag::Doors);
+    if (tag == "minecraft:wooden_doors")
+      return hasTag(s, BlockTag::WoodenDoors);
+    if (tag == "minecraft:trapdoors")
+      return hasTag(s, BlockTag::Trapdoors);
+    if (tag == "minecraft:wooden_trapdoors")
+      return hasTag(s, BlockTag::WoodenTrapdoors);
+    if (tag == "minecraft:fence_gates")
+      return hasTag(s, BlockTag::FenceGates);
+    if (tag == "minecraft:lanterns")
+      return hasTag(s, BlockTag::Lanterns);
+    if (tag == "minecraft:copper_golem_statues")
+      return hasTag(s, BlockTag::CopperGolemStatues);
+    if (tag == "minecraft:lightning_rods")
+      return hasTag(s, BlockTag::LightningRods);
+    if (tag == "minecraft:concrete_powder")
+      return hasTag(s, BlockTag::ConcretePowder);
+    if (tag == "minecraft:candles")
+      return hasTag(s, BlockTag::Candles);
+    if (tag == "minecraft:candle_cakes")
+      return hasTag(s, BlockTag::CandleCakes);
+    if (tag == "minecraft:buttons")
+      return hasTag(s, BlockTag::Buttons);
+    if (tag == "minecraft:pressure_plates")
+      return hasTag(s, BlockTag::PressurePlates);
+    if (tag == "minecraft:slabs")
+      return hasTag(s, BlockTag::Slabs);
+    if (tag == "minecraft:stairs")
+      return hasTag(s, BlockTag::Stairs);
+    if (tag == "minecraft:wool_carpets")
+      return hasTag(s, BlockTag::WoolCarpets);
+    if (tag == "minecraft:beds")
+      return hasTag(s, BlockTag::Beds);
+    if (tag == "minecraft:bars")
+      return hasTag(s, BlockTag::Bars);
+    if (tag == "minecraft:leaves")
+      return hasTag(s, BlockTag::Leaves);
+    if (tag == "minecraft:replaceable")
+      return hasTag(s, BlockTag::Replaceable);
+    if (tag == "minecraft:coral_blocks")
+      return hasTag(s, BlockTag::CoralBlocks);
+    if (tag == "minecraft:coral_plants")
+      return hasTag(s, BlockTag::CoralPlants);
+    if (tag == "minecraft:corals")
+      return hasTag(s, BlockTag::Corals);
+    if (tag == "minecraft:wall_corals")
+      return hasTag(s, BlockTag::WallCorals);
+    if (tag == "minecraft:infiniburn_overworld")
+      return hasTag(s, BlockTag::InfiniburnOverworld);
+    if (tag == "minecraft:soul_fire_base_blocks")
+      return hasTag(s, BlockTag::SoulFireBaseBlocks);
+    if (tag == "minecraft:ice")
+      return hasTag(s, BlockTag::Ice);
+    if (tag == "minecraft:sand")
+      return hasTag(s, BlockTag::Sand);
+    if (tag == "minecraft:cannot_support_seagrass")
+      return hasTag(s, BlockTag::CannotSupportSeagrass);
+    if (tag == "minecraft:cannot_support_kelp")
+      return hasTag(s, BlockTag::CannotSupportKelp);
+    if (tag == "minecraft:enables_bubble_column_push_up")
+      return hasTag(s, BlockTag::EnablesBubbleColumnPushUp);
+    if (tag == "minecraft:enables_bubble_column_drag_down")
+      return hasTag(s, BlockTag::EnablesBubbleColumnDragDown);
+    if (tag == "minecraft:supports_big_dripleaf")
+      return hasTag(s, BlockTag::SupportsBigDripleaf);
+    if (tag == "minecraft:supports_small_dripleaf")
+      return hasTag(s, BlockTag::SupportsSmallDripleaf);
+    if (tag == "minecraft:sniffer_egg_hatch_boost")
+      return hasTag(s, BlockTag::SnifferEggHatchBoost);
+    if (tag == "minecraft:cannot_support_snow_layer")
+      return hasTag(s, BlockTag::CannotSupportSnowLayer);
+    if (tag == "minecraft:support_override_snow_layer")
+      return hasTag(s, BlockTag::SupportOverrideSnowLayer);
+    if (tag == "minecraft:portals")
+      return hasTag(s, BlockTag::Portals);
+    if (tag == "minecraft:copper_chests")
+      return hasTag(s, BlockTag::CopperChests);
+    if (tag == "minecraft:supports_frogspawn")
+      return hasTag(s, BlockTag::SupportsFrogspawn);
+    if (tag == "minecraft:dirt")
+      return hasTag(s, BlockTag::Dirt);
+    if (tag == "minecraft:jungle_logs")
+      return hasTag(s, BlockTag::JungleLogs);
+    if (tag == "minecraft:logs")
+      return hasTag(s, BlockTag::Logs);
+    if (tag == "minecraft:prevents_nearby_leaf_decay")
+      return hasTag(s, BlockTag::PreventsNearbyLeafDecay);
+    if (tag == "minecraft:snow")
+      return hasTag(s, BlockTag::Snow);
+    if (tag == "minecraft:supports_vegetation")
+      return hasTag(s, BlockTag::SupportsVegetation);
+    if (tag == "minecraft:supports_dry_vegetation")
+      return hasTag(s, BlockTag::SupportsDryVegetation);
+    if (tag == "minecraft:supports_azalea")
+      return hasTag(s, BlockTag::SupportsAzalea);
+    if (tag == "minecraft:supports_wither_rose")
+      return hasTag(s, BlockTag::SupportsWitherRose);
+    if (tag == "minecraft:supports_crimson_roots")
+      return hasTag(s, BlockTag::SupportsCrimsonRoots);
+    if (tag == "minecraft:supports_warped_roots")
+      return hasTag(s, BlockTag::SupportsWarpedRoots);
+    if (tag == "minecraft:supports_nether_sprouts")
+      return hasTag(s, BlockTag::SupportsNetherSprouts);
+    if (tag == "minecraft:supports_crimson_fungus")
+      return hasTag(s, BlockTag::SupportsCrimsonFungus);
+    if (tag == "minecraft:supports_warped_fungus")
+      return hasTag(s, BlockTag::SupportsWarpedFungus);
+    if (tag == "minecraft:supports_crops")
+      return hasTag(s, BlockTag::SupportsCrops);
+    if (tag == "minecraft:supports_melon_stem")
+      return hasTag(s, BlockTag::SupportsMelonStem);
+    if (tag == "minecraft:supports_pumpkin_stem")
+      return hasTag(s, BlockTag::SupportsPumpkinStem);
+    if (tag == "minecraft:grows_crops")
+      return hasTag(s, BlockTag::GrowsCrops);
+    if (tag == "minecraft:supports_nether_wart")
+      return hasTag(s, BlockTag::SupportsNetherWart);
+    if (tag == "minecraft:supports_cocoa")
+      return hasTag(s, BlockTag::SupportsCocoa);
+    if (tag == "minecraft:supports_chorus_plant")
+      return hasTag(s, BlockTag::SupportsChorusPlant);
+    if (tag == "minecraft:supports_chorus_flower")
+      return hasTag(s, BlockTag::SupportsChorusFlower);
+    if (tag == "minecraft:supports_bamboo")
+      return hasTag(s, BlockTag::SupportsBamboo);
+    if (tag == "minecraft:supports_cactus")
+      return hasTag(s, BlockTag::SupportsCactus);
+    if (tag == "minecraft:supports_sugar_cane")
+      return hasTag(s, BlockTag::SupportsSugarCane);
+    if (tag == "minecraft:supports_sugar_cane_adjacently")
+      return hasTag(s, BlockTag::SupportsSugarCaneAdjacently);
+    if (tag == "minecraft:supports_lily_pad")
+      return hasTag(s, BlockTag::SupportsLilyPad);
+    if (tag == "minecraft:supports_mangrove_propagule")
+      return hasTag(s, BlockTag::SupportsMangrovePropagule);
+    if (tag == "minecraft:supports_hanging_mangrove_propagule")
+      return hasTag(s, BlockTag::SupportsHangingMangrovePropagule);
+    if (tag == "minecraft:support_override_cactus_flower")
+      return hasTag(s, BlockTag::SupportOverrideCactusFlower);
+    if (tag == "minecraft:overrides_mushroom_light_requirement")
+      return hasTag(s, BlockTag::OverridesMushroomLightRequirement);
+    if (tag == "minecraft:maintains_farmland")
+      return hasTag(s, BlockTag::MaintainsFarmland);
+    if (tag == "minecraft:nylium")
+      return hasTag(s, BlockTag::Nylium);
+    if (tag == "minecraft:base_stone_overworld")
+      return hasTag(s, BlockTag::BaseStoneOverworld);
+    return std::nullopt;
   }
 
   [[nodiscard]] bool isSignalSource(const BlockState &s) const {
@@ -339,24 +747,35 @@ public:
     return out;
   }
 
-  bool primeTntBlock(Pos pos) {
+  bool spawnPrimedTntOnly(Pos pos, int fuse = 80) {
     if (!rules.tntExplodes) {
       return false;
     }
     const Vec3 spawnPos{pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5};
     const double rot = random.nextDouble() * std::numbers::pi * 2.0;
     const Vec3 motion{-std::sin(rot) * 0.02, 0.2, -std::cos(rot) * 0.02};
-    addGridEntity(GridEntity::makePrimedTnt(spawnPos, motion, 80));
+    addGridEntity(GridEntity::makePrimedTnt(spawnPos, motion, fuse));
+    return true;
+  }
+
+  bool primeTntBlock(Pos pos) {
+    if (!spawnPrimedTntOnly(pos, 80)) {
+      return false;
+    }
     setBlock(pos, airState(), 3);
     return true;
   }
 
   void spawnFallingBlock(Pos pos, const BlockState &s) {
+    const FluidState fs = fluidStateOf(s);
     BlockState fallen = s;
     if (waterloggedOf(fallen)) {
       fallen = fallen.with(PropertyKind::Waterlogged, std::uint8_t{0});
     }
-    setBlock(pos, airState(), 3);
+    setBlock(pos,
+             fs.getType().isEmpty() ? airState()
+                                    : fs.getType().createLegacyBlock(fs),
+             3);
     addGridEntity(GridEntity::makeFallingBlock(
         {pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5},
         std::move(fallen)));
@@ -376,7 +795,8 @@ public:
   }
 
   bool removeBlock(Pos p, bool movedByPiston = false) {
-    return setBlock(p, airState(),
+    const FluidState fluidState = fluidStateOf(getBlock(p));
+    return setBlock(p, fluidState.getType().createLegacyBlock(fluidState),
                     BlockUpdateFlags::kAll |
                         (movedByPiston ? BlockUpdateFlags::kMovedByPiston : 0));
   }
@@ -414,6 +834,28 @@ public:
     updateNeighborsAt(p, source, skip);
   }
 
+  void updateNeighbourForOutputSignal(Pos pos, const BlockRef &changedBlock) {
+    for (Direction d : {Direction::North, Direction::East, Direction::South,
+                        Direction::West}) {
+      Pos rp = pos.relative(d);
+      if (!isLoaded(rp)) {
+        continue;
+      }
+      BlockState rs = getBlock(rp);
+      if (rs.is(Blocks::COMPARATOR)) {
+        neighborChanged(rs, rp, changedBlock, false);
+      } else if (isRedstoneConductor(rs)) {
+        rp = rp.relative(d);
+        if (isLoaded(rp)) {
+          rs = getBlock(rp);
+          if (rs.is(Blocks::COMPARATOR)) {
+            neighborChanged(rs, rp, changedBlock, false);
+          }
+        }
+      }
+    }
+  }
+
   void shapeUpdate(Pos p, Direction d, Pos neighborPos,
                    const BlockState &neighbor, int flags, int limit) {
     NeighborHooks hooks{*this};
@@ -433,6 +875,11 @@ public:
                                      int limit) {
     behaviours_.updateIndirectNeighbourShapes(*this, p, state, flags, limit,
                                               unavailablePolicy_);
+  }
+
+  void neighborShapeChanged(Pos p, Direction d, Pos neighborPos,
+                            const BlockState &neighbor, int flags, int limit) {
+    shapeUpdate(p, d, neighborPos, neighbor, flags, limit);
   }
 
   void scheduleTick(Pos p, const BlockRef &block, int delay,
@@ -501,6 +948,73 @@ public:
     return out;
   }
 
+  bool scheduleFluidTick(Pos p, const FluidRef &fluid, int delay,
+                         int priority = 0) {
+    if (!inBounds(p) || fluid.empty() || !fluid.fluid()) {
+      return false;
+    }
+    const std::int64_t delay64 = static_cast<std::int64_t>(delay);
+    std::int64_t triggerTime = time_;
+    if (delay64 > 0) {
+      if (time_ > std::numeric_limits<std::int64_t>::max() - delay64) {
+        triggerTime = std::numeric_limits<std::int64_t>::max();
+      } else {
+        triggerTime = time_ + delay64;
+      }
+    } else if (delay64 < 0) {
+      if (time_ < std::numeric_limits<std::int64_t>::min() - delay64) {
+        triggerTime = std::numeric_limits<std::int64_t>::min();
+      } else {
+        triggerTime = time_ + delay64;
+      }
+    }
+    const std::uint64_t key = chunkKeyForPos(p);
+    if (!fluidTicks_.hasContainer(key)) {
+      fluidTicks_.addContainer(key);
+    }
+    return fluidTicks_.schedule(
+        key,
+        ScheduledTick{p, BlockRef{}, triggerTime, priority,
+                      nextSubTickCount()},
+        fluid.fluid());
+  }
+
+  [[nodiscard]] bool hasScheduledFluidTick(Pos p, const FluidRef &fluid) const {
+    if (!inBounds(p) || fluid.empty()) {
+      return false;
+    }
+    return fluidTicks_.has(chunkKeyForPos(p), p, fluid.fluid());
+  }
+
+  [[nodiscard]] std::size_t fluidTickCount() const {
+    return fluidTicks_.count();
+  }
+
+  [[nodiscard]] std::vector<std::pair<ScheduledTick, FluidRef>>
+  scheduledFluidTicks() const {
+    std::vector<std::uint64_t> keys;
+    keys.reserve(fluidTicks_.containers.size());
+    fluidTicks_.containers.forEach(
+        [&](std::uint64_t key, const ChunkTicksOf<Fluid> *) {
+          keys.push_back(key);
+        });
+    std::sort(keys.begin(), keys.end());
+    std::vector<std::pair<ScheduledTick, FluidRef>> out;
+    out.reserve(fluidTicks_.count());
+    for (const auto key : keys) {
+      auto ordered = (*fluidTicks_.containers.find(key))->heap;
+      std::sort(ordered.begin(), ordered.end(),
+                [](const QueuedTick<Fluid> &x, const QueuedTick<Fluid> &y) {
+                  return std::tie(x.trigger, x.priority, x.order) <
+                         std::tie(y.trigger, y.priority, y.order);
+                });
+      for (const auto &e : ordered) {
+        out.emplace_back(e.toFluidScheduledTick(), FluidRef(*e.target));
+      }
+    }
+    return out;
+  }
+
   void blockEvent(Pos p, const BlockRef &block, int type, int data) {
     if (!inBounds(p) || block.empty()) {
       return;
@@ -555,6 +1069,9 @@ public:
       }
     } guard{ticking_, handlingTick_};
     ++time_;
+    if (dayTime_.has_value()) {
+      ++(*dayTime_);
+    }
     auto readyPred = [this](Pos headPos) -> TickReadyStatus {
       return inBounds(headPos) ? TickReadyStatus::Ready
                                : TickReadyStatus::NotLoaded;
@@ -562,6 +1079,9 @@ public:
     blockTicks_.tick(
         time_, 65536, readyPred,
         [this](Pos pos, const Block *expected) { tickBlockAt(pos, expected); });
+    fluidTicks_.tick(
+        time_, 65536, readyPred,
+        [this](Pos pos, const Fluid *expected) { tickFluidAt(pos, expected); });
     runEvents();
     handlingTick_ = false;
     tickGridEntities();
@@ -624,6 +1144,52 @@ public:
     return getSignal(p, d) > 0;
   }
 
+  [[nodiscard]] int getControlInputSignal(Pos p, Direction d,
+                                          bool diodesOnly) const {
+    const BlockState state = getBlock(p);
+    if (diodesOnly) {
+      return redstone_sim::isDiodeBlock(state) ? getDirectSignal(p, d) : 0;
+    }
+    if (state.is(Blocks::REDSTONE_BLOCK)) {
+      return 15;
+    }
+    if (state.is(Blocks::REDSTONE_WIRE)) {
+      return static_cast<int>(propertyValue(state, PropertyKind::Power));
+    }
+    return isSignalSource(state) ? getDirectSignal(p, d) : 0;
+  }
+
+  [[nodiscard]] bool wireShouldSignal() const noexcept {
+    return wireShouldSignal_;
+  }
+  void setWireShouldSignal(bool value) const noexcept {
+    wireShouldSignal_ = value;
+  }
+
+  [[nodiscard]] std::deque<redstone_sim::GridTorchToggle> &
+  recentTorchToggles() noexcept {
+    return recentTorchToggles_;
+  }
+
+  [[nodiscard]] int comparatorOutput(Pos p) const noexcept {
+    if (auto it = comparatorOutputs_.find(p); it != comparatorOutputs_.end()) {
+      return it->second;
+    }
+    return 0;
+  }
+
+  void setComparatorOutput(Pos p, int value) { comparatorOutputs_[p] = value; }
+
+  [[nodiscard]] bool hasAnalogOutputSignal(const BlockState &s) const noexcept {
+    return behaviours_.hasAnalogOutputSignal(s.block());
+  }
+
+  [[nodiscard]] int getAnalogOutputSignal(Pos p, const BlockState &s,
+                                          Direction d) {
+    return behaviours_.getAnalogOutputSignal(*this, p, s, d,
+                                             unavailablePolicy_);
+  }
+
   [[nodiscard]] bool hasNeighborSignal(Pos p) const {
     for (const Direction d : kNeighborUpdateOrder) {
       const auto adj = relativeNoOverflow(p, d);
@@ -658,9 +1224,43 @@ public:
     neighborUpdater_.setMaxUpdates(maxUpdates);
   }
 
+  [[nodiscard]] bool fastLava() const noexcept { return fastLava_; }
+  void setFastLava(bool value) noexcept { fastLava_ = value; }
+
+  [[nodiscard]] bool waterEvaporates() const noexcept {
+    return waterEvaporates_;
+  }
+  void setWaterEvaporates(bool value) noexcept { waterEvaporates_ = value; }
+
+  [[nodiscard]] bool isRaining() const noexcept { return raining_; }
+  void setRaining(bool value) noexcept { raining_ = value; }
+
+  [[nodiscard]] bool isRainingAt(Pos) const noexcept { return raining_; }
+
+  [[nodiscard]] int skyDarken() const noexcept { return skyDarken_; }
+  void setSkyDarken(int value) noexcept { skyDarken_ = value; }
+
+  [[nodiscard]] int blockBrightness(Pos) const noexcept { return 0; }
+
+  [[nodiscard]] int rawBrightness(Pos) const noexcept {
+    return defaultRawBrightness_;
+  }
+  void setDefaultRawBrightness(int value) noexcept {
+    defaultRawBrightness_ = value;
+  }
+
+  [[nodiscard]] std::int64_t dayTime() const noexcept {
+    return dayTime_.value_or(time_);
+  }
+  void setDayTime(std::int64_t value) noexcept { dayTime_ = value; }
+  void clearDayTimeOverride() noexcept { dayTime_.reset(); }
+
   struct Rules {
     bool tntExplodes = true;
     bool blockDrops = true;
+    bool doFireTick = true;
+    bool waterSourceConversion = true;
+    bool lavaSourceConversion = false;
   } rules;
   GridRandom random;
   std::optional<Direction> pistonNoClip;
@@ -669,6 +1269,64 @@ public:
   std::vector<GridTraceEntry> log;
 
 private:
+  static bool isSupportsVegetationBlock(const BlockState &s) noexcept {
+    return s.is(Blocks::COARSE_DIRT) || s.is(Blocks::DIRT) ||
+           s.is(Blocks::FARMLAND) || s.is(Blocks::GRASS_BLOCK) ||
+           s.is(Blocks::MOSS_BLOCK) || s.is(Blocks::MUD) ||
+           s.is(Blocks::MUDDY_MANGROVE_ROOTS) || s.is(Blocks::MYCELIUM) ||
+           s.is(Blocks::PALE_MOSS_BLOCK) || s.is(Blocks::PODZOL) ||
+           s.is(Blocks::ROOTED_DIRT);
+  }
+
+  static bool isTerracottaBlock(const BlockState &s) noexcept {
+    return s.is(Blocks::TERRACOTTA) || s.is(Blocks::WHITE_TERRACOTTA) ||
+           s.is(Blocks::ORANGE_TERRACOTTA) ||
+           s.is(Blocks::MAGENTA_TERRACOTTA) ||
+           s.is(Blocks::LIGHT_BLUE_TERRACOTTA) ||
+           s.is(Blocks::YELLOW_TERRACOTTA) || s.is(Blocks::LIME_TERRACOTTA) ||
+           s.is(Blocks::PINK_TERRACOTTA) || s.is(Blocks::GRAY_TERRACOTTA) ||
+           s.is(Blocks::LIGHT_GRAY_TERRACOTTA) ||
+           s.is(Blocks::CYAN_TERRACOTTA) || s.is(Blocks::PURPLE_TERRACOTTA) ||
+           s.is(Blocks::BLUE_TERRACOTTA) || s.is(Blocks::BROWN_TERRACOTTA) ||
+           s.is(Blocks::GREEN_TERRACOTTA) || s.is(Blocks::RED_TERRACOTTA) ||
+           s.is(Blocks::BLACK_TERRACOTTA);
+  }
+
+  static bool isLogOrStemBlock(const BlockState &s) noexcept {
+    return s.is(Blocks::ACACIA_LOG) || s.is(Blocks::ACACIA_WOOD) ||
+           s.is(Blocks::STRIPPED_ACACIA_LOG) ||
+           s.is(Blocks::STRIPPED_ACACIA_WOOD) ||
+           s.is(Blocks::BIRCH_LOG) || s.is(Blocks::BIRCH_WOOD) ||
+           s.is(Blocks::STRIPPED_BIRCH_LOG) ||
+           s.is(Blocks::STRIPPED_BIRCH_WOOD) ||
+           s.is(Blocks::CHERRY_LOG) || s.is(Blocks::CHERRY_WOOD) ||
+           s.is(Blocks::STRIPPED_CHERRY_LOG) ||
+           s.is(Blocks::STRIPPED_CHERRY_WOOD) ||
+           s.is(Blocks::CRIMSON_STEM) || s.is(Blocks::CRIMSON_HYPHAE) ||
+           s.is(Blocks::STRIPPED_CRIMSON_STEM) ||
+           s.is(Blocks::STRIPPED_CRIMSON_HYPHAE) ||
+           s.is(Blocks::DARK_OAK_LOG) || s.is(Blocks::DARK_OAK_WOOD) ||
+           s.is(Blocks::STRIPPED_DARK_OAK_LOG) ||
+           s.is(Blocks::STRIPPED_DARK_OAK_WOOD) ||
+           s.is(Blocks::JUNGLE_LOG) || s.is(Blocks::JUNGLE_WOOD) ||
+           s.is(Blocks::STRIPPED_JUNGLE_LOG) ||
+           s.is(Blocks::STRIPPED_JUNGLE_WOOD) ||
+           s.is(Blocks::MANGROVE_LOG) || s.is(Blocks::MANGROVE_WOOD) ||
+           s.is(Blocks::STRIPPED_MANGROVE_LOG) ||
+           s.is(Blocks::STRIPPED_MANGROVE_WOOD) ||
+           s.is(Blocks::OAK_LOG) || s.is(Blocks::OAK_WOOD) ||
+           s.is(Blocks::STRIPPED_OAK_LOG) || s.is(Blocks::STRIPPED_OAK_WOOD) ||
+           s.is(Blocks::PALE_OAK_LOG) || s.is(Blocks::PALE_OAK_WOOD) ||
+           s.is(Blocks::STRIPPED_PALE_OAK_LOG) ||
+           s.is(Blocks::STRIPPED_PALE_OAK_WOOD) ||
+           s.is(Blocks::SPRUCE_LOG) || s.is(Blocks::SPRUCE_WOOD) ||
+           s.is(Blocks::STRIPPED_SPRUCE_LOG) ||
+           s.is(Blocks::STRIPPED_SPRUCE_WOOD) ||
+           s.is(Blocks::WARPED_STEM) || s.is(Blocks::WARPED_HYPHAE) ||
+           s.is(Blocks::STRIPPED_WARPED_STEM) ||
+           s.is(Blocks::STRIPPED_WARPED_HYPHAE);
+  }
+
   struct MutationHooks {
     FixedGridWorld &world;
 
@@ -696,6 +1354,9 @@ private:
 
     void onBlockReplaced(Pos pos, const BlockState &old,
                          const BlockState &state, int flags) const {
+      if (!old.sameBlock(state) && old.is(Blocks::COMPARATOR)) {
+        world.comparatorOutputs_.erase(pos);
+      }
       if (!old.sameBlock(state) && old.is(Blocks::MOVING_PISTON)) {
         auto be = world.pistonEntityAt(pos);
         if (be) {
@@ -741,7 +1402,13 @@ private:
       world.updateNeighborsAt(pos, BlockRef(block));
     }
 
-    void updateNeighbourForOutputSignal(Pos, const Block &) const {}
+    [[nodiscard]] bool hasAnalogOutputSignal(const BlockState &s) const noexcept {
+      return world.hasAnalogOutputSignal(s);
+    }
+
+    void updateNeighbourForOutputSignal(Pos pos, const Block &block) const {
+      world.updateNeighbourForOutputSignal(pos, BlockRef(block));
+    }
 
     void updateIndirectNeighbourShapes(Pos pos, const BlockState &state,
                                        int flags, int limit) const {
@@ -759,9 +1426,11 @@ private:
 
     BlockState getBlock(Pos pos) const { return world.getBlock(pos); }
 
-    void destroyBlockFromShape(Pos pos, const BlockState &, int,
+    void destroyBlockFromShape(Pos pos, const BlockState &current, int,
                                int limit) const {
-      world.setBlock(pos, airState(), BlockUpdateFlags::kAll, limit);
+      const FluidState fluidState = fluidStateOf(current);
+      world.setBlock(pos, fluidState.getType().createLegacyBlock(fluidState),
+                     BlockUpdateFlags::kAll, limit);
     }
 
     void setBlock(Pos pos, const BlockState &state, int flags,
@@ -878,8 +1547,37 @@ private:
     if (state.isAir()) {
       return state;
     }
+    if (state.block().isWaterloggedHost() && waterloggedOf(state)) {
+      scheduleFluidTick(p, FluidRef(Fluids::water()),
+                        Fluids::water().tickDelay());
+    }
     return behaviours_.updateShape(*this, p, state, direction, neighborPos,
                                    neighbor, unavailablePolicy_);
+  }
+
+  void tickFluidAt(Pos pos, const Fluid *expected) {
+    if (!expected) {
+      return;
+    }
+    const BlockState state = getBlock(pos);
+    const FluidState fluidState = fluidStateOf(state);
+    if (expected->isEmpty() || fluidState.isEmpty()) {
+      if (traceUpdates) {
+        log.push_back({fluidState.is(*expected) ? "fluid_tick"
+                                               : "fluid_tick_skipped",
+                       pos, expected->name()});
+      }
+      return;
+    }
+    if (traceUpdates) {
+      log.push_back({fluidState.is(*expected) ? "fluid_tick"
+                                             : "fluid_tick_skipped",
+                     pos, expected->name()});
+    }
+    if (!fluidState.is(*expected)) {
+      return;
+    }
+    fluid_sim::fluidTickT(*this, pos, state, fluidState);
   }
 
   void tickBlockAt(Pos pos, const Block *expected) {
@@ -945,8 +1643,18 @@ private:
   std::vector<BlockState::Id> cells_;
   BlockBehaviourTable<FixedGridWorld> behaviours_;
   BlockTickQueue blockTicks_;
+  TickQueueOf<Fluid> fluidTicks_;
   BlockEventQueue blockEvents_;
   CollectingNeighborUpdater neighborUpdater_;
+  bool fastLava_ = false;
+  bool waterEvaporates_ = false;
+  bool raining_ = false;
+  int skyDarken_ = 0;
+  int defaultRawBrightness_ = 15;
+  std::optional<std::int64_t> dayTime_;
+  mutable bool wireShouldSignal_ = true;
+  std::deque<redstone_sim::GridTorchToggle> recentTorchToggles_;
+  PosMap<int> comparatorOutputs_;
   PosMap<std::shared_ptr<GridPistonEntity>> pistonEntities_;
   GridBlockEntityTickerManager blockEntityTickers_;
   int nextEntityId_ = 1;

@@ -2,7 +2,9 @@
 
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
+#include "world/block/blocks/fluid_env_world_traits.hpp"
 #include "tuff/core/shapes.hpp"
+#include "tuff/simulation/blocks/dripstone_core.hpp"
 #include "tuff/world/block/copper_family.hpp"
 #include "tuff/world/entity/entity.hpp"
 
@@ -436,32 +438,19 @@ RandomTickResult weatheringCopperRandomTick(RandomTickAccess &level, Pos pos,
 // AmethystClusterBlock（含 3 种紫水晶芽：`AmethystClusterBlock.java`）
 // ---------------------------------------------------------------------------
 bool isAmethystClusterOrBud(const Block &block) noexcept {
-  return &block == &Blocks::AMETHYST_CLUSTER ||
-         &block == &Blocks::LARGE_AMETHYST_BUD ||
-         &block == &Blocks::MEDIUM_AMETHYST_BUD ||
-         &block == &Blocks::SMALL_AMETHYST_BUD;
+  return dripstone_sim::isAmethystClusterOrBud(block);
 }
 
 bool amethystClusterCanSurvive(World &world, Pos pos, const BlockState &state) {
-  const Direction facing = directionOf(state, Direction::Up);
-  const Pos supportPos = pos.relative(opposite(facing));
-  return faceSturdy(world, supportPos, world.getBlock(supportPos), facing);
+  return dripstone_sim::amethystClusterCanSurviveT(world, pos, state);
 }
 
 BlockState amethystClusterUpdateShape(World &world, Pos pos,
                                       const BlockState &state,
-                                      Direction direction, Pos,
-                                      const BlockState &) {
-  if (waterloggedOf(state)) {
-    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
-                            Fluids::water().tickDelay());
-  }
-  const Direction facing = directionOf(state, Direction::Up);
-  if (direction == opposite(facing) &&
-      !amethystClusterCanSurvive(world, pos, state)) {
-    return airState();
-  }
-  return state;
+                                      Direction direction, Pos neighborPos,
+                                      const BlockState &neighbor) {
+  return dripstone_sim::amethystClusterUpdateShapeT(
+      world, pos, state, direction, neighborPos, neighbor);
 }
 
 std::optional<BlockState>

@@ -3,7 +3,11 @@
 // `SugarCaneBlock`、`ChorusPlantBlock` 与 `ChorusFlowerBlock` 实现。
 
 #include "world/block/blocks/block_families_internal.hpp"
+#include "world/block/blocks/fluid_env_world_traits.hpp"
+#include "world/block/blocks/plant_world_traits.hpp"
 #include "tuff/core/shapes.hpp"
+#include "tuff/simulation/blocks/aquatic_core.hpp"
+#include "tuff/simulation/blocks/growing_plant_core.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
@@ -27,59 +31,22 @@ namespace {
 // updateShape / canSurvive / getStateForPlacement / tick 回调
 // ---------------------------------------------------------------------------
 bool chorusPlantCanSurvive(World &world, Pos pos) {
-  const BlockState belowState = world.getBlock(pos.relative(Direction::Down));
-  const bool blockAboveOrBelow =
-      !world.getBlock(pos.relative(Direction::Up)).isAir() &&
-      !belowState.isAir();
-  for (Direction d :
-       {Direction::North, Direction::East, Direction::South, Direction::West}) {
-    const Pos neighborPos = pos.relative(d);
-    const BlockState neighborState = world.getBlock(neighborPos);
-    if (neighborState.is(Blocks::CHORUS_PLANT)) {
-      if (blockAboveOrBelow)
-        return false;
-      const BlockState below =
-          world.getBlock(neighborPos.relative(Direction::Down));
-      if (below.is(Blocks::CHORUS_PLANT) ||
-          world.hasBlockTag(below, "minecraft:supports_chorus_plant")
-              .value_or(false)) {
-        return true;
-      }
-    }
-  }
-  return belowState.is(Blocks::CHORUS_PLANT) ||
-         world.hasBlockTag(belowState, "minecraft:supports_chorus_plant")
-             .value_or(false);
+  return plant_sim::chorusPlantCanSurviveT(world, pos);
 }
 
 BlockState chorusPlantUpdateShape(World &world, Pos p, const BlockState &state,
-                                  Direction dirToNeighbor, Pos,
+                                  Direction dirToNeighbor, Pos neighborPos,
                                   const BlockState &neighborState) {
-  if (!chorusPlantCanSurvive(world, p)) {
-    world.scheduleTick(p, Blocks::CHORUS_PLANT.name(), 1);
-    return state;
-  }
-  const bool connect =
-      neighborState.is(Blocks::CHORUS_PLANT) ||
-      neighborState.is(Blocks::CHORUS_FLOWER) ||
-      (dirToNeighbor == Direction::Down &&
-       world.hasBlockTag(neighborState, "minecraft:supports_chorus_plant")
-           .value_or(false));
-  const std::string propName = directionName(dirToNeighbor);
-  return state.hasProperty(propName)
-             ? state.with(propName, connect ? "true" : "false")
-             : state;
+  return plant_sim::chorusPlantUpdateShapeT(world, p, state, dirToNeighbor,
+                                            neighborPos, neighborState);
 }
 
-void chorusPlantTick(World &world, Pos pos, const BlockState &, Random &) {
-  if (!chorusPlantCanSurvive(world, pos)) {
-    world.dropBlockLoot(pos, world.getBlock(pos));
-    world.removeBlock(pos, false);
-  }
+void chorusPlantTick(World &world, Pos pos, const BlockState &state, Random &) {
+  plant_sim::chorusPlantTickT(world, pos, state);
 }
 
-bool chorusPlantCanSurviveFn(World &world, Pos pos, const BlockState &) {
-  return chorusPlantCanSurvive(world, pos);
+bool chorusPlantCanSurviveFn(World &world, Pos pos, const BlockState &state) {
+  return plant_sim::chorusPlantCanSurviveFnT(world, pos, state);
 }
 
 BlockState chorusPlantWorldConnections(World &world, Pos pos,
@@ -121,42 +88,20 @@ chorusPlantGetStateForPlacement(World &world, const Block &block,
              : std::nullopt;
 }
 
-bool chorusFlowerCanSurvive(World &world, Pos pos, const BlockState &) {
-  const BlockState belowState = world.getBlock(pos.relative(Direction::Down));
-  if (belowState.is(Blocks::CHORUS_PLANT) ||
-      world.hasBlockTag(belowState, "minecraft:supports_chorus_flower")
-          .value_or(false)) {
-    return true;
-  }
-  if (!belowState.isAir())
-    return false;
-  bool oneNeighbor = false;
-  for (Direction dir : detail::kHorizontalDirections) {
-    const BlockState neighbor = world.getBlock(pos.relative(dir));
-    if (neighbor.is(Blocks::CHORUS_PLANT)) {
-      if (oneNeighbor)
-        return false;
-      oneNeighbor = true;
-    } else if (!neighbor.isAir()) {
-      return false;
-    }
-  }
-  return oneNeighbor;
+bool chorusFlowerCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return plant_sim::chorusFlowerCanSurviveT(world, pos, state);
 }
 
 BlockState chorusFlowerUpdateShape(World &world, Pos pos,
                                    const BlockState &state, Direction direction,
-                                   Pos, const BlockState &) {
-  if (direction != Direction::Up &&
-      !chorusFlowerCanSurvive(world, pos, state)) {
-    world.scheduleTick(pos, Blocks::CHORUS_FLOWER, 1);
-  }
-  return state;
+                                   Pos neighborPos,
+                                   const BlockState &neighbor) {
+  return plant_sim::chorusFlowerUpdateShapeT(world, pos, state, direction,
+                                             neighborPos, neighbor);
 }
 
 void chorusFlowerTick(World &world, Pos pos, const BlockState &state, Random &) {
-  if (!chorusFlowerCanSurvive(world, pos, state))
-    detail::destroyBlockWithFluidFallback(world, pos, true);
+  plant_sim::chorusFlowerTickT(world, pos, state);
 }
 
 std::optional<BlockState>
@@ -246,27 +191,15 @@ void tallSeagrassPlayerWillDestroy(World &world, Pos pos,
 }
 
 // ---- SeaPickleBlock ----
-bool seaPickleCanSurvive(World &world, Pos pos, const BlockState &) {
-  const Pos belowPos = pos.relative(Direction::Down);
-  const BlockState belowState = world.getBlock(belowPos);
-  if (faceSturdy(world, belowPos, belowState, Direction::Up, SupportType::Full))
-    return true;
-  for (const auto &b : collisionShape(world, belowPos, belowState)) {
-    if (b.y0 < 16.0 && b.y1 >= 16.0 && b.x1 > b.x0 && b.z1 > b.z0)
-      return true;
-  }
-  return false;
+bool seaPickleCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return plant_sim::seaPickleCanSurviveT(world, pos, state);
 }
 
 BlockState seaPickleUpdateShape(World &world, Pos pos, const BlockState &state,
-                                Direction, Pos, const BlockState &) {
-  if (!seaPickleCanSurvive(world, pos, state))
-    return airState();
-  if (state.getView("waterlogged", "false") == "true") {
-    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
-                            Fluids::water().tickDelay());
-  }
-  return state;
+                                Direction dir, Pos neighborPos,
+                                const BlockState &neighbor) {
+  return plant_sim::seaPickleUpdateShapeT(world, pos, state, dir, neighborPos,
+                                          neighbor);
 }
 
 bool seaPickleCanBeReplaced(const BlockState &state,
@@ -299,111 +232,34 @@ seaPickleGetStateForPlacement(World &world, const Block &block,
 }
 
 // ---- GrowingPlantBlock (Kelp / CaveVines / WeepingVines / TwistingVines) ----
-struct GrowingPlantSpec {
-  const Block *head;
-  const Block *body;
-  Direction growthDir;
-  bool scheduleFluidTicks;
-  bool requireFullWater;
-  bool hasBerries;
-  bool (*canAttachFn)(World &, const BlockState &);
-};
-
-bool alwaysAttachable(World &, const BlockState &) { return true; }
-
-bool kelpCanAttach(World &world, const BlockState &attachedToState) {
-  return !world.hasBlockTag(attachedToState, "minecraft:cannot_support_kelp")
-              .value_or(false);
-}
-
-inline constexpr GrowingPlantSpec kKelpSpec{
-    &Blocks::KELP,       &Blocks::KELP_PLANT, Direction::Up, true, true, false,
-    &kelpCanAttach};
-inline constexpr GrowingPlantSpec kCaveVinesSpec{
-    &Blocks::CAVE_VINES, &Blocks::CAVE_VINES_PLANT, Direction::Down, false,
-    false,               true,
-    &alwaysAttachable};
-inline constexpr GrowingPlantSpec kWeepingVinesSpec{
-    &Blocks::WEEPING_VINES, &Blocks::WEEPING_VINES_PLANT, Direction::Down,
-    false,                  false,
-    false,                  &alwaysAttachable};
-inline constexpr GrowingPlantSpec kTwistingVinesSpec{
-    &Blocks::TWISTING_VINES, &Blocks::TWISTING_VINES_PLANT, Direction::Up,
-    false,                   false,
-    false,                   &alwaysAttachable};
+using GrowingPlantSpec = plant_sim::GrowingPlantSpec;
 
 template <const GrowingPlantSpec *Spec>
-bool growingPlantCanSurvive(World &world, Pos pos, const BlockState &) {
-  const Pos attachedToPos = pos.relative(opposite(Spec->growthDir));
-  const BlockState attachedToState = world.getBlock(attachedToPos);
-  if (!Spec->canAttachFn(world, attachedToState))
-    return false;
-  return attachedToState.is(*Spec->head) || attachedToState.is(*Spec->body) ||
-         faceSturdy(world, attachedToPos, attachedToState, Spec->growthDir,
-                    SupportType::Full);
+bool growingPlantCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return plant_sim::growingPlantCanSurviveT<World, Spec>(world, pos, state);
 }
 
 template <const GrowingPlantSpec *Spec>
 void growingPlantTick(World &world, Pos pos, const BlockState &state, Random &) {
-  if (!growingPlantCanSurvive<Spec>(world, pos, state))
-    detail::destroyBlockWithFluidFallback(world, pos, true);
-}
-
-template <const GrowingPlantSpec *Spec>
-BlockState growingPlantCopyExtra(const BlockState &from, BlockState to) {
-  if constexpr (Spec == &kCaveVinesSpec) {
-    return to.with("berries", from.getView("berries", "false"));
-  } else {
-    (void)from;
-    return to;
-  }
+  plant_sim::growingPlantTickT<World, Spec>(world, pos, state);
 }
 
 template <const GrowingPlantSpec *Spec>
 BlockState growingPlantHeadUpdateShape(World &world, Pos pos,
                                        const BlockState &state,
-                                       Direction direction, Pos,
+                                       Direction direction, Pos neighborPos,
                                        const BlockState &neighbor) {
-  if (direction == opposite(Spec->growthDir)) {
-    if (!growingPlantCanSurvive<Spec>(world, pos, state)) {
-      world.scheduleTick(pos, state.block(), 1);
-    } else {
-      const BlockState fwd = world.getBlock(pos.relative(Spec->growthDir));
-      if (fwd.is(*Spec->head) || fwd.is(*Spec->body))
-        return growingPlantCopyExtra<Spec>(state, Spec->body->defaultState());
-    }
-  }
-  if (direction != Spec->growthDir ||
-      (!neighbor.is(*Spec->head) && !neighbor.is(*Spec->body))) {
-    if (Spec->scheduleFluidTicks) {
-      world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
-                              Fluids::water().tickDelay());
-    }
-    return state;
-  }
-  return growingPlantCopyExtra<Spec>(state, Spec->body->defaultState());
+  return plant_sim::growingPlantHeadUpdateShapeT<World, Spec>(
+      world, pos, state, direction, neighborPos, neighbor);
 }
 
 template <const GrowingPlantSpec *Spec>
 BlockState growingPlantBodyUpdateShape(World &world, Pos pos,
                                        const BlockState &state,
-                                       Direction direction, Pos,
+                                       Direction direction, Pos neighborPos,
                                        const BlockState &neighbor) {
-  if (direction == opposite(Spec->growthDir) &&
-      !growingPlantCanSurvive<Spec>(world, pos, state)) {
-    world.scheduleTick(pos, state.block(), 1);
-  }
-  if (direction == Spec->growthDir && !neighbor.is(*Spec->body) &&
-      !neighbor.is(*Spec->head)) {
-    const BlockState headState = Spec->head->defaultState().with(
-        "age", std::to_string(world.random.nextInt(25)));
-    return growingPlantCopyExtra<Spec>(state, headState);
-  }
-  if (Spec->scheduleFluidTicks) {
-    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
-                            Fluids::water().tickDelay());
-  }
-  return state;
+  return plant_sim::growingPlantBodyUpdateShapeT<World, Spec>(
+      world, pos, state, direction, neighborPos, neighbor);
 }
 
 template <const GrowingPlantSpec *Spec>
@@ -454,68 +310,23 @@ bool caveVinesUseWithoutItem(World &world, Pos pos, const BlockState &state,
 }
 
 // ---- VineBlock ----
-bool vineIsAcceptableWorldNeighbour(World &world, Pos neighbourPos,
-                                    Direction dirToNeighbour) {
-  // Matches 26.1 VineBlock.isAcceptableNeighbour -> MultifaceBlock.canAttachTo
-  // (MultifaceBlock.java:259-264): full support shape OR full collision shape
-  // (leaves have empty support shape but full-cube collision shape).
-  const BlockState neighbourState = world.getBlock(neighbourPos);
-  return faceSturdy(world, neighbourPos, neighbourState,
-                    opposite(dirToNeighbour), SupportType::Full) ||
-         neighbourState.block().isLeaves();
-}
-
 bool vineWorldCanSupportAtFace(World &world, Pos pos, Direction dir) {
-  if (dir == Direction::Down)
-    return false;
-  if (vineIsAcceptableWorldNeighbour(world, pos.relative(dir), dir))
-    return true;
-  if (dir == Direction::Up)
-    return false;
-  const BlockState above = world.getBlock(pos.relative(Direction::Up));
-  return above.is(Blocks::VINE) &&
-         above.getView(detail::facePropertyName(dir), "false") == "true";
-}
-
-BlockState vineGetUpdatedWorldState(World &world, Pos pos, BlockState state) {
-  const Pos abovePos = pos.relative(Direction::Up);
-  if (state.getView("up", "false") == "true") {
-    state = state.with(
-        "up", vineIsAcceptableWorldNeighbour(world, abovePos, Direction::Up)
-                  ? "true"
-                  : "false");
-  }
-  for (Direction d : detail::kHorizontalDirections) {
-    const std::string_view prop = detail::facePropertyName(d);
-    if (state.getView(prop, "false") == "true") {
-      state = state.with(prop, vineWorldCanSupportAtFace(world, pos, d)
-                                   ? "true"
-                                   : "false");
-    }
-  }
-  return state;
+  return plant_sim::vineCanSupportAtFaceT(world, pos, dir);
 }
 
 int vineCountFaces(const BlockState &state) noexcept {
-  int count = 0;
-  for (Direction d : {Direction::Up, Direction::North, Direction::East,
-                      Direction::South, Direction::West}) {
-    if (state.getView(detail::facePropertyName(d), "false") == "true")
-      ++count;
-  }
-  return count;
+  return plant_sim::vineCountFaces(state);
 }
 
 bool vineCanSurvive(World &world, Pos pos, const BlockState &state) {
-  return vineCountFaces(vineGetUpdatedWorldState(world, pos, state)) > 0;
+  return plant_sim::vineCanSurviveT(world, pos, state);
 }
 
 BlockState vineUpdateShape(World &world, Pos pos, const BlockState &state,
-                           Direction direction, Pos, const BlockState &) {
-  if (direction == Direction::Down)
-    return state;
-  const BlockState updated = vineGetUpdatedWorldState(world, pos, state);
-  return vineCountFaces(updated) > 0 ? updated : airState();
+                           Direction direction, Pos neighborPos,
+                           const BlockState &neighbor) {
+  return plant_sim::vineUpdateShapeT(world, pos, state, direction, neighborPos,
+                                     neighbor);
 }
 
 bool vineCanBeReplaced(const BlockState &, const BlockPlaceContext &) {
@@ -546,29 +357,19 @@ vineGetStateForPlacement(World &world, const Block &block,
 }
 
 // ---- BambooStalkBlock & BambooSaplingBlock ----
-bool bambooCanSurvive(World &world, Pos pos, const BlockState &) {
-  return world
-      .hasBlockTag(world.getBlock(pos.relative(Direction::Down)),
-                   "minecraft:supports_bamboo")
-      .value_or(false);
+bool bambooCanSurvive(World &world, Pos pos, const BlockState &state) {
+  return plant_sim::bambooCanSurviveT(world, pos, state);
 }
 
 void bambooTick(World &world, Pos pos, const BlockState &state, Random &) {
-  if (!bambooCanSurvive(world, pos, state))
-    detail::destroyBlockWithFluidFallback(world, pos, true);
+  plant_sim::bambooTickT(world, pos, state);
 }
 
 BlockState bambooUpdateShape(World &world, Pos pos, const BlockState &state,
-                             Direction direction, Pos,
+                             Direction direction, Pos neighborPos,
                              const BlockState &neighbor) {
-  if (!bambooCanSurvive(world, pos, state))
-    world.scheduleTick(pos, state.block(), 1);
-  if (direction == Direction::Up && neighbor.is(Blocks::BAMBOO) &&
-      detail::parseIntView(neighbor.getView("age"), 0) >
-          detail::parseIntView(state.getView("age"), 0)) {
-    return state.with("age", state.getView("age") == "1" ? "0" : "1");
-  }
-  return state;
+  return plant_sim::bambooUpdateShapeT(world, pos, state, direction,
+                                       neighborPos, neighbor);
 }
 
 std::optional<BlockState>
@@ -591,13 +392,10 @@ bambooGetStateForPlacement(World &world, const Block &block,
 
 BlockState bambooSaplingUpdateShape(World &world, Pos pos,
                                     const BlockState &state,
-                                    Direction direction, Pos,
+                                    Direction direction, Pos neighborPos,
                                     const BlockState &neighbor) {
-  if (!bambooCanSurvive(world, pos, state))
-    return airState();
-  if (direction == Direction::Up && neighbor.is(Blocks::BAMBOO))
-    return Blocks::BAMBOO.defaultState();
-  return state;
+  return plant_sim::bambooSaplingUpdateShapeT(world, pos, state, direction,
+                                              neighborPos, neighbor);
 }
 
 std::optional<BlockState>
@@ -610,29 +408,18 @@ bambooSaplingGetStateForPlacement(World &world, const Block &block,
 }
 
 bool cactusCanSurviveWorld(World &world, Pos pos) {
-  for (Direction d : detail::kHorizontalDirections) {
-    const BlockState neighbor = world.getBlock(pos.relative(d));
-    if (blocksMotion(neighbor) ||
-        fluidHasTag(fluidStateOf(neighbor).getType(), FluidTag::Lava))
-      return false;
-  }
-  const BlockState belowState = world.getBlock(pos.relative(Direction::Down));
-  const bool belowOk =
-      belowState.is(Blocks::CACTUS) ||
-      world.hasBlockTag(belowState, "minecraft:supports_cactus")
-          .value_or(false);
-  return belowOk && !isLiquidBlock(world.getBlock(pos.relative(Direction::Up)));
+  return plant_sim::cactusCanSurviveT(world, pos);
 }
 
-bool cactusCanSurviveFn(World &world, Pos pos, const BlockState &) {
-  return cactusCanSurviveWorld(world, pos);
+bool cactusCanSurviveFn(World &world, Pos pos, const BlockState &state) {
+  return plant_sim::cactusCanSurviveFnT(world, pos, state);
 }
 
 BlockState cactusUpdateShape(World &world, Pos pos, const BlockState &state,
-                             Direction, Pos, const BlockState &) {
-  if (!cactusCanSurviveWorld(world, pos))
-    world.scheduleTick(pos, state.block(), 1);
-  return state;
+                             Direction dir, Pos neighborPos,
+                             const BlockState &neighbor) {
+  return plant_sim::cactusUpdateShapeT(world, pos, state, dir, neighborPos,
+                                       neighbor);
 }
 
 std::optional<BlockState>
@@ -643,9 +430,8 @@ cactusGetStateForPlacement(World &world, const Block &block,
              : std::nullopt;
 }
 
-void cactusTick(World &world, Pos pos, const BlockState &, Random &) {
-  if (!cactusCanSurviveWorld(world, pos))
-    detail::destroyBlockWithFluidFallback(world, pos, true);
+void cactusTick(World &world, Pos pos, const BlockState &state, Random &) {
+  plant_sim::cactusTickT(world, pos, state);
 }
 
 void cactusEntityInside(World &world, Pos, const BlockState &, Entity &entity,
@@ -654,34 +440,18 @@ void cactusEntityInside(World &world, Pos, const BlockState &, Entity &entity,
 }
 
 bool sugarCaneCanSurvive(World &world, Pos pos) {
-  const Pos below = pos.relative(Direction::Down);
-  const BlockState stateBelow = world.getBlock(below);
-  if (stateBelow.is(Blocks::SUGAR_CANE))
-    return true;
-  if (!world.hasBlockTag(stateBelow, "minecraft:supports_sugar_cane")
-           .value_or(false))
-    return false;
-  for (Direction d : detail::kHorizontalDirections) {
-    const BlockState blockState = world.getBlock(below.relative(d));
-    const FluidState fluidState = fluidStateOf(blockState);
-    if (fluidHasTag(fluidState.getType(), FluidTag::Water) ||
-        world.hasBlockTag(blockState,
-                          "minecraft:supports_sugar_cane_adjacently")
-            .value_or(false))
-      return true;
-  }
-  return false;
+  return plant_sim::sugarCaneCanSurviveT(world, pos);
 }
 
-bool sugarCaneCanSurviveFn(World &world, Pos pos, const BlockState &) {
-  return sugarCaneCanSurvive(world, pos);
+bool sugarCaneCanSurviveFn(World &world, Pos pos, const BlockState &state) {
+  return plant_sim::sugarCaneCanSurviveFnT(world, pos, state);
 }
 
 BlockState sugarCaneUpdateShape(World &world, Pos pos, const BlockState &state,
-                                Direction, Pos, const BlockState &) {
-  if (!sugarCaneCanSurvive(world, pos))
-    world.scheduleTick(pos, state.block(), 1);
-  return state;
+                                Direction dir, Pos neighborPos,
+                                const BlockState &neighbor) {
+  return plant_sim::sugarCaneUpdateShapeT(world, pos, state, dir, neighborPos,
+                                          neighbor);
 }
 
 std::optional<BlockState>
@@ -692,9 +462,8 @@ sugarCaneGetStateForPlacement(World &world, const Block &block,
              : std::nullopt;
 }
 
-void sugarCaneTick(World &world, Pos pos, const BlockState &, Random &) {
-  if (!sugarCaneCanSurvive(world, pos))
-    detail::destroyBlockWithFluidFallback(world, pos, true);
+void sugarCaneTick(World &world, Pos pos, const BlockState &state, Random &) {
+  plant_sim::sugarCaneTickT(world, pos, state);
 }
 
 // ---------------------------------------------------------------------------
@@ -1312,43 +1081,49 @@ namespace detail {
 void bindGrowingPlantBehaviours(Block &block, BlockBehaviours &b) {
   static constexpr BlockBehavioursBinderFn kBindKelpHead =
       [](Block &, BlockBehaviours &beh) {
-        beh.updateShape = &growingPlantHeadUpdateShape<&kKelpSpec>;
-        beh.tick = &growingPlantTick<&kKelpSpec>;
+        beh.updateShape = &growingPlantHeadUpdateShape<&plant_sim::kKelpSpec>;
+        beh.tick = &growingPlantTick<&plant_sim::kKelpSpec>;
       };
   static constexpr BlockBehavioursBinderFn kBindKelpBody =
       [](Block &, BlockBehaviours &beh) {
-        beh.updateShape = &growingPlantBodyUpdateShape<&kKelpSpec>;
-        beh.tick = &growingPlantTick<&kKelpSpec>;
+        beh.updateShape = &growingPlantBodyUpdateShape<&plant_sim::kKelpSpec>;
+        beh.tick = &growingPlantTick<&plant_sim::kKelpSpec>;
       };
   static constexpr BlockBehavioursBinderFn kBindCaveHead =
       [](Block &, BlockBehaviours &beh) {
-        beh.updateShape = &growingPlantHeadUpdateShape<&kCaveVinesSpec>;
-        beh.tick = &growingPlantTick<&kCaveVinesSpec>;
+        beh.updateShape =
+            &growingPlantHeadUpdateShape<&plant_sim::kCaveVinesSpec>;
+        beh.tick = &growingPlantTick<&plant_sim::kCaveVinesSpec>;
       };
   static constexpr BlockBehavioursBinderFn kBindCaveBody =
       [](Block &, BlockBehaviours &beh) {
-        beh.updateShape = &growingPlantBodyUpdateShape<&kCaveVinesSpec>;
-        beh.tick = &growingPlantTick<&kCaveVinesSpec>;
+        beh.updateShape =
+            &growingPlantBodyUpdateShape<&plant_sim::kCaveVinesSpec>;
+        beh.tick = &growingPlantTick<&plant_sim::kCaveVinesSpec>;
       };
   static constexpr BlockBehavioursBinderFn kBindWeepingHead =
       [](Block &, BlockBehaviours &beh) {
-        beh.updateShape = &growingPlantHeadUpdateShape<&kWeepingVinesSpec>;
-        beh.tick = &growingPlantTick<&kWeepingVinesSpec>;
+        beh.updateShape =
+            &growingPlantHeadUpdateShape<&plant_sim::kWeepingVinesSpec>;
+        beh.tick = &growingPlantTick<&plant_sim::kWeepingVinesSpec>;
       };
   static constexpr BlockBehavioursBinderFn kBindWeepingBody =
       [](Block &, BlockBehaviours &beh) {
-        beh.updateShape = &growingPlantBodyUpdateShape<&kWeepingVinesSpec>;
-        beh.tick = &growingPlantTick<&kWeepingVinesSpec>;
+        beh.updateShape =
+            &growingPlantBodyUpdateShape<&plant_sim::kWeepingVinesSpec>;
+        beh.tick = &growingPlantTick<&plant_sim::kWeepingVinesSpec>;
       };
   static constexpr BlockBehavioursBinderFn kBindTwistingHead =
       [](Block &, BlockBehaviours &beh) {
-        beh.updateShape = &growingPlantHeadUpdateShape<&kTwistingVinesSpec>;
-        beh.tick = &growingPlantTick<&kTwistingVinesSpec>;
+        beh.updateShape =
+            &growingPlantHeadUpdateShape<&plant_sim::kTwistingVinesSpec>;
+        beh.tick = &growingPlantTick<&plant_sim::kTwistingVinesSpec>;
       };
   static constexpr BlockBehavioursBinderFn kBindTwistingBody =
       [](Block &, BlockBehaviours &beh) {
-        beh.updateShape = &growingPlantBodyUpdateShape<&kTwistingVinesSpec>;
-        beh.tick = &growingPlantTick<&kTwistingVinesSpec>;
+        beh.updateShape =
+            &growingPlantBodyUpdateShape<&plant_sim::kTwistingVinesSpec>;
+        beh.tick = &growingPlantTick<&plant_sim::kTwistingVinesSpec>;
       };
 
   static constexpr auto kEntries = std::to_array<BlockBehavioursEntry>({
@@ -1468,8 +1243,9 @@ void bindGrowingPlantRandomTick(Block &block, BlockBehaviours &b) {
 void bindGrowingPlantInteractions(Block &block, BlockInteractionBehaviours &i) {
   static constexpr BlockInteractionBinderFn kBindCaveVinesHead =
       [](Block &, BlockInteractionBehaviours &ib) {
-        ib.canSurvive = &growingPlantCanSurvive<&kCaveVinesSpec>;
-        ib.getStateForPlacement = &growingPlantGetStateForPlacement<&kCaveVinesSpec>;
+        ib.canSurvive = &growingPlantCanSurvive<&plant_sim::kCaveVinesSpec>;
+        ib.getStateForPlacement =
+            &growingPlantGetStateForPlacement<&plant_sim::kCaveVinesSpec>;
         ib.useWithoutItem = &caveVinesUseWithoutItem;
         ib.isValidBonemealTarget = &caveVinesIsValidBonemealTarget;
         ib.isBonemealSuccess = &alwaysBonemealSuccess;
@@ -1477,8 +1253,9 @@ void bindGrowingPlantInteractions(Block &block, BlockInteractionBehaviours &i) {
       };
   static constexpr BlockInteractionBinderFn kBindCaveVinesBody =
       [](Block &, BlockInteractionBehaviours &ib) {
-        ib.canSurvive = &growingPlantCanSurvive<&kCaveVinesSpec>;
-        ib.getStateForPlacement = &growingPlantGetStateForPlacement<&kCaveVinesSpec>;
+        ib.canSurvive = &growingPlantCanSurvive<&plant_sim::kCaveVinesSpec>;
+        ib.getStateForPlacement =
+            &growingPlantGetStateForPlacement<&plant_sim::kCaveVinesSpec>;
         ib.canBeReplaced = &vineCanBeReplaced;
         ib.useWithoutItem = &caveVinesUseWithoutItem;
         ib.isValidBonemealTarget = &caveVinesIsValidBonemealTarget;
@@ -1487,26 +1264,27 @@ void bindGrowingPlantInteractions(Block &block, BlockInteractionBehaviours &i) {
       };
   static constexpr BlockInteractionBinderFn kBindKelp =
       [](Block &, BlockInteractionBehaviours &ib) {
-        ib.canSurvive = &growingPlantCanSurvive<&kKelpSpec>;
-        ib.getStateForPlacement = &growingPlantGetStateForPlacement<&kKelpSpec>;
+        ib.canSurvive = &growingPlantCanSurvive<&plant_sim::kKelpSpec>;
+        ib.getStateForPlacement =
+            &growingPlantGetStateForPlacement<&plant_sim::kKelpSpec>;
         ib.isValidBonemealTarget = &kelpIsValidBonemealTarget;
         ib.isBonemealSuccess = &alwaysBonemealSuccess;
         ib.performBonemeal = &kelpBonemeal;
       };
   static constexpr BlockInteractionBinderFn kBindWeepingVines =
       [](Block &, BlockInteractionBehaviours &ib) {
-        ib.canSurvive = &growingPlantCanSurvive<&kWeepingVinesSpec>;
+        ib.canSurvive = &growingPlantCanSurvive<&plant_sim::kWeepingVinesSpec>;
         ib.getStateForPlacement =
-            &growingPlantGetStateForPlacement<&kWeepingVinesSpec>;
+            &growingPlantGetStateForPlacement<&plant_sim::kWeepingVinesSpec>;
         ib.isValidBonemealTarget = &weepingVinesIsValidBonemealTarget;
         ib.isBonemealSuccess = &alwaysBonemealSuccess;
         ib.performBonemeal = &weepingVinesBonemeal;
       };
   static constexpr BlockInteractionBinderFn kBindTwistingVines =
       [](Block &, BlockInteractionBehaviours &ib) {
-        ib.canSurvive = &growingPlantCanSurvive<&kTwistingVinesSpec>;
+        ib.canSurvive = &growingPlantCanSurvive<&plant_sim::kTwistingVinesSpec>;
         ib.getStateForPlacement =
-            &growingPlantGetStateForPlacement<&kTwistingVinesSpec>;
+            &growingPlantGetStateForPlacement<&plant_sim::kTwistingVinesSpec>;
         ib.isValidBonemealTarget = &twistingVinesIsValidBonemealTarget;
         ib.isBonemealSuccess = &alwaysBonemealSuccess;
         ib.performBonemeal = &twistingVinesBonemeal;

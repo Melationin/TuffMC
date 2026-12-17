@@ -170,6 +170,9 @@ enum class Mirror : std::uint8_t {
   FrontBack, // INVERT_X
 };
 
+// 对应 26.1 `net/minecraft/world/level/block/Rotation`：绕 Y 轴的 90° 步进旋转。
+enum class Rotation { None, Clockwise90, Clockwise180, Counterclockwise90 };
+
 // 面向注册表与导入边界的名称解析函数：仅在方块静态注册期或外部状态解析时执行，
 // 绝不进入逐刻模拟的热路径。
 bool propertyKindFromName(std::string_view name, PropertyKind &out);

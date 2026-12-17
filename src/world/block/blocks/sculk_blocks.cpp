@@ -1,4 +1,6 @@
 #include "world/block/blocks/block_families_internal.hpp"
+#include "world/block/blocks/mechanism_world_traits.hpp"
+#include "tuff/simulation/blocks/sculk_core.hpp"
 #include "tuff/world/block/entity/sculk_entities.hpp"
 #include "tuff/world/block/property.hpp"
 #include "tuff/world/fluid/fluid.hpp"
@@ -7,153 +9,47 @@
 namespace tuff::detail {
 namespace {
 
-bool sculkSensorIsActive(const BlockState &state) noexcept {
-  return state.getView("sculk_sensor_phase", "inactive") == "active";
-}
-
-bool sculkSensorIsCooldown(const BlockState &state) noexcept {
-  return state.getView("sculk_sensor_phase", "inactive") == "cooldown";
-}
-
-int sculkSensorPowerOf(const BlockState &state) noexcept {
-  return static_cast<int>(propertyValue(state, PropertyKind::Power));
-}
-
-void updateSculkSensorNeighbors(World &world, Pos pos, const BlockState &state) {
-  world.updateNeighborsAt(pos, state.block());
-  world.updateNeighborsAt(pos.relative(Direction::Down), state.block());
-}
-
-void sculkSensorDeactivate(World &world, Pos pos, const BlockState &state) {
-  world.setBlock(pos,
-                 state.with("sculk_sensor_phase", "cooldown").with("power", "0"),
-                 3);
-  world.scheduleTick(pos, state.block(), 10);
-  updateSculkSensorNeighbors(world, pos, state);
-}
-
 void sculkSensorOnPlace(World &world, Pos pos, const BlockState &state,
-                        const BlockState &oldState, bool) {
-  if (!state.is(oldState.block()) && sculkSensorPowerOf(state) > 0 &&
-      !world.hasScheduledTick(pos, state.block())) {
-    world.setBlock(pos, state.with("power", "0"), 18);
-  }
-}
-
-float sculkSensorClickStopPitch(Pos pos, std::int64_t gameTime) noexcept {
-  std::uint64_t x = static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.x)) |
-                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.y)) << 21) |
-                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos.z)) << 42);
-  x ^= static_cast<std::uint64_t>(gameTime) * 0x9E3779B97F4A7C15ULL;
-  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-  x ^= (x >> 31);
-  const float unit =
-      static_cast<float>((x >> 40) & 0xFFFFFFu) / static_cast<float>(1u << 24);
-  return 0.8f + unit * 0.2f;
+                        const BlockState &oldState, bool movedByPiston) {
+  sculk_sim::sculkSensorOnPlaceT(world, pos, state, oldState, movedByPiston);
 }
 
 void sculkSensorTick(World &world, Pos pos, const BlockState &state, Random &) {
-  if (sculkSensorIsActive(state)) {
-    sculkSensorDeactivate(world, pos, state);
-  } else if (sculkSensorIsCooldown(state)) {
-    world.setBlock(pos, state.with("sculk_sensor_phase", "inactive"), 3);
-    if (state.getView("waterlogged", "false") != "true") {
-      world.playSound("minecraft:block.sculk_sensor.clicking_stop",
-                      SoundSource::Blocks, pos, 1.0f,
-                      sculkSensorClickStopPitch(pos, world.gameTime()));
-    }
-  }
+  sculk_sim::sculkSensorTickT(world, pos, state);
 }
 
 void sculkSensorAffectNeighborsAfterRemoval(World &world, Pos pos,
-                                            const BlockState &state, bool) {
-  if (sculkSensorIsActive(state))
-    updateSculkSensorNeighbors(world, pos, state);
+                                            const BlockState &state,
+                                            bool movedByPiston) {
+  sculk_sim::sculkSensorAffectRemovalT(world, pos, state, movedByPiston);
 }
 
 void sculkShriekerTick(World &world, Pos pos, const BlockState &state,
                        Random &) {
-  if (state.getView("shrieking", "false") == "true") {
-    world.setBlock(pos, state.with("shrieking", "false"), 3);
-    if (auto be = world.getBlockEntity<SculkShriekerBlockEntity>(pos))
-      be->tryRespond(world);
-  }
+  sculk_sim::sculkShriekerTickT(world, pos, state);
 }
 
 void sculkCatalystTick(World &world, Pos pos, const BlockState &state,
                        Random &) {
-  if (state.getView("bloom", "false") == "true")
-    world.setBlock(pos, state.with("bloom", "false"), 3);
-}
-
-std::string_view veinFaceProp(Direction dir) noexcept {
-  switch (dir) {
-  case Direction::Down:
-    return "down";
-  case Direction::Up:
-    return "up";
-  case Direction::North:
-    return "north";
-  case Direction::South:
-    return "south";
-  case Direction::West:
-    return "west";
-  case Direction::East:
-    return "east";
-  }
-  return "down";
-}
-
-bool sculkVeinHasAnyFace(const BlockState &state) noexcept {
-  for (Direction dir : kAllDirections) {
-    if (sculkVeinHasFace(state, dir))
-      return true;
-  }
-  return false;
-}
-
-bool sculkVeinHasAnyVacantFace(const BlockState &state) noexcept {
-  for (Direction dir : kAllDirections) {
-    if (!sculkVeinHasFace(state, dir))
-      return true;
-  }
-  return false;
+  sculk_sim::sculkCatalystTickT(world, pos, state);
 }
 
 bool sculkVeinCanSurvive(World &world, Pos pos, const BlockState &state) {
-  bool hasFace = false;
-  for (Direction dir : kAllDirections) {
-    if (sculkVeinHasFace(state, dir)) {
-      if (!sculkVeinCanAttachTo(world, pos, dir))
-        return false;
-      hasFace = true;
-    }
-  }
-  return hasFace;
+  return sculk_sim::sculkVeinCanSurviveT(world, pos, state);
 }
 
 BlockState sculkVeinUpdateShape(World &world, Pos pos, const BlockState &state,
-                                Direction dirToNeighbour, Pos,
-                                const BlockState &) {
-  if (waterloggedOf(state))
-    world.scheduleFluidTick(pos, FluidRef(Fluids::water()),
-                            Fluids::water().tickDelay());
-  if (!sculkVeinHasAnyFace(state))
-    return Blocks::AIR.defaultState();
-  if (sculkVeinHasFace(state, dirToNeighbour) &&
-      !sculkVeinCanAttachTo(world, pos, dirToNeighbour)) {
-    const BlockState removed = state.with(veinFaceProp(dirToNeighbour), "false");
-    return sculkVeinHasAnyFace(removed) ? removed : Blocks::AIR.defaultState();
-  }
-  return state;
+                                Direction dirToNeighbour, Pos neighborPos,
+                                const BlockState &neighbor) {
+  return sculk_sim::sculkVeinUpdateShapeT(world, pos, state, dirToNeighbour,
+                                           neighborPos, neighbor);
 }
 
 bool sculkVeinCanBeReplaced(const BlockState &state,
                             const BlockPlaceContext &ctx) {
   if (!ctx.heldItem || ctx.heldItem->id() != "minecraft:sculk_vein")
     return true;
-  return sculkVeinHasAnyVacantFace(state);
+  return sculk_sim::sculkVeinHasAnyVacantFace(state);
 }
 
 std::optional<BlockState>
@@ -163,16 +59,18 @@ sculkVeinGetStateForPlacement(World &world, const Block &,
   // Matches MultifaceBlock.getStateForPlacement (MultifaceBlock.java:184-192)
   // + BlockPlaceContext.getNearestLookingDirections (BlockPlaceContext.java:69-88).
   for (Direction dir : orderedPlacementDirections(ctx)) {
-    if (oldState.is(Blocks::SCULK_VEIN) && sculkVeinHasFace(oldState, dir))
+    if (oldState.is(Blocks::SCULK_VEIN) &&
+        sculk_sim::sculkVeinHasFace(oldState, dir)) {
       continue;
-    if (!sculkVeinCanAttachTo(world, ctx.targetPos, dir))
+    }
+    if (!sculk_sim::sculkVeinCanAttachToT(world, ctx.targetPos, dir))
       continue;
     BlockState base = oldState.is(Blocks::SCULK_VEIN)
                           ? oldState
                           : applyStandardWaterlogging(
                                 world, ctx.targetPos,
                                 Blocks::SCULK_VEIN.defaultState());
-    return base.with(veinFaceProp(dir), "true");
+    return base.with(sculk_sim::sculkVeinFaceProp(dir), "true");
   }
   return std::nullopt;
 }
@@ -185,24 +83,20 @@ calibratedSculkSensorGetStateForPlacement(World &world, const Block &block,
       block.defaultState().with("facing", directionName(ctx.horizontalFacing)));
 }
 
-int calibratedSculkSensorSignal(const World &, Pos, const BlockState &state,
-                                Direction dir) {
-  return dir != directionOf(state) ? sculkSensorPowerOf(state) : 0;
+int calibratedSculkSensorSignal(const World &world, Pos pos,
+                                const BlockState &state, Direction dir) {
+  return sculk_sim::calibratedSculkSensorGetSignalT(world, pos, state, dir);
 }
 
 int calibratedSculkSensorDirectSignal(const World &world, Pos pos,
                                       const BlockState &state, Direction dir) {
-  return dir == Direction::Up
-             ? calibratedSculkSensorSignal(world, pos, state, dir)
-             : 0;
+  return sculk_sim::calibratedSculkSensorGetDirectSignalT(world, pos, state,
+                                                          dir);
 }
 
 int sculkSensorAnalogOutputLookup(World &world, Pos pos,
-                                  const BlockState &state, Direction) {
-  if (!sculkSensorIsActive(state))
-    return 0;
-  const auto be = world.getBlockEntity<SculkSensorBlockEntity>(pos);
-  return be ? be->lastVibrationFrequency : 0;
+                                  const BlockState &state, Direction dir) {
+  return sculk_sim::sculkSensorGetAnalogOutputSignalT(world, pos, state, dir);
 }
 
 } // namespace
@@ -244,17 +138,12 @@ void bindSculkInteractionBehaviours(Block &block,
 
 void bindSculkRedstoneBehaviours(Block &block, BlockSignalBehaviours &s) {
   if (&block == &Blocks::SCULK_SENSOR) {
-    s.isSignalSource = [](const World &, const BlockState &) { return true; };
-    s.getSignal = [](const World &, Pos, const BlockState &st, Direction) {
-      return sculkSensorPowerOf(st);
-    };
-    s.getDirectSignal = [](const World &, Pos, const BlockState &st,
-                           Direction d) {
-      return d == Direction::Up ? sculkSensorPowerOf(st) : 0;
-    };
+    s.isSignalSource = &sculk_sim::sculkSensorIsSignalSourceT<World>;
+    s.getSignal = &sculk_sim::sculkSensorGetSignalT<World>;
+    s.getDirectSignal = &sculk_sim::sculkSensorGetDirectSignalT<World>;
     s.getAnalogOutputSignal = &sculkSensorAnalogOutputLookup;
   } else if (&block == &Blocks::CALIBRATED_SCULK_SENSOR) {
-    s.isSignalSource = [](const World &, const BlockState &) { return true; };
+    s.isSignalSource = &sculk_sim::sculkSensorIsSignalSourceT<World>;
     s.getSignal = &calibratedSculkSensorSignal;
     s.getDirectSignal = &calibratedSculkSensorDirectSignal;
     s.getAnalogOutputSignal = &sculkSensorAnalogOutputLookup;

@@ -42,5 +42,7 @@ BlockState blockTransformMirror(const BlockState &state, Mirror mirror);
 // 对应 `StructureTemplate` 的 `mirror` 后 `rotate` 组合变换顺序。
 BlockState blockTransformApply(const BlockState &state, Mirror mirror,
                                Rotation rotation);
+// 对应 `RotatedPillarBlock.rotatePillar`；传入状态必须拥有 `axis` 属性。
+BlockState rotatePillar(BlockState state, Rotation rotation);
 
 } // namespace tuff

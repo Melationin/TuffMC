@@ -156,11 +156,17 @@ add_library(tuff_simulation STATIC
   src/simulation/collision_kernel.cpp
   src/simulation/entity_spatial_index.cpp
   src/simulation/entity_tick_pass.cpp
+  src/simulation/fire_core.cpp
   src/simulation/fixed_grid_world.cpp
+  src/simulation/fluid_flow_core.cpp
   src/simulation/neighbor_updater.cpp
   src/simulation/rail_core.cpp
   src/simulation/shapes_core.cpp
   src/simulation/simple_entity_kernels.cpp
+  src/world/block/block_transform.cpp
+  src/world/block/block_transform_overrides.cpp
+  src/world/block/copper_family.cpp
+  src/world/fluid/fluid.cpp
 )
 target_include_directories(tuff_simulation PUBLIC include PRIVATE src)
 target_link_libraries(tuff_simulation PUBLIC tuff_scheduling)
@@ -176,7 +182,6 @@ add_library(tuff_core
   src/world/biome/biome_registry.cpp
   src/world/chunk/chunk_section.cpp
   src/world/block/block_tags.cpp
-  src/world/block/copper_family.cpp
   src/world/gameplay_bindings.cpp
   src/world/item/items_gameplay.cpp
   src/world/item/item_nbt_codec.cpp
@@ -190,8 +195,8 @@ add_library(tuff_core
   src/world/item/potion_brewing.cpp
   src/world/item/recipe.cpp
   src/world/block/random_tick.cpp
-  src/world/fluid/fluid.cpp
   src/world/fluid/fluid_flow.cpp
+  src/world/fluid/fluid_random_tick.cpp
   src/world/light/chunk_input.cpp
   src/world/light/snapshot.cpp
   src/world/light/common.cpp
@@ -237,10 +242,8 @@ add_library(tuff_core
   src/world/block/blocks/sign_and_copper_blocks.cpp
   src/world/block/block_leaves.cpp
   src/world/block/block_eyeblossom.cpp
-  src/world/block/block_transform.cpp
   src/world/block/block_drops.cpp
   src/world/block/bonemeal.cpp
-  src/world/block/block_transform_overrides.cpp
   src/world/block/entity_behaviours.cpp
   src/world/block/interaction_behaviours.cpp
   src/world/entity/entity_type_registry.cpp
@@ -1064,6 +1067,56 @@ if(BUILD_TESTING)
     target_compile_options(standalone_fixed_grid_world_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
   endif()
   add_test(NAME standalone_fixed_grid_world COMMAND standalone_fixed_grid_world_test)
+
+  add_executable(standalone_redstone_full_test tests/standalone_redstone_full_test.cpp)
+  target_link_libraries(standalone_redstone_full_test PRIVATE tuff_simulation tuff_allocator)
+  set_target_properties(standalone_redstone_full_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  if(MSVC)
+    target_compile_options(standalone_redstone_full_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(standalone_redstone_full_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME standalone_redstone_full COMMAND standalone_redstone_full_test)
+
+  add_executable(standalone_building_decor_test tests/standalone_building_decor_test.cpp)
+  target_link_libraries(standalone_building_decor_test PRIVATE tuff_simulation tuff_allocator)
+  set_target_properties(standalone_building_decor_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  if(MSVC)
+    target_compile_options(standalone_building_decor_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(standalone_building_decor_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME standalone_building_decor COMMAND standalone_building_decor_test)
+
+  add_executable(standalone_fluid_env_test tests/standalone_fluid_env_test.cpp)
+  target_link_libraries(standalone_fluid_env_test PRIVATE tuff_simulation tuff_allocator)
+  set_target_properties(standalone_fluid_env_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  if(MSVC)
+    target_compile_options(standalone_fluid_env_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(standalone_fluid_env_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME standalone_fluid_env COMMAND standalone_fluid_env_test)
+
+  add_executable(standalone_plant_flora_test tests/standalone_plant_flora_test.cpp)
+  target_link_libraries(standalone_plant_flora_test PRIVATE tuff_simulation tuff_allocator)
+  set_target_properties(standalone_plant_flora_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  if(MSVC)
+    target_compile_options(standalone_plant_flora_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(standalone_plant_flora_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME standalone_plant_flora COMMAND standalone_plant_flora_test)
+
+  add_executable(standalone_mechanism_sculk_test tests/standalone_mechanism_sculk_test.cpp)
+  target_link_libraries(standalone_mechanism_sculk_test PRIVATE tuff_simulation tuff_allocator)
+  set_target_properties(standalone_mechanism_sculk_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  if(MSVC)
+    target_compile_options(standalone_mechanism_sculk_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(standalone_mechanism_sculk_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME standalone_mechanism_sculk COMMAND standalone_mechanism_sculk_test)
 
   add_executable(fixed_grid_differential_test tests/fixed_grid_differential_test.cpp)
   target_link_libraries(fixed_grid_differential_test PRIVATE tuff_core tuff_simulation tuff_allocator)

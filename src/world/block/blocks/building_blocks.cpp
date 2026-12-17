@@ -3,6 +3,8 @@
 
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
+#include "world/block/blocks/building_world_traits.hpp"
+#include "tuff/simulation/blocks/building_core.hpp"
 #include "tuff/world/block/copper_family.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/entity/entity.hpp"
@@ -32,21 +34,7 @@ float deterministicBuildingSoundUnit(Pos pos, std::int64_t gameTime) noexcept {
 }
 
 std::string_view fenceGateSoundId(const BlockState &state, bool open) {
-  if (state.is(Blocks::CHERRY_FENCE_GATE)) {
-    return open ? "minecraft:block.cherry_wood_fence_gate.open"
-                : "minecraft:block.cherry_wood_fence_gate.close";
-  }
-  if (state.is(Blocks::CRIMSON_FENCE_GATE) ||
-      state.is(Blocks::WARPED_FENCE_GATE)) {
-    return open ? "minecraft:block.nether_wood_fence_gate.open"
-                : "minecraft:block.nether_wood_fence_gate.close";
-  }
-  if (state.is(Blocks::BAMBOO_FENCE_GATE)) {
-    return open ? "minecraft:block.bamboo_wood_fence_gate.open"
-                : "minecraft:block.bamboo_wood_fence_gate.close";
-  }
-  return open ? "minecraft:block.fence_gate.open"
-              : "minecraft:block.fence_gate.close";
+  return building_sim::fenceGateSoundId(state, open);
 }
 
 std::string_view doorSoundId(const BlockState &state, bool open) {
@@ -101,143 +89,66 @@ std::string_view trapdoorSoundId(const BlockState &state, bool open) {
 
 // ---- BlockBehaviours ----
 void fallingBlockOnPlace(World &world, Pos p, const BlockState &state,
-                         const BlockState &oldState, bool) {
-  if (!oldState.sameBlock(state))
-    world.scheduleTick(p, state.block(), 2);
-}
-
-bool fallingBlockIsFree(const World &world, const BlockState &state) {
-  return state.isAir() ||
-         world.hasTag(state, BlockTag::Fire) ||
-         isLiquidBlock(state) || state.block().metadata().replaceable ||
-         isReplaceable(state);
+                         const BlockState &oldState, bool movedByPiston) {
+  building_sim::fallingBlockOnPlaceT(world, p, state, oldState, movedByPiston);
 }
 
 void fallingBlockTick(World &world, Pos pos, const BlockState &s, Random &) {
-  if (pos.y >= world.minY() &&
-      fallingBlockIsFree(world, world.getBlock(pos.relative(Direction::Down))))
-    FallingBlockEntity::fall(world, pos, s);
+  building_sim::fallingBlockTickT(world, pos, s);
 }
 
 void fenceGateNeighborChanged(World &world, Pos p, const BlockState &state,
-                              const BlockRef &, bool) {
-  const bool signal = world.hasNeighborSignal(p);
-  const bool powered = poweredOf(state);
-  if (signal != powered) {
-    world.setBlock(p,
-                   state
-                       .with(PropertyKind::Powered,
-                             signal ? std::uint8_t{1} : std::uint8_t{0})
-                       .with(PropertyKind::Open,
-                             signal ? std::uint8_t{1} : std::uint8_t{0}),
-                   2);
-    if (openOf(state) != signal) {
-      const float pitch = world.random.nextFloat() * 0.1f + 0.9f;
-      world.playSound(fenceGateSoundId(state, signal), SoundSource::Blocks, p,
-                      1.0f, pitch);
-      world.gameEvent(signal ? GameEventId::BlockOpen : GameEventId::BlockClose,
-                      p);
-    }
-  }
+                              const BlockRef &source, bool movedByPiston) {
+  building_sim::fenceGateNeighborChangedT(world, p, state, source,
+                                          movedByPiston);
 }
 
 BlockState fenceGateUpdateShape(World &world, Pos p, const BlockState &state,
-                                Direction direction, Pos,
+                                Direction direction, Pos neighborPos,
                                 const BlockState &neighbor) {
-  const Direction facing = directionOf(state);
-  const bool facingZ =
-      facing == Direction::North || facing == Direction::South;
-  const bool directionX =
-      direction == Direction::East || direction == Direction::West;
-  const bool directionZ =
-      direction == Direction::North || direction == Direction::South;
-  if ((facingZ && directionX) || (!facingZ && directionZ)) {
-    const bool inWall =
-        world.hasTag(neighbor, BlockTag::Walls) ||
-        world.hasTag(world.getBlock(p.relative(opposite(direction))),
-                     BlockTag::Walls);
-    return state.with("in_wall", inWall ? "true" : "false");
-  }
-  return state;
+  return building_sim::fenceGateUpdateShapeT(world, p, state, direction,
+                                             neighborPos, neighbor);
 }
 
 BlockState wallBlockUpdateShape(World &world, Pos p, const BlockState &state,
-                                Direction direction, Pos,
+                                Direction direction, Pos neighborPos,
                                 const BlockState &neighbor) {
-  if (direction != Direction::Down)
-    return wallUpdateShape(world, p, state, direction, neighbor);
-  return state;
+  return building_sim::wallBlockUpdateShapeT(world, p, state, direction,
+                                             neighborPos, neighbor);
 }
 
 BlockState stairBlockUpdateShape(World &world, Pos p, const BlockState &state,
-                                 Direction direction, Pos,
+                                 Direction direction, Pos neighborPos,
                                  const BlockState &neighbor) {
-  return stairUpdateShape(world, p, state, direction, neighbor);
+  return building_sim::stairBlockUpdateShapeT(world, p, state, direction,
+                                              neighborPos, neighbor);
 }
 
 BlockState fenceBlockUpdateShape(World &world, Pos p, const BlockState &state,
-                                 Direction direction, Pos,
+                                 Direction direction, Pos neighborPos,
                                  const BlockState &neighbor) {
-  return fenceUpdateShape(world, p, state, direction, neighbor);
+  return building_sim::fenceBlockUpdateShapeT(world, p, state, direction,
+                                              neighborPos, neighbor);
 }
 
 BlockState ironBarsBlockUpdateShape(World &world, Pos p,
                                     const BlockState &state,
-                                    Direction direction, Pos,
+                                    Direction direction, Pos neighborPos,
                                     const BlockState &neighbor) {
-  return ironBarsUpdateShape(world, p, state, direction, neighbor);
+  return building_sim::ironBarsBlockUpdateShapeT(world, p, state, direction,
+                                                 neighborPos, neighbor);
 }
 
 BlockState carpetUpdateShape(World &world, Pos p, const BlockState &state,
-                             Direction, Pos, const BlockState &) {
-  return world.getBlock(p.relative(Direction::Down)).isAir() ? airState()
-                                                             : state;
+                             Direction dir, Pos neighborPos,
+                             const BlockState &neighbor) {
+  return building_sim::carpetUpdateShapeT(world, p, state, dir, neighborPos,
+                                          neighbor);
 }
 
 // ---- ScaffoldingBlock ----
-int scaffoldingDistance(World &world, Pos pos) {
-  const Pos belowPos = pos.relative(Direction::Down);
-  const BlockState belowState = world.getBlock(belowPos);
-  int distance = 7;
-  if (belowState.is(Blocks::SCAFFOLDING)) {
-    distance =
-        static_cast<int>(propertyValue(belowState, PropertyKind::Distance, 7));
-  } else if (faceSturdy(world, belowPos, belowState, Direction::Up)) {
-    return 0;
-  }
-  for (Direction d : detail::kHorizontalDirections) {
-    const BlockState relativeState = world.getBlock(pos.relative(d));
-    if (!relativeState.is(Blocks::SCAFFOLDING))
-      continue;
-    const int neighborDistance = static_cast<int>(
-        propertyValue(relativeState, PropertyKind::Distance, 7));
-    distance = std::min(distance, neighborDistance + 1);
-    if (distance == 1)
-      break;
-  }
-  return distance;
-}
-
-bool scaffoldingIsBottom(World &world, Pos pos, int distance) {
-  return distance > 0 &&
-         !world.getBlock(pos.relative(Direction::Down)).is(Blocks::SCAFFOLDING);
-}
-
 void scaffoldingTick(World &world, Pos pos, const BlockState &state, Random &) {
-  const int distance = scaffoldingDistance(world, pos);
-  const BlockState newState =
-      state.with(PropertyKind::Distance, static_cast<std::uint8_t>(distance))
-          .with(PropertyKind::Bottom,
-                scaffoldingIsBottom(world, pos, distance) ? std::uint8_t{1}
-                                                          : std::uint8_t{0});
-  if (distance == 7) {
-    if (static_cast<int>(propertyValue(state, PropertyKind::Distance, 7)) == 7)
-      FallingBlockEntity::fall(world, pos, newState);
-    else
-      detail::destroyBlockWithFluidFallback(world, pos, true);
-  } else if (state != newState) {
-    world.setBlock(pos, newState, 3);
-  }
+  building_sim::scaffoldingTickT(world, pos, state);
 }
 
 // ---- Interactions ----
@@ -384,55 +295,20 @@ rotatedPillarGetStateForPlacement(World &world, const Block &block,
 
 // ---- DoorBlock ----
 bool doorCanSurvive(World &world, Pos pos, const BlockState &state) {
-  const Pos below = pos.relative(Direction::Down);
-  const BlockState belowState = world.getBlock(below);
-  if (state.getView("half", "lower") == "lower")
-    return faceSturdy(world, below, belowState, Direction::Up);
-  return belowState.is(state.block());
+  return building_sim::doorCanSurviveT(world, pos, state);
 }
 
 BlockState doorUpdateShapeImpl(World &world, Pos pos, const BlockState &state,
-                               Direction dir, Pos,
+                               Direction dir, Pos neighborPos,
                                const BlockState &neighborState) {
-  const bool isLower = state.getView("half", "lower") == "lower";
-  if ((dir == Direction::Up || dir == Direction::Down) &&
-      (isLower == (dir == Direction::Up))) {
-    if (neighborState.block().isDoor() &&
-        neighborState.getView("half") != state.getView("half")) {
-      return neighborState.with("half", isLower ? "lower" : "upper");
-    }
-    return airState();
-  }
-  if (isLower && dir == Direction::Down && !doorCanSurvive(world, pos, state))
-    return airState();
-  return state;
+  return building_sim::doorUpdateShapeImplT(world, pos, state, dir, neighborPos,
+                                            neighborState);
 }
 
 void doorNeighborChangedImpl(World &world, Pos pos, const BlockState &state,
-                             const BlockRef &source, bool) {
-  const bool isLower = state.getView("half", "lower") == "lower";
-  const Pos partnerPos =
-      pos.relative(isLower ? Direction::Up : Direction::Down);
-  const bool signal =
-      world.hasNeighborSignal(pos) || world.hasNeighborSignal(partnerPos);
-  const Block *srcBlock = source.block();
-  if ((!srcBlock || !state.is(*srcBlock)) && signal != poweredOf(state)) {
-    if (signal != openOf(state)) {
-      const float pitch =
-          deterministicBuildingSoundUnit(pos, world.gameTime()) * 0.1f + 0.9f;
-      world.playSound(doorSoundId(state, signal), SoundSource::Blocks, pos,
-                      1.0f, pitch);
-      world.gameEvent(signal ? GameEventId::BlockOpen : GameEventId::BlockClose,
-                      pos);
-    }
-    world.setBlock(pos,
-                   state
-                       .with(PropertyKind::Powered,
-                             signal ? std::uint8_t{1} : std::uint8_t{0})
-                       .with(PropertyKind::Open,
-                             signal ? std::uint8_t{1} : std::uint8_t{0}),
-                   2);
-  }
+                             const BlockRef &source, bool movedByPiston) {
+  building_sim::doorNeighborChangedImplT(world, pos, state, source,
+                                         movedByPiston);
 }
 
 const char *doorGetHinge(World &world, Pos pos, const BlockPlaceContext &ctx) {
@@ -531,33 +407,17 @@ void doorPlayerWillDestroy(World &world, Pos pos, const BlockState &state,
 
 // ---- TrapDoorBlock ----
 void trapdoorNeighborChangedImpl(World &world, Pos pos, const BlockState &state,
-                                 const BlockRef &, bool) {
-  const bool signal = world.hasNeighborSignal(pos);
-  if (signal != poweredOf(state)) {
-    BlockState updated = state.with(
-        PropertyKind::Powered, signal ? std::uint8_t{1} : std::uint8_t{0});
-    if (openOf(state) != signal) {
-      updated = updated.with(
-          PropertyKind::Open, signal ? std::uint8_t{1} : std::uint8_t{0});
-      const float pitch =
-          deterministicBuildingSoundUnit(pos, world.gameTime()) * 0.1f + 0.9f;
-      world.playSound(trapdoorSoundId(state, signal), SoundSource::Blocks, pos,
-                      1.0f, pitch);
-      world.gameEvent(signal ? GameEventId::BlockOpen : GameEventId::BlockClose,
-                      pos);
-    }
-    world.setBlock(pos, updated, 2);
-    if (waterloggedOf(updated))
-      world.scheduleFluidTick(pos, Fluids::water(), 5);
-  }
+                                 const BlockRef &source, bool movedByPiston) {
+  building_sim::trapdoorNeighborChangedImplT(world, pos, state, source,
+                                             movedByPiston);
 }
 
 BlockState trapdoorUpdateShapeImpl(World &world, Pos pos,
-                                   const BlockState &state, Direction, Pos,
-                                   const BlockState &) {
-  if (waterloggedOf(state))
-    world.scheduleFluidTick(pos, Fluids::water(), 5);
-  return state;
+                                   const BlockState &state, Direction dir,
+                                   Pos neighborPos,
+                                   const BlockState &neighbor) {
+  return building_sim::trapdoorUpdateShapeImplT(world, pos, state, dir,
+                                                neighborPos, neighbor);
 }
 
 std::optional<BlockState>
@@ -589,20 +449,11 @@ trapdoorGetStateForPlacement(World &world, const Block &block,
 }
 
 // ---- BedBlock ----
-BlockState bedUpdateShapeImpl(World &, Pos, const BlockState &state,
-                              Direction dir, Pos,
+BlockState bedUpdateShapeImpl(World &world, Pos pos, const BlockState &state,
+                              Direction dir, Pos neighborPos,
                               const BlockState &neighborState) {
-  const Direction facing = directionOf(state, Direction::North);
-  const bool isFoot = state.getView("part", "foot") == "foot";
-  const Direction partnerDir = isFoot ? facing : opposite(facing);
-  if (dir == partnerDir) {
-    if (neighborState.is(state.block()) &&
-        neighborState.getView("part") != state.getView("part")) {
-      return state.with("occupied", neighborState.getView("occupied", "false"));
-    }
-    return airState();
-  }
-  return state;
+  return building_sim::bedUpdateShapeImplT(world, pos, state, dir, neighborPos,
+                                           neighborState);
 }
 
 std::optional<BlockState>
@@ -714,11 +565,10 @@ bool bedUseWithoutItem(World &world, Pos pos, const BlockState &state,
 namespace detail {
 
 BlockState fallingBlockUpdateShape(World &world, Pos p, const BlockState &state,
-                                   Direction, Pos, const BlockState &) {
-  // FallingBlock.updateShape schedules on every direction, even if the block
-  // currently has support. Scheduled-tick deduplication preserves the first due time.
-  world.scheduleTick(p, state.block(), 2);
-  return state;
+                                   Direction dir, Pos neighborPos,
+                                   const BlockState &neighbor) {
+  return building_sim::fallingBlockUpdateShapeT(world, p, state, dir,
+                                                neighborPos, neighbor);
 }
 
 void bindBuildingBlockBehaviours(Block &block, BlockBehaviours &b) {

@@ -6,6 +6,7 @@
 #include "tuff/core/flat_hash_map.hpp"
 #include "tuff/core/geometry.hpp"
 #include "tuff/core/pos.hpp"
+#include "tuff/simulation/blocks/dripstone_core.hpp"
 #include "tuff/simulation/collision_kernel.hpp"
 #include "tuff/simulation/entity_spatial_index.hpp"
 #include "tuff/simulation/entity_tick_list.hpp"
@@ -64,8 +65,9 @@ public:
   }
 
   double nextDouble() noexcept {
-    return static_cast<double>((static_cast<std::uint64_t>(next(26)) << 27) +
-                               next(27)) /
+    const std::uint64_t hi = next(26);
+    const std::uint64_t lo = next(27);
+    return static_cast<double>((hi << 27) + lo) /
            static_cast<double>(1ULL << 53);
   }
 
@@ -669,7 +671,14 @@ struct GridEntity {
             w.getBlock(pos.relative(Direction::Down)).isAir();
         const bool replaceable =
             current.isAir() || current.block().metadata().replaceable;
-        return !freeBelow && replaceable;
+        if (freeBelow || !replaceable)
+          return false;
+        if (self.blockState.is(Blocks::POINTED_DRIPSTONE) &&
+            !dripstone_sim::pointedDripstoneCanSurviveT(w, pos,
+                                                        self.blockState)) {
+          return false;
+        }
+        return true;
       }
       bool placeLandedBlock(Pos pos, const BlockState &) {
         return w.setBlock(pos, self.blockState, 3);

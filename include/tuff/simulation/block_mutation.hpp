@@ -102,7 +102,14 @@ bool executeSetBlock(Hooks &&hooks, const Pos pos, const BlockState state,
     }
     if (flags & BlockUpdateFlags::kNeighbors) {
       hooks.updateNeighborsAt(pos, old.block());
-      if (state.block().hasAnalogOutputSignal()) {
+      const bool hasAnalog = [&]() {
+        if constexpr (requires { hooks.hasAnalogOutputSignal(state); }) {
+          return hooks.hasAnalogOutputSignal(state);
+        } else {
+          return state.block().hasAnalogOutputSignal();
+        }
+      }();
+      if (hasAnalog) {
         hooks.updateNeighbourForOutputSignal(pos, state.block());
       }
     }

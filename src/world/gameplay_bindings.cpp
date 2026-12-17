@@ -6,6 +6,10 @@
 #include <mutex>
 
 namespace tuff {
+namespace detail {
+void registerLavaRandomTickHandler() noexcept;
+} // namespace detail
+
 namespace {
 
 void bindMovingPistonDynamicCollision(Block &block) {
@@ -37,6 +41,7 @@ void registerGameplayBehaviours() {
     registerBlockBinder(&detail::bindBlockShapeBehaviours);
     registerItemBinder(&detail::bindItemBehaviours);
     detail::registerItemCustomDataParser(&detail::parseItemCustomData);
+    detail::registerLavaRandomTickHandler();
   } catch (...) {
     registered = false;
     throw;

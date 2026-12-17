@@ -1,6 +1,5 @@
 #include "tuff/world/fluid/fluid.hpp"
-#include "tuff/world/block/random_tick.hpp"
-#include "tuff/core/shapes.hpp"
+#include "tuff/simulation/shapes_core.hpp"
 
 #include <algorithm>
 #include <string>
@@ -85,62 +84,21 @@ BlockState LavaFluid::createLegacyBlock(const FluidState &state) const {
 }
 
 namespace {
-bool isLavaFlammable(const RandomTickAccess &level, Pos pos) {
-  if (level.isInsideBuildHeight(pos.y) && !level.hasChunkAt(pos))
-    return false;
-  return level.getBlock(pos).block().metadata().ignitedByLava;
-}
-
-bool hasLavaFlammableNeighbours(const RandomTickAccess &level, Pos pos) {
-  constexpr Direction kDirs[] = {Direction::Down, Direction::Up,
-                                 Direction::North, Direction::South,
-                                 Direction::West, Direction::East};
-  for (Direction dir : kDirs) {
-    if (isLavaFlammable(level, pos.relative(dir)))
-      return true;
-  }
-  return false;
-}
+std::atomic<LavaRandomTickFn> gLavaRandomTickHandler{nullptr};
 } // namespace
+
+void setLavaRandomTickHandler(LavaRandomTickFn fn) noexcept {
+  gLavaRandomTickHandler.store(fn, std::memory_order_release);
+}
 
 RandomTickResult LavaFluid::randomTick(RandomTickAccess &level, const Pos &pos,
                                        const FluidState &,
                                        Random &random) const {
-  if (!level.canSpreadFireAround(pos))
-    return RandomTickResult::Applied;
-  const int passes = random.nextInt(3);
-  if (passes > 0) {
-    Pos testPos = pos;
-    for (int pass = 0; pass < passes; ++pass) {
-      testPos = Pos{testPos.x + random.nextInt(3) - 1, testPos.y + 1,
-                    testPos.z + random.nextInt(3) - 1};
-      if (!level.isLoaded(testPos))
-        return RandomTickResult::Applied;
-      const BlockState state = level.getBlock(testPos);
-      if (state.isAir()) {
-        if (hasLavaFlammableNeighbours(level, testPos)) {
-          level.setBlockAndUpdate(testPos,
-                                  baseFireStateForPlacement(level, testPos));
-          return RandomTickResult::Applied;
-        }
-      } else if (stateBlocksMotion(state)) {
-        return RandomTickResult::Applied;
-      }
-    }
-  } else {
-    for (int i = 0; i < 3; ++i) {
-      const Pos testPos{pos.x + random.nextInt(3) - 1, pos.y,
-                        pos.z + random.nextInt(3) - 1};
-      if (!level.isLoaded(testPos))
-        return RandomTickResult::Applied;
-      const Pos above = testPos.relative(Direction::Up);
-      if (level.getBlock(above).isAir() && isLavaFlammable(level, testPos)) {
-        // LavaFluid.randomTick passes testPos (not above) to BaseFireBlock.getState.
-        level.setBlockAndUpdate(above, baseFireStateForPlacement(level, testPos));
-      }
-    }
+  if (const LavaRandomTickFn fn =
+          gLavaRandomTickHandler.load(std::memory_order_acquire)) {
+    return fn(level, pos, random);
   }
-  return RandomTickResult::Applied;
+  return RandomTickResult::Unsupported;
 }
 
 namespace {
