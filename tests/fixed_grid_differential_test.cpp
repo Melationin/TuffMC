@@ -1,5 +1,10 @@
 #include "tuff/simulation/fixed_grid_world.hpp"
 #include "tuff/simulation/building_decor_pack.hpp"
+#include "tuff/simulation/containers/container_inventory.hpp"
+#include "tuff/simulation/containers/crafter_core.hpp"
+#include "tuff/simulation/containers/dispenser_core.hpp"
+#include "tuff/simulation/containers/furnace_core.hpp"
+#include "tuff/simulation/containers/storage_blocks_core.hpp"
 #include "tuff/simulation/fluid_env_pack.hpp"
 #include "tuff/simulation/mechanism_sculk_pack.hpp"
 #include "tuff/simulation/plant_flora_pack.hpp"
@@ -9,7 +14,10 @@
 #include "tuff/simulation/redstone_core_pack.hpp"
 #include "tuff/simulation/redstone_full_pack.hpp"
 #include "tuff/simulation/standard_blocks_pack.hpp"
+#include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/redstone.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/item/primed_tnt.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <algorithm>
@@ -257,16 +265,15 @@ public:
       std::cerr << "Trace mismatch during " << phase
                 << " tick=" << world.gameTime() << " worldLen=" << wt.size()
                 << " gridLen=" << gt.size() << "\n";
-      const std::size_t n = std::min(wt.size(), gt.size());
-      for (std::size_t i = 0; i < n; ++i) {
-        if (wt[i] != gt[i]) {
-          std::cerr << "  first diff at [" << i << "]: world=(" << wt[i].kind
-                    << "," << wt[i].pos.x << "," << wt[i].pos.y << ","
-                    << wt[i].pos.z << "," << wt[i].detail << ") grid=("
-                    << gt[i].kind << "," << gt[i].pos.x << "," << gt[i].pos.y
-                    << "," << gt[i].pos.z << "," << gt[i].detail << ")\n";
-          break;
-        }
+      for (std::size_t i = 0; i < wt.size(); ++i) {
+        std::cerr << "  world[" << i << "]=(" << wt[i].kind << ","
+                  << wt[i].pos.x << "," << wt[i].pos.y << "," << wt[i].pos.z
+                  << "," << wt[i].detail << ")\n";
+      }
+      for (std::size_t i = 0; i < gt.size(); ++i) {
+        std::cerr << "  grid[" << i << "]=(" << gt[i].kind << ","
+                  << gt[i].pos.x << "," << gt[i].pos.y << "," << gt[i].pos.z
+                  << "," << gt[i].detail << ")\n";
       }
       assert(wt == gt);
     }
@@ -1049,6 +1056,939 @@ void testScenario9MechanismSculkParity() {
   assert(h.grid.getBlock({17, 10, 10}).isAir());
 }
 
+void testScenario10ContainerStorageAndComparatorParity() {
+  DualWorldHarness<256, 256> h(0, 64, -64, -64, {{-2, 8, -2}, {22, 16, 16}},
+                               1000000, /*fullRedstonePack=*/true,
+                               /*buildingDecorPack=*/true,
+                               /*fluidEnvPack=*/true,
+                               /*plantFloraPack=*/true,
+                               /*mechanismSculkPack=*/true);
+  h.world.rules.randomTickSpeed = 0;
+  h.world.rules.advanceWeather = false;
+  h.world.rules.spawnMobs = false;
+  h.world.customSpawnersEnabled = false;
+  h.world.random.setSeed(10101);
+  h.grid.random.setSeed(10101);
+
+  for (int x = -1; x <= 20; ++x) {
+    for (int z = -1; z <= 14; ++z) {
+      h.setBlock({x, 9, z}, Blocks::SMOOTH_STONE.defaultState());
+    }
+  }
+
+  auto setBothContainerItem = [&](Pos pos, int slot, const ItemStack &stack) {
+    auto wBe = h.world.containerEntity(pos);
+    assert(wBe != nullptr);
+    wBe->setItem(slot, stack);
+    wBe->setChanged(h.world);
+    assert(h.grid.setContainerItem(pos, slot, stack));
+    h.assertParity("setContainerItem");
+  };
+
+  // 1. Single chest + comparator + redstone wire.
+  h.setBlock({0, 10, 0}, Blocks::CHEST.defaultState().with("facing", "north"));
+  h.placeComparator({1, 10, 0}, Direction::East);
+  for (int x = 2; x <= 16; ++x)
+    h.placeWire({x, 10, 0});
+
+  setBothContainerItem({0, 10, 0}, 0, ItemStack(Items::STONE, 1));
+  h.tickN(2);
+  assert(h.grid.getBlock({2, 10, 0}).getView("power") == "1");
+  assert(h.grid.getBlock({3, 10, 0}).getView("power") == "0");
+
+  for (int i = 0; i < 27; ++i)
+    setBothContainerItem({0, 10, 0}, i, ItemStack(Items::STONE, 64));
+  h.tickN(2);
+  assert(h.grid.getBlock({2, 10, 0}).getView("power") == "15");
+  assert(h.grid.getBlock({16, 10, 0}).getView("power") == "1");
+
+  // 2. Double chest + blocked above + unblocked + break drops.
+  const BlockState wLeft = chestPlacementState(
+      h.world, {0, 10, 4}, Blocks::CHEST.defaultState(), Direction::South,
+      Direction::Up, false);
+  const BlockState gLeft = sim::chestPlacementStateT(
+      h.grid, {0, 10, 4}, Blocks::CHEST.defaultState(), Direction::South,
+      Direction::Up, false);
+  assert(wLeft == gLeft);
+  h.setBlock({0, 10, 4}, gLeft);
+
+  const BlockState wRight = chestPlacementState(
+      h.world, {1, 10, 4}, Blocks::CHEST.defaultState(), Direction::South,
+      Direction::Up, false);
+  const BlockState gRight = sim::chestPlacementStateT(
+      h.grid, {1, 10, 4}, Blocks::CHEST.defaultState(), Direction::South,
+      Direction::Up, false);
+  assert(wRight == gRight);
+  h.setBlock({1, 10, 4}, gRight);
+
+  h.placeComparator({2, 10, 4}, Direction::East);
+  for (int x = 3; x <= 14; ++x)
+    h.placeWire({x, 10, 4});
+
+  for (int i = 0; i < 27; ++i)
+    setBothContainerItem({1, 10, 4}, i, ItemStack(Items::STONE, 64));
+  h.tickN(2);
+  assert(h.grid.getBlock({3, 10, 4}).getView("power") == "8");
+
+  // Solid block above left half blocks the entire double chest -> 0 when comparator updates.
+  h.setBlock({0, 11, 4}, Blocks::STONE.defaultState());
+  h.world.containerEntity({1, 10, 4})->setChanged(h.world);
+  h.grid.setContainerChanged({1, 10, 4});
+  h.assertParity("blockedChestNotify");
+  h.tickN(2);
+  assert(h.grid.getBlock({3, 10, 4}).getView("power") == "0");
+
+  // Unblock -> restores to 8 when comparator updates.
+  h.removeBlock({0, 11, 4});
+  h.world.containerEntity({1, 10, 4})->setChanged(h.world);
+  h.grid.setContainerChanged({1, 10, 4});
+  h.assertParity("unblockedChestNotify");
+  h.tickN(2);
+  assert(h.grid.getBlock({3, 10, 4}).getView("power") == "8");
+
+  // Break right half -> scatters 27*64 = 1728 stones on both backends, left becomes single.
+  h.removeBlock({1, 10, 4});
+  assert(h.grid.getBlock({0, 10, 4}).getView("type") == "single");
+  const Aabb dropBox{0.0, 9.0, 3.0, 3.0, 12.0, 6.0};
+  int worldDropped = 0;
+  for (Entity *e : h.world.entitiesIn(dropBox)) {
+    if (auto *ie = dynamic_cast<ItemEntity *>(e))
+      worldDropped += ie->item.count;
+  }
+  int gridDropped = 0;
+  for (GridEntity *ge : h.grid.entitiesIn(dropBox)) {
+    if (ge && ge->isItemEntity())
+      gridDropped += ge->itemStack.count;
+  }
+  assert(worldDropped == 27 * 64);
+  assert(gridDropped == 27 * 64);
+}
+
+void testScenario11ComposterAndBarrelStorageParity() {
+  DualWorldHarness<256, 256> h(0, 64, -64, -64, {{-2, 8, -2}, {16, 16, 16}},
+                               1000000, /*fullRedstonePack=*/true,
+                               /*buildingDecorPack=*/true,
+                               /*fluidEnvPack=*/true,
+                               /*plantFloraPack=*/true,
+                               /*mechanismSculkPack=*/true);
+  h.world.rules.randomTickSpeed = 0;
+  h.world.rules.advanceWeather = false;
+  h.world.rules.spawnMobs = false;
+  h.world.customSpawnersEnabled = false;
+  h.world.random.setSeed(20202);
+  h.grid.random.setSeed(20202);
+
+  for (int x = -1; x <= 14; ++x) {
+    for (int z = -1; z <= 14; ++z) {
+      h.setBlock({x, 9, z}, Blocks::SMOOTH_STONE.defaultState());
+    }
+  }
+
+  // 1. Composter level 0 -> 7 via guaranteed compostables -> 20 ticks -> level 8 + comparator output.
+  h.setBlock({0, 10, 0}, Blocks::COMPOSTER.defaultState());
+  h.placeComparator({1, 10, 0}, Direction::East);
+  for (int x = 2; x <= 10; ++x)
+    h.placeWire({x, 10, 0});
+
+  for (int step = 0; step < 7; ++step) {
+    const bool wInserted = sim::composterTryInsertItemT<
+        World, sim::ContainerWorldTraits<World>>(
+        h.world, {0, 10, 0}, h.world.getBlock({0, 10, 0}),
+        ItemStack(Items::PUMPKIN_PIE, 1));
+    const bool gInserted = sim::composterTryInsertItemT(
+        h.grid, {0, 10, 0}, h.grid.getBlock({0, 10, 0}),
+        ItemStack(Items::PUMPKIN_PIE, 1));
+    assert(wInserted && gInserted);
+    h.assertParity("composterInsert");
+  }
+  assert(h.grid.getBlock({0, 10, 0}).getView("level") == "7");
+  assert(h.grid.hasScheduledTick({0, 10, 0}, Blocks::COMPOSTER));
+  h.tickN(20);
+  assert(h.grid.getBlock({0, 10, 0}).getView("level") == "8");
+  h.tickN(2);
+  assert(h.grid.getBlock({2, 10, 0}).getView("power") == "8");
+
+  // Extract bone meal -> resets to level 0, comparator turns off.
+  const ItemStack wBone = sim::composterTryExtractBoneMealT<
+      World, sim::ContainerWorldTraits<World>>(
+      h.world, {0, 10, 0}, h.world.getBlock({0, 10, 0}));
+  const ItemStack gBone = sim::composterTryExtractBoneMealT(
+      h.grid, {0, 10, 0}, h.grid.getBlock({0, 10, 0}));
+  assert(wBone.is(Items::BONE_MEAL) && wBone.count == 1);
+  assert(gBone.is(Items::BONE_MEAL) && gBone.count == 1);
+  h.tickN(2);
+  assert(h.grid.getBlock({2, 10, 0}).getView("power") == "0");
+
+  // 2. Barrel + ShulkerBox comparator output parity.
+  const BlockState barrel =
+      barrelPlacementState(Blocks::BARREL.defaultState(), Direction::South);
+  assert(barrel == sim::barrelPlacementStateT(Blocks::BARREL.defaultState(),
+                                              Direction::South));
+  h.setBlock({0, 10, 4}, barrel);
+  h.placeComparator({1, 10, 4}, Direction::East);
+  for (int x = 2; x <= 10; ++x)
+    h.placeWire({x, 10, 4});
+
+  for (int i = 0; i < 13; ++i) {
+    h.world.containerEntity({0, 10, 4})->setItem(i, ItemStack(Items::STONE, 64));
+    h.grid.containerAt({0, 10, 4})->inv.setItem(i, ItemStack(Items::STONE, 64));
+  }
+  h.world.containerEntity({0, 10, 4})->setItem(13, ItemStack(Items::STONE, 32));
+  h.world.containerEntity({0, 10, 4})->setChanged(h.world);
+  h.grid.containerAt({0, 10, 4})->inv.setItem(13, ItemStack(Items::STONE, 32));
+  h.grid.setContainerChanged({0, 10, 4});
+  h.assertParity("barrelSetItems");
+  h.tickN(2);
+  assert(h.grid.getBlock({2, 10, 4}).getView("power") == "8");
+
+  // Shulker box parity (1 slot full of non-stackable sword -> signal 1).
+  h.setBlock({0, 10, 8}, Blocks::SHULKER_BOX.defaultState());
+  h.placeComparator({1, 10, 8}, Direction::East);
+  h.placeWire({2, 10, 8});
+  h.world.containerEntity({0, 10, 8})
+      ->setItem(0, ItemStack(Items::DIAMOND_SWORD, 1));
+  h.world.containerEntity({0, 10, 8})->setChanged(h.world);
+  h.grid.setContainerItem({0, 10, 8}, 0, ItemStack(Items::DIAMOND_SWORD, 1));
+  h.tickN(2);
+  assert(h.grid.getBlock({2, 10, 8}).getView("power") == "1");
+}
+
+void testScenario12HopperChainDoubleChestAndLockParity() {
+  DualWorldHarness<256, 256> h(0, 64, -64, -64, {{-2, 8, -2}, {12, 16, 8}},
+                               1000000, /*fullRedstonePack=*/true,
+                               /*buildingDecorPack=*/true,
+                               /*fluidEnvPack=*/true,
+                               /*plantFloraPack=*/true,
+                               /*mechanismSculkPack=*/true);
+  h.world.rules.randomTickSpeed = 0;
+  h.world.rules.advanceWeather = false;
+  h.world.rules.spawnMobs = false;
+  h.world.customSpawnersEnabled = false;
+  h.world.random.setSeed(30303);
+  h.grid.random.setSeed(30303);
+
+  for (int x = -1; x <= 10; ++x)
+    for (int z = -1; z <= 6; ++z)
+      h.setBlock({x, 8, z}, Blocks::SMOOTH_STONE.defaultState());
+
+  auto assertContainerAndHopperParity = [&](const std::vector<Pos> &containers,
+                                            const std::vector<Pos> &hoppers) {
+    for (Pos p : containers) {
+      auto wBe = h.world.containerEntity(p);
+      auto *gBe = h.grid.containerAt(p);
+      assert(wBe != nullptr && gBe != nullptr);
+      assert(wBe->containerSize() == gBe->inv.size());
+      for (int s = 0; s < wBe->containerSize(); ++s) {
+        assert(wBe->getItem(s) == gBe->inv.getItem(s));
+      }
+    }
+    for (Pos p : hoppers) {
+      auto wHop = hopperEntityAt(h.world, p);
+      auto *gHop = h.grid.containerAt(p);
+      assert(wHop != nullptr && gHop != nullptr);
+      assert(wHop->cooldownTime == gHop->transferCooldown);
+    }
+  };
+
+  // 1. Double chest at (3, 10, 0) [left] and (4, 10, 0) [right], facing north.
+  const BlockState wLeft = chestPlacementState(
+      h.world, {3, 10, 0}, Blocks::CHEST.defaultState(), Direction::South,
+      Direction::Up, false);
+  const BlockState gLeft = sim::chestPlacementStateT(
+      h.grid, {3, 10, 0}, Blocks::CHEST.defaultState(), Direction::South,
+      Direction::Up, false);
+  assert(wLeft == gLeft);
+  h.setBlock({3, 10, 0}, gLeft);
+
+  const BlockState wRight = chestPlacementState(
+      h.world, {4, 10, 0}, Blocks::CHEST.defaultState(), Direction::South,
+      Direction::Up, false);
+  const BlockState gRight = sim::chestPlacementStateT(
+      h.grid, {4, 10, 0}, Blocks::CHEST.defaultState(), Direction::South,
+      Direction::Up, false);
+  assert(wRight == gRight);
+  h.setBlock({4, 10, 0}, gRight);
+
+  // 2. 3-hopper chain (0,10,0) -> (1,10,0) -> (2,10,0) -> double chest (3,10,0)|(4,10,0),
+  // plus pulling hopper underneath left half at (3,9,0) and comparator reading chest.
+  const BlockState eastHopper =
+      Blocks::HOPPER.defaultState().with("facing", "east");
+  h.setBlock({0, 10, 0}, eastHopper);
+  h.setBlock({1, 10, 0}, eastHopper);
+  h.setBlock({2, 10, 0}, eastHopper);
+  h.setBlock({3, 9, 0}, Blocks::HOPPER.defaultState().with("facing", "down"));
+  h.setBlock({2, 9, 0}, Blocks::CHEST.defaultState());
+  h.setBlock({3, 9, 0}, Blocks::HOPPER.defaultState().with("facing", "west"));
+
+  // Pre-fill right half slots 0..25 with 64-stacks, leaving right[26] and left[0..26] open.
+  for (int s = 0; s < 26; ++s) {
+    h.world.containerEntity({4, 10, 0})->setItem(s, ItemStack(Items::STONE, 64));
+    h.grid.containerAt({4, 10, 0})->inv.setItem(s, ItemStack(Items::STONE, 64));
+  }
+  h.world.containerEntity({4, 10, 0})->setChanged(h.world);
+  h.grid.setContainerChanged({4, 10, 0});
+  h.assertParity("prefillDoubleChest");
+
+  // Lock (3,9,0) pull hopper initially so items accumulate in double chest first.
+  h.setBlock({3, 9, 1}, Blocks::REDSTONE_BLOCK.defaultState());
+  assert(h.grid.getBlock({3, 9, 0}).getView("enabled") == "false");
+
+  // Load 4 items into hopper (0,10,0): verify exact tick-by-tick cooldown & slot parity.
+  h.world.containerEntity({0, 10, 0})->setItem(0, ItemStack(Items::IRON_INGOT, 4));
+  h.world.containerEntity({0, 10, 0})->setChanged(h.world);
+  h.grid.setContainerItem({0, 10, 0}, 0, ItemStack(Items::IRON_INGOT, 4));
+  h.assertParity("loadChain");
+
+  const std::vector<Pos> allContainers{
+      {0, 10, 0}, {1, 10, 0}, {2, 10, 0}, {3, 10, 0},
+      {4, 10, 0}, {3, 9, 0},  {2, 9, 0}};
+  const std::vector<Pos> allHoppers{
+      {0, 10, 0}, {1, 10, 0}, {2, 10, 0}, {3, 9, 0}};
+
+  for (int t = 0; t < 20; ++t) {
+    h.tick();
+    assertContainerAndHopperParity(allContainers, allHoppers);
+  }
+
+  // Lock middle hopper (2,10,0) for 10 ticks, verify flow halts, then unlock!
+  h.setBlock({2, 10, 1}, Blocks::REDSTONE_BLOCK.defaultState());
+  for (int t = 0; t < 10; ++t) {
+    h.tick();
+    assertContainerAndHopperParity(allContainers, allHoppers);
+  }
+  h.removeBlock({2, 10, 1});
+  // Also unlock bottom pull hopper (3,9,0) to extract in exact 0..53 order into (2,9,0)!
+  h.removeBlock({3, 9, 1});
+  for (int t = 0; t < 50; ++t) {
+    h.tick();
+    assertContainerAndHopperParity(allContainers, allHoppers);
+  }
+  assert(h.grid.containerAt({2, 9, 0})->inv.getItem(0).count > 0);
+}
+
+void testScenario13ImpulseSvSorterAndItemSuctionParity() {
+  DualWorldHarness<256, 256> h(0, 64, -64, -64, {{-2, 8, -2}, {16, 16, 8}},
+                               1000000, /*fullRedstonePack=*/true,
+                               /*buildingDecorPack=*/true,
+                               /*fluidEnvPack=*/true,
+                               /*plantFloraPack=*/true,
+                               /*mechanismSculkPack=*/true);
+  h.world.rules.randomTickSpeed = 0;
+  h.world.rules.advanceWeather = false;
+  h.world.rules.spawnMobs = false;
+  h.world.customSpawnersEnabled = false;
+  h.world.random.setSeed(40404);
+  h.grid.random.setSeed(40404);
+
+  for (int x = -2; x <= 14; ++x)
+    for (int z = -1; z <= 6; ++z)
+      h.setBlock({x, 9, z}, Blocks::SMOOTH_STONE.defaultState());
+
+  // 1. Exact 1-wide tileable impulseSV item sorter.
+  h.setBlock({0, 10, 2}, Blocks::SMOOTH_STONE.defaultState());
+  h.setBlock({0, 10, 4}, Blocks::SMOOTH_STONE.defaultState());
+  h.setBlock({0, 10, 1}, Blocks::REDSTONE_WALL_TORCH.defaultState()
+                               .with("facing", "north")
+                               .with("lit", "true"));
+  h.placeRepeater({0, 10, 3}, Direction::North, 1);
+
+  h.setBlock({0, 11, 1}, Blocks::SMOOTH_STONE.defaultState());
+  h.setBlock({0, 11, 2}, Blocks::SMOOTH_STONE.defaultState());
+  h.setBlock({0, 11, 3}, Blocks::SMOOTH_STONE.defaultState());
+  h.setBlock({1, 11, 0}, Blocks::CHEST.defaultState());
+  h.setBlock({0, 11, 0}, Blocks::HOPPER.defaultState().with("facing", "east"));
+  h.placeWire({0, 11, 4});
+
+  h.setBlock({0, 12, 0}, Blocks::HOPPER.defaultState().with("facing", "north"));
+  h.placeComparator({0, 12, 1}, Direction::South);
+  h.placeWire({0, 12, 2});
+  h.placeWire({0, 12, 3});
+
+  // Load filter hopper: 41 diamonds + 4 sticks.
+  auto setBothItem = [&](Pos p, int slot, const ItemStack &st) {
+    h.world.containerEntity(p)->setItem(slot, st);
+    h.world.containerEntity(p)->setChanged(h.world);
+    h.grid.setContainerItem(p, slot, st);
+    h.assertParity("setBothItem");
+  };
+  setBothItem({0, 12, 0}, 0, ItemStack(Items::DIAMOND, 41));
+  setBothItem({0, 12, 0}, 1, ItemStack(Items::STICK, 1));
+  setBothItem({0, 12, 0}, 2, ItemStack(Items::STICK, 1));
+  setBothItem({0, 12, 0}, 3, ItemStack(Items::STICK, 1));
+  setBothItem({0, 12, 0}, 4, ItemStack(Items::STICK, 1));
+  h.tickN(6);
+  assert(h.grid.getBlock({0, 11, 0}).getView("enabled") == "false");
+
+  // Top stream: (-1,13,0) -> (0,13,0) -> OverflowChest (1,13,0).
+  h.setBlock({1, 13, 0}, Blocks::CHEST.defaultState());
+  h.setBlock({0, 13, 0}, Blocks::HOPPER.defaultState().with("facing", "east"));
+  h.setBlock({-1, 13, 0}, Blocks::HOPPER.defaultState().with("facing", "east"));
+  setBothItem({-1, 13, 0}, 0, ItemStack(Items::EMERALD, 6));
+  setBothItem({-1, 13, 0}, 1, ItemStack(Items::DIAMOND, 6));
+
+  // 2. Dropped ItemEntity suction parity (open hopper, stone-blocked, beehive-nonblocking).
+  h.setBlock({8, 10, 0}, Blocks::HOPPER.defaultState().with("facing", "down"));
+  h.setBlock({10, 10, 0}, Blocks::HOPPER.defaultState().with("facing", "down"));
+  h.setBlock({10, 11, 0}, Blocks::STONE.defaultState());
+  h.setBlock({12, 10, 0}, Blocks::HOPPER.defaultState().with("facing", "down"));
+  h.setBlock({12, 11, 0}, Blocks::BEEHIVE.defaultState());
+
+  auto spawnBothItem = [&](Vec3 pos, const ItemStack &st) {
+    h.world.addEntity(std::make_shared<ItemEntity>(h.world, pos, st, Vec3{},
+                                                   RestoreFromStorageTag{}));
+    h.grid.spawnItemEntity(pos, st, Vec3{}, 0);
+  };
+  spawnBothItem({8.5, 11.2, 0.5}, ItemStack(Items::GOLD_INGOT, 3));
+  spawnBothItem({10.5, 12.05, 0.5}, ItemStack(Items::REDSTONE, 2));
+  spawnBothItem({12.5, 11.5, 0.5}, ItemStack(Items::LAPIS_LAZULI, 4));
+
+  for (int t = 0; t < 180; ++t) {
+    h.tick();
+    for (Pos p : std::vector<Pos>{{0, 12, 0}, {0, 11, 0}, {1, 11, 0},
+                                  {1, 13, 0}, {8, 10, 0}, {10, 10, 0},
+                                  {12, 10, 0}}) {
+      auto wBe = h.world.containerEntity(p);
+      auto *gBe = h.grid.containerAt(p);
+      assert(wBe != nullptr && gBe != nullptr);
+      for (int s = 0; s < wBe->containerSize(); ++s) {
+        assert(wBe->getItem(s) == gBe->inv.getItem(s));
+      }
+    }
+  }
+
+  assert(h.grid.containerAt({0, 12, 0})->inv.getItem(0).count == 41);
+  assert(h.grid.containerAt({1, 11, 0})->inv.getItem(0).is(Items::DIAMOND));
+  assert(h.grid.containerAt({1, 11, 0})->inv.getItem(0).count == 5);
+  assert(h.grid.containerAt({0, 11, 0})->inv.getItem(0).is(Items::DIAMOND));
+  assert(h.grid.containerAt({0, 11, 0})->inv.getItem(0).count == 1);
+  assert(h.grid.containerAt({1, 13, 0})->inv.getItem(0).is(Items::EMERALD));
+  assert(h.grid.containerAt({1, 13, 0})->inv.getItem(0).count == 6);
+
+  assert(h.grid.containerAt({8, 10, 0})->inv.getItem(0).is(Items::GOLD_INGOT));
+  assert(h.grid.containerAt({8, 10, 0})->inv.getItem(0).count == 3);
+  assert(h.grid.containerAt({10, 10, 0})->inv.isEmpty());
+  assert(
+      h.grid.containerAt({12, 10, 0})->inv.getItem(0).is(Items::LAPIS_LAZULI));
+  assert(h.grid.containerAt({12, 10, 0})->inv.getItem(0).count == 4);
+}
+
+void testScenario14DropperElevatorDoubleChestAndEjectionParity() {
+  DualWorldHarness<256, 256> h(0, 64, -64, -64, {{-2, 8, -2}, {12, 18, 8}},
+                               1000000, /*fullRedstonePack=*/true,
+                               /*buildingDecorPack=*/true,
+                               /*fluidEnvPack=*/true,
+                               /*plantFloraPack=*/true,
+                               /*mechanismSculkPack=*/true);
+  h.world.rules.randomTickSpeed = 0;
+  h.world.rules.advanceWeather = false;
+  h.world.rules.spawnMobs = false;
+  h.world.customSpawnersEnabled = false;
+  h.world.random.setSeed(50505);
+  h.grid.random.setSeed(50505);
+
+  for (int x = -2; x <= 10; ++x)
+    for (int z = -2; z <= 6; ++z)
+      h.setBlock({x, 9, z}, Blocks::SMOOTH_STONE.defaultState());
+
+  auto setBothItem = [&](Pos p, int slot, const ItemStack &st) {
+    h.world.containerEntity(p)->setItem(slot, st);
+    h.world.containerEntity(p)->setChanged(h.world);
+    h.grid.setContainerItem(p, slot, st);
+    h.assertParity("setBothItem");
+  };
+
+  auto assertContainerParity = [&](const std::vector<Pos> &positions) {
+    for (Pos p : positions) {
+      auto wBe = h.world.containerEntity(p);
+      auto *gBe = h.grid.containerAt(p);
+      assert(wBe != nullptr && gBe != nullptr);
+      assert(wBe->containerSize() == gBe->inv.size());
+      for (int s = 0; s < wBe->containerSize(); ++s) {
+        assert(wBe->getItem(s) == gBe->inv.getItem(s));
+      }
+    }
+  };
+
+  // 1. 3-dropper vertical item elevator -> double chest at (0,13,0)|(1,13,0).
+  const BlockState upDropper =
+      Blocks::DROPPER.defaultState().with("facing", "up");
+  h.setBlock({0, 10, 0}, upDropper);
+  h.setBlock({0, 11, 0}, upDropper);
+  h.setBlock({0, 12, 0}, upDropper);
+
+  const BlockState wLeft = chestPlacementState(
+      h.world, {0, 13, 0}, Blocks::CHEST.defaultState(), Direction::South,
+      Direction::Up, false);
+  const BlockState gLeft = sim::chestPlacementStateT(
+      h.grid, {0, 13, 0}, Blocks::CHEST.defaultState(), Direction::South,
+      Direction::Up, false);
+  assert(wLeft == gLeft);
+  h.setBlock({0, 13, 0}, gLeft);
+
+  const BlockState wRight = chestPlacementState(
+      h.world, {1, 13, 0}, Blocks::CHEST.defaultState(), Direction::South,
+      Direction::Up, false);
+  const BlockState gRight = sim::chestPlacementStateT(
+      h.grid, {1, 13, 0}, Blocks::CHEST.defaultState(), Direction::South,
+      Direction::Up, false);
+  assert(wRight == gRight);
+  h.setBlock({1, 13, 0}, gRight);
+
+  for (int s = 0; s < 26; ++s)
+    setBothItem({1, 13, 0}, s, ItemStack(Items::STONE, 64));
+  setBothItem({0, 10, 0}, 0, ItemStack(Items::DIAMOND, 2));
+
+  const std::vector<Pos> tracked{
+      {0, 10, 0}, {0, 11, 0}, {0, 12, 0}, {0, 13, 0}, {1, 13, 0}};
+
+  // Pulse each stage upward twice.
+  for (int itemIdx = 0; itemIdx < 2; ++itemIdx) {
+    for (int y = 10; y <= 12; ++y) {
+      h.setBlock({-1, y, 0}, Blocks::REDSTONE_BLOCK.defaultState());
+      h.tickN(4);
+      assertContainerParity(tracked);
+      h.setBlock({-1, y, 0}, Blocks::AIR.defaultState());
+    }
+  }
+  assert(h.grid.containerAt({1, 13, 0})->inv.getItem(26).is(Items::DIAMOND));
+  assert(h.grid.containerAt({1, 13, 0})->inv.getItem(26).count == 2);
+
+  // Fill remaining chest slots completely -> dropper must NOT eject into air!
+  for (int s = 0; s < 27; ++s)
+    setBothItem({0, 13, 0}, s, ItemStack(Items::STONE, 64));
+  setBothItem({1, 13, 0}, 26, ItemStack(Items::STONE, 64));
+  setBothItem({0, 12, 0}, 0, ItemStack(Items::EMERALD, 1));
+  h.setBlock({-1, 12, 0}, Blocks::REDSTONE_BLOCK.defaultState());
+  h.tickN(4);
+  assertContainerParity(tracked);
+  assert(h.grid.containerAt({0, 12, 0})->inv.getItem(0).is(Items::EMERALD));
+  assert(h.grid.gridEntityCount() == 0);
+
+  // 2. Dropper air-ejection velocity & position parity.
+  h.world.random.setSeed(77777);
+  h.grid.random.setSeed(77777);
+  const Pos ejectPos{5, 10, 2};
+  h.setBlock(ejectPos, Blocks::DROPPER.defaultState().with("facing", "east"));
+  setBothItem(ejectPos, 0, ItemStack(Items::GOLD_INGOT, 3));
+  h.setBlock({4, 10, 2}, Blocks::REDSTONE_BLOCK.defaultState());
+  h.tickN(4);
+  assertContainerParity({ejectPos});
+  assert(h.grid.containerAt(ejectPos)->inv.getItem(0).count == 2);
+
+  const Aabb ejectBox{5.0, 9.0, 1.0, 8.0, 12.0, 4.0};
+  const ItemEntity *wDrop = nullptr;
+  for (Entity *e : h.world.entitiesIn(ejectBox)) {
+    if (auto *ie = dynamic_cast<const ItemEntity *>(e))
+      wDrop = ie;
+  }
+  const GridEntity *gDrop = nullptr;
+  for (GridEntity *ge : h.grid.entitiesIn(ejectBox)) {
+    if (ge && ge->isItemEntity())
+      gDrop = ge;
+  }
+  auto vecExact = [](const Vec3 &a, const Vec3 &b) {
+    return a.x == b.x && a.y == b.y && a.z == b.z;
+  };
+  assert(wDrop != nullptr && gDrop != nullptr);
+  assert(wDrop->item == gDrop->itemStack);
+  assert(vecExact(wDrop->oldPosition, gDrop->oldPosition));
+  assert(vecExact(wDrop->position, gDrop->position));
+  assert(vecExact(wDrop->deltaMovement, gDrop->deltaMovement));
+}
+
+void testScenario15DispenserBucketTntQcAndShulkerParity() {
+  DualWorldHarness<256, 256> h(0, 64, -64, -64, {{-2, 8, -2}, {16, 18, 16}},
+                               1000000, /*fullRedstonePack=*/true,
+                               /*buildingDecorPack=*/true,
+                               /*fluidEnvPack=*/true,
+                               /*plantFloraPack=*/true,
+                               /*mechanismSculkPack=*/true);
+  h.world.rules.randomTickSpeed = 0;
+  h.world.rules.advanceWeather = false;
+  h.world.rules.spawnMobs = false;
+  h.world.customSpawnersEnabled = false;
+  h.world.random.setSeed(60606);
+  h.grid.random.setSeed(60606);
+
+  for (int x = -2; x <= 14; ++x)
+    for (int z = -2; z <= 14; ++z)
+      h.setBlock({x, 9, z}, Blocks::SMOOTH_STONE.defaultState());
+
+  auto setBothItem = [&](Pos p, int slot, const ItemStack &st) {
+    h.world.containerEntity(p)->setItem(slot, st);
+    h.world.containerEntity(p)->setChanged(h.world);
+    h.grid.setContainerItem(p, slot, st);
+    h.assertParity("setBothItem");
+  };
+
+  auto assertDispenserParity = [&](Pos p) {
+    auto wBe = h.world.containerEntity(p);
+    auto *gBe = h.grid.containerAt(p);
+    assert(wBe != nullptr && gBe != nullptr);
+    for (int s = 0; s < wBe->containerSize(); ++s) {
+      assert(wBe->getItem(s) == gBe->inv.getItem(s));
+    }
+  };
+
+  // 1. Dispenser water bucket toggle parity.
+  const Pos bucketDisp{2, 10, 2};
+  h.setBlock(bucketDisp,
+             Blocks::DISPENSER.defaultState().with("facing", "east"));
+  // Contain water with walls so it stays a clean source check.
+  h.setBlock({4, 10, 2}, Blocks::STONE.defaultState());
+  h.setBlock({3, 10, 1}, Blocks::STONE.defaultState());
+  h.setBlock({3, 10, 3}, Blocks::STONE.defaultState());
+  setBothItem(bucketDisp, 0, ItemStack(Items::WATER_BUCKET, 1));
+
+  h.setBlock({1, 10, 2}, Blocks::REDSTONE_BLOCK.defaultState());
+  h.tickN(4);
+  assertDispenserParity(bucketDisp);
+  assert(h.grid.getBlock({3, 10, 2}).is(Blocks::WATER));
+  assert(h.grid.containerAt(bucketDisp)->inv.getItem(0).is(Items::BUCKET));
+  h.setBlock({1, 10, 2}, Blocks::AIR.defaultState());
+
+  h.setBlock({1, 10, 2}, Blocks::REDSTONE_BLOCK.defaultState());
+  h.tickN(4);
+  assertDispenserParity(bucketDisp);
+  assert(h.grid.getBlock({3, 10, 2}).isAir());
+  assert(
+      h.grid.containerAt(bucketDisp)->inv.getItem(0).is(Items::WATER_BUCKET));
+
+  // 2. Dispenser TNT spawn parity (exact position, velocity, fuse).
+  h.world.random.setSeed(80808);
+  h.grid.random.setSeed(80808);
+  const Pos tntDisp{2, 10, 6};
+  h.setBlock(tntDisp, Blocks::DISPENSER.defaultState().with("facing", "east"));
+  setBothItem(tntDisp, 0, ItemStack(Items::TNT, 1));
+  h.setBlock({1, 10, 6}, Blocks::REDSTONE_BLOCK.defaultState());
+  h.tickN(4);
+  assertDispenserParity(tntDisp);
+  assert(h.grid.containerAt(tntDisp)->inv.isEmpty());
+
+  const Aabb tntBox{2.0, 9.0, 5.0, 5.0, 12.0, 8.0};
+  const PrimedTnt *wTnt = nullptr;
+  for (Entity *e : h.world.entitiesIn(tntBox)) {
+    if (auto *pt = dynamic_cast<const PrimedTnt *>(e))
+      wTnt = pt;
+  }
+  const GridEntity *gTnt = nullptr;
+  for (GridEntity *ge : h.grid.entitiesIn(tntBox)) {
+    if (ge && ge->kind == GridEntityKind::PrimedTnt)
+      gTnt = ge;
+  }
+  auto vecExact = [](const Vec3 &a, const Vec3 &b) {
+    return a.x == b.x && a.y == b.y && a.z == b.z;
+  };
+  assert(wTnt != nullptr && gTnt != nullptr);
+  assert(wTnt->fuse == gTnt->fuse && gTnt->fuse == 79);
+  assert(vecExact(wTnt->position, gTnt->position));
+  assert(vecExact(wTnt->deltaMovement, gTnt->deltaMovement));
+
+  // 3. Dispenser QC (quasi-connectivity) trigger parity.
+  const Pos qcDisp{8, 10, 2};
+  h.setBlock(qcDisp, Blocks::DISPENSER.defaultState().with("facing", "east"));
+  setBothItem(qcDisp, 0, ItemStack(Items::FLINT_AND_STEEL, 1));
+  h.setBlock({9, 11, 2}, Blocks::REDSTONE_BLOCK.defaultState());
+  assert(h.grid.getBlock(qcDisp).getView("triggered") == "false");
+  // Trigger neighbor update at qcDisp via diagonal/adjacent non-powering block.
+  h.setBlock({8, 10, 3}, Blocks::STONE.defaultState());
+  assert(h.grid.getBlock(qcDisp).getView("triggered") == "true");
+  h.tickN(4);
+  assertDispenserParity(qcDisp);
+  assert(h.grid.getBlock({9, 10, 2}).is(Blocks::FIRE));
+  assert(h.grid.containerAt(qcDisp)->inv.getItem(0).damageValue() == 1);
+
+  // 4. Dispenser shulker box placement & blocked failure parity.
+  const Pos shulkerDisp{8, 10, 10};
+  h.setBlock(shulkerDisp,
+             Blocks::DISPENSER.defaultState().with("facing", "east"));
+  ItemComponentData scomp;
+  scomp.containerItems.resize(27);
+  scomp.containerItems[0] = ItemStack(Items::REDSTONE, 5);
+  setBothItem(
+      shulkerDisp, 0,
+      withItemComponents(ItemStack(Items::RED_SHULKER_BOX, 1), std::move(scomp)));
+
+  h.setBlock({7, 10, 10}, Blocks::REDSTONE_BLOCK.defaultState());
+  h.tickN(4);
+  assertDispenserParity(shulkerDisp);
+  assert(h.grid.getBlock({9, 10, 10}).is(Blocks::RED_SHULKER_BOX));
+  assert(h.grid.getBlock({9, 10, 10}).getView("facing") == "up");
+  {
+    auto wShulk = h.world.containerEntity({9, 10, 10});
+    auto *gShulk = h.grid.containerAt({9, 10, 10});
+    assert(wShulk && gShulk);
+    assert(wShulk->getItem(0) == gShulk->inv.getItem(0));
+    assert(gShulk->inv.getItem(0).is(Items::REDSTONE) &&
+           gShulk->inv.getItem(0).count == 5);
+  }
+  h.setBlock({7, 10, 10}, Blocks::AIR.defaultState());
+  setBothItem(shulkerDisp, 0, ItemStack(Items::BLUE_SHULKER_BOX, 1));
+  h.setBlock({7, 10, 10}, Blocks::REDSTONE_BLOCK.defaultState());
+  h.tickN(4);
+  assertDispenserParity(shulkerDisp);
+  assert(h.grid.getBlock({9, 10, 10}).is(Blocks::RED_SHULKER_BOX));
+  assert(h.grid.containerAt(shulkerDisp)
+             ->inv.getItem(0)
+             .is(Items::BLUE_SHULKER_BOX));
+}
+
+void testScenario16CrafterParity() {
+  DualWorldHarness<256, 256> h(0, 64, -64, -64, {{-2, 8, -2}, {12, 16, 12}},
+                               1000000, /*fullRedstonePack=*/true,
+                               /*buildingDecorPack=*/true,
+                               /*fluidEnvPack=*/true,
+                               /*plantFloraPack=*/true,
+                               /*mechanismSculkPack=*/true);
+  h.world.rules.randomTickSpeed = 0;
+  h.world.rules.advanceWeather = false;
+  h.world.rules.spawnMobs = false;
+  h.world.customSpawnersEnabled = false;
+  h.world.random.setSeed(70707);
+  h.grid.random.setSeed(70707);
+
+  // Plug vanilla-equivalent recipes into FixedGridWorld for Scenario 16.
+  h.grid.setCraftingMatcher(
+      [](std::span<const ItemStack> slots)
+          -> std::optional<sim::SimCraftingMatch> {
+        if (slots.size() < 9)
+          return std::nullopt;
+        // 2 iron ingots in slots 0,1 (rest empty) -> heavy_weighted_pressure_plate
+        if (slots[0].is(Items::IRON_INGOT) && slots[1].is(Items::IRON_INGOT)) {
+          bool restEmpty = true;
+          for (int i = 2; i < 9; ++i) {
+            if (!slots[static_cast<std::size_t>(i)].empty()) {
+              restEmpty = false;
+              break;
+            }
+          }
+          if (restEmpty) {
+            return sim::SimCraftingMatch{
+                ItemStack(Items::HEAVY_WEIGHTED_PRESSURE_PLATE, 1), {}};
+          }
+        }
+        // 9 gold ingots -> gold_block
+        bool allGold = true;
+        for (int i = 0; i < 9; ++i) {
+          if (!slots[static_cast<std::size_t>(i)].is(Items::GOLD_INGOT)) {
+            allGold = false;
+            break;
+          }
+        }
+        if (allGold) {
+          return sim::SimCraftingMatch{ItemStack(Items::GOLD_BLOCK, 1), {}};
+        }
+        return std::nullopt;
+      });
+
+  for (int x = -2; x <= 10; ++x)
+    for (int z = -2; z <= 10; ++z)
+      h.setBlock({x, 9, z}, Blocks::SMOOTH_STONE.defaultState());
+
+  auto assertContainerParity = [&](Pos p) {
+    auto wBe = h.world.containerEntity(p);
+    auto *gBe = h.grid.containerAt(p);
+    assert(wBe != nullptr && gBe != nullptr);
+    assert(wBe->containerSize() == gBe->inv.size());
+    for (int s = 0; s < wBe->containerSize(); ++s) {
+      assert(wBe->getItem(s) == gBe->inv.getItem(s));
+    }
+  };
+
+  // Place Crafter facing east into Chest + Comparator reading Crafter on north side.
+  const Pos crafterPos{2, 10, 2};
+  const Pos chestPos{3, 10, 2};
+  const Pos compPos{2, 10, 1};
+  const Pos wirePos{2, 10, 0};
+  const Pos powerPos{1, 10, 2};
+
+  const BlockState wPlaced = crafterPlacementState(
+      h.world, crafterPos, Blocks::CRAFTER.defaultState(), Direction::West,
+      Direction::East);
+  const BlockState gPlaced = sim::crafterPlacementStateT(
+      h.grid, crafterPos, Blocks::CRAFTER.defaultState(), Direction::West,
+      Direction::East);
+  assert(wPlaced == gPlaced);
+  assert(gPlaced.getView("orientation") == "east_up");
+
+  h.setBlock(crafterPos, gPlaced);
+  h.setBlock(chestPos, Blocks::CHEST.defaultState());
+  h.placeComparator(compPos, Direction::North);
+  h.placeWire(wirePos);
+
+  // Disable slots 2..8 in both backends -> comparator signal == 7!
+  auto wCrafter = crafterEntityAt(h.world, crafterPos);
+  assert(wCrafter != nullptr);
+  for (int s = 2; s < 9; ++s) {
+    wCrafter->setSlotState(h.world, s, false);
+    assert(h.grid.setCrafterSlotState(crafterPos, s, false));
+  }
+  h.tickN(2);
+  assert(h.grid.getBlock(wirePos).getView("power") == "7");
+
+  // Load 2x2 iron ingots into slots 0,1 -> comparator signal == 9.
+  wCrafter->setItem(0, ItemStack(Items::IRON_INGOT, 2));
+  wCrafter->setItem(1, ItemStack(Items::IRON_INGOT, 2));
+  wCrafter->setChanged(h.world);
+  h.grid.containerAt(crafterPos)->inv.setItem(0, ItemStack(Items::IRON_INGOT, 2));
+  h.grid.containerAt(crafterPos)->inv.setItem(1, ItemStack(Items::IRON_INGOT, 2));
+  h.grid.setContainerChanged(crafterPos);
+  h.assertParity("loadCrafterIron");
+  h.tickN(2);
+  assert(h.grid.getBlock(wirePos).getView("power") == "9");
+
+  // Rising edge triggers 4-tick craft into facing chest, then 6-tick crafting=false reset!
+  h.setBlock(powerPos, Blocks::REDSTONE_BLOCK.defaultState());
+  for (int t = 1; t <= 10; ++t) {
+    h.tick();
+    assertContainerParity(crafterPos);
+    assertContainerParity(chestPos);
+  }
+  assert(h.grid.containerAt(chestPos)
+             ->inv.getItem(0)
+             .is(Items::HEAVY_WEIGHTED_PRESSURE_PLATE));
+  assert(h.grid.containerAt(chestPos)->inv.getItem(0).count == 1);
+  assert(h.grid.getBlock(crafterPos).getView("crafting") == "false");
+  assert(h.grid.getBlock(crafterPos).getView("triggered") == "true");
+
+  // Falling edge clears triggered.
+  h.setBlock(powerPos, Blocks::AIR.defaultState());
+  assert(h.grid.getBlock(crafterPos).getView("triggered") == "false");
+
+  // Re-enable all slots and test 9 gold ingots -> gold_block ejected into air!
+  h.setBlock(chestPos, Blocks::AIR.defaultState());
+  for (int s = 0; s < 9; ++s) {
+    wCrafter->setItem(s, {});
+    h.grid.containerAt(crafterPos)->inv.setItem(s, {});
+    wCrafter->setSlotState(h.world, s, true);
+    assert(h.grid.setCrafterSlotState(crafterPos, s, true));
+    wCrafter->setItem(s, ItemStack(Items::GOLD_INGOT, 1));
+    h.grid.containerAt(crafterPos)->inv.setItem(
+        s, ItemStack(Items::GOLD_INGOT, 1));
+  }
+  wCrafter->setChanged(h.world);
+  h.grid.setContainerChanged(crafterPos);
+  h.assertParity("loadCrafterGold");
+  h.tickN(2);
+  assert(h.grid.getBlock(wirePos).getView("power") == "9");
+
+  h.world.random.setSeed(77777);
+  h.grid.random.setSeed(77777);
+  h.setBlock(powerPos, Blocks::REDSTONE_BLOCK.defaultState());
+  h.tickN(4);
+  assertContainerParity(crafterPos);
+  assert(h.grid.containerAt(crafterPos)->inv.isEmpty());
+
+  const Aabb ejectBox{2.0, 9.0, 1.0, 5.0, 12.0, 4.0};
+  const ItemEntity *wDrop = nullptr;
+  for (Entity *e : h.world.entitiesIn(ejectBox)) {
+    if (auto *ie = dynamic_cast<const ItemEntity *>(e);
+        ie && ie->item.is(Items::GOLD_BLOCK)) {
+      wDrop = ie;
+    }
+  }
+  const GridEntity *gDrop = nullptr;
+  for (GridEntity *ge : h.grid.entitiesIn(ejectBox)) {
+    if (ge && ge->isItemEntity() && ge->itemStack.is(Items::GOLD_BLOCK))
+      gDrop = ge;
+  }
+  assert(wDrop != nullptr && gDrop != nullptr);
+  assert(wDrop->item == gDrop->itemStack);
+  assert(wDrop->item.is(Items::GOLD_BLOCK) && wDrop->item.count == 1);
+  assert(wDrop->position.x == gDrop->position.x &&
+         wDrop->position.y == gDrop->position.y &&
+         wDrop->position.z == gDrop->position.z);
+}
+
+void testScenario17HopperSuperSmelterParity() {
+  DualWorldHarness<256, 256> h(0, 64, -64, -64, {{-2, 8, -2}, {12, 16, 10}},
+                               1000000, /*fullRedstonePack=*/true,
+                               /*buildingDecorPack=*/true,
+                               /*fluidEnvPack=*/true,
+                               /*plantFloraPack=*/true,
+                               /*mechanismSculkPack=*/true);
+  h.world.rules.randomTickSpeed = 0;
+  h.world.rules.advanceWeather = false;
+  h.world.rules.spawnMobs = false;
+  h.world.customSpawnersEnabled = false;
+  h.world.random.setSeed(90909);
+  h.grid.random.setSeed(90909);
+
+  h.grid.setSmeltingMatcher(
+      [](sim::ContainerKind kind,
+         const ItemStack &ingredient) -> std::optional<sim::SimSmeltingMatch> {
+        if (kind == sim::ContainerKind::Furnace &&
+            ingredient.is(Items::RAW_IRON)) {
+          return sim::SimSmeltingMatch{
+              ItemStack(Items::IRON_INGOT, 1), 200,
+              "minecraft:iron_ingot_from_smelting_raw_iron"};
+        }
+        return std::nullopt;
+      });
+
+  for (int x = -2; x <= 10; ++x)
+    for (int z = -2; z <= 8; ++z)
+      h.setBlock({x, 9, z}, Blocks::SMOOTH_STONE.defaultState());
+
+  const Pos topHopper{4, 12, 4};
+  const Pos sideHopper{3, 11, 4};
+  const Pos furnacePos{4, 11, 4};
+  const Pos bottomHopper{4, 10, 4};
+  const Pos outputChest{5, 10, 4};
+  const Pos compPos{6, 10, 4};
+  const Pos wirePos{7, 10, 4};
+
+  h.setBlock(topHopper, Blocks::HOPPER.defaultState().with("facing", "down"));
+  h.setBlock(sideHopper, Blocks::HOPPER.defaultState().with("facing", "east"));
+  h.setBlock(furnacePos, Blocks::FURNACE.defaultState());
+  h.setBlock(bottomHopper,
+             Blocks::HOPPER.defaultState().with("facing", "east"));
+  h.setBlock(outputChest, Blocks::CHEST.defaultState());
+  h.placeComparator(compPos, Direction::East);
+  h.placeWire(wirePos);
+
+  auto setBothItem = [&](Pos p, int slot, const ItemStack &st) {
+    h.world.containerEntity(p)->setItem(slot, st);
+    h.world.containerEntity(p)->setChanged(h.world);
+    h.grid.setContainerItem(p, slot, st);
+    h.assertParity("setBothItem");
+  };
+
+  setBothItem(topHopper, 0, ItemStack(Items::RAW_IRON, 3));
+  setBothItem(sideHopper, 0, ItemStack(Items::COAL, 1));
+
+  const std::vector<Pos> tracked{topHopper, sideHopper, furnacePos,
+                                 bottomHopper, outputChest};
+  auto assertAllContainersParity = [&]() {
+    for (Pos p : tracked) {
+      auto wBe = h.world.containerEntity(p);
+      auto *gBe = h.grid.containerAt(p);
+      assert(wBe != nullptr && gBe != nullptr);
+      assert(wBe->containerSize() == gBe->inv.size());
+      for (int s = 0; s < wBe->containerSize(); ++s) {
+        assert(wBe->getItem(s) == gBe->inv.getItem(s));
+      }
+    }
+    auto wFur = furnaceEntityAt(h.world, furnacePos);
+    auto *gFur = h.grid.containerAt(furnacePos);
+    assert(wFur && gFur);
+    assert(wFur->litTimeRemaining == gFur->litTimeRemaining);
+    assert(wFur->litTotalTime == gFur->litTotalTime);
+    assert(wFur->cookingTimer == gFur->cookingTimer);
+    assert(wFur->cookingTotalTime == gFur->cookingTotalTime);
+  };
+
+  // Run 700 ticks (3 * 200 smelting + hopper transfers + comparator updates), asserting tick-by-tick parity!
+  for (int t = 0; t < 700; ++t) {
+    h.tick();
+    assertAllContainersParity();
+  }
+
+  assert(h.grid.containerAt(outputChest)->inv.getItem(0).is(Items::IRON_INGOT));
+  assert(h.grid.containerAt(outputChest)->inv.getItem(0).count == 3);
+  assert(h.grid.getBlock(wirePos).getView("power") == "1");
+}
+
 } // namespace
 
 int main() {
@@ -1061,6 +2001,14 @@ int main() {
   testScenario7FluidEnvParity();
   testScenario8PlantFloraParity();
   testScenario9MechanismSculkParity();
+  testScenario10ContainerStorageAndComparatorParity();
+  testScenario11ComposterAndBarrelStorageParity();
+  testScenario12HopperChainDoubleChestAndLockParity();
+  testScenario13ImpulseSvSorterAndItemSuctionParity();
+  testScenario14DropperElevatorDoubleChestAndEjectionParity();
+  testScenario15DispenserBucketTntQcAndShulkerParity();
+  testScenario16CrafterParity();
+  testScenario17HopperSuperSmelterParity();
   runThroughputDiagnostic();
   std::cout << "fixed_grid_differential_test passed\n";
   return 0;

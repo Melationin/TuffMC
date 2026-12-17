@@ -1445,3 +1445,28 @@
 - **明确没做**：容器内部物品传输与方块实体复杂状态（漏斗吸取/传输、熔炉烧炼、发射器/投掷器物品派发）、随机刻生态演化（`randomTick` 仍挂在 `tuff_core`）、玩家右键交互与生物 AI 仍保留在 `tuff_core`；底层网络线协议 `tuff_wire` 尚未拆出。
 - **兼容性边界**：属于 **26.1 源码对照 + C++ 全量回归测试（187/187 CTest）+ `World` / `FixedGridWorld` 9 场景双后端差分**；未运行真实 Minecraft Java 26.1 服务端在线差分。
 - **Commit**：见本次提交 hash。
+
+
+---
+
+### 2026-12-18 — 容器与核心方块实体模板化解耦（方向 A：阶段 A1–A4 + 统一 `container_pack.hpp`）
+
+- **范围**：将 TuffMC 容器库存核心与主要生电/红石容器方块实体解耦为面向任意模板宿主 `W` 的单真源模板包并合入 `tuff_simulation`（接入零 `tuff_core` 依赖的 `tuff_item_data`），同时 `World` 侧通过 `ContainerWorldTraits<World>` 转发同一模板真源、完整保留 Lithium 休眠唤醒观察者与扩展玩法钩子：
+  1. **阶段 A1（容器库存核心与基础存储方块）**：`tuff_simulation` 链接 `PUBLIC tuff_item_data`，新增 `containers/container_inventory.hpp`、`src/simulation/container_inventory.cpp` 与 `containers/storage_blocks_core.hpp`；解耦 `ContainerInventory`（`modCount` 惰性摘要缓存、槽位上限与放置规则）、双箱合并与阻塞判定（排除 `ENDER_CHEST`）、箱子/陷阱箱/铜箱、木桶、潜影盒（禁套娃）、堆肥桶（7→8 20 刻延时与骨粉提取）、比较器模拟信号与拆箱掉落；`FixedGridWorld` 接入 `GridEntityKind::Item`（由 `stepItemEntity` 驱动物理与合并）与轻量 `GridContainerBlockEntity` 存储。
+  2. **阶段 A2（漏斗核心）**：新增 `containers/hopper_core.hpp`，解耦漏斗推/吸、26.1 链式 8/7 刻冷却语义、面向槽位规则（熔炉/酿造台/合成器）、双箱 54 槽传输、堆肥桶顶插底取（含 `OutputContainer` 清零语义）、`BlockTag::DoesNotBlockHoppers` 与掉落物 AABB 吸取；`FixedGridWorld` 建立统一方块实体刻队列（按注册顺序推进活塞与漏斗）；`World` 侧完整保留 Lithium 休眠唤醒观察者、`StorageContainerAdapter` 与 `ContainerEntity` 钩子。
+  3. **阶段 A3（发射器与投掷器核心）**：新增 `containers/dispenser_core.hpp`，并在 `GridRandom` / `Random` 补齐 Marsaglia `nextGaussian()`；解耦 4 刻 QC 触发、蓄水池随机抽槽、投掷入容器（满箱不弹射）/弹射掉落物，以及水/岩浆/空桶、TNT、打火石、潜影盒、矿车等世界无关发射行为；`World` 侧通过 `tryHostCustomDispense` 保留全部原版扩展发射行为。
+  4. **阶段 A4（合成器 Crafter、熔炉状态机与统一装配）**：新增 `containers/crafter_core.hpp`、`containers/furnace_core.hpp` 与统一入口 `container_pack.hpp`（接入 `standard_blocks_pack.hpp`）；解耦 Crafter 禁用槽位与 0..9 比较器信号、4 刻合成与 6 刻 `crafting` 复位、余料弹出，以及熔炉/高炉/烟熏炉燃料燃烧（含高炉/烟熏炉半时燃烧、岩浆桶返空桶、湿海绵变水桶、熄火 `-2/刻` 冷却与 `lit` 状态切换）；`FixedGridWorld` 支持轻量化配方回调注入。
+- **源码依据**：对齐 Minecraft Java Edition 26.1 `ContainerHelper`、`AbstractContainerMenu.getRedstoneSignalFromContainer`、`DoubleBlockCombiner`、`ChestBlock` / `BarrelBlock` / `ShulkerBoxBlock` / `ComposterBlock`、`HopperBlock` / `HopperBlockEntity`、`DispenserBlock` / `DropperBlock` / `DefaultDispenseItemBehavior`、`CrafterBlock` / `CrafterBlockEntity`、`AbstractFurnaceBlockEntity`。
+- **新增/改动文件**：
+  - `CMakeLists.txt`、`include/tuff/world/level/engine_types.hpp`、`src/world/level/types.cpp`
+  - `include/tuff/simulation/container_pack.hpp`、`include/tuff/simulation/containers/{container_inventory,storage_blocks_core,hopper_core,dispenser_core,crafter_core,furnace_core}.hpp`、`src/simulation/container_inventory.cpp`
+  - `include/tuff/simulation/{fixed_grid_world,grid_entities,standard_blocks_pack}.hpp`
+  - `src/world/block/entity/{container_world_traits.hpp,containers.cpp}`
+  - 新增 4 个独立链接单测（`standalone_container_storage_test.cpp`、`standalone_hopper_test.cpp`、`standalone_dispenser_dropper_test.cpp`、`standalone_crafter_furnace_test.cpp`）并将 `tests/fixed_grid_differential_test.cpp` 扩展至 17 组场景（新增场景 10–17）
+- **构建与测试结果**：
+  - WSL 全量构建 **202** 目标通过（0 错误、0 新警告）。
+  - 全量 CTest：**191/191 全部通过（100%）**，含 4 个方向 A 独立单测与 17 场景 `fixed_grid_differential_test`（含 Etho 漏斗时钟、单片 impulseSV 分类机、投掷器电梯、发射器桶/TNT/QC/潜影盒、Crafter、漏斗超熔）。
+  - `nm -C` 符号边界检查：`build/libtuff_simulation.a`（297 KB，对比 `libtuff_core.a` 50 MB）与全部 4 个方向 A 独立测试二进制（8.6 MB）均为 **0 `tuff_core` 符号泄漏**。
+- **明确没做**：酿造台完整酿造状态机、非容器/特殊存储方块实体（留声机、雕纹书架、饰纹陶罐、告示牌文本、信标、刷怪笼等）、战利品表展开、`RecipeRegistry` 本身与容器矿车（`ContainerEntity`）仍保留在 `tuff_core`；底层网络线协议 `tuff_wire` 尚未拆出。
+- **兼容性边界**：属于 **26.1 源码对照 + C++ 全量回归测试（191/191 CTest）+ `World` / `FixedGridWorld` 17 场景双后端差分**；未运行真实 Minecraft Java 26.1 服务端在线差分。
+- **Commit**：见本次提交 hash。

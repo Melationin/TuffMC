@@ -5,6 +5,7 @@
 // 使用 AllowOverride 合并保留已注册回调槽位，为独立模拟器提供单一接入入口。
 #include "tuff/simulation/block_behaviour_table.hpp"
 #include "tuff/simulation/building_decor_pack.hpp"
+#include "tuff/simulation/container_pack.hpp"
 #include "tuff/simulation/fluid_env_pack.hpp"
 #include "tuff/simulation/mechanism_sculk_pack.hpp"
 #include "tuff/simulation/plant_flora_pack.hpp"
@@ -26,6 +27,7 @@ inline void registerStandardBlocksPack(BlockBehaviourTable<W> &table) {
                                     BehaviourRegistrationMode::AllowOverride);
   mechanism_sculk_sim::registerMechanismSculkPack(
       table, BehaviourRegistrationMode::AllowOverride);
+  sim::registerContainerPack(table, BehaviourRegistrationMode::AllowOverride);
 }
 
 } // namespace tuff

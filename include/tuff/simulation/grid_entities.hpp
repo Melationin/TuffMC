@@ -8,6 +8,7 @@
 #include "tuff/core/pos.hpp"
 #include "tuff/simulation/blocks/dripstone_core.hpp"
 #include "tuff/simulation/collision_kernel.hpp"
+#include "tuff/simulation/containers/hopper_core.hpp"
 #include "tuff/simulation/entity_spatial_index.hpp"
 #include "tuff/simulation/entity_tick_list.hpp"
 #include "tuff/simulation/piston_core.hpp"
@@ -15,6 +16,8 @@
 #include "tuff/simulation/shapes_core.hpp"
 #include "tuff/simulation/simple_entity_kernels.hpp"
 #include "tuff/world/block/block.hpp"
+#include "tuff/world/fluid/fluid.hpp"
+#include "tuff/world/item/item.hpp"
 
 #include <algorithm>
 #include <array>
@@ -39,6 +42,8 @@ public:
   void setSeed(std::int64_t seed) noexcept {
     state_ = (static_cast<std::uint64_t>(seed) ^ 0x5deece66dULL) &
              ((1ULL << 48) - 1);
+    haveNextNextGaussian_ = false;
+    nextNextGaussian_ = 0.0;
   }
 
   int nextInt() noexcept { return static_cast<std::int32_t>(next(32)); }
@@ -71,6 +76,26 @@ public:
            static_cast<double>(1ULL << 53);
   }
 
+  double nextGaussian() noexcept {
+    if (haveNextNextGaussian_) {
+      haveNextNextGaussian_ = false;
+      return nextNextGaussian_;
+    }
+    double x = 0.0;
+    double y = 0.0;
+    double radiusSquared = 0.0;
+    do {
+      x = 2.0 * nextDouble() - 1.0;
+      y = 2.0 * nextDouble() - 1.0;
+      radiusSquared = x * x + y * y;
+    } while (radiusSquared >= 1.0 || radiusSquared == 0.0);
+    const double multiplier =
+        std::sqrt(-2.0 * std::log(radiusSquared) / radiusSquared);
+    nextNextGaussian_ = y * multiplier;
+    haveNextNextGaussian_ = true;
+    return x * multiplier;
+  }
+
 private:
   std::uint32_t next(int bits) noexcept {
     state_ = (state_ * 0x5deece66dULL + 0xbULL) & ((1ULL << 48) - 1);
@@ -78,6 +103,8 @@ private:
   }
 
   std::uint64_t state_ = 0;
+  double nextNextGaussian_ = 0.0;
+  bool haveNextNextGaussian_ = false;
 };
 
 // 独立网格世界的移动活塞方块实体（字段与 `PistonMovingBlockEntity` 保持一致）。
@@ -107,17 +134,73 @@ struct GridPistonTickerSlot {
   bool removed = false;
 };
 
+struct GridHopperTickerSlot {
+  Pos pos{};
+  bool removed = false;
+};
+
+struct GridCrafterTickerSlot {
+  Pos pos{};
+  bool removed = false;
+};
+
+struct GridFurnaceTickerSlot {
+  Pos pos{};
+  bool removed = false;
+};
+
+enum class GridBlockEntityTickerKind : std::uint8_t {
+  Piston,
+  Hopper,
+  Crafter,
+  Furnace,
+};
+
+struct GridUnifiedBlockEntityTicker {
+  GridBlockEntityTickerKind kind = GridBlockEntityTickerKind::Piston;
+  GridPistonTickerSlot *piston = nullptr;
+  GridHopperTickerSlot *hopper = nullptr;
+  GridCrafterTickerSlot *crafter = nullptr;
+  GridFurnaceTickerSlot *furnace = nullptr;
+};
+
 struct GridBlockEntityTickerManager {
+  std::vector<GridUnifiedBlockEntityTicker> unifiedBlockEntityTickers;
+  std::vector<GridUnifiedBlockEntityTicker> pendingUnifiedBlockEntityTickers;
+  bool tickingUnifiedBlockEntities = false;
+
+  void enqueueUnifiedTicker(GridUnifiedBlockEntityTicker entry) {
+    (tickingUnifiedBlockEntities ? pendingUnifiedBlockEntityTickers
+                                 : unifiedBlockEntityTickers)
+        .push_back(entry);
+  }
+
   PosMap<GridPistonTickerSlot *> pistonTickerSlots;
   std::vector<std::unique_ptr<GridPistonTickerSlot>> pistonTickers;
   std::vector<std::unique_ptr<GridPistonTickerSlot>> pendingPistonTickers;
   bool tickingPistonBlockEntities = false;
+
+  PosMap<GridHopperTickerSlot *> hopperTickerSlots;
+  std::vector<std::unique_ptr<GridHopperTickerSlot>> hopperTickers;
+  std::vector<std::unique_ptr<GridHopperTickerSlot>> pendingHopperTickers;
+  bool tickingHopperBlockEntities = false;
+
+  PosMap<GridCrafterTickerSlot *> crafterTickerSlots;
+  std::vector<std::unique_ptr<GridCrafterTickerSlot>> crafterTickers;
+  std::vector<std::unique_ptr<GridCrafterTickerSlot>> pendingCrafterTickers;
+  bool tickingCrafterBlockEntities = false;
+
+  PosMap<GridFurnaceTickerSlot *> furnaceTickerSlots;
+  std::vector<std::unique_ptr<GridFurnaceTickerSlot>> furnaceTickers;
+  std::vector<std::unique_ptr<GridFurnaceTickerSlot>> pendingFurnaceTickers;
+  bool tickingFurnaceBlockEntities = false;
 };
 
 enum class GridEntityKind : std::uint8_t {
   Minecart = 0,
   PrimedTnt = 1,
   FallingBlock = 2,
+  Item = 3,
 };
 
 struct GridEntity;
@@ -150,8 +233,15 @@ struct GridEntity {
   bool removed = false;
   bool firstTick = true;
   bool onRails = false;
+  int tickCount = 0;
   std::optional<Pos> mainSupportingBlockPos;
   Aabb cachedBox{};
+
+  // Item fields
+  ItemStack itemStack{};
+  int pickupDelay = 10;
+  int itemAge = 0;
+  bool noPhysics = false;
 
   // Minecart fields
   float yaw = 0.0f;
@@ -208,9 +298,26 @@ struct GridEntity {
     return e;
   }
 
+  static GridEntity makeItem(Vec3 pos, ItemStack stack, Vec3 vel = {},
+                             int delay = 10) {
+    GridEntity e;
+    e.kind = GridEntityKind::Item;
+    e.width = 0.25;
+    e.height = 0.25;
+    e.eyeHeightVal = 0.25 * 0.85;
+    e.itemStack = std::move(stack);
+    e.pickupDelay = delay;
+    e.itemAge = 0;
+    e.setPos(pos);
+    e.oldPosition = pos;
+    e.deltaMovement = vel;
+    return e;
+  }
+
   bool isRemoved() const noexcept { return removed; }
   void discard() noexcept { removed = true; }
   bool isMinecart() const noexcept { return kind == GridEntityKind::Minecart; }
+  bool isItemEntity() const noexcept { return kind == GridEntityKind::Item; }
   bool isPlayer() const noexcept { return false; }
   bool ignoresPistonPush() const noexcept { return false; }
   bool isNoGravity() const noexcept { return noGravity; }
@@ -249,8 +356,11 @@ struct GridEntity {
   }
 
   std::uint8_t spatialFlags() const noexcept {
-    return isMinecart() ? static_cast<std::uint8_t>(EntitySectionFlag::Minecart)
-                        : std::uint8_t{0};
+    if (isMinecart())
+      return static_cast<std::uint8_t>(EntitySectionFlag::Minecart);
+    if (isItemEntity())
+      return static_cast<std::uint8_t>(EntitySectionFlag::Item);
+    return std::uint8_t{0};
   }
 
   static constexpr ShapeBox toWorldShapeBox(Pos bp,
@@ -373,6 +483,9 @@ struct GridEntity {
           const BlockState s = world.getBlock(bp);
           if (s.is(Blocks::DETECTOR_RAIL)) {
             rail_core::railEntityInsideT(world, bp, s, *this);
+          } else if (s.is(Blocks::HOPPER) && isItemEntity() &&
+                     !itemStack.empty()) {
+            sim::hopperEntityInsideT(world, bp, s, *this);
           }
         }
       }
@@ -696,6 +809,212 @@ struct GridEntity {
     firstTick = false;
   }
 
+  bool isItemMergable() const noexcept {
+    return isItemStackMergable(removed, pickupDelay, itemAge, itemStack.count,
+                               itemStack.maxStackSize());
+  }
+
+  template <class W>
+  bool hasBlockCollision(const W &world, const Aabb &box) const {
+    const int minX = static_cast<int>(std::floor(box.minX - 1.0e-7)) - 1;
+    const int maxX = static_cast<int>(std::floor(box.maxX + 1.0e-7)) + 1;
+    const int minY = static_cast<int>(std::floor(box.minY - 1.0e-7)) - 1;
+    const int maxY = static_cast<int>(std::floor(box.maxY + 1.0e-7)) + 1;
+    const int minZ = static_cast<int>(std::floor(box.minZ - 1.0e-7)) - 1;
+    const int maxZ = static_cast<int>(std::floor(box.maxZ + 1.0e-7)) + 1;
+    for (int x = minX; x <= maxX; ++x) {
+      for (int z = minZ; z <= maxZ; ++z) {
+        for (int y = minY; y <= maxY; ++y) {
+          const Pos bp{x, y, z};
+          const BlockState s = world.getBlock(bp);
+          if (s.isAir())
+            continue;
+          const VoxelShape &vs = collisionShape(s);
+          for (const ShapeBox &sb : vs) {
+            const ShapeBox wb = toWorldShapeBox(bp, sb);
+            if (shapeIntersectsAabb(wb, box))
+              return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  template <class W> void pushOutOfBlocks(const W &world) {
+    const Aabb box = boundingBox();
+    const double x = position.x;
+    const double y = (box.minY + box.maxY) * 0.5;
+    const double z = position.z;
+    const Pos bp{static_cast<int>(std::floor(x)),
+                 static_cast<int>(std::floor(y)),
+                 static_cast<int>(std::floor(z))};
+    auto isFreeBlock = [&](Pos p) {
+      return !hasBlockCollision(
+          world, Aabb{static_cast<double>(p.x), static_cast<double>(p.y),
+                      static_cast<double>(p.z), p.x + 1.0, p.y + 1.0,
+                      p.z + 1.0}
+                     .deflate(1.0e-7));
+    };
+    if (isFreeBlock(bp))
+      return;
+    const double dx = x - bp.x;
+    const double dy = y - bp.y;
+    const double dz = z - bp.z;
+    Direction bestDir = Direction::Up;
+    double bestDist = 9999.0;
+    auto checkFace = [&](Direction dir, double dist) {
+      if (dist < bestDist && isFreeBlock(bp.relative(dir))) {
+        bestDist = dist;
+        bestDir = dir;
+      }
+    };
+    checkFace(Direction::West, dx);
+    checkFace(Direction::East, 1.0 - dx);
+    checkFace(Direction::Down, dy);
+    checkFace(Direction::Up, 1.0 - dy);
+    checkFace(Direction::North, dz);
+    checkFace(Direction::South, 1.0 - dz);
+    if (bestDist < 9999.0) {
+      const Pos step = Pos{}.relative(bestDir);
+      deltaMovement = {step.x * 0.1, step.y * 0.1, step.z * 0.1};
+    }
+  }
+
+  template <class W>
+  double fluidHeightFor(const W &world, bool isLava) const {
+    const Aabb box = boundingBox().deflate(0.001);
+    const int minX = static_cast<int>(std::floor(box.minX));
+    const int maxX = static_cast<int>(std::ceil(box.maxX)) - 1;
+    const int minY = static_cast<int>(std::floor(box.minY));
+    const int maxY = static_cast<int>(std::ceil(box.maxY)) - 1;
+    const int minZ = static_cast<int>(std::floor(box.minZ));
+    const int maxZ = static_cast<int>(std::ceil(box.maxZ)) - 1;
+    double maxHeight = 0.0;
+    for (int x = minX; x <= maxX; ++x) {
+      for (int y = minY; y <= maxY; ++y) {
+        for (int z = minZ; z <= maxZ; ++z) {
+          const FluidState fs = fluidStateOf(world.getBlock({x, y, z}));
+          if (fs.isEmpty())
+            continue;
+          const bool matches =
+              isLava ? fs.getType().isSame(Fluids::lava())
+                     : fs.getType().isSame(Fluids::water());
+          if (!matches)
+            continue;
+          const double top = static_cast<double>(y) + fs.getOwnHeight();
+          if (top >= box.minY) {
+            maxHeight = std::max(maxHeight, top - box.minY);
+          }
+        }
+      }
+    }
+    return maxHeight;
+  }
+
+  template <class W> void tryToMergeItem(W &world, GridEntity &other) {
+    if (other.isItemMergable() &&
+        itemStack.isSameItemSameComponents(other.itemStack) &&
+        itemStack.count + other.itemStack.count <=
+            other.itemStack.maxStackSize()) {
+      GridEntity *to;
+      GridEntity *from;
+      if (other.itemStack.count < itemStack.count) {
+        to = this;
+        from = &other;
+      } else {
+        to = &other;
+        from = this;
+      }
+      const int maxS = to->itemStack.maxStackSize();
+      const int delta =
+          std::min(std::min(maxS, 64) - to->itemStack.count, from->itemStack.count);
+      to->itemStack.count += delta;
+      from->itemStack.count -= delta;
+      to->pickupDelay = std::max(to->pickupDelay, from->pickupDelay);
+      to->itemAge = std::min(to->itemAge, from->itemAge);
+      if (from->itemStack.count <= 0) {
+        from->discard();
+        if constexpr (requires { world.markEntityRemoved(); }) {
+          world.markEntityRemoved();
+        }
+      }
+    }
+  }
+
+  template <class W> void mergeItemWithNeighbours(W &world) {
+    if (!isItemMergable())
+      return;
+    const Aabb box = boundingBox().inflate(0.5, 0.0, 0.5);
+    for (GridEntity *entity : world.entitiesIn(box)) {
+      if (!entity || entity == this || !entity->isItemEntity() ||
+          !entity->isItemMergable()) {
+        continue;
+      }
+      tryToMergeItem(world, *entity);
+      if (removed)
+        break;
+    }
+  }
+
+  template <class W> void tickItem(W &world) {
+    struct Hooks {
+      W &w;
+      GridEntity &self;
+      bool isItemEmpty() const noexcept { return self.itemStack.empty(); }
+      void discard() noexcept { self.discard(); }
+      void baseTick() noexcept {
+        ++self.tickCount;
+        if (self.position.y < static_cast<double>(w.minY() - 64))
+          self.discard();
+      }
+      bool isRemoved() const noexcept { return self.removed; }
+      int &pickupDelay() noexcept { return self.pickupDelay; }
+      Vec3 captureOldPosition() noexcept {
+        self.oldPosition = self.position;
+        return self.oldPosition;
+      }
+      bool isInWaterAboveThreshold() const {
+        return self.fluidHeightFor(w, false) > 0.1;
+      }
+      bool isInLavaAboveThreshold() const {
+        return self.fluidHeightFor(w, true) > 0.1;
+      }
+      bool isNoGravity() const noexcept { return self.noGravity; }
+      Vec3 &deltaMovement() noexcept { return self.deltaMovement; }
+      bool refreshNoPhysics() {
+        self.noPhysics =
+            self.hasBlockCollision(w, self.boundingBox().deflate(1.0e-7));
+        return self.noPhysics;
+      }
+      void pushOutOfBlocks() { self.pushOutOfBlocks(w); }
+      bool isOnGround() const noexcept { return self.onGround; }
+      int tickCount() const noexcept { return self.tickCount; }
+      int entityId() const noexcept { return self.id; }
+      void applyEffectsFromBlocksForLastMovements() {
+        self.applyEffectsFromBlocks(w);
+      }
+      void move(const Vec3 &m) { self.move(w, m); }
+      Vec3 position() const noexcept { return self.position; }
+      void onPositionMoved(const Vec3 &) noexcept {}
+      void applyEffectsFromBlocks() { self.applyEffectsFromBlocks(w); }
+      double groundFriction() const {
+        const Pos below{
+            static_cast<int>(std::floor(self.position.x)),
+            static_cast<int>(std::floor(self.position.y - 0.999999)),
+            static_cast<int>(std::floor(self.position.z))};
+        return static_cast<double>(blockMetadata(w.getBlock(below)).friction);
+      }
+      bool isMergable() const noexcept { return self.isItemMergable(); }
+      void mergeWithNeighbours() { self.mergeItemWithNeighbours(w); }
+      int &age() noexcept { return self.itemAge; }
+      void updateFluidInteraction() noexcept {}
+    };
+    static_assert(ItemEntityStepHooks<Hooks>);
+    stepItemEntity(Hooks{world, *this});
+    firstTick = false;
+  }
+
   template <class W> void tick(W &world) {
     oldPosition = position;
     oldYaw = yaw;
@@ -708,6 +1027,9 @@ struct GridEntity {
       break;
     case GridEntityKind::FallingBlock:
       tickFallingBlock(world);
+      break;
+    case GridEntityKind::Item:
+      tickItem(world);
       break;
     }
   }
@@ -751,6 +1073,7 @@ struct GridEntitySpatialTraits {
     state.posZ = entity.position.z;
     state.isActive = !entity.removed;
     state.isMinecart = entity.isMinecart();
+    state.isItem = entity.isItemEntity();
     state.typeId = static_cast<std::uint16_t>(entity.kind);
     return state;
   }

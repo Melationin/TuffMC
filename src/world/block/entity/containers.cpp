@@ -1,6 +1,12 @@
 #include "tuff/world/block/entity/containers.hpp"
 #include "world/block/blocks/mechanism_world_traits.hpp"
+#include "world/block/entity/container_world_traits.hpp"
 #include "tuff/simulation/blocks/mechanism_misc_core.hpp"
+#include "tuff/simulation/containers/container_inventory.hpp"
+#include "tuff/simulation/containers/crafter_core.hpp"
+#include "tuff/simulation/containers/dispenser_core.hpp"
+#include "tuff/simulation/containers/furnace_core.hpp"
+#include "tuff/simulation/containers/storage_blocks_core.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/block/bonemeal.hpp"
 #include "tuff/world/block/copper_family.hpp"
@@ -64,11 +70,11 @@ inline double randomTriangle(Random &rng, double origin, double deviation) {
 }
 
 inline int effectiveMaxStack(const ItemStack &stack) {
-  return std::min(99, stack.maxStackSize());
+  return sim::containerEffectiveMaxStack(stack);
 }
 
 inline bool stacksCanMerge(const ItemStack &a, const ItemStack &b) {
-  return a.isSameItemSameComponents(b) && a.count < effectiveMaxStack(a);
+  return sim::canMergeContainerItems(a, b);
 }
 
 inline Direction horizontalClockWise(Direction d) {
@@ -86,20 +92,8 @@ inline Direction horizontalCounterClockWise(Direction d) {
 }
 
 bool isChestBlocked(const World &world, Pos pos) {
-  if (isRedstoneConductor(world.getBlock(pos.relative(Direction::Up))))
-    return true;
-  const Aabb box{static_cast<double>(pos.x), static_cast<double>(pos.y + 1),
-                 static_cast<double>(pos.z), pos.x + 1.0, pos.y + 2.0,
-                 pos.z + 1.0};
-  for (const Entity *entity : world.entitiesIn(box)) {
-    if (!entity || entity->isRemoved())
-      continue;
-    if (const auto *cat = dynamic_cast<const Cat *>(entity);
-        cat && cat->isInSittingPose()) {
-      return true;
-    }
-  }
-  return false;
+  return sim::isChestBlockedT<World, sim::ContainerWorldTraits<World>>(world,
+                                                                       pos);
 }
 
 // SectionPos key matching World entitySectionStorage layout.
@@ -110,13 +104,7 @@ inline std::uint64_t hopperSectionPosKey(int x, int y, int z) {
 }
 
 inline Aabb hopperSuckAabbWorld(Pos pos) {
-  // Hopper.SUCK_AABB = Block.column(16.0, 11.0, 32.0) -> [0, 11/16, 0, 1, 2, 1].
-  return {static_cast<double>(pos.x),
-          static_cast<double>(pos.y) + 11.0 / 16.0,
-          static_cast<double>(pos.z),
-          static_cast<double>(pos.x) + 1.0,
-          static_cast<double>(pos.y) + 2.0,
-          static_cast<double>(pos.z) + 1.0};
+  return sim::hopperSuckAabbWorldSim(pos);
 }
 
 void registerHopperSuckItemWatchers(World &world, Pos pos,
@@ -134,179 +122,34 @@ void registerHopperSuckItemWatchers(World &world, Pos pos,
         world.watchHopperItemSection(hopperSectionPosKey(sx, sy, sz), hopper);
 }
 
-bool isFullCollisionShapeBlock(const BlockState &state) {
-  if (state.isAir())
-    return false;
-  const VoxelShape &shape = collisionShape(state);
-  if (shape.empty())
-    return false;
-  // Block.isShapeFullBlock checks full 0..16 cube coverage.
-  for (const auto &b : shape) {
-    if (b.x0 <= 0.0 && b.y0 <= 0.0 && b.z0 <= 0.0 && b.x1 >= 16.0 &&
-        b.y1 >= 16.0 && b.z1 >= 16.0)
-      return true;
-  }
-  return false;
-}
-
 bool doesAboveBlockBlockHopperSuck(World &world, Pos /*abovePos*/,
                                    const BlockState &aboveState) {
-  if (!isFullCollisionShapeBlock(aboveState))
-    return false;
-  auto tagged = world.hasBlockTag(aboveState, "minecraft:does_not_block_hoppers");
-  return !(tagged && *tagged);
-}
-
-// Compostables probability table (ComposterBlock.bootStrap, Java 26.1).
-float lookupComposterChance(std::string_view id) {
-  const Item *item = itemByName(id);
-  if (!item)
-    return -1.0f;
-  const float c = item->compostChance();
-  return c > 0.0f ? c : -1.0f;
-}
-
-int composterLevelOf(const BlockState &state) {
-  try {
-    return std::stoi(state.get("level", "0"));
-  } catch (...) {
-    return 0;
-  }
-}
-
-void spawnDefaultDispensedItem(World &world, Pos pos, Direction facing,
-                               const ItemStack &stack) {
-  if (stack.empty())
-    return;
-  const Pos step = Pos{}.relative(facing);
-  // DispenserBlock.getDispensePosition: center + 0.7 * step.
-  double sx = pos.x + 0.5 + 0.7 * step.x;
-  double sy = pos.y + 0.5 + 0.7 * step.y;
-  double sz = pos.z + 0.5 + 0.7 * step.z;
-  if (facing == Direction::Up || facing == Direction::Down)
-    sy -= 0.125;
-  else
-    sy -= 0.15625;
-  const double pow = world.random.nextDouble() * 0.1 + 0.2;
-  const Vec3 motion{
-      randomTriangle(world.random, step.x * pow, 0.0172275 * 6),
-      randomTriangle(world.random, 0.2, 0.0172275 * 6),
-      randomTriangle(world.random, step.z * pow, 0.0172275 * 6),
-  };
-  world.addEntity(
-      std::make_shared<ItemEntity>(world, Vec3{sx, sy, sz}, stack, motion));
-  world.log.push_back({"dispense_item", pos, std::string(stack.id())});
-}
-
-void dropItemStackScattered(World &world, Pos pos, ItemStack stack) {
-  // Containers.dropItemStack(Level, double, double, double, ItemStack).
-  constexpr double kWidth = 0.25;
-  constexpr double kRange = 1.0 - kWidth;
-  constexpr double kHalf = kWidth / 2.0;
-  const double xo = pos.x + world.random.nextDouble() * kRange + kHalf;
-  const double yo = pos.y + world.random.nextDouble() * kRange;
-  const double zo = pos.z + world.random.nextDouble() * kRange + kHalf;
-  while (!stack.empty()) {
-    const int splitCount =
-        std::min(stack.count, world.random.nextInt(21) + 10);
-    ItemStack piece = stack;
-    piece.count = splitCount;
-    stack.count -= splitCount;
-    const Vec3 motion{
-        randomTriangle(world.random, 0.0, 0.11485000171139836),
-        randomTriangle(world.random, 0.2, 0.11485000171139836),
-        randomTriangle(world.random, 0.0, 0.11485000171139836),
-    };
-    world.addEntity(
-        std::make_shared<ItemEntity>(world, Vec3{xo, yo, zo}, piece, motion));
-  }
+  return sim::doesAboveBlockBlockHopperSuckT<World,
+                                             sim::ContainerWorldTraits<World>>(
+      world, aboveState);
 }
 
 bool tryPlaceFluidFromBucket(World &world, Pos target, const Fluid &fluid,
                              std::string_view emptySoundOverride = {},
                              SoundSource emptySoundSource = SoundSource::Blocks) {
-  if (!world.isLoaded(target))
-    return false;
-  const bool isWater = fluid.isSame(Fluids::water());
-  const BlockState s = world.getBlock(target);
-  const bool canContainer =
-      isWater && s.block().isLiquidContainer() &&
-      s.block().isWaterloggedHost() && canPlaceLiquid(s, Fluids::water());
-  const bool mayReplace = isReplaceable(s) || !blocksMotion(s);
-  const bool canPlaceFluidInsideBlock = s.isAir() || mayReplace || canContainer;
-  if (!canPlaceFluidInsideBlock)
-    return false;
-  if (isWater && (world.waterEvaporates || world.dimension().waterEvaporates)) {
-    const float pitch =
-        2.6f + (world.random.nextFloat() - world.random.nextFloat()) * 0.8f;
-    world.playSound("minecraft:block.fire.extinguish", SoundSource::Blocks,
-                    target, 0.5f, pitch);
-    return true;
-  }
-  auto playEmpty = [&]() {
-    const std::string_view soundId =
-        !emptySoundOverride.empty()
-            ? emptySoundOverride
-            : (fluid.isSame(Fluids::lava())
-                   ? std::string_view{"minecraft:item.bucket.empty_lava"}
-                   : std::string_view{"minecraft:item.bucket.empty"});
-    world.playSound(soundId, emptySoundSource, target, 1.0f, 1.0f);
-    world.gameEvent(GameEventId::FluidPlace, target);
-  };
-  if (canContainer) {
-    if (placeLiquid(world, target, s, FluidState(Fluids::water(), 8, false))) {
-      playEmpty();
-      return true;
-    }
-    return false;
-  }
-  if (!s.isAir() && !isLiquidBlock(s))
-    world.updateOrDestroy(target, s, airState(), 3, 512);
-  const BlockState legacy =
-      fluid.createLegacyBlock(FluidState(fluid, 8, false));
-  if (world.setBlock(target, legacy, 3) || fluidStateOf(s).isSource()) {
-    playEmpty();
-    return true;
-  }
-  return false;
-}
-
-const Item *tryPickupFluidWithBucket(World &world, Pos target) {
-  if (!world.isLoaded(target))
-    return nullptr;
-  const BlockState state = world.getBlock(target);
-  if (state.is(Blocks::BUBBLE_COLUMN)) {
-    world.setBlock(target, airState(), 11);
-    return &Items::WATER_BUCKET;
-  }
-  if (state.block().isLiquidContainer() && state.block().isWaterloggedHost() &&
-      waterloggedOf(state)) {
-    world.setBlock(target, state.with(PropertyKind::Waterlogged, std::uint8_t{0}),
-                   3);
-    return itemByName(Fluids::water().bucketItem());
-  }
-  if (isLiquidBlock(state)) {
-    const FluidState fluid = fluidStateOf(state);
-    if (fluid.isSource() && !fluid.isEmpty()) {
-      const std::string &bucketId = fluid.getType().bucketItem();
-      if (const Item *bucket = itemByName(bucketId)) {
-        world.setBlock(target, airState(), 3);
-        return bucket;
-      }
-    }
-  }
-  if (state.is(Blocks::POWDER_SNOW)) {
-    world.setBlock(target, airState(), 3);
-    return &Items::POWDER_SNOW_BUCKET;
-  }
-  return nullptr;
+  return sim::tryPlaceFluidFromBucketWithHookT<World,
+                                               sim::ContainerWorldTraits<World>>(
+      world, target, fluid, [&]() {
+        const std::string_view soundId =
+            !emptySoundOverride.empty()
+                ? emptySoundOverride
+                : (fluid.isSame(Fluids::lava())
+                       ? std::string_view{"minecraft:item.bucket.empty_lava"}
+                       : std::string_view{"minecraft:item.bucket.empty"});
+        world.playSound(soundId, emptySoundSource, target, 1.0f, 1.0f);
+        world.gameEvent(GameEventId::FluidPlace, target);
+      });
 }
 
 void emitDispenseEvents(World &world, Pos pos, Direction facing,
                         int soundEvent) {
-  world.levelEvent(soundEvent, pos, 0);
-  world.levelEvent(LevelEvents::PARTICLES_SHOOT_SMOKE, pos,
-                   static_cast<int>(facing));
+  sim::ContainerWorldTraits<World>::emitDispenseEvents(world, pos, facing,
+                                                         soundEvent);
 }
 
 ItemStack consumeDispenseRemainder(World &world, Pos pos, Direction facing,
@@ -314,198 +157,65 @@ ItemStack consumeDispenseRemainder(World &world, Pos pos, Direction facing,
                                    ItemStack dispensed,
                                    const ItemStack &remainder,
                                    bool emitEvents = true) {
-  --dispensed.count;
-  if (dispensed.empty()) {
-    if (emitEvents)
-      emitDispenseEvents(world, pos, facing,
-                         LevelEvents::SOUND_DISPENSER_DISPENSE);
-    return remainder;
-  }
-  ItemStack leftover = entity.insertItem(world, remainder);
-  if (!leftover.empty())
-    spawnDefaultDispensedItem(world, pos, facing, leftover);
-  if (emitEvents)
-    emitDispenseEvents(world, pos, facing,
-                       LevelEvents::SOUND_DISPENSER_DISPENSE);
-  return dispensed;
+  return sim::consumeDispenseRemainderHandleT<World,
+                                              sim::ContainerWorldTraits<World>>(
+      world, pos, facing, entity, std::move(dispensed), remainder, emitEvents);
 }
 
-// Hopper transfer helpers following HopperBlockEntity.java.
-bool canPlaceItemFromFace(const ContainerBlockEntity &dest,
-                          const ItemStack &stack, int slot, Direction from) {
-  if (dest.type == BlockEntityType::BrewingStand) {
-    if (from == Direction::Up) {
-      if (slot != 3)
-        return false;
-    } else if (from == Direction::Down) {
-      if (slot < 0 || slot > 3)
-        return false;
-    } else {
-      if (slot != 0 && slot != 1 && slot != 2 && slot != 4)
-        return false;
-    }
-  } else if (AbstractFurnaceBlockEntity::matchesType(dest.type)) {
-    if (from == Direction::Up) {
-      if (slot != 0)
-        return false;
-    } else if (from == Direction::Down) {
-      if (slot != 1 && slot != 2)
-        return false;
-    } else {
-      if (slot != 1)
-        return false;
-    }
-  }
-  return dest.canPlaceItem(slot, stack);
+// Hopper transfer helpers forwarding to tuff::sim::hopper_core.
+[[maybe_unused]] bool canPlaceItemFromFace(const ContainerBlockEntity &dest,
+                                           const ItemStack &stack, int slot,
+                                           Direction from) {
+  return sim::canPlaceItemFromFaceForKind(
+             sim::ContainerWorldTraits<World>::containerKindOf(dest.type), slot,
+             from) &&
+         dest.canPlaceItem(slot, stack);
 }
 
-bool canPlaceItemInContainer(const ResolvedContainerView &container,
-                             const ItemStack &stack, int slot, Direction from) {
-  if (slot < container.first->containerSize())
-    return canPlaceItemFromFace(*container.first, stack, slot, from);
-  return container.second &&
-         canPlaceItemFromFace(*container.second, stack,
-                              slot - container.first->containerSize(), from);
-}
-
-bool canTakeItemFromContainer(const ContainerBlockEntity &dest,
-                              const ContainerBlockEntity &src,
-                              const ItemStack &stack, int slot, Direction dir) {
+[[maybe_unused]] bool canTakeItemFromContainer(const ContainerBlockEntity &dest,
+                                               const ContainerBlockEntity &src,
+                                               const ItemStack &stack, int slot,
+                                               Direction dir) {
   (void)dest;
-  if (src.type == BlockEntityType::BrewingStand) {
-    if (dir == Direction::Up)
-      return slot == 3 && stack.is(Items::GLASS_BOTTLE);
-    if (dir == Direction::Down) {
-      if (slot < 0 || slot > 3)
-        return false;
-      return slot == 3 ? stack.is(Items::GLASS_BOTTLE) : true;
-    }
-    return slot == 0 || slot == 1 || slot == 2 || slot == 4;
-  } else if (AbstractFurnaceBlockEntity::matchesType(src.type)) {
-    if (dir == Direction::Down) {
-      if (slot == 1)
-        return stack.is(Items::WATER_BUCKET) || stack.is(Items::BUCKET);
-      return slot == 2;
-    }
-    if (dir == Direction::Up)
-      return slot == 0;
-    return slot == 1;
-  }
-  return true;
+  return sim::canTakeItemFromFaceForKind(
+      sim::ContainerWorldTraits<World>::containerKindOf(src.type), slot, stack,
+      dir);
 }
 
-ItemStack tryMoveInItem(World &world, ContainerBlockEntity *source,
+[[maybe_unused]] ItemStack tryMoveInItem(World &world,
+                                         ContainerBlockEntity *source,
                         ResolvedContainerView &dest, ItemStack stack,
                         int slot, Direction fromDirection) {
-  const ItemStack &existing = dest.getItem(slot);
-  if (!canPlaceItemInContainer(dest, stack, slot, fromDirection))
-    return stack;
-
-  bool moved = false;
-  bool wasEmptyDest = false;
-  if (dest.first && !dest.second && dest.first->isEmpty()) {
-    wasEmptyDest = dest.first->isEmpty();
-  } else if (dest.first && dest.second && dest.first->isEmpty() &&
-             dest.second->isEmpty()) {
-    wasEmptyDest = true;
-  }
-
-  if (existing.empty()) {
-    const int transfer = std::min(stack.count, effectiveMaxStack(stack));
-    if (transfer > 0) {
-      ItemStack copy = stack;
-      copy.count = transfer;
-      dest.setItem(world, slot, copy);
-      stack.count -= transfer;
-      if (stack.count <= 0)
-        stack = {};
-      moved = true;
-    }
-  } else if (stacksCanMerge(existing, stack)) {
-    const int room = effectiveMaxStack(existing) - existing.count;
-    const int transfer = std::min(stack.count, room);
-    if (transfer > 0) {
-      ItemStack updated = existing;
-      updated.count += transfer;
-      dest.setItem(world, slot, updated);
-      stack.count -= transfer;
-      if (stack.count <= 0)
-        stack = {};
-      moved = true;
-    }
-  }
-
-  if (moved) {
-    if (wasEmptyDest && dest.first &&
-        dest.first->type == BlockEntityType::Hopper && !dest.second) {
-      auto *destHopper = static_cast<HopperBlockEntity *>(dest.first.get());
-      if (!destHopper->isOnCustomCooldown()) {
-        int k = 0;
-        if (source && source->type == BlockEntityType::Hopper) {
-          auto *srcHopper = static_cast<HopperBlockEntity *>(source);
-          if (destHopper->tickedGameTime >= srcHopper->tickedGameTime)
-            k = 1;
-        }
-        destHopper->setCooldown(&world, 8 - k);
-      }
-    }
-    dest.setChanged(world);
-  }
-  return stack;
+  auto *hopperSource = (source && source->type == BlockEntityType::Hopper)
+                           ? static_cast<HopperBlockEntity *>(source)
+                           : nullptr;
+  return sim::tryMoveInItemT<World, sim::ContainerWorldTraits<World>>(
+      world, hopperSource, dest, std::move(stack), slot, fromDirection);
 }
 
 ItemStack addItemToResolved(World &world, ContainerBlockEntity *source,
                             ResolvedContainerView &dest, ItemStack stack,
                             Direction fromDirection) {
-  if (!dest.valid() || stack.empty())
-    return stack;
-  const int size = dest.size();
-  for (int i = 0; i < size && !stack.empty(); ++i)
-    stack = tryMoveInItem(world, source, dest, std::move(stack), i,
-                          fromDirection);
-  return stack;
+  auto *hopperSource = (source && source->type == BlockEntityType::Hopper)
+                           ? static_cast<HopperBlockEntity *>(source)
+                           : nullptr;
+  return sim::addItemToResolvedT<World, sim::ContainerWorldTraits<World>>(
+      world, hopperSource, dest, std::move(stack), fromDirection);
 }
 
-bool isResolvedContainerFull(World &world, const ResolvedContainerView &view) {
-  if (!view.valid())
-    return true;
-  if (!view.second) {
-    if (view.first->isInventoryFull()) {
-      ++world.diagnostics().containerTickStats.cachedFullChecks;
-      return true;
-    }
-    return false;
-  }
-  if (view.first->isInventoryFull() && view.second->isInventoryFull()) {
-    ++world.diagnostics().containerTickStats.cachedFullChecks;
-    return true;
-  }
-  return false;
+[[maybe_unused]] bool isResolvedContainerFull(
+    World &world, const ResolvedContainerView &view) {
+  return sim::isResolvedContainerFullT<World, sim::ContainerWorldTraits<World>>(
+      world, view);
 }
 
-bool addItemFromWorldEntity(World &world, ContainerBlockEntity &dest,
-                            ItemEntity &itemEntity) {
-  if (itemEntity.isRemoved() || itemEntity.item.empty())
+[[maybe_unused]] bool addItemFromWorldEntity(World &world,
+                                             ContainerBlockEntity &dest,
+                                             ItemEntity &itemEntity) {
+  if (dest.type != BlockEntityType::Hopper)
     return false;
-  ResolvedContainerView view;
-  // Recover shared_ptr handle via World lookup when available.
-  view.first = world.containerEntity(dest.pos);
-  if (!view.first)
-    return false;
-  ItemStack copy = itemEntity.item;
-  ItemStack remainder =
-      addItemToResolved(world, nullptr, view, copy, Direction::Up);
-  if (remainder.empty()) {
-    itemEntity.item = {};
-    itemEntity.syncDataFields();
-    itemEntity.discard();
-    return true;
-  }
-  if (remainder.count != itemEntity.item.count) {
-    itemEntity.item = std::move(remainder);
-    itemEntity.syncDataFields();
-  }
-  return false;
+  return sim::addItemFromItemStackT<World, sim::ContainerWorldTraits<World>>(
+      world, static_cast<HopperBlockEntity &>(dest), itemEntity);
 }
 
 struct StorageContainerAdapter {
@@ -823,48 +533,6 @@ bool tryTakeFromStorage(World &world, HopperBlockEntity &destHopper,
   return false;
 }
 
-void unpackResolvedView(World &world, const ResolvedContainerView &view,
-                        ServerPlayer *opener = nullptr,
-                        bool skipCrafter = false) {
-  if (view.first &&
-      (!skipCrafter || view.first->type != BlockEntityType::Crafter)) {
-    view.first->unpackLootTable(world, opener);
-  }
-  if (view.second &&
-      (!skipCrafter || view.second->type != BlockEntityType::Crafter)) {
-    view.second->unpackLootTable(world, opener);
-  }
-}
-
-// 对应 ComposterBlock.InputContainer / addItem + setChanged（含 BLOCK_CHANGE 与 1500 事件）。
-bool composterTryInsertFromFace(World &world, Pos targetPos,
-                                const BlockState &targetState,
-                                Direction insertFace, const ItemStack &stack) {
-  if (!targetState.is(Blocks::COMPOSTER) || insertFace != Direction::Up ||
-      stack.empty() || !isCompostableItem(stack.id())) {
-    return false;
-  }
-  const int level = composterLevelOf(targetState);
-  if (level >= 7)
-    return false;
-  const float chance = composterChance(stack.id());
-  bool increased = false;
-  if ((level == 0 && chance > 0.0f) || world.random.nextDouble() < chance) {
-    const int nextLevel = level + 1;
-    const BlockState nextState =
-        targetState.with("level", std::to_string(nextLevel));
-    world.setBlock(targetPos, nextState, 3);
-    world.gameEvent(GameEventId::BlockChange, targetPos,
-                    GameEventContext::of(nextState));
-    world.updateNeighbourForOutputSignal(targetPos, targetState.block());
-    if (nextLevel == 7)
-      world.scheduleTick(targetPos, targetState.block(), 20);
-    increased = true;
-  }
-  world.levelEvent(LevelEvents::COMPOSTER_FILL, targetPos, increased ? 1 : 0);
-  return true;
-}
-
 // 对应 HopperBlockEntity.getEntityContainer：在目标格收集存活容器实体后随机抽选一个。
 ContainerEntity *pickRandomContainerEntityAt(World &world, Pos pos) {
   const Aabb box{static_cast<double>(pos.x), static_cast<double>(pos.y),
@@ -883,254 +551,29 @@ ContainerEntity *pickRandomContainerEntityAt(World &world, Pos pos) {
       world.random.nextInt(static_cast<int>(candidates.size())))];
 }
 
-bool hopperEjectItems(World &world, Pos pos, HopperBlockEntity &self) {
-  const Pos targetPos = pos.relative(self.facing);
-  const BlockState targetState = world.getBlock(targetPos);
-  const Direction fromDir = opposite(self.facing);
-  // Composter output insertion (ComposterBlock.getContainer: always non-null WorldlyContainer).
-  if (targetState.is(Blocks::COMPOSTER)) {
-    if (fromDir == Direction::Up && composterLevelOf(targetState) < 7) {
-      for (int slot = 0; slot < self.containerSize(); ++slot) {
-        const ItemStack &s = self.getItem(slot);
-        if (!s.empty() && isCompostableItem(s.id())) {
-          ItemStack taken = self.removeItem(slot, 1);
-          composterTryInsertFromFace(world, targetPos, targetState, fromDir,
-                                     taken);
-          self.setChanged(world);
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
-  ResolvedContainerView dest =
-      resolveContainerView(world, targetPos, true, false);
-  if (!dest.valid()) {
-    if (StorageContainerAdapter storage =
-            resolveStorageContainer(world, targetPos);
-        storage.valid()) {
-      for (int slot = 0; slot < self.containerSize(); ++slot) {
-        const ItemStack &slotStack = self.getItem(slot);
-        if (slotStack.empty())
-          continue;
-        ItemStack single = slotStack;
-        single.count = 1;
-        if (insertSingleIntoStorage(world, storage, single)) {
-          self.removeItem(slot, 1);
-          self.setChanged(world);
-          return true;
-        }
-      }
-      return false;
-    }
-    if (ContainerEntity *containerEntity =
-            pickRandomContainerEntityAt(world, targetPos)) {
-      if (containerEntity->isContainerFull())
-        return false;
-      for (int slot = 0; slot < self.containerSize(); ++slot) {
-        const ItemStack &slotStack = self.getItem(slot);
-        if (slotStack.empty())
-          continue;
-        const ItemStack original = slotStack;
-        ItemStack single = self.removeItem(slot, 1);
-        ItemStack remainder =
-            containerEntity->addItemToContainer(world, single);
-        if (remainder.empty()) {
-          self.setChanged(world);
-          return true;
-        }
-        self.setItem(slot, original);
-      }
-    }
-    return false;
-  }
-  unpackResolvedView(world, dest, nullptr, /*skipCrafter=*/true);
-  if (isResolvedContainerFull(world, dest))
-    return false;
-
-  for (int slot = 0; slot < self.containerSize(); ++slot) {
-    const ItemStack &slotStack = self.getItem(slot);
-    if (slotStack.empty())
-      continue;
-    const ItemStack original = slotStack;
-    ItemStack single = self.removeItem(slot, 1);
-    ItemStack remainder =
-        addItemToResolved(world, &self, dest, single, fromDir);
-    if (remainder.empty()) {
-      self.setChanged(world);
-      return true;
-    }
-    self.setItem(slot, original);
-  }
-  return false;
+[[maybe_unused]] bool hopperEjectItems(World &world, Pos pos,
+                                       HopperBlockEntity &self) {
+  return sim::hopperEjectItemsT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, self);
 }
 
-bool tryTakeInItemFromSlot(World &world, HopperBlockEntity &dest,
-                           const ResolvedContainerView &srcView, int slot,
-                           Direction direction) {
-  const int firstSize = srcView.first->containerSize();
-  ContainerBlockEntity &src =
-      slot < firstSize ? *srcView.first : *srcView.second;
-  const int localSlot = slot < firstSize ? slot : slot - firstSize;
-  const ItemStack &itemStack = src.getItem(localSlot);
-  if (!itemStack.empty() &&
-      canTakeItemFromContainer(dest, src, itemStack, localSlot, direction)) {
-    const ItemStack original = itemStack;
-    if (src.type == BlockEntityType::Crafter)
-      src.unpackLootTable(world, nullptr);
-    ItemStack single = src.removeItem(localSlot, 1);
-    ResolvedContainerView destView;
-    destView.first = world.containerEntity(dest.pos);
-    ItemStack remainder =
-        addItemToResolved(world, nullptr, destView, single, Direction::Up);
-    if (remainder.empty()) {
-      src.setChanged(world);
-      dest.setChanged(world);
-      return true;
-    }
-    src.setItem(localSlot, original);
-  }
-  return false;
+[[maybe_unused]] bool tryTakeInItemFromSlot(
+    World &world, HopperBlockEntity &dest, ResolvedContainerView &srcView,
+    int slot, Direction direction) {
+  return sim::tryTakeInItemFromSlotT<World, sim::ContainerWorldTraits<World>>(
+      world, dest, srcView, slot, direction);
 }
 
-bool hopperSuckInItems(World &world, HopperBlockEntity &self) {
-  const Pos abovePos = self.pos.relative(Direction::Up);
-  const BlockState aboveState = world.getBlock(abovePos);
-
-  // Composter extraction (ComposterBlock.OutputContainer):
-  // HopperBlockEntity.tryTakeInItemFromSlot removes from OutputContainer before
-  // attempting to insert into the hopper; SimpleContainer.removeItem invokes
-  // OutputContainer.setChanged(), which empties the block to level 0 and emits
-  // BLOCK_CHANGE even when insertion into the hopper subsequently fails.
-  if (aboveState.is(Blocks::COMPOSTER)) {
-    if (composterLevelOf(aboveState) == 8) {
-      const BlockState emptyState = aboveState.with("level", "0");
-      world.setBlock(abovePos, emptyState, 3);
-      world.gameEvent(GameEventId::BlockChange, abovePos,
-                      GameEventContext::of(emptyState));
-      world.updateNeighbourForOutputSignal(abovePos, aboveState.block());
-
-      ResolvedContainerView destView;
-      destView.first = world.containerEntity(self.pos);
-      ItemStack remainder = addItemToResolved(
-          world, nullptr, destView, itemStack("minecraft:bone_meal", 1),
-          Direction::Down);
-      if (remainder.empty()) {
-        self.setChanged(world);
-        return true;
-      }
-    }
-    return false;
-  }
-
-  ResolvedContainerView src =
-      resolveContainerView(world, abovePos, true, false);
-  if (src.valid()) {
-    unpackResolvedView(world, src, nullptr, /*skipCrafter=*/true);
-    bool allEmpty = src.first->isEmpty() &&
-                    (!src.second || src.second->isEmpty());
-    if (allEmpty) {
-      ++world.diagnostics().containerTickStats.cachedEmptyChecks;
-      return false;
-    }
-    if (src.first && !src.second &&
-        AbstractFurnaceBlockEntity::matchesType(src.first->type)) {
-      static constexpr std::array<int, 2> kFurnaceSlotsForDown{2, 1};
-      for (int slot : kFurnaceSlotsForDown) {
-        if (tryTakeInItemFromSlot(world, self, src, slot, Direction::Down))
-          return true;
-      }
-      return false;
-    }
-    const int size = src.size();
-    for (int i = 0; i < size; ++i) {
-      if (tryTakeInItemFromSlot(world, self, src, i, Direction::Down))
-        return true;
-    }
-    return false;
-  }
-  if (StorageContainerAdapter storage =
-          resolveStorageContainer(world, abovePos);
-      storage.valid()) {
-    return tryTakeFromStorage(world, self, storage);
-  }
-
-  // No container block at abovePos: check one random ContainerEntity at abovePos, else ItemEntities.
-  if (ContainerEntity *containerEntity =
-          pickRandomContainerEntityAt(world, abovePos)) {
-    if (containerEntity->isContainerEmpty())
-      return false;
-    ResolvedContainerView destView;
-    destView.first = world.containerEntity(self.pos);
-    for (int i = 0; i < containerEntity->containerSize(); ++i) {
-      const ItemStack &itemStack = containerEntity->getContainerItem(i);
-      if (itemStack.empty())
-        continue;
-      const ItemStack original = itemStack;
-      ItemStack single = containerEntity->removeContainerItem(i, 1);
-      ItemStack remainder =
-          addItemToResolved(world, nullptr, destView, single, Direction::Up);
-      if (remainder.empty()) {
-        containerEntity->setContainerChanged(world);
-        self.setChanged(world);
-        return true;
-      }
-      containerEntity->setContainerItem(i, original);
-    }
-    return false;
-  }
-
-  if (doesAboveBlockBlockHopperSuck(world, abovePos, aboveState))
-    return false;
-
-  const Aabb suckBox = hopperSuckAabbWorld(self.pos);
-  bool sucked = false;
-  world.forEachEntityInFlags(
-      suckBox, static_cast<std::uint8_t>(EntitySectionFlag::Item),
-      [&](Entity &entity) -> bool {
-        if (!entity.isItemEntity() || entity.isRemoved())
-          return true;
-        auto &itemEntity = static_cast<ItemEntity &>(entity);
-        if (itemEntity.item.empty())
-          return true;
-        if (addItemFromWorldEntity(world, self, itemEntity)) {
-          sucked = true;
-          return false;
-        }
-        return true;
-      });
-  return sucked;
+[[maybe_unused]] bool hopperSuckInItems(World &world, HopperBlockEntity &self) {
+  return sim::hopperSuckInItemsT<World, sim::ContainerWorldTraits<World>>(
+      world, self);
 }
 
 template <class F>
 bool hopperTryMoveItems(World &world, Pos pos, const BlockState &state,
                         HopperBlockEntity &self, F &&action) {
-  if (self.isOnCooldown())
-    return false;
-  if (state.getView("enabled", "true") != "true")
-    return false;
-  self.unpackLootTable(world, nullptr);
-
-  bool changed = false;
-  if (!self.isEmpty()) {
-    changed = hopperEjectItems(world, pos, self);
-  } else {
-    ++world.diagnostics().containerTickStats.cachedEmptyChecks;
-  }
-
-  if (!self.isInventoryFull()) {
-    changed |= action();
-  } else {
-    ++world.diagnostics().containerTickStats.cachedFullChecks;
-  }
-
-  if (changed) {
-    self.setCooldown(&world, 8);
-    self.setChanged(world);
-    return true;
-  }
-  return false;
+  return sim::hopperTryMoveItemsT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, self, std::forward<F>(action));
 }
 
 void attachSleepWatchers(World &world, Pos pos,
@@ -1232,50 +675,8 @@ bool hopperHasNearbyEntityContainer(World &world, Pos pos,
 Aabb shulkerProgressDeltaAabb(float size, Direction direction,
                               float progressFrom, float progressTo,
                               Vec3 position) noexcept {
-  const double s = static_cast<double>(size);
-  Aabb aabb{-s * 0.5, 0.0, -s * 0.5, s * 0.5, s, s * 0.5};
-  const Pos step = Pos{}.relative(direction);
-  const double maxMovement =
-      static_cast<double>(std::max(progressFrom, progressTo));
-  const double minMovement =
-      static_cast<double>(std::min(progressFrom, progressTo));
-  const double ex = step.x * maxMovement * s;
-  const double ey = step.y * maxMovement * s;
-  const double ez = step.z * maxMovement * s;
-  if (ex < 0.0)
-    aabb.minX += ex;
-  else if (ex > 0.0)
-    aabb.maxX += ex;
-  if (ey < 0.0)
-    aabb.minY += ey;
-  else if (ey > 0.0)
-    aabb.maxY += ey;
-  if (ez < 0.0)
-    aabb.minZ += ez;
-  else if (ez > 0.0)
-    aabb.maxZ += ez;
-  const double cx = -step.x * (1.0 + minMovement) * s;
-  const double cy = -step.y * (1.0 + minMovement) * s;
-  const double cz = -step.z * (1.0 + minMovement) * s;
-  if (cx < 0.0)
-    aabb.minX -= cx;
-  else if (cx > 0.0)
-    aabb.maxX -= cx;
-  if (cy < 0.0)
-    aabb.minY -= cy;
-  else if (cy > 0.0)
-    aabb.maxY -= cy;
-  if (cz < 0.0)
-    aabb.minZ -= cz;
-  else if (cz > 0.0)
-    aabb.maxZ -= cz;
-  aabb.minX += position.x;
-  aabb.maxX += position.x;
-  aabb.minY += position.y;
-  aabb.maxY += position.y;
-  aabb.minZ += position.z;
-  aabb.maxZ += position.z;
-  return aabb;
+  return sim::shulkerProgressDeltaAabb(size, direction, progressFrom,
+                                       progressTo, position);
 }
 
 void shulkerBoxDoNeighborUpdates(World &world, Pos pos,
@@ -1402,6 +803,86 @@ const CookingRecipe *matchFurnaceCookingRecipe(
 
 } // namespace
 
+namespace detail {
+
+bool tryEjectIntoExtraTargetsWorld(World &world, Pos /*pos*/,
+                                   HopperBlockEntity &self, Pos targetPos,
+                                   Direction /*fromDir*/) {
+  if (StorageContainerAdapter storage =
+          resolveStorageContainer(world, targetPos);
+      storage.valid()) {
+    for (int slot = 0; slot < self.containerSize(); ++slot) {
+      const ItemStack &slotStack = self.getItem(slot);
+      if (slotStack.empty())
+        continue;
+      ItemStack single = slotStack;
+      single.count = 1;
+      if (insertSingleIntoStorage(world, storage, single)) {
+        self.removeItem(slot, 1);
+        self.setChanged(world);
+        return true;
+      }
+    }
+    return false;
+  }
+  if (ContainerEntity *containerEntity =
+          pickRandomContainerEntityAt(world, targetPos)) {
+    if (containerEntity->isContainerFull())
+      return false;
+    for (int slot = 0; slot < self.containerSize(); ++slot) {
+      const ItemStack &slotStack = self.getItem(slot);
+      if (slotStack.empty())
+        continue;
+      const ItemStack original = slotStack;
+      ItemStack single = self.removeItem(slot, 1);
+      ItemStack remainder = containerEntity->addItemToContainer(world, single);
+      if (remainder.empty()) {
+        self.setChanged(world);
+        return true;
+      }
+      self.setItem(slot, original);
+    }
+  }
+  return false;
+}
+
+std::optional<bool> trySuckFromExtraTargetsWorld(World &world,
+                                                 HopperBlockEntity &self,
+                                                 Pos abovePos) {
+  if (StorageContainerAdapter storage =
+          resolveStorageContainer(world, abovePos);
+      storage.valid()) {
+    return tryTakeFromStorage(world, self, storage);
+  }
+
+  if (ContainerEntity *containerEntity =
+          pickRandomContainerEntityAt(world, abovePos)) {
+    if (containerEntity->isContainerEmpty())
+      return false;
+    ResolvedContainerView destView;
+    destView.first = world.containerEntity(self.pos);
+    for (int i = 0; i < containerEntity->containerSize(); ++i) {
+      const ItemStack &itemStack = containerEntity->getContainerItem(i);
+      if (itemStack.empty())
+        continue;
+      const ItemStack original = itemStack;
+      ItemStack single = containerEntity->removeContainerItem(i, 1);
+      ItemStack remainder =
+          addItemToResolved(world, nullptr, destView, single, Direction::Up);
+      if (remainder.empty()) {
+        containerEntity->setContainerChanged(world);
+        self.setChanged(world);
+        return true;
+      }
+      containerEntity->setContainerItem(i, original);
+    }
+    return false;
+  }
+  return std::nullopt;
+}
+
+} // namespace detail
+
 // ---------------------------------------------------------------------------
 // ContainerBlockEntity
 // ---------------------------------------------------------------------------
@@ -1497,28 +978,13 @@ void ContainerBlockEntity::markMutated() {
 void ContainerBlockEntity::refreshSummary() const {
   if (cachedSummaryMod_ == modCount)
     return;
-  int occupied = 0;
-  int full = 0;
-  float fillSum = 0.0f;
-  for (const auto &s : items) {
-    if (s.empty())
-      continue;
-    ++occupied;
-    const int maxS = std::max(1, maxStackSize(s));
-    if (s.count >= maxS)
-      ++full;
-    fillSum += static_cast<float>(s.count) / static_cast<float>(maxS);
-  }
-  cachedOccupied_ = occupied;
-  cachedFullCount_ = full;
-  cachedEmpty_ = (occupied == 0);
-  cachedFull_ = (full == static_cast<int>(items.size()));
-  if (occupied == 0 || items.empty()) {
-    cachedSignal_ = 0;
-  } else {
-    const float avg = fillSum / static_cast<float>(items.size());
-    cachedSignal_ = static_cast<int>(std::floor(avg * 14.0f)) + 1;
-  }
+  const sim::ContainerSummary summary =
+      sim::computeContainerSummary(items, maxStackSize());
+  cachedOccupied_ = summary.occupied;
+  cachedFullCount_ = summary.fullCount;
+  cachedEmpty_ = summary.empty;
+  cachedFull_ = summary.full;
+  cachedSignal_ = summary.comparatorSignal;
   cachedSummaryMod_ = modCount;
 }
 
@@ -1629,13 +1095,13 @@ bool ContainerBlockEntity::canPlaceItem(int slot,
     return false;
   }
   if (AbstractFurnaceBlockEntity::matchesType(type)) {
-    if (slot == 2)
+    if (!sim::containerCanPlaceItemBasic(sim::ContainerKind::Furnace, slot,
+                                         stack)) {
       return false;
-    if (slot != 1)
-      return true;
-    const ItemStack &fuelSlot = getItem(1);
-    return isFuelItem(stack) ||
-           (stack.is(Items::BUCKET) && !fuelSlot.is(Items::BUCKET));
+    }
+    if (slot == 1 && stack.is(Items::BUCKET))
+      return !getItem(1).is(Items::BUCKET);
+    return true;
   }
   if (type == BlockEntityType::Crafter) {
     if (slot < 0 || slot >= 9)
@@ -1661,14 +1127,8 @@ bool ContainerBlockEntity::canPlaceItem(int slot,
     return true;
   }
   if (type == BlockEntityType::ShulkerBox) {
-    const Item *it = stack.item();
-    const Block *blk = it ? it->primaryBlock() : nullptr;
-    if (blk && blk->isShulkerBox())
-      return false;
-    const std::string_view id = stack.id();
-    if (id == "minecraft:shulker_box" || id.ends_with("_shulker_box"))
-      return false;
-    return true;
+    return sim::containerCanPlaceItemBasic(sim::ContainerKind::ShulkerBox, slot,
+                                           stack);
   }
   (void)slot;
   (void)stack;
@@ -1718,51 +1178,16 @@ void ContainerBlockEntity::setChanged(World &world) {
 // DispenserBlockEntity
 // ---------------------------------------------------------------------------
 int DispenserBlockEntity::getRandomSlot(World &world) {
-  unpackLootTable(world, nullptr);
-  int chosen = -1;
-  int replaceOdds = 1;
-  for (int i = 0; i < containerSize(); ++i) {
-    if (!items[static_cast<std::size_t>(i)].empty() &&
-        world.random.nextInt(replaceOdds++) == 0) {
-      chosen = i;
-    }
-  }
-  return chosen;
+  return sim::dispenserGetRandomSlotHandleT<World,
+                                            sim::ContainerWorldTraits<World>>(
+      world, *this);
 }
 
 ItemStack DispenserBlockEntity::insertItem(World &world,
                                            const ItemStack &stack) {
-  if (stack.empty())
-    return {};
-  ItemStack remaining = stack;
-  const int maxS = maxStackSize(remaining);
-  bool changed = false;
-  // Matches DispenserBlockEntity.insertItem (DispenserBlockEntity.java:48-70):
-  // single ascending pass over slots 0..8, filling the first empty slot or
-  // merging into a matching stack encountered in slot order.
-  for (int i = 0; i < containerSize() && !remaining.empty(); ++i) {
-    ItemStack &slot = items[static_cast<std::size_t>(i)];
-    if (slot.empty() || slot.isSameItemSameComponents(remaining)) {
-      const int currentCount = slot.empty() ? 0 : slot.count;
-      const int transferCount = std::min(remaining.count, maxS - currentCount);
-      if (transferCount > 0) {
-        if (slot.empty()) {
-          slot = remaining;
-          slot.count = transferCount;
-        } else {
-          slot.count += transferCount;
-        }
-        remaining.count -= transferCount;
-        if (remaining.count <= 0)
-          remaining = {};
-        markMutated();
-        changed = true;
-      }
-    }
-  }
-  if (changed)
-    setChanged(world);
-  return remaining;
+  return sim::dispenserInsertItemHandleT<World,
+                                           sim::ContainerWorldTraits<World>>(
+      world, *this, stack);
 }
 
 // ---------------------------------------------------------------------------
@@ -1866,23 +1291,16 @@ void HopperBlockEntity::sleepOnlyCurrentTick(World &world) {
 // Classification & Construction
 // ---------------------------------------------------------------------------
 bool isAnyChestBlock(const BlockState &state) {
-  return state.block().isChest();
+  return sim::isChestBlockState(state);
 }
 
 bool canChestsConnect(const World &world, const BlockState &a,
                       const BlockState &b) {
-  if (a.sameBlock(b))
-    return true;
-  return world.hasTag(a, BlockTag::CopperChests) &&
-         world.hasTag(b, BlockTag::CopperChests);
+  return sim::ContainerWorldTraits<World>::canChestsConnect(world, a, b);
 }
 
 bool canChestsConnect(const BlockState &a, const BlockState &b) {
-  if (a.sameBlock(b))
-    return true;
-  const auto tags = vanillaTagBundle();
-  return tags->hasTag(a, BlockTag::CopperChests) &&
-         tags->hasTag(b, BlockTag::CopperChests);
+  return sim::canChestsConnectStates(a, b);
 }
 
 // ---------------------------------------------------------------------------
@@ -1896,11 +1314,8 @@ void ensureContainerBlockEntity(World &world, Pos pos,
 
 void dropContainerContents(World &world, Pos pos,
                            ContainerBlockEntity &entity) {
-  for (int i = 0; i < entity.containerSize(); ++i) {
-    ItemStack stack = entity.removeItemNoUpdate(i);
-    if (!stack.empty())
-      dropItemStackScattered(world, pos, std::move(stack));
-  }
+  sim::dropContainerContentsT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, entity);
 }
 
 Aabb ShulkerBoxBlockEntity::getBoundingBox(
@@ -2038,107 +1453,8 @@ void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
     auto furnace = blockEntityCast<AbstractFurnaceBlockEntity>(slot.entity);
     if (!furnace)
       return;
-    bool changed = false;
-    bool wasLit = false;
-    bool isLit = false;
-    if (furnace->litTimeRemaining > 0) {
-      wasLit = true;
-      --furnace->litTimeRemaining;
-      isLit = furnace->litTimeRemaining > 0;
-    }
-    ItemStack fuel = furnace->getItem(1);
-    ItemStack ingredient = furnace->getItem(0);
-    const bool hasIngredient = !ingredient.empty();
-    const bool hasFuel = !fuel.empty();
-    if (isLit || (hasFuel && hasIngredient)) {
-      if (hasIngredient) {
-        const CookingRecipe *recipe =
-            matchFurnaceCookingRecipe(*furnace, ingredient);
-        auto canBurn = [&](const ItemStack &burnResult) {
-          if (burnResult.empty())
-            return false;
-          const ItemStack &resultSlot = furnace->getItem(2);
-          if (resultSlot.empty())
-            return true;
-          if (!resultSlot.isSameItemSameComponents(burnResult))
-            return false;
-          const int maxResultCount = furnace->maxStackSize(burnResult);
-          return resultSlot.count + burnResult.count <= maxResultCount;
-        };
-        if (recipe) {
-          if (canBurn(recipe->result)) {
-            if (!isLit) {
-              int newLitTime = itemFuelBurnTime(fuel);
-              if (furnace->type == BlockEntityType::BlastFurnace ||
-                  furnace->type == BlockEntityType::Smoker) {
-                newLitTime /= 2;
-              }
-              furnace->litTimeRemaining = newLitTime;
-              furnace->litTotalTime = newLitTime;
-              if (newLitTime > 0) {
-                const Item *fuelItem = fuel.item();
-                --fuel.count;
-                if (fuel.count <= 0) {
-                  const std::string_view remId =
-                      fuelItem ? fuelItem->craftingRemainderItem()
-                               : std::string_view{};
-                  furnace->setItem(
-                      1, remId.empty() ? ItemStack{}
-                                       : itemStack(std::string(remId), 1));
-                } else {
-                  furnace->setItem(1, fuel);
-                }
-                isLit = true;
-                changed = true;
-              }
-            }
-            if (isLit) {
-              if (furnace->cookingTotalTime <= 0)
-                furnace->cookingTotalTime = recipe->cookingTime;
-              ++furnace->cookingTimer;
-              if (furnace->cookingTimer == furnace->cookingTotalTime) {
-                furnace->cookingTimer = 0;
-                furnace->cookingTotalTime = recipe->cookingTime;
-                ItemStack resultSlot = furnace->getItem(2);
-                if (resultSlot.empty()) {
-                  furnace->setItem(2, recipe->result);
-                } else {
-                  resultSlot.count += recipe->result.count;
-                  furnace->setItem(2, resultSlot);
-                }
-                if (ingredient.is(Items::WET_SPONGE) &&
-                    furnace->getItem(1).is(Items::BUCKET)) {
-                  furnace->setItem(1, itemStack(Items::WATER_BUCKET, 1));
-                }
-                --ingredient.count;
-                // Avoid resetting cookingTimer/total via setItem(0) when remaining > 0;
-                // cookingTimer is already 0 and cookingTotalTime already set above.
-                furnace->setItem(0, ingredient.count > 0 ? ingredient : ItemStack{});
-                int &used = furnace->recipesUsed[recipe->id];
-                used = static_cast<int>(static_cast<std::uint32_t>(used) + 1u);
-                changed = true;
-              }
-            } else {
-              furnace->cookingTimer = 0;
-            }
-          } else {
-            furnace->cookingTimer = 0;
-          }
-        }
-      } else {
-        furnace->cookingTimer = 0;
-      }
-    } else if (furnace->cookingTimer > 0) {
-      furnace->cookingTimer =
-          std::clamp(furnace->cookingTimer - 2, 0, furnace->cookingTotalTime);
-    }
-
-    if (wasLit != isLit) {
-      changed = true;
-      world.setBlock(pos, state.with("lit", isLit ? "true" : "false"), 3);
-    }
-    if (changed)
-      furnace->setChanged(world);
+    sim::furnaceServerTickT<World, sim::ContainerWorldTraits<World>>(
+        world, pos, state, *furnace);
     return;
   }
   if (state.block().isShulkerBox()) {
@@ -2155,25 +1471,19 @@ void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
   if (!hopper)
     return;
   ++stats.activeTicks;
-  hopper->facing = directionFromString(state.getView("facing", "down"));
   const int prevCooldown = hopper->cooldownTime;
-  hopper->setCooldown(nullptr, hopper->cooldownTime - 1);
-  hopper->tickedGameTime = now;
-  if (!hopper->isOnCooldown()) {
-    hopper->setCooldown(nullptr, 0);
-    const bool moved = hopperTryMoveItems(world, pos, state, *hopper, [&] {
-      return hopperSuckInItems(world, *hopper);
-    });
-    if (!moved) {
-      ++stats.cachedNoOpTransfers;
-      const bool enabled = state.getView("enabled", "true") == "true";
-      if (slot.sleepMode == ContainerSleepMode::Active &&
-          !hopper->isOnCooldown() &&
-          (!enabled ||
-           !hopperHasNearbyEntityContainer(world, pos, state, *hopper))) {
-        attachSleepWatchers(world, pos, hopper, enabled);
-        hopper->sleepIndefinite(world);
-      }
+  const sim::HopperTickStatus tickStatus =
+      sim::hopperPushItemsTickT<World, sim::ContainerWorldTraits<World>>(
+          world, pos, state, *hopper, now);
+  if (tickStatus == sim::HopperTickStatus::NoOp) {
+    ++stats.cachedNoOpTransfers;
+    const bool enabled = state.getView("enabled", "true") == "true";
+    if (slot.sleepMode == ContainerSleepMode::Active &&
+        !hopper->isOnCooldown() &&
+        (!enabled ||
+         !hopperHasNearbyEntityContainer(world, pos, state, *hopper))) {
+      attachSleepWatchers(world, pos, hopper, enabled);
+      hopper->sleepIndefinite(world);
     }
   }
   if (prevCooldown > 0 && hopper->cooldownTime != prevCooldown &&
@@ -2290,35 +1600,14 @@ ResolvedContainerView resolveContainerView(World &world, Pos pos,
 }
 
 int containerComparatorSignal(World &world, Pos pos, const BlockState &state) {
-  ResolvedContainerView view = resolveContainerView(world, pos, false, true);
-  if (!view.valid())
-    return 0;
-  (void)state;
-  if (!view.second)
-    return view.first->singleContainerComparatorSignal();
-
-  float fillSum = 0.0f;
-  int occupied = 0;
-  const int totalSize = view.size();
-  for (int i = 0; i < totalSize; ++i) {
-    const ItemStack &s = view.getItem(i);
-    if (!s.empty()) {
-      ++occupied;
-      fillSum += static_cast<float>(s.count) /
-                 static_cast<float>(effectiveMaxStack(s));
-    }
-  }
-  if (occupied == 0 || totalSize == 0)
-    return 0;
-  const float avg = fillSum / static_cast<float>(totalSize);
-  return static_cast<int>(std::floor(avg * 14.0f)) + 1;
+  return sim::containerComparatorSignalT<World,
+                                           sim::ContainerWorldTraits<World>>(
+      world, pos, state);
 }
 
 int trappedChestSignal(const World &world, Pos pos) {
-  auto entity = world.containerEntity(pos);
-  if (!entity || entity->type != BlockEntityType::TrappedChest)
-    return 0;
-  return std::clamp(entity->openCount, 0, 15);
+  return sim::trappedChestSignalT<World, sim::ContainerWorldTraits<World>>(
+      world, pos);
 }
 
 namespace {
@@ -2474,173 +1763,80 @@ void containerRecheckOpen(World &world, Pos pos, const BlockState &state) {
 // Double-Chest & Placement Helpers
 // ---------------------------------------------------------------------------
 Direction chestConnectedDirection(const BlockState &state) {
-  const Direction facing =
-      directionFromString(state.getView("facing", "north"));
-  return state.getView("type", "single") == "left"
-             ? horizontalClockWise(facing)
-             : horizontalCounterClockWise(facing);
+  return sim::chestConnectedDir(state);
 }
 
 Pos chestConnectedBlockPos(Pos pos, const BlockState &state) {
-  return pos.relative(chestConnectedDirection(state));
+  return sim::chestConnectedPos(pos, state);
 }
-
-namespace {
-std::optional<Direction> candidateChestPartnerFacing(const World &world,
-                                                     Pos pos, Direction dir,
-                                                     const BlockState &base) {
-  const BlockState neighbour = world.getBlock(pos.relative(dir));
-  if (canChestsConnect(world, base, neighbour) &&
-      neighbour.getView("type", "single") == "single") {
-    return directionFromString(neighbour.getView("facing", "north"));
-  }
-  return std::nullopt;
-}
-} // namespace
 
 BlockState chestPlacementState(World &world, Pos pos, const BlockState &base,
                                Direction playerHorizontal, Direction clickedFace,
                                bool sneaking) {
-  std::string_view type = "single";
-  Direction facing = opposite(playerHorizontal);
-  const bool horizontalFace = clickedFace == Direction::North ||
-                              clickedFace == Direction::South ||
-                              clickedFace == Direction::West ||
-                              clickedFace == Direction::East;
-  if (horizontalFace && sneaking) {
-    auto nf = candidateChestPartnerFacing(world, pos, opposite(clickedFace),
-                                          base);
-    if (nf &&
-        (*nf == Direction::North || *nf == Direction::South) !=
-            (clickedFace == Direction::North ||
-             clickedFace == Direction::South)) {
-      facing = *nf;
-      type = (horizontalCounterClockWise(facing) == opposite(clickedFace))
-                 ? "right"
-                 : "left";
-    }
-  }
-  if (type == "single" && !sneaking) {
-    if (candidateChestPartnerFacing(world, pos, horizontalClockWise(facing),
-                                    base) == facing) {
-      type = "left";
-    } else if (candidateChestPartnerFacing(
-                   world, pos, horizontalCounterClockWise(facing), base) ==
-               facing) {
-      type = "right";
-    }
-  }
-  BlockState placed =
-      base.with("facing", directionName(facing)).with("type", type);
-  // 对应 CopperChestBlock.getLeastOxidizedChestOfConnectedBlocks：
-  // 放置铜箱子成双箱前先解析最低氧化阶段并消除单侧打蜡冲突。
-  if (type != "single" && world.hasTag(placed, BlockTag::CopperChests)) {
-    const BlockState connectedState =
-        world.getBlock(chestConnectedBlockPos(pos, placed));
-    if (world.hasTag(connectedState, BlockTag::CopperChests)) {
-      const Block *placedBlock = &placed.block();
-      const Block *connectedBlock = &connectedState.block();
-      const auto stageA = copperWeatherStage(*placedBlock);
-      const auto stageB = copperWeatherStage(*connectedBlock);
-      if (stageA && stageB) {
-        if (isWaxedCopper(*placedBlock) != isWaxedCopper(*connectedBlock)) {
-          if (const Block *unwaxed = copperUnwaxed(*placedBlock))
-            placedBlock = unwaxed;
-          if (const Block *unwaxed = copperUnwaxed(*connectedBlock))
-            connectedBlock = unwaxed;
-        }
-        const Block *leastOxidized =
-            static_cast<int>(*stageA) <= static_cast<int>(*stageB)
-                ? placedBlock
-                : connectedBlock;
-        BlockState resolved = leastOxidized->defaultState();
-        for (const auto &prop :
-             placed.block().stateDefinition().properties()) {
-          if (resolved.hasProperty(prop.name()))
-            resolved = resolved.with(prop.name(), placed.getView(prop.name()));
-        }
-        return resolved;
-      }
-    }
-  }
-  return placed;
+  return sim::chestPlacementStateT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, base, playerHorizontal, clickedFace, sneaking);
 }
 
 BlockState barrelPlacementState(const BlockState &base,
                                 Direction primaryLookDir) {
-  return base.with("facing", directionName(opposite(primaryLookDir)));
+  return sim::barrelPlacementStateT(base, primaryLookDir);
 }
 
 BlockState dispenserPlacementState(const BlockState &base,
                                    Direction primaryLookDir) {
-  return base.with("facing", directionName(opposite(primaryLookDir)));
+  return sim::dispenserPlacementStateT(base, primaryLookDir);
 }
 
 BlockState hopperPlacementState(World &, Pos, const BlockState &base,
                                 Direction clickedFace) {
-  Direction placeFacing = opposite(clickedFace);
-  if (placeFacing == Direction::Up)
-    placeFacing = Direction::Down;
-  return base.with("facing", directionName(placeFacing))
-      .with("enabled", "true");
+  return sim::hopperPlacementStateT(base, clickedFace);
 }
 
 // ---------------------------------------------------------------------------
 // BlockBehaviour Callbacks
 // ---------------------------------------------------------------------------
 void chestOnPlace(World &world, Pos pos, const BlockState &state,
-                  const BlockState &, bool) {
-  ensureContainerBlockEntity(world, pos, state);
+                  const BlockState &oldState, bool movedByPiston) {
+  sim::chestOnPlaceT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, oldState, movedByPiston);
 }
 
 void chestAffectRemoval(World &world, Pos pos, const BlockState &state,
-                        bool) {
-  world.updateNeighbourForOutputSignal(pos, state.block());
+                        bool movedByPiston) {
+  sim::chestAffectRemovalT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, movedByPiston);
 }
 
 BlockState chestUpdateShape(World &world, Pos pos, const BlockState &state,
                             Direction direction, Pos neighborPos,
                             const BlockState &neighbor) {
-  return mechanism_sim::chestUpdateShapeT(world, pos, state, direction,
-                                          neighborPos, neighbor);
+  return sim::chestUpdateShapeT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, direction, neighborPos, neighbor);
 }
 
 void chestTick(World &world, Pos pos, const BlockState &state, Random &) {
-  containerRecheckOpen(world, pos, state);
+  sim::chestTickT<World, sim::ContainerWorldTraits<World>>(world, pos, state);
 }
 
 void barrelOnPlace(World &world, Pos pos, const BlockState &state,
-                   const BlockState &, bool) {
-  ensureContainerBlockEntity(world, pos, state);
+                   const BlockState &oldState, bool movedByPiston) {
+  sim::barrelOnPlaceT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, oldState, movedByPiston);
 }
 
 void barrelAffectRemoval(World &world, Pos pos, const BlockState &state,
-                         bool) {
-  world.updateNeighbourForOutputSignal(pos, state.block());
+                         bool movedByPiston) {
+  sim::barrelAffectRemovalT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, movedByPiston);
 }
 
 void barrelTick(World &world, Pos pos, const BlockState &state, Random &) {
-  if (state.is(Blocks::BARREL))
-    containerRecheckOpen(world, pos, state);
+  sim::barrelTickT<World, sim::ContainerWorldTraits<World>>(world, pos, state);
 }
 
 bool shulkerBoxCanOpen(World &world, Pos pos, const BlockState &state) {
-  if (auto box = shulkerBoxEntityAt(world, pos)) {
-    if (box->animationStatus != ShulkerAnimationStatus::Closed)
-      return true;
-  }
-  const Direction facing = directionFromString(state.getView("facing", "up"));
-  Aabb box = shulkerProgressDeltaAabb(
-      1.0f, facing, 0.0f, 0.5f,
-      Vec3{pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5});
-  constexpr double eps = 1.0e-6;
-  box.minX += eps;
-  box.minY += eps;
-  box.minZ += eps;
-  box.maxX -= eps;
-  box.maxY -= eps;
-  box.maxZ -= eps;
-  return world.noCollision(nullptr, box);
+  return sim::shulkerBoxCanOpenT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state);
 }
 
 VoxelShape shulkerBoxCollisionShape(World &world, Pos pos,
@@ -2654,29 +1850,33 @@ VoxelShape shulkerBoxCollisionShape(World &world, Pos pos,
 }
 
 void shulkerBoxOnPlace(World &world, Pos pos, const BlockState &state,
-                       const BlockState &, bool) {
-  ensureContainerBlockEntity(world, pos, state);
+                       const BlockState &oldState, bool movedByPiston) {
+  sim::shulkerBoxOnPlaceT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, oldState, movedByPiston);
 }
 
 void shulkerBoxAffectRemoval(World &world, Pos pos, const BlockState &state,
-                             bool) {
-  world.updateNeighbourForOutputSignal(pos, state.block());
+                             bool movedByPiston) {
+  sim::shulkerBoxAffectRemovalT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, movedByPiston);
 }
 
 void dispenserOnPlace(World &world, Pos pos, const BlockState &state,
-                      const BlockState &, bool) {
-  ensureContainerBlockEntity(world, pos, state);
+                      const BlockState &oldState, bool movedByPiston) {
+  sim::dispenserOnPlaceT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, oldState, movedByPiston);
 }
 
 void dispenserAffectRemoval(World &world, Pos pos, const BlockState &state,
-                            bool) {
-  world.updateNeighbourForOutputSignal(pos, state.block());
+                            bool movedByPiston) {
+  sim::dispenserAffectRemovalT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, movedByPiston);
 }
 
 void dispenserNeighborChanged(World &world, Pos pos, const BlockState &state,
                               const BlockRef &source, bool movedByPiston) {
-  mechanism_sim::dispenserNeighborChangedT(world, pos, state, source,
-                                           movedByPiston);
+  sim::dispenserNeighborChangedT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, source, movedByPiston);
 }
 
 namespace {
@@ -2695,33 +1895,6 @@ ItemStack consumeDispensedItem(const DispenseSource &source, const Item &item,
   --stack.count;
   source.world.log.push_back({std::string(logEvent), source.pos, item.name()});
   return stack.count > 0 ? stack : ItemStack{};
-}
-
-bool canLightFlameTarget(const World &world, const BlockState &state) {
-  if (!(world.hasTag(state, BlockTag::Campfires) ||
-        world.hasTag(state, BlockTag::Candles) ||
-        world.hasTag(state, BlockTag::CandleCakes)))
-    return false;
-  if (state.block().isWaterloggedHost() && waterloggedOf(state))
-    return false;
-  return !litOf(state);
-}
-
-bool canSurviveFireAt(World &world, Pos p, bool soul) {
-  if (soul) {
-    return world.hasTag(world.getBlock(p.relative(Direction::Down)),
-                        BlockTag::SoulFireBaseBlocks);
-  }
-  const Pos below = p.relative(Direction::Down);
-  const BlockState belowState = world.getBlock(below);
-  if (faceSturdy(world, below, belowState, Direction::Up))
-    return true;
-  for (Direction d : {Direction::Down, Direction::Up, Direction::North,
-                      Direction::South, Direction::West, Direction::East}) {
-    if (world.getBlock(p.relative(d)).block().metadata().ignitedByLava)
-      return true;
-  }
-  return false;
 }
 
 bool isPortalPlacementAt(World &world, Pos pos, Direction forwardDirection) {
@@ -2754,68 +1927,14 @@ bool isPortalPlacementAt(World &world, Pos pos, Direction forwardDirection) {
 
 ItemStack dispenseTnt(const DispenseSource &source, const Item &item,
                       ItemStack stack) {
-  if (!source.world.rules.tntExplodes) {
-    emitDispenseEvents(source.world, source.pos, source.facing,
-                       LevelEvents::SOUND_DISPENSER_FAIL);
-    return stack;
-  }
-  const Pos target = source.pos.relative(source.facing);
-  source.world.spawnPrimedTnt(
-      {target.x + 0.5, static_cast<double>(target.y), target.z + 0.5});
-  source.world.playSound("minecraft:entity.tnt.primed", SoundSource::Blocks,
-                         target, 1.0f, 1.0f);
-  source.world.gameEvent(GameEventId::EntityPlace, target);
-  emitDispenseEvents(source.world, source.pos, source.facing,
-                     LevelEvents::SOUND_DISPENSER_DISPENSE);
-  return consumeDispensedItem(source, item, std::move(stack), "dispense_tnt");
+  return sim::dispenseTntT<World, sim::ContainerWorldTraits<World>>(
+      source.world, source.pos, source.facing, item, std::move(stack));
 }
 
 ItemStack dispenseFlintAndSteel(const DispenseSource &source, const Item &,
                                 ItemStack stack) {
-  const Pos target = source.pos.relative(source.facing);
-  if (!source.world.isLoaded(target)) {
-    emitDispenseEvents(source.world, source.pos, source.facing,
-                       LevelEvents::SOUND_DISPENSER_FAIL);
-    return stack;
-  }
-  const BlockState targetState = source.world.getBlock(target);
-  bool success = false;
-  if (isAirState(targetState)) {
-    const bool soul = canSurviveFireAt(source.world, target, true);
-    if (soul || canSurviveFireAt(source.world, target, false) ||
-        isPortalPlacementAt(source.world, target, source.facing)) {
-      source.world.setBlock(
-          target,
-          soul ? Blocks::SOUL_FIRE.defaultState() : Blocks::FIRE.defaultState(),
-          3);
-      source.world.gameEvent(GameEventId::BlockPlace, target,
-                             GameEventContext::of(source.state));
-      stack.hurtAndBreak(1, false, &source.world.random);
-      source.world.log.push_back(
-          {"dispense_fire", source.pos,
-           soul ? "minecraft:soul_fire" : "minecraft:fire"});
-      success = true;
-    }
-  } else if (canLightFlameTarget(source.world, targetState)) {
-    source.world.setBlock(target, targetState.with("lit", "true"), 3);
-    source.world.gameEvent(GameEventId::BlockChange, target,
-                           GameEventContext::of(source.state));
-    stack.hurtAndBreak(1, false, &source.world.random);
-    source.world.log.push_back(
-        {"dispense_ignite_block", source.pos, targetState.name()});
-    success = true;
-  } else if (targetState.is(Blocks::TNT)) {
-    if (source.world.primeTntBlock(target)) {
-      stack.hurtAndBreak(1, false, &source.world.random);
-      source.world.log.push_back(
-          {"dispense_ignite_tnt", source.pos, "minecraft:tnt"});
-      success = true;
-    }
-  }
-  emitDispenseEvents(source.world, source.pos, source.facing,
-                     success ? LevelEvents::SOUND_DISPENSER_DISPENSE
-                             : LevelEvents::SOUND_DISPENSER_FAIL);
-  return stack;
+  return sim::dispenseFlintAndSteelT<World, sim::ContainerWorldTraits<World>>(
+      source.world, source.pos, source.state, source.facing, std::move(stack));
 }
 
 ItemStack dispenseBoneMeal(const DispenseSource &source, const Item &item,
@@ -2845,27 +1964,16 @@ ItemStack dispenseBoneMeal(const DispenseSource &source, const Item &item,
 
 ItemStack dispenseFluidBucket(const DispenseSource &source, const Item &item,
                               ItemStack stack, const Fluid &fluid) {
-  const Pos target = source.pos.relative(source.facing);
-  if (tryPlaceFluidFromBucket(source.world, target, fluid)) {
-    source.world.log.push_back({"dispense_bucket", source.pos, item.name()});
-    return consumeDispenseRemainder(source.world, source.pos, source.facing,
-                                    source.entity, std::move(stack),
-                                    itemStack(Items::BUCKET, 1));
-  }
-  return defaultDispenseItemBehavior(source, item, std::move(stack));
+  return sim::dispenseFluidBucketT<World, sim::ContainerWorldTraits<World>>(
+      source.world, source.pos, source.facing, source.entity, item,
+      std::move(stack), fluid);
 }
 
 ItemStack dispenseEmptyBucket(const DispenseSource &source, const Item &item,
                               ItemStack stack) {
-  const Pos target = source.pos.relative(source.facing);
-  if (const Item *picked = tryPickupFluidWithBucket(source.world, target)) {
-    source.world.gameEvent(GameEventId::FluidPickup, target);
-    source.world.log.push_back({"dispense_pickup", source.pos, picked->name()});
-    return consumeDispenseRemainder(source.world, source.pos, source.facing,
-                                    source.entity, std::move(stack),
-                                    itemStack(*picked, 1));
-  }
-  return defaultDispenseItemBehavior(source, item, std::move(stack));
+  return sim::dispenseEmptyBucketT<World, sim::ContainerWorldTraits<World>>(
+      source.world, source.pos, source.facing, source.entity, item,
+      std::move(stack));
 }
 
 ItemStack dispenseSolidBucket(const DispenseSource &source, const Item &item,
@@ -2954,39 +2062,8 @@ std::shared_ptr<Entity> configureDispenserSpawnedEntity(
 
 ItemStack dispenseMinecart(const DispenseSource &source, const Item &item,
                            ItemStack stack) {
-  const Pos target = source.pos.relative(source.facing);
-  const BlockState front = source.world.getBlock(target);
-  double yOffset = 0.0;
-  bool placeCart = false;
-  if (isRailBlock(front)) {
-    yOffset = railShapeIsSlope(railShapeOf(front)) ? 0.6 : 0.1;
-    placeCart = true;
-  } else if (isAirState(front)) {
-    const BlockState below =
-        source.world.getBlock(target.relative(Direction::Down));
-    if (isRailBlock(below)) {
-      yOffset = (source.facing != Direction::Down &&
-                 railShapeIsSlope(railShapeOf(below)))
-                    ? -0.4
-                    : -0.9;
-      placeCart = true;
-    }
-  }
-  if (!placeCart)
-    return defaultDispenseItemBehavior(source, item, std::move(stack));
-  const Pos step = Pos{}.relative(source.facing);
-  const Vec3 cartPos{source.pos.x + 0.5 + step.x * 1.125,
-                     std::floor(source.pos.y + 0.5) + step.y + yOffset,
-                     source.pos.z + 0.5 + step.z * 1.125};
-  auto cart = createEntityById(source.world, item.spawnEntityType(), cartPos);
-  if (!cart)
-    return defaultDispenseItemBehavior(source, item, std::move(stack));
-  cart = configureDispenserSpawnedEntity(source.world, std::move(cart), stack);
-  source.world.addEntity(std::move(cart));
-  emitDispenseEvents(source.world, source.pos, source.facing,
-                     LevelEvents::SOUND_DISPENSER_DISPENSE);
-  return consumeDispensedItem(source, item, std::move(stack),
-                              "dispense_minecart");
+  return sim::dispenseMinecartT<World, sim::ContainerWorldTraits<World>>(
+      source.world, source.pos, source.facing, item, std::move(stack));
 }
 
 ItemStack dispenseBoat(const DispenseSource &source, const Item &item,
@@ -3866,68 +2943,11 @@ ItemStack dispenseGlassBottle(const DispenseSource &source, const Item &item,
   return defaultDispenseItemBehavior(source, item, std::move(stack));
 }
 
-bool isBlockPlacementObstructedByEntity(World &world, Pos target) {
-  const Aabb box{static_cast<double>(target.x), static_cast<double>(target.y),
-                 static_cast<double>(target.z), target.x + 1.0, target.y + 1.0,
-                 target.z + 1.0};
-  for (const Entity *e : world.entitiesIn(box)) {
-    if (!e || e->isRemoved() || !e->blocksBuilding)
-      continue;
-    if (box.intersects(e->boundingBox()))
-      return true;
-  }
-  return false;
-}
-
 ItemStack dispenseShulkerBox(const DispenseSource &source, const Item &item,
                            ItemStack stack) {
-  const Block *blk = item.primaryBlock();
-  const Pos target = source.pos.relative(source.facing);
-  if (!blk || !source.world.isLoaded(target)) {
-    emitDispenseEvents(source.world, source.pos, source.facing,
-                       LevelEvents::SOUND_DISPENSER_FAIL);
-    return stack;
-  }
-  const BlockState existing = source.world.getBlock(target);
-  if ((!isAirState(existing) && !isReplaceable(existing)) ||
-      isBlockPlacementObstructedByEntity(source.world, target)) {
-    emitDispenseEvents(source.world, source.pos, source.facing,
-                       LevelEvents::SOUND_DISPENSER_FAIL);
-    return stack;
-  }
-  const Direction clickedFace =
-      isAirState(source.world.getBlock(target.relative(Direction::Down)))
-          ? source.facing
-          : Direction::Up;
-  const BlockState placed =
-      blk->defaultState().with("facing", directionName(clickedFace));
-  if (!source.world.setBlock(target, placed, 11)) {
-    emitDispenseEvents(source.world, source.pos, source.facing,
-                       LevelEvents::SOUND_DISPENSER_FAIL);
-    return stack;
-  }
-  BlockState current = source.world.getBlock(target);
-  if (current.sameBlock(placed)) {
-    const BlockState modified = applyBlockStateComponent(current, stack);
-    if (modified != current) {
-      source.world.setBlock(target, modified, 2);
-      current = modified;
-    }
-    applyTypedBlockEntityData(source.world, target, current, stack,
-                              /*allowOpOnly=*/false);
-    if (auto be = source.world.getBlockEntity(target)) {
-      applyItemComponentsToBlockEntity(*be, stack);
-      if (auto *shulker = blockEntityCast<ContainerBlockEntity>(be.get())) {
-        shulker->setChanged(source.world);
-      }
-    }
-  }
-  source.world.gameEvent(GameEventId::BlockPlace, target,
-                         GameEventContext::of(source.state));
-  emitDispenseEvents(source.world, source.pos, source.facing,
-                     LevelEvents::SOUND_DISPENSER_DISPENSE);
-  return consumeDispensedItem(source, item, std::move(stack),
-                              "dispense_shulker_box");
+  return sim::dispenseShulkerBoxT<World, sim::ContainerWorldTraits<World>>(
+      source.world, source.pos, source.state, source.facing, item,
+      std::move(stack));
 }
 
 ItemStack dispenseHoneycomb(const DispenseSource &source, const Item &item,
@@ -4279,46 +3299,124 @@ DispenseItemBehaviorFn resolveStackDispenseBehavior(const Item &item,
   return &defaultDispenseItemBehavior;
 }
 
-void executeDispenseItem(World &world, Pos pos, const BlockState &state,
-                         DispenserBlockEntity &entity, int slot) {
-  const Direction facing = directionFromString(state.getView("facing", "north"));
-  ItemStack stack = entity.getItem(slot);
-  if (stack.empty())
-    return;
-  const DispenseSource source{world, pos, state, facing, entity, slot};
-  const Item *item = stack.item();
-  if (!item) {
-    ItemStack split = stack;
-    split.count = 1;
-    --stack.count;
-    entity.setItem(slot, stack);
-    entity.setChanged(world);
-    spawnDefaultDispensedItem(world, pos, facing, split);
-    emitDispenseEvents(world, pos, facing, LevelEvents::SOUND_DISPENSER_DISPENSE);
-    return;
-  }
-  const DispenseItemBehaviorFn behavior =
-      resolveStackDispenseBehavior(*item, stack);
-  const ItemStack updated = behavior(source, *item, stack);
-  if (!(updated == stack)) {
-    entity.setItem(slot, updated);
-    entity.setChanged(world);
-  }
+} // namespace
+
+namespace detail {
+
+bool isPortalPlacementAtWorld(World &world, Pos pos,
+                              Direction forwardDirection) {
+  return isPortalPlacementAt(world, pos, forwardDirection);
 }
 
-} // namespace
+void onShulkerBoxDispensedWorld(World &world, Pos /*pos*/,
+                                const BlockState &state, Pos target,
+                                const BlockState &placed,
+                                const ItemStack &stack) {
+  BlockState current = world.getBlock(target);
+  if (current.sameBlock(placed)) {
+    const BlockState modified = applyBlockStateComponent(current, stack);
+    if (modified != current) {
+      world.setBlock(target, modified, 2);
+      current = modified;
+    }
+    applyTypedBlockEntityData(world, target, current, stack,
+                              /*allowOpOnly=*/false);
+    if (auto be = world.getBlockEntity(target)) {
+      applyItemComponentsToBlockEntity(*be, stack);
+      if (auto *shulker = blockEntityCast<ContainerBlockEntity>(be.get())) {
+        shulker->setChanged(world);
+      }
+    }
+  }
+  world.gameEvent(GameEventId::BlockPlace, target, GameEventContext::of(state));
+}
+
+bool spawnDispensedMinecartWorld(World &world, Vec3 cartPos, const Item &item,
+                                 const ItemStack &stack) {
+  auto cart = createEntityById(world, item.spawnEntityType(), cartPos);
+  if (!cart)
+    return false;
+  cart = configureDispenserSpawnedEntity(world, std::move(cart), stack);
+  world.addEntity(std::move(cart));
+  return true;
+}
+
+std::optional<bool> tryDropperInsertExtraWorld(World &world, Pos targetPos,
+                                                 Direction /*facing*/,
+                                                 const ItemStack &single) {
+  if (StorageContainerAdapter storage =
+          resolveStorageContainer(world, targetPos);
+      storage.valid()) {
+    return insertSingleIntoStorage(world, storage, single);
+  }
+  if (ContainerEntity *containerEntity =
+          pickRandomContainerEntityAt(world, targetPos)) {
+    ItemStack remainder = containerEntity->addItemToContainer(world, single);
+    return remainder.empty();
+  }
+  return std::nullopt;
+}
+
+std::optional<ItemStack> tryHostCustomDispenseWorld(
+    World &world, Pos pos, const BlockState &state, Direction facing,
+    DispenserBlockEntity &entity, int slot, const Item &item,
+    const ItemStack &stack) {
+  const DispenseItemBehaviorFn behavior =
+      resolveStackDispenseBehavior(item, stack);
+  if (behavior == &defaultDispenseItemBehavior)
+    return std::nullopt;
+  const DispenseSource source{world, pos, state, facing, entity, slot};
+  return behavior(source, item, stack);
+}
+
+std::optional<sim::SimCraftingMatch>
+matchCrafterRecipeWorld(World &world, Pos /*pos*/,
+                        CrafterBlockEntity &crafter) {
+  auto match =
+      defaultRecipeRegistry().matchCrafting(3, 3, crafter.items, &world);
+  if (!match || match->result.empty())
+    return std::nullopt;
+  sim::SimCraftingMatch out;
+  out.result = match->result;
+  applyMapPostProcessing(world, out.result);
+  out.remainders =
+      RecipeRegistry::remainingItemsForCrafting(crafter.items, *match);
+  return out;
+}
+
+std::optional<ItemStack>
+tryCrafterInsertExtraWorld(World &world, Pos targetPos,
+                           const ItemStack &remaining) {
+  if (StorageContainerAdapter storage =
+          resolveStorageContainer(world, targetPos);
+      storage.valid()) {
+    return insertStackIntoStorage(world, storage, remaining);
+  }
+  if (ContainerEntity *containerEntity =
+          pickRandomContainerEntityAt(world, targetPos)) {
+    return containerEntity->addItemToContainer(world, remaining);
+  }
+  return std::nullopt;
+}
+
+std::optional<sim::SimSmeltingMatch>
+matchFurnaceRecipeWorld(AbstractFurnaceBlockEntity &furnace,
+                        const ItemStack &ingredient) {
+  const CookingRecipe *recipe =
+      matchFurnaceCookingRecipe(furnace, ingredient);
+  if (!recipe)
+    return std::nullopt;
+  return sim::SimSmeltingMatch{recipe->result, recipe->cookingTime,
+                               recipe->id};
+}
+
+} // namespace detail
 
 ItemStack defaultDispenseItemBehavior(const DispenseSource &source,
                                       const Item &, ItemStack stack) {
-  if (stack.empty())
-    return stack;
-  ItemStack split = stack;
-  split.count = 1;
-  --stack.count;
-  spawnDefaultDispensedItem(source.world, source.pos, source.facing, split);
-  emitDispenseEvents(source.world, source.pos, source.facing,
-                     LevelEvents::SOUND_DISPENSER_DISPENSE);
-  return stack.count > 0 ? stack : ItemStack{};
+  return sim::defaultDispenseItemBehaviorT<World,
+                                           sim::ContainerWorldTraits<World>>(
+      source.world, source.pos, source.facing, std::move(stack));
 }
 
 DispenseItemBehaviorFn lookupDispenseBehavior(const Item *item) noexcept {
@@ -4339,294 +3437,95 @@ bool hasCustomDispenseBehavior(const Item *item) noexcept {
 }
 
 void dispenserTick(World &world, Pos pos, const BlockState &state, Random &) {
-  auto entity = dispenserEntityAt(world, pos);
-  if (!entity)
-    return;
-  const int slot = entity->getRandomSlot(world);
-  if (slot < 0) {
-    world.levelEvent(LevelEvents::SOUND_DISPENSER_FAIL, pos, 0);
-    world.gameEvent(GameEventId::BlockActivate, pos, GameEventContext::of(state));
-    world.log.push_back({"dispense_fail", pos, ""});
-    return;
-  }
-  executeDispenseItem(world, pos, state, *entity, slot);
+  sim::dispenserTickT<World, sim::ContainerWorldTraits<World>>(world, pos,
+                                                               state);
 }
 
 void dropperTick(World &world, Pos pos, const BlockState &state, Random &) {
-  auto entity = dispenserEntityAt(world, pos);
-  if (!entity)
-    return;
-  const int slot = entity->getRandomSlot(world);
-  if (slot < 0) {
-    world.levelEvent(LevelEvents::SOUND_DISPENSER_FAIL, pos, 0);
-    world.log.push_back({"drop_fail", pos, ""});
-    return;
-  }
-  const ItemStack &src = entity->getItem(slot);
-  if (src.empty())
-    return;
-  const Direction facing = directionFromString(state.getView("facing", "north"));
-  const Pos targetPos = pos.relative(facing);
-  const BlockState targetState = world.getBlock(targetPos);
-  if (targetState.is(Blocks::COMPOSTER)) {
-    if (composterTryInsertFromFace(world, targetPos, targetState,
-                                   opposite(facing), src)) {
-      ItemStack copy = src;
-      --copy.count;
-      entity->setItem(slot, copy);
-      entity->setChanged(world);
-      world.log.push_back({"drop_insert", pos, std::string(src.id())});
-    }
-    return;
-  }
-  ResolvedContainerView into =
-      resolveContainerView(world, targetPos, true, false);
-  if (into.valid()) {
-    unpackResolvedView(world, into, nullptr, /*skipCrafter=*/true);
-    ItemStack single = src;
-    single.count = 1;
-    ItemStack remainder =
-        addItemToResolved(world, entity.get(), into, single, opposite(facing));
-    if (remainder.empty()) {
-      ItemStack copy = src;
-      --copy.count;
-      entity->setItem(slot, copy);
-      entity->setChanged(world);
-      world.log.push_back({"drop_insert", pos, std::string(single.id())});
-    }
-    return;
-  }
-  if (StorageContainerAdapter storage =
-          resolveStorageContainer(world, targetPos);
-      storage.valid()) {
-    ItemStack single = src;
-    single.count = 1;
-    if (insertSingleIntoStorage(world, storage, single)) {
-      ItemStack copy = src;
-      --copy.count;
-      entity->setItem(slot, copy);
-      entity->setChanged(world);
-      world.log.push_back({"drop_insert", pos, std::string(single.id())});
-    }
-    return;
-  }
-  if (ContainerEntity *containerEntity =
-          pickRandomContainerEntityAt(world, targetPos)) {
-    ItemStack single = src;
-    single.count = 1;
-    ItemStack remainder = containerEntity->addItemToContainer(world, single);
-    if (remainder.empty()) {
-      ItemStack copy = src;
-      --copy.count;
-      entity->setItem(slot, copy);
-      entity->setChanged(world);
-      world.log.push_back({"drop_insert", pos, std::string(single.id())});
-    }
-    return;
-  }
-  // No container ahead: default drop into world.
-  ItemStack copy = src;
-  ItemStack single = copy;
-  single.count = 1;
-  --copy.count;
-  entity->setItem(slot, copy);
-  entity->setChanged(world);
-  spawnDefaultDispensedItem(world, pos, facing, single);
-  emitDispenseEvents(world, pos, facing, LevelEvents::SOUND_DISPENSER_DISPENSE);
+  sim::dropperTickT<World, sim::ContainerWorldTraits<World>>(world, pos, state);
 }
-
-namespace {
-Direction crafterFrontDirection(const BlockState &state) noexcept {
-  const std::string_view ori = state.getView("orientation", "north_up");
-  const auto sep = ori.find('_');
-  return sep == std::string_view::npos ? Direction::North
-                                       : directionFromString(ori.substr(0, sep));
-}
-
-void crafterDispenseItem(World &world, Pos pos, CrafterBlockEntity &crafter,
-                         const ItemStack &results, const BlockState &state) {
-  const Direction direction = crafterFrontDirection(state);
-  const Pos targetPos = pos.relative(direction);
-  const BlockState targetState = world.getBlock(targetPos);
-  ItemStack remaining = results;
-  if (targetState.is(Blocks::COMPOSTER)) {
-    if (!remaining.empty() &&
-        composterTryInsertFromFace(world, targetPos, targetState,
-                                   opposite(direction), remaining)) {
-      --remaining.count;
-      if (remaining.count <= 0)
-        remaining = {};
-    }
-  } else if (ResolvedContainerView into =
-                 resolveContainerView(world, targetPos, true, false);
-             into.valid()) {
-    unpackResolvedView(world, into, nullptr, /*skipCrafter=*/true);
-    if (into.first->type == BlockEntityType::Crafter ||
-        remaining.count > effectiveMaxStack(remaining)) {
-      while (!remaining.empty()) {
-        ItemStack copy = remaining;
-        copy.count = 1;
-        ItemStack left = addItemToResolved(world, &crafter, into,
-                                           std::move(copy), opposite(direction));
-        if (!left.empty())
-          break;
-        --remaining.count;
-      }
-      if (remaining.count <= 0)
-        remaining = {};
-    } else {
-      remaining = addItemToResolved(world, &crafter, into, std::move(remaining),
-                                    opposite(direction));
-    }
-  } else if (StorageContainerAdapter storage =
-                 resolveStorageContainer(world, targetPos);
-             storage.valid()) {
-    remaining =
-        insertStackIntoStorage(world, storage, std::move(remaining));
-  } else if (ContainerEntity *containerEntity =
-                 pickRandomContainerEntityAt(world, targetPos)) {
-    remaining =
-        containerEntity->addItemToContainer(world, std::move(remaining));
-  }
-
-  if (!remaining.empty()) {
-    spawnDefaultDispensedItem(world, pos, direction, remaining);
-    world.levelEvent(LevelEvents::SOUND_CRAFTER_CRAFT, pos, 0);
-    world.levelEvent(LevelEvents::PARTICLES_SHOOT_WHITE_SMOKE, pos,
-                     static_cast<int>(direction));
-  }
-}
-} // namespace
 
 BlockState crafterPlacementState(World &world, Pos pos, const BlockState &base,
                                  Direction primaryLookDir,
                                  Direction playerHorizontal) {
-  const Direction front = opposite(primaryLookDir);
-  Direction top = Direction::Up;
-  if (front == Direction::Down)
-    top = opposite(playerHorizontal);
-  else if (front == Direction::Up)
-    top = playerHorizontal;
-  const std::string ori =
-      (front == Direction::Down || front == Direction::Up)
-          ? (std::string(directionName(front)) + "_" +
-             std::string(directionName(top)))
-          : (std::string(directionName(front)) + "_up");
-  return base.with("orientation", ori)
-      .with("triggered", world.hasNeighborSignal(pos) ? "true" : "false");
+  return sim::crafterPlacementStateT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, base, primaryLookDir, playerHorizontal);
 }
 
 void crafterOnPlace(World &world, Pos pos, const BlockState &state,
-                    const BlockState &, bool) {
-  ensureContainerBlockEntity(world, pos, state);
-  if (auto crafter = crafterEntityAt(world, pos))
-    crafter->triggered = (state.getView("triggered", "false") == "true");
+                    const BlockState &oldState, bool movedByPiston) {
+  sim::crafterOnPlaceT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, oldState, movedByPiston);
 }
 
 void crafterSetPlacedBy(World &world, Pos pos, const BlockState &state) {
-  if (state.getView("triggered", "false") == "true")
-    world.scheduleTick(pos, state.block(), 4);
+  sim::crafterSetPlacedByT<World, sim::ContainerWorldTraits<World>>(world, pos,
+                                                                    state);
 }
 
-void crafterAffectRemoval(World &world, Pos pos, const BlockState &state, bool) {
-  world.updateNeighbourForOutputSignal(pos, state.block());
+void crafterAffectRemoval(World &world, Pos pos, const BlockState &state,
+                          bool movedByPiston) {
+  sim::crafterAffectRemovalT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, movedByPiston);
 }
 
 void crafterNeighborChanged(World &world, Pos pos, const BlockState &state,
                             const BlockRef &source, bool movedByPiston) {
-  mechanism_sim::crafterNeighborChangedT(world, pos, state, source,
-                                         movedByPiston);
+  sim::crafterNeighborChangedT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, source, movedByPiston);
 }
 
 void crafterTick(World &world, Pos pos, const BlockState &state, Random &) {
-  auto crafter = crafterEntityAt(world, pos);
-  if (!crafter)
-    return;
-  auto match = defaultRecipeRegistry().matchCrafting(3, 3, crafter->items, &world);
-  if (!match || match->result.empty()) {
-    world.levelEvent(LevelEvents::SOUND_CRAFTER_FAIL, pos, 0);
-    return;
-  }
-  crafter->craftingTicksRemaining = 6;
-  world.setBlock(pos, state.with("crafting", "true"), 2);
-  ItemStack result = match->result;
-  applyMapPostProcessing(world, result);
-  crafterDispenseItem(world, pos, *crafter, result, state);
-  std::vector<ItemStack> rems =
-      RecipeRegistry::remainingItemsForCrafting(crafter->items, *match);
-  for (const ItemStack &rem : rems) {
-    if (!rem.empty())
-      crafterDispenseItem(world, pos, *crafter, rem, state);
-  }
-  for (ItemStack &slotStack : crafter->items) {
-    if (!slotStack.empty()) {
-      --slotStack.count;
-      if (slotStack.count <= 0)
-        slotStack = {};
-    }
-  }
-  crafter->setChanged(world);
+  sim::crafterTickT<World, sim::ContainerWorldTraits<World>>(world, pos, state);
 }
 
 void crafterServerTick(World &world, Pos pos, const BlockState &state,
                        BlockEntity &be) {
-  auto &crafter = static_cast<CrafterBlockEntity &>(be);
-  const int remaining = crafter.craftingTicksRemaining - 1;
-  if (remaining >= 0) {
-    crafter.craftingTicksRemaining = remaining;
-    if (remaining == 0 && state.is(Blocks::CRAFTER) &&
-        state.getView("crafting", "false") != "false") {
-      world.setBlock(pos, state.with("crafting", "false"), 3);
-    }
-  }
+  sim::crafterServerTickT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, static_cast<CrafterBlockEntity &>(be));
 }
 
 void hopperOnPlace(World &world, Pos pos, const BlockState &state,
                    const BlockState &oldState, bool movedByPiston) {
-  mechanism_sim::hopperOnPlaceT(world, pos, state, oldState, movedByPiston);
+  sim::hopperOnPlaceT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, oldState, movedByPiston);
 }
 
-void hopperAffectRemoval(World &world, Pos pos, const BlockState &state, bool) {
-  world.updateNeighbourForOutputSignal(pos, state.block());
+void hopperAffectRemoval(World &world, Pos pos, const BlockState &state,
+                         bool movedByPiston) {
+  sim::hopperAffectRemovalT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, movedByPiston);
 }
 
 void hopperNeighborChanged(World &world, Pos pos, const BlockState &state,
                            const BlockRef &source, bool movedByPiston) {
-  mechanism_sim::hopperNeighborChangedT(world, pos, state, source,
-                                        movedByPiston);
+  sim::hopperNeighborChangedT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, source, movedByPiston);
 }
 
 void hopperEntityInside(World &world, Pos pos, const BlockState &state,
                         Entity &entity) {
-  auto *itemEntity = dynamic_cast<ItemEntity *>(&entity);
-  if (!itemEntity || itemEntity->item.empty())
-    return;
-  auto hopper = hopperEntityAt(world, pos);
-  if (!hopper)
-    return;
-  if (itemEntity->boundingBox().intersects(hopperSuckAabbWorld(pos))) {
-    hopper->wake(world);
-    hopperTryMoveItems(world, pos, state, *hopper, [&] {
-      return addItemFromWorldEntity(world, *hopper, *itemEntity);
-    });
-  }
+  sim::hopperEntityInsideT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, entity);
 }
 
 void composterOnPlace(World &world, Pos pos, const BlockState &state,
                       const BlockState &oldState, bool movedByPiston) {
-  mechanism_sim::composterOnPlaceT(world, pos, state, oldState, movedByPiston);
+  sim::composterOnPlaceT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, oldState, movedByPiston);
 }
 
 void composterTick(World &world, Pos pos, const BlockState &state, Random &) {
-  mechanism_sim::composterTickT(world, pos, state);
+  sim::composterTickT<World, sim::ContainerWorldTraits<World>>(world, pos,
+                                                               state);
 }
 
 bool isCompostableItem(std::string_view itemId) {
-  return lookupComposterChance(itemId) > 0.0f;
+  return sim::isCompostableItemId(itemId);
 }
 
 float composterChance(std::string_view itemId) {
-  return lookupComposterChance(itemId);
+  return sim::composterChanceForItem(itemId);
 }
 
 void brewingStandOnPlace(World &world, Pos pos, const BlockState &state,
@@ -4640,13 +3539,15 @@ void brewingStandAffectRemoval(World &world, Pos pos, const BlockState &state,
 }
 
 void furnaceOnPlace(World &world, Pos pos, const BlockState &state,
-                    const BlockState &, bool) {
-  ensureContainerBlockEntity(world, pos, state);
+                    const BlockState &oldState, bool movedByPiston) {
+  sim::furnaceOnPlaceT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, oldState, movedByPiston);
 }
 
 void furnaceAffectRemoval(World &world, Pos pos, const BlockState &state,
-                          bool) {
-  world.updateNeighbourForOutputSignal(pos, state.block());
+                          bool movedByPiston) {
+  sim::furnaceAffectRemovalT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, movedByPiston);
 }
 
 std::vector<std::string> getFurnaceRecipesToAwardAndPopExperience(

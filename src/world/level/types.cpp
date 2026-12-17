@@ -1,6 +1,7 @@
 #include "world/level/internal.hpp"
 #include "tuff/world/item/item.hpp"
 
+#include <cmath>
 #include <cstdint>
 
 namespace tuff {
@@ -38,6 +39,25 @@ double Random::nextDouble() {
   const std::uint64_t hi = next(26);
   const std::uint64_t lo = next(27);
   return ((hi << 27) + lo) / static_cast<double>(1ULL << 53);
+}
+double Random::nextGaussian() {
+  if (haveNextNextGaussian_) {
+    haveNextNextGaussian_ = false;
+    return nextNextGaussian_;
+  }
+  double x = 0.0;
+  double y = 0.0;
+  double radiusSquared = 0.0;
+  do {
+    x = 2.0 * nextDouble() - 1.0;
+    y = 2.0 * nextDouble() - 1.0;
+    radiusSquared = x * x + y * y;
+  } while (radiusSquared >= 1.0 || radiusSquared == 0.0);
+  const double multiplier =
+      std::sqrt(-2.0 * std::log(radiusSquared) / radiusSquared);
+  nextNextGaussian_ = y * multiplier;
+  haveNextNextGaussian_ = true;
+  return x * multiplier;
 }
 Pose poseFromId(int id) {
   if (id < 0 || id > static_cast<int>(Pose::Inhaling))

@@ -10,6 +10,11 @@
 #include "tuff/simulation/block_event.hpp"
 #include "tuff/simulation/block_event_queue.hpp"
 #include "tuff/simulation/block_mutation.hpp"
+#include "tuff/simulation/containers/container_inventory.hpp"
+#include "tuff/simulation/containers/crafter_core.hpp"
+#include "tuff/simulation/containers/furnace_core.hpp"
+#include "tuff/simulation/containers/hopper_core.hpp"
+#include "tuff/simulation/containers/storage_blocks_core.hpp"
 #include "tuff/simulation/fluid/fluid_flow_core.hpp"
 #include "tuff/simulation/grid_entities.hpp"
 #include "tuff/simulation/neighbor_updater.hpp"
@@ -22,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -45,6 +51,30 @@ struct GridTraceEntry {
   Pos pos{};
   std::string detail;
   bool operator==(const GridTraceEntry &) const = default;
+};
+
+struct GridContainerBlockEntity {
+  sim::ContainerInventory inv;
+  Pos pos{};
+  int openCount = 0;
+  int transferCooldown = -1;
+  std::int64_t tickedGameTime = 0;
+  Direction hopperFacing = Direction::Down;
+  std::uint16_t crafterDisabledMask = 0;
+  int crafterCraftingTicksRemaining = 0;
+  bool crafterTriggered = false;
+  int litTimeRemaining = 0;
+  int litTotalTime = 0;
+  int cookingTimer = 0;
+  int cookingTotalTime = 200;
+
+  [[nodiscard]] bool isOnCooldown() const noexcept {
+    return transferCooldown > 0;
+  }
+  [[nodiscard]] bool isOnCustomCooldown() const noexcept {
+    return transferCooldown > 8;
+  }
+  void setCooldown(int time) noexcept { transferCooldown = time; }
 };
 
 template <std::size_t SizeX, std::size_t SizeZ> class FixedGridWorld {
@@ -230,6 +260,8 @@ public:
       return s.shortName().ends_with("lightning_rod");
     case BlockTag::ConcretePowder:
       return s.shortName().ends_with("_concrete_powder");
+    case BlockTag::Campfires:
+      return s.is(Blocks::CAMPFIRE) || s.is(Blocks::SOUL_CAMPFIRE);
     case BlockTag::Candles:
       return s.block().isCandle();
     case BlockTag::CandleCakes:
@@ -400,6 +432,8 @@ public:
       return s.is(Blocks::ANDESITE) || s.is(Blocks::DEEPSLATE) ||
              s.is(Blocks::DIORITE) || s.is(Blocks::GRANITE) ||
              s.is(Blocks::STONE) || s.is(Blocks::TUFF);
+    case BlockTag::DoesNotBlockHoppers:
+      return s.is(Blocks::BEEHIVE) || s.is(Blocks::BEE_NEST);
     default:
       return false;
     }
@@ -455,6 +489,8 @@ public:
       return hasTag(s, BlockTag::LightningRods);
     if (tag == "minecraft:concrete_powder")
       return hasTag(s, BlockTag::ConcretePowder);
+    if (tag == "minecraft:campfires")
+      return hasTag(s, BlockTag::Campfires);
     if (tag == "minecraft:candles")
       return hasTag(s, BlockTag::Candles);
     if (tag == "minecraft:candle_cakes")
@@ -585,6 +621,8 @@ public:
       return hasTag(s, BlockTag::Nylium);
     if (tag == "minecraft:base_stone_overworld")
       return hasTag(s, BlockTag::BaseStoneOverworld);
+    if (tag == "minecraft:does_not_block_hoppers")
+      return hasTag(s, BlockTag::DoesNotBlockHoppers);
     return std::nullopt;
   }
 
@@ -640,9 +678,12 @@ public:
     slot->entity = std::move(entity);
     GridPistonTickerSlot *raw = slot.get();
     tickers.pistonTickerSlots[p] = raw;
-    (tickers.tickingPistonBlockEntities ? tickers.pendingPistonTickers
-                                        : tickers.pistonTickers)
+    const bool defer = tickers.tickingPistonBlockEntities ||
+                       tickers.tickingUnifiedBlockEntities;
+    (defer ? tickers.pendingPistonTickers : tickers.pistonTickers)
         .push_back(std::move(slot));
+    tickers.enqueueUnifiedTicker(GridUnifiedBlockEntityTicker{
+        GridBlockEntityTickerKind::Piston, raw, nullptr, nullptr, nullptr});
   }
 
   void removePistonEntity(Pos p) {
@@ -675,10 +716,109 @@ public:
 
   void sweepPistonTickers() {
     auto &tickers = blockEntityTickers_;
+    auto sweepUnifiedPistons =
+        [](std::vector<GridUnifiedBlockEntityTicker> &list) {
+          std::erase_if(list, [](const GridUnifiedBlockEntityTicker &entry) {
+            return entry.kind == GridBlockEntityTickerKind::Piston &&
+                   (!entry.piston || entry.piston->removed);
+          });
+        };
+    sweepUnifiedPistons(tickers.unifiedBlockEntityTickers);
+    sweepUnifiedPistons(tickers.pendingUnifiedBlockEntityTickers);
     std::erase_if(tickers.pistonTickers,
                   [](const std::unique_ptr<GridPistonTickerSlot> &slot) {
                     return !slot || slot->removed;
                   });
+  }
+
+  void registerHopperTicker(Pos p) {
+    auto &tickers = blockEntityTickers_;
+    registerPosTicker(p, tickers.hopperTickerSlots, tickers.hopperTickers,
+                      tickers.pendingHopperTickers,
+                      tickers.tickingHopperBlockEntities,
+                      [](GridHopperTickerSlot *raw) {
+                        return GridUnifiedBlockEntityTicker{
+                            GridBlockEntityTickerKind::Hopper, nullptr, raw,
+                            nullptr, nullptr};
+                      });
+  }
+
+  void unregisterHopperTicker(Pos p) noexcept {
+    unregisterPosTicker(p, blockEntityTickers_.hopperTickerSlots);
+  }
+
+  void mergePendingHopperTickers() {
+    auto &tickers = blockEntityTickers_;
+    mergePosTickers(tickers.hopperTickers, tickers.pendingHopperTickers);
+  }
+
+  void sweepHopperTickers() {
+    auto &tickers = blockEntityTickers_;
+    sweepPosTickers(tickers.hopperTickers,
+                    GridBlockEntityTickerKind::Hopper,
+                    [](const GridUnifiedBlockEntityTicker &entry) {
+                      return !entry.hopper || entry.hopper->removed;
+                    });
+  }
+
+  void registerCrafterTicker(Pos p) {
+    auto &tickers = blockEntityTickers_;
+    registerPosTicker(p, tickers.crafterTickerSlots, tickers.crafterTickers,
+                      tickers.pendingCrafterTickers,
+                      tickers.tickingCrafterBlockEntities,
+                      [](GridCrafterTickerSlot *raw) {
+                        return GridUnifiedBlockEntityTicker{
+                            GridBlockEntityTickerKind::Crafter, nullptr,
+                            nullptr, raw, nullptr};
+                      });
+  }
+
+  void unregisterCrafterTicker(Pos p) noexcept {
+    unregisterPosTicker(p, blockEntityTickers_.crafterTickerSlots);
+  }
+
+  void mergePendingCrafterTickers() {
+    auto &tickers = blockEntityTickers_;
+    mergePosTickers(tickers.crafterTickers, tickers.pendingCrafterTickers);
+  }
+
+  void sweepCrafterTickers() {
+    auto &tickers = blockEntityTickers_;
+    sweepPosTickers(tickers.crafterTickers,
+                    GridBlockEntityTickerKind::Crafter,
+                    [](const GridUnifiedBlockEntityTicker &entry) {
+                      return !entry.crafter || entry.crafter->removed;
+                    });
+  }
+
+  void registerFurnaceTicker(Pos p) {
+    auto &tickers = blockEntityTickers_;
+    registerPosTicker(p, tickers.furnaceTickerSlots, tickers.furnaceTickers,
+                      tickers.pendingFurnaceTickers,
+                      tickers.tickingFurnaceBlockEntities,
+                      [](GridFurnaceTickerSlot *raw) {
+                        return GridUnifiedBlockEntityTicker{
+                            GridBlockEntityTickerKind::Furnace, nullptr,
+                            nullptr, nullptr, raw};
+                      });
+  }
+
+  void unregisterFurnaceTicker(Pos p) noexcept {
+    unregisterPosTicker(p, blockEntityTickers_.furnaceTickerSlots);
+  }
+
+  void mergePendingFurnaceTickers() {
+    auto &tickers = blockEntityTickers_;
+    mergePosTickers(tickers.furnaceTickers, tickers.pendingFurnaceTickers);
+  }
+
+  void sweepFurnaceTickers() {
+    auto &tickers = blockEntityTickers_;
+    sweepPosTickers(tickers.furnaceTickers,
+                    GridBlockEntityTickerKind::Furnace,
+                    [](const GridUnifiedBlockEntityTicker &entry) {
+                      return !entry.furnace || entry.furnace->removed;
+                    });
   }
 
   [[nodiscard]] GridBlockEntityTickerManager &blockEntityTickers() noexcept {
@@ -692,6 +832,146 @@ public:
   [[nodiscard]] const PosMap<std::shared_ptr<GridPistonEntity>> &
   pistonEntities() const noexcept {
     return pistonEntities_;
+  }
+
+  // ---- Lightweight Grid Containers ----
+  [[nodiscard]] GridContainerBlockEntity *containerAt(Pos p) noexcept {
+    if (auto it = containers_.find(p); it != containers_.end())
+      return &it->second;
+    return nullptr;
+  }
+
+  [[nodiscard]] const GridContainerBlockEntity *
+  containerAt(Pos p) const noexcept {
+    if (auto it = containers_.find(p); it != containers_.end())
+      return &it->second;
+    return nullptr;
+  }
+
+  GridContainerBlockEntity &ensureContainer(Pos p, sim::ContainerKind kind,
+                                            int slots = -1) {
+    auto syncTickerForKind = [&](sim::ContainerKind k) {
+      if (k == sim::ContainerKind::Hopper) {
+        registerHopperTicker(p);
+      } else {
+        unregisterHopperTicker(p);
+      }
+      if (k == sim::ContainerKind::Crafter) {
+        registerCrafterTicker(p);
+      } else {
+        unregisterCrafterTicker(p);
+      }
+      if (sim::isFurnaceContainerKind(k)) {
+        registerFurnaceTicker(p);
+      } else {
+        unregisterFurnaceTicker(p);
+      }
+    };
+    if (auto it = containers_.find(p); it != containers_.end()) {
+      if (it->second.inv.kind == kind &&
+          (slots < 0 || it->second.inv.size() == slots)) {
+        it->second.pos = p;
+        syncTickerForKind(kind);
+        return it->second;
+      }
+      it->second = GridContainerBlockEntity{
+          sim::ContainerInventory(kind, slots), p};
+      syncTickerForKind(kind);
+      return it->second;
+    }
+    auto [it, _] = containers_.emplace(
+        p, GridContainerBlockEntity{sim::ContainerInventory(kind, slots), p});
+    syncTickerForKind(kind);
+    return it->second;
+  }
+
+  void removeContainer(Pos p) noexcept {
+    unregisterHopperTicker(p);
+    unregisterCrafterTicker(p);
+    unregisterFurnaceTicker(p);
+    containers_.erase(p);
+  }
+
+  [[nodiscard]] std::size_t containerCount() const noexcept {
+    return containers_.size();
+  }
+
+  using CraftingMatcher =
+      std::function<std::optional<sim::SimCraftingMatch>(
+          std::span<const ItemStack>)>;
+  using SmeltingMatcher =
+      std::function<std::optional<sim::SimSmeltingMatch>(
+          sim::ContainerKind, const ItemStack &)>;
+
+  void setCraftingMatcher(CraftingMatcher matcher) {
+    craftingMatcher_ = std::move(matcher);
+  }
+
+  void setSmeltingMatcher(SmeltingMatcher matcher) {
+    smeltingMatcher_ = std::move(matcher);
+  }
+
+  [[nodiscard]] std::optional<sim::SimCraftingMatch>
+  matchCrafting(std::span<const ItemStack> slots) const {
+    return craftingMatcher_ ? craftingMatcher_(slots) : std::nullopt;
+  }
+
+  [[nodiscard]] std::optional<sim::SimSmeltingMatch>
+  matchSmelting(sim::ContainerKind kind, const ItemStack &ingredient) const {
+    return smeltingMatcher_ ? smeltingMatcher_(kind, ingredient) : std::nullopt;
+  }
+
+  void setContainerSlotInternal(GridContainerBlockEntity &c, int slot,
+                                const ItemStack &stack) {
+    const bool furnaceSlot0 =
+        sim::isFurnaceContainerKind(c.inv.kind) && slot == 0;
+    const bool sameFurnaceInput =
+        furnaceSlot0 && !stack.empty() &&
+        c.inv.getItem(0).isSameItemSameComponents(stack);
+    c.inv.setItem(slot, stack);
+    if (furnaceSlot0 && !sameFurnaceInput) {
+      const ItemStack &newInput = c.inv.getItem(0);
+      int totalTime = 200;
+      if (!newInput.empty() && smeltingMatcher_) {
+        if (auto match = smeltingMatcher_(c.inv.kind, newInput)) {
+          totalTime = match->cookingTime;
+        }
+      }
+      c.cookingTotalTime = totalTime;
+      c.cookingTimer = 0;
+    }
+  }
+
+  void setContainerChanged(Pos p) {
+    if (auto *c = containerAt(p))
+      c->inv.markMutated();
+    if (inBounds(p)) {
+      const BlockState s = getBlock(p);
+      updateNeighbourForOutputSignal(p, s.block());
+    }
+  }
+
+  bool setContainerItem(Pos p, int slot, const ItemStack &stack) {
+    auto *c = containerAt(p);
+    if (!c)
+      return false;
+    setContainerSlotInternal(*c, slot, stack);
+    if (inBounds(p)) {
+      const BlockState s = getBlock(p);
+      updateNeighbourForOutputSignal(p, s.block());
+    }
+    return true;
+  }
+
+  bool setCrafterSlotState(Pos p, int slot, bool enabled) {
+    auto *c = containerAt(p);
+    if (!c || c->inv.kind != sim::ContainerKind::Crafter ||
+        !c->inv.slotCanBeDisabled(slot)) {
+      return false;
+    }
+    c->inv.setSlotDisabled(slot, !enabled);
+    setContainerChanged(p);
+    return true;
   }
 
   // ---- Lightweight Grid Entities (E1 EntityTickList + E3 EntitySpatialIndex) ----
@@ -747,6 +1027,38 @@ public:
     return out;
   }
 
+  template <class Fn>
+  void forEachItemEntityInAabb(const Aabb &box, Fn &&fn) {
+    if (activeEntities_.empty())
+      return;
+    entitySpatial_.forEachAccessibleNonEmptySection(
+        box, [&](const GridEntityBucket &bucket) -> bool {
+          if (bucket.item.empty())
+            return true;
+          const std::size_t words = bucket.wordCount();
+          for (std::size_t w = 0; w < words; ++w) {
+            std::uint64_t mask =
+                bucket.active.wordAt(w) & bucket.item.wordAt(w);
+            while (mask != 0ull) {
+              const unsigned bit =
+                  static_cast<unsigned>(std::countr_zero(mask));
+              mask &= (mask - 1ull);
+              const std::size_t idx = (w << 6u) | bit;
+              if (idx >= bucket.boxes.size() ||
+                  !bucket.boxes[idx].intersects(box))
+                continue;
+              GridEntity *e = bucket.entities[idx];
+              if (!e || e->removed || !e->isItemEntity() ||
+                  e->itemStack.empty())
+                continue;
+              if (!fn(*e))
+                return false;
+            }
+          }
+          return true;
+        });
+  }
+
   bool spawnPrimedTntOnly(Pos pos, int fuse = 80) {
     if (!rules.tntExplodes) {
       return false;
@@ -783,6 +1095,46 @@ public:
 
   void explodeGrid(GridEntity *source, Vec3 center, float radius) {
     explodeGridT(*this, source, center, radius);
+  }
+
+  GridEntity *spawnItemEntity(Vec3 pos, ItemStack stack, Vec3 vel = {},
+                              int pickupDelay = 10) {
+    if (stack.empty())
+      return nullptr;
+    return addGridEntity(
+        GridEntity::makeItem(pos, std::move(stack), vel, pickupDelay));
+  }
+
+  void dropItemStackScattered(Pos pos, ItemStack stack) {
+    sim::dropItemStackScatteredT<FixedGridWorld>(*this, pos, std::move(stack));
+  }
+
+  void markEntityRemoved() noexcept { hasRemovedEntities_ = true; }
+
+  [[nodiscard]] bool noCollision(const Aabb &box) const {
+    const int minX = static_cast<int>(std::floor(box.minX - 1.0e-7)) - 1;
+    const int maxX = static_cast<int>(std::floor(box.maxX + 1.0e-7)) + 1;
+    const int minY = static_cast<int>(std::floor(box.minY - 1.0e-7)) - 1;
+    const int maxY = static_cast<int>(std::floor(box.maxY + 1.0e-7)) + 1;
+    const int minZ = static_cast<int>(std::floor(box.minZ - 1.0e-7)) - 1;
+    const int maxZ = static_cast<int>(std::floor(box.maxZ + 1.0e-7)) + 1;
+    for (int x = minX; x <= maxX; ++x) {
+      for (int z = minZ; z <= maxZ; ++z) {
+        for (int y = minY; y <= maxY; ++y) {
+          const Pos bp{x, y, z};
+          const BlockState s = getBlock(bp);
+          if (s.isAir())
+            continue;
+          const VoxelShape &vs = collisionShape(s);
+          for (const ShapeBox &sb : vs) {
+            const ShapeBox wb = GridEntity::toWorldShapeBox(bp, sb);
+            if (GridEntity::shapeIntersectsAabb(wb, box))
+              return false;
+          }
+        }
+      }
+    }
+    return true;
   }
 
   [[nodiscard]] std::size_t gridEntityCount() const noexcept {
@@ -1085,10 +1437,7 @@ public:
     runEvents();
     handlingTick_ = false;
     tickGridEntities();
-    if (!blockEntityTickers_.pistonTickers.empty() ||
-        !blockEntityTickers_.pendingPistonTickers.empty()) {
-      piston_core::pistonTickBlockEntitiesT(*this);
-    }
+    tickGridBlockEntities();
   }
 
   [[nodiscard]] std::int64_t gameTime() const noexcept { return time_; }
@@ -1357,6 +1706,27 @@ private:
       if (!old.sameBlock(state) && old.is(Blocks::COMPARATOR)) {
         world.comparatorOutputs_.erase(pos);
       }
+      const bool keepContainer =
+          old.sameBlock(state) ||
+          (sim::isCopperChestBlockState(old) &&
+           sim::isCopperChestBlockState(state));
+      if (!keepContainer) {
+        if (auto *c = world.containerAt(pos)) {
+          const bool dropItems =
+              !(flags & BlockUpdateFlags::kSkipBlockEntitySideEffects);
+          if (dropItems && c->inv.kind != sim::ContainerKind::ShulkerBox) {
+            sim::dropContainerContentsT<FixedGridWorld>(world, pos, c->inv);
+          }
+          const bool wasTrapped =
+              (c->inv.kind == sim::ContainerKind::TrappedChest);
+          world.removeContainer(pos);
+          if (wasTrapped) {
+            world.updateNeighborsAt(pos, Blocks::TRAPPED_CHEST);
+            world.updateNeighborsAt(pos.relative(Direction::Down),
+                                    Blocks::TRAPPED_CHEST);
+          }
+        }
+      }
       if (!old.sameBlock(state) && old.is(Blocks::MOVING_PISTON)) {
         auto be = world.pistonEntityAt(pos);
         if (be) {
@@ -1394,7 +1764,16 @@ private:
                                 world.unavailablePolicy_);
     }
 
-    void onPostPlace(Pos, const BlockState &, const BlockState &, int) const {}
+    void onPostPlace(Pos pos, const BlockState &, const BlockState &state,
+                     int) const {
+      const sim::ContainerKind kind = sim::containerKindFromBlockState(state);
+      if (kind != sim::ContainerKind::Unknown) {
+        auto *existing = world.containerAt(pos);
+        if (!existing || existing->inv.kind != kind) {
+          world.ensureContainer(pos, kind);
+        }
+      }
+    }
 
     void notifyBlockChanged(Pos, const BlockState &, int) const {}
 
@@ -1607,25 +1986,185 @@ private:
       return;
     }
     bool anyRemoved = false;
+    hasRemovedEntities_ = false;
     activeEntities_.forEach([&](GridEntity &entity) {
       if (entity.removed) {
+        anyRemoved = true;
         return;
       }
       const Vec3 prevPos = entity.position;
       entity.tick(*this);
       if (entity.removed) {
         anyRemoved = true;
-        activeEntities_.remove(entity.id);
-        detachEntitySpatial(entity);
       } else {
         synchronizeEntityAfterMove(entity, prevPos);
       }
     });
-    if (anyRemoved) {
+    if (anyRemoved || hasRemovedEntities_) {
+      hasRemovedEntities_ = false;
+      for (const auto &ptr : entities_) {
+        if (ptr && ptr->removed) {
+          activeEntities_.remove(ptr->id);
+          detachEntitySpatial(*ptr);
+        }
+      }
       std::erase_if(entities_, [](const std::unique_ptr<GridEntity> &e) {
         return !e || e->removed;
       });
     }
+  }
+
+  void tickGridBlockEntities() {
+    auto &tickers = blockEntityTickers_;
+    if (tickers.unifiedBlockEntityTickers.empty() &&
+        tickers.pendingUnifiedBlockEntityTickers.empty()) {
+      return;
+    }
+    mergePendingPistonTickers();
+    mergePendingHopperTickers();
+    mergePendingCrafterTickers();
+    mergePendingFurnaceTickers();
+    if (!tickers.pendingUnifiedBlockEntityTickers.empty()) {
+      tickers.unifiedBlockEntityTickers.reserve(
+          tickers.unifiedBlockEntityTickers.size() +
+          tickers.pendingUnifiedBlockEntityTickers.size());
+      for (auto &entry : tickers.pendingUnifiedBlockEntityTickers)
+        tickers.unifiedBlockEntityTickers.push_back(entry);
+      tickers.pendingUnifiedBlockEntityTickers.clear();
+    }
+    struct UnifiedPassGuard {
+      GridBlockEntityTickerManager &t;
+      explicit UnifiedPassGuard(GridBlockEntityTickerManager &mgr) : t(mgr) {
+        t.tickingUnifiedBlockEntities = true;
+        t.tickingPistonBlockEntities = true;
+        t.tickingHopperBlockEntities = true;
+        t.tickingCrafterBlockEntities = true;
+        t.tickingFurnaceBlockEntities = true;
+      }
+      ~UnifiedPassGuard() noexcept {
+        t.tickingUnifiedBlockEntities = false;
+        t.tickingPistonBlockEntities = false;
+        t.tickingHopperBlockEntities = false;
+        t.tickingCrafterBlockEntities = false;
+        t.tickingFurnaceBlockEntities = false;
+      }
+    } guard{tickers};
+
+    const std::size_t count = tickers.unifiedBlockEntityTickers.size();
+    for (std::size_t i = 0; i < count; ++i) {
+      const GridUnifiedBlockEntityTicker entry =
+          tickers.unifiedBlockEntityTickers[i];
+      switch (entry.kind) {
+      case GridBlockEntityTickerKind::Piston:
+        if (entry.piston && !entry.piston->removed)
+          piston_core::pistonTickSingleSlotT(*this, *entry.piston);
+        break;
+      case GridBlockEntityTickerKind::Hopper:
+        if (entry.hopper && !entry.hopper->removed) {
+          const Pos pos = entry.hopper->pos;
+          if (inBounds(pos)) {
+            const BlockState state = getBlock(pos);
+            if (state.is(Blocks::HOPPER)) {
+              if (auto *hopper = containerAt(pos);
+                  hopper && hopper->inv.kind == sim::ContainerKind::Hopper) {
+                sim::hopperPushItemsTickT(*this, pos, state, *hopper, time_);
+              }
+            }
+          }
+        }
+        break;
+      case GridBlockEntityTickerKind::Crafter:
+        if (entry.crafter && !entry.crafter->removed) {
+          const Pos pos = entry.crafter->pos;
+          if (inBounds(pos)) {
+            const BlockState state = getBlock(pos);
+            if (state.is(Blocks::CRAFTER)) {
+              if (auto *crafter = containerAt(pos);
+                  crafter && crafter->inv.kind == sim::ContainerKind::Crafter) {
+                sim::crafterServerTickT(*this, pos, state, *crafter);
+              }
+            }
+          }
+        }
+        break;
+      case GridBlockEntityTickerKind::Furnace:
+        if (entry.furnace && !entry.furnace->removed) {
+          const Pos pos = entry.furnace->pos;
+          if (inBounds(pos)) {
+            const BlockState state = getBlock(pos);
+            const sim::ContainerKind expected =
+                sim::containerKindFromBlockState(state);
+            if (sim::isFurnaceContainerKind(expected)) {
+              if (auto *furnace = containerAt(pos);
+                  furnace && furnace->inv.kind == expected) {
+                sim::furnaceServerTickT(*this, pos, state, *furnace);
+              }
+            }
+          }
+        }
+        break;
+      }
+    }
+
+    sweepPistonTickers();
+    sweepHopperTickers();
+    sweepCrafterTickers();
+    sweepFurnaceTickers();
+  }
+
+  template <typename SlotT, typename MakeEntryFn>
+  void registerPosTicker(Pos p, PosMap<SlotT *> &slotMap,
+                         std::vector<std::unique_ptr<SlotT>> &list,
+                         std::vector<std::unique_ptr<SlotT>> &pendingList,
+                         bool tickingKind, MakeEntryFn &&makeEntry) {
+    if (auto sit = slotMap.find(p); sit != slotMap.end()) {
+      sit->second->removed = false;
+      return;
+    }
+    auto slot = std::make_unique<SlotT>();
+    slot->pos = p;
+    SlotT *raw = slot.get();
+    slotMap[p] = raw;
+    const bool defer =
+        tickingKind || blockEntityTickers_.tickingUnifiedBlockEntities;
+    (defer ? pendingList : list).push_back(std::move(slot));
+    blockEntityTickers_.enqueueUnifiedTicker(makeEntry(raw));
+  }
+
+  template <typename SlotT>
+  void unregisterPosTicker(Pos p, PosMap<SlotT *> &slotMap) noexcept {
+    if (auto sit = slotMap.find(p); sit != slotMap.end()) {
+      sit->second->removed = true;
+      slotMap.erase(sit);
+    }
+  }
+
+  template <typename SlotT>
+  static void mergePosTickers(std::vector<std::unique_ptr<SlotT>> &list,
+                              std::vector<std::unique_ptr<SlotT>> &pending) {
+    if (pending.empty())
+      return;
+    list.reserve(list.size() + pending.size());
+    for (auto &slot : pending)
+      list.push_back(std::move(slot));
+    pending.clear();
+  }
+
+  template <typename SlotT, typename DeadUnifiedPred>
+  void sweepPosTickers(std::vector<std::unique_ptr<SlotT>> &list,
+                       GridBlockEntityTickerKind kind,
+                       DeadUnifiedPred &&isDead) {
+    auto &tickers = blockEntityTickers_;
+    auto sweepUnified = [&](std::vector<GridUnifiedBlockEntityTicker> &uList) {
+      std::erase_if(uList, [&](const GridUnifiedBlockEntityTicker &entry) {
+        return entry.kind == kind && isDead(entry);
+      });
+    };
+    sweepUnified(tickers.unifiedBlockEntityTickers);
+    sweepUnified(tickers.pendingUnifiedBlockEntityTickers);
+    std::erase_if(list, [](const std::unique_ptr<SlotT> &slot) {
+      return !slot || slot->removed;
+    });
   }
 
   int minY_ = -64;
@@ -1655,12 +2194,578 @@ private:
   mutable bool wireShouldSignal_ = true;
   std::deque<redstone_sim::GridTorchToggle> recentTorchToggles_;
   PosMap<int> comparatorOutputs_;
+  PosMap<GridContainerBlockEntity> containers_;
+  CraftingMatcher craftingMatcher_;
+  SmeltingMatcher smeltingMatcher_;
   PosMap<std::shared_ptr<GridPistonEntity>> pistonEntities_;
   GridBlockEntityTickerManager blockEntityTickers_;
   int nextEntityId_ = 1;
+  bool hasRemovedEntities_ = false;
   std::vector<std::unique_ptr<GridEntity>> entities_;
   EntityTickListOf<GridEntity> activeEntities_;
   GridEntitySpatialStorage entitySpatial_;
 };
+
+struct GridResolvedContainerView {
+  Pos firstPos{};
+  Pos secondPos{};
+  GridContainerBlockEntity *first = nullptr;
+  GridContainerBlockEntity *second = nullptr;
+
+  [[nodiscard]] bool valid() const noexcept { return first != nullptr; }
+  [[nodiscard]] int size() const noexcept {
+    return (first ? first->inv.size() : 0) +
+           (second ? second->inv.size() : 0);
+  }
+  [[nodiscard]] bool isEmpty() const noexcept {
+    return (!first || first->inv.isEmpty()) &&
+           (!second || second->inv.isEmpty());
+  }
+  [[nodiscard]] bool isInventoryFull() const noexcept {
+    if (!first)
+      return true;
+    if (!second)
+      return first->inv.isInventoryFull();
+    return first->inv.isInventoryFull() && second->inv.isInventoryFull();
+  }
+  [[nodiscard]] const ItemStack &getItem(int index) const noexcept {
+    static const ItemStack kEmpty{};
+    if (!first || index < 0)
+      return kEmpty;
+    const int firstSize = first->inv.size();
+    if (index < firstSize)
+      return first->inv.getItem(index);
+    if (second)
+      return second->inv.getItem(index - firstSize);
+    return kEmpty;
+  }
+};
+
+namespace sim {
+
+template <std::size_t SizeX, std::size_t SizeZ>
+struct ContainerWorldTraits<FixedGridWorld<SizeX, SizeZ>>
+    : ContainerWorldTraitsDefault<FixedGridWorld<SizeX, SizeZ>> {
+  using W = FixedGridWorld<SizeX, SizeZ>;
+  using HopperHandle = GridContainerBlockEntity;
+  using ResolvedView = GridResolvedContainerView;
+
+  static void ensureContainer(W &world, Pos pos, const BlockState &state) {
+    const ContainerKind kind = containerKindFromBlockState(state);
+    if (kind != ContainerKind::Unknown) {
+      auto &be = world.ensureContainer(pos, kind);
+      if (kind == ContainerKind::Hopper) {
+        be.hopperFacing = directionFromString(state.getView("facing", "down"));
+      }
+    }
+  }
+
+  static bool doesNotBlockHoppers(const W &world,
+                                  const BlockState &aboveState) noexcept {
+    return world.hasTag(aboveState, BlockTag::DoesNotBlockHoppers);
+  }
+
+  static HopperHandle *hopperAt(W &world, Pos pos) noexcept {
+    auto *c = world.containerAt(pos);
+    return (c && c->inv.kind == ContainerKind::Hopper) ? c : nullptr;
+  }
+
+  static Pos hopperPos(const HopperHandle &h) noexcept { return h.pos; }
+  static Direction hopperFacing(const HopperHandle &h) noexcept {
+    return h.hopperFacing;
+  }
+  static void setHopperFacing(HopperHandle &h, Direction dir) noexcept {
+    h.hopperFacing = dir;
+  }
+  static int hopperSize(const HopperHandle &h) noexcept {
+    return h.inv.size();
+  }
+  static const ItemStack &hopperGetItem(const HopperHandle &h,
+                                        int slot) noexcept {
+    return h.inv.getItem(slot);
+  }
+  static void hopperSetItem(HopperHandle &h, int slot, const ItemStack &stack) {
+    h.inv.setItem(slot, stack);
+  }
+  static ItemStack hopperRemoveItem(HopperHandle &h, int slot, int amount) {
+    return h.inv.removeItem(slot, amount);
+  }
+  static bool hopperIsEmpty(const HopperHandle &h) noexcept {
+    return h.inv.isEmpty();
+  }
+  static bool hopperIsFull(const HopperHandle &h) noexcept {
+    return h.inv.isInventoryFull();
+  }
+  static int hopperCooldown(const HopperHandle &h) noexcept {
+    return h.transferCooldown;
+  }
+  static void setHopperCooldownNoWake(HopperHandle &h, int time) noexcept {
+    h.setCooldown(time);
+  }
+  static void setHopperCooldown(W &, HopperHandle &h, int time) noexcept {
+    h.setCooldown(time);
+  }
+  static bool hopperIsOnCooldown(const HopperHandle &h) noexcept {
+    return h.isOnCooldown();
+  }
+  static bool hopperIsOnCustomCooldown(const HopperHandle &h) noexcept {
+    return h.isOnCustomCooldown();
+  }
+  static std::int64_t hopperTickedGameTime(const HopperHandle &h) noexcept {
+    return h.tickedGameTime;
+  }
+  static void setHopperTickedGameTime(HopperHandle &h,
+                                      std::int64_t now) noexcept {
+    h.tickedGameTime = now;
+  }
+  static void setHopperChanged(W &world, HopperHandle &h) {
+    world.setContainerChanged(h.pos);
+  }
+  static void wakeHopper(W &, Pos) noexcept {}
+  static void wakeHopperHandle(W &, HopperHandle &) noexcept {}
+  static void onHopperPoweredChanged(W &, Pos, bool) noexcept {}
+  static void onCachedEmptyCheck(W &) noexcept {}
+  static void onCachedFullCheck(W &) noexcept {}
+
+  static ResolvedView resolveView(W &world, Pos pos) {
+    if (!world.isLoaded(pos))
+      return {};
+    auto *entity = world.containerAt(pos);
+    if (!entity)
+      return {};
+    const BlockState state = world.getBlock(pos);
+    if (isChestBlockState(state)) {
+      if (const auto partnerPos =
+              resolveDoubleChestPartnerT<W, ContainerWorldTraits<W>>(world, pos,
+                                                                     state)) {
+        if (auto *partner = world.containerAt(*partnerPos)) {
+          if (state.getView("type", "single") == "right")
+            return {pos, *partnerPos, entity, partner};
+          return {*partnerPos, pos, partner, entity};
+        }
+      }
+    }
+    return {pos, {}, entity, nullptr};
+  }
+
+  static ResolvedView viewForHopper(W &, HopperHandle &h) noexcept {
+    return {h.pos, {}, &h, nullptr};
+  }
+  static bool viewValid(const ResolvedView &v) noexcept { return v.valid(); }
+  static int viewSize(const ResolvedView &v) noexcept { return v.size(); }
+  static int viewFirstSize(const ResolvedView &v) noexcept {
+    return v.first ? v.first->inv.size() : 0;
+  }
+  static bool viewHasSecond(const ResolvedView &v) noexcept {
+    return v.second != nullptr;
+  }
+  static bool viewIsEmpty(const ResolvedView &v) noexcept {
+    return v.isEmpty();
+  }
+  static bool viewIsFull(const ResolvedView &v) noexcept {
+    return v.isInventoryFull();
+  }
+  static bool viewIsSingleHopper(const ResolvedView &v) noexcept {
+    return v.first && !v.second && v.first->inv.kind == ContainerKind::Hopper;
+  }
+  static HopperHandle *viewAsSingleHopper(ResolvedView &v) noexcept {
+    return viewIsSingleHopper(v) ? v.first : nullptr;
+  }
+  static bool viewIsSingleFurnace(const ResolvedView &v) noexcept {
+    return v.first && !v.second && isFurnaceContainerKind(v.first->inv.kind);
+  }
+  static ContainerKind viewKindAtSlot(const ResolvedView &v,
+                                      int slot) noexcept {
+    if (!v.first || slot < 0)
+      return ContainerKind::Unknown;
+    const int firstSize = v.first->inv.size();
+    if (slot < firstSize)
+      return v.first->inv.kind;
+    return v.second ? v.second->inv.kind : ContainerKind::Unknown;
+  }
+  static const ItemStack &viewGetItem(const ResolvedView &v,
+                                      int slot) noexcept {
+    return v.getItem(slot);
+  }
+  static bool viewCanPlaceItem(const ResolvedView &v, int slot,
+                               const ItemStack &stack) noexcept {
+    if (!v.first || slot < 0)
+      return false;
+    const int firstSize = v.first->inv.size();
+    if (slot < firstSize)
+      return v.first->inv.canPlaceItem(slot, stack);
+    return v.second && v.second->inv.canPlaceItem(slot - firstSize, stack);
+  }
+  static void viewSetItem(W &world, ResolvedView &v, int slot,
+                          const ItemStack &stack) {
+    if (!v.first || slot < 0)
+      return;
+    const int firstSize = v.first->inv.size();
+    if (slot < firstSize)
+      world.setContainerSlotInternal(*v.first, slot, stack);
+    else if (v.second)
+      world.setContainerSlotInternal(*v.second, slot - firstSize, stack);
+  }
+  static ItemStack viewRemoveItem(W &, ResolvedView &v, int slot, int amount) {
+    if (!v.first || slot < 0)
+      return {};
+    const int firstSize = v.first->inv.size();
+    if (slot < firstSize)
+      return v.first->inv.removeItem(slot, amount);
+    return v.second ? v.second->inv.removeItem(slot - firstSize, amount)
+                    : ItemStack{};
+  }
+  static void viewRestoreItem(ResolvedView &v, int slot,
+                              const ItemStack &original) {
+    if (!v.first || slot < 0)
+      return;
+    const int firstSize = v.first->inv.size();
+    if (slot < firstSize)
+      v.first->inv.setItem(slot, original);
+    else if (v.second)
+      v.second->inv.setItem(slot - firstSize, original);
+  }
+  static void viewSetChanged(W &world, ResolvedView &v) {
+    if (v.first)
+      world.setContainerChanged(v.firstPos);
+    if (v.second)
+      world.setContainerChanged(v.secondPos);
+  }
+  static void viewSetHalfChanged(W &world, ResolvedView &v, int slot) {
+    if (!v.first || slot < 0)
+      return;
+    const int firstSize = v.first->inv.size();
+    world.setContainerChanged(slot < firstSize ? v.firstPos : v.secondPos);
+  }
+  static void viewUnpackLoot(W &, const ResolvedView &, bool) noexcept {}
+
+  static bool tryEjectIntoExtraTargets(W &, Pos, HopperHandle &, Pos,
+                                       Direction) noexcept {
+    return false;
+  }
+  static std::optional<bool> trySuckFromExtraTargets(W &, HopperHandle &,
+                                                     Pos) noexcept {
+    return std::nullopt;
+  }
+  template <typename Fn>
+  static void forEachItemEntityInAabb(W &world, const Aabb &box, Fn &&fn) {
+    world.forEachItemEntityInAabb(box, std::forward<Fn>(fn));
+  }
+  static GridEntity *asItemEntity(GridEntity &e) noexcept {
+    return e.isItemEntity() ? &e : nullptr;
+  }
+  static bool isItemEntityRemoved(const GridEntity &e) noexcept {
+    return e.isRemoved();
+  }
+  static const ItemStack &itemEntityStack(const GridEntity &e) noexcept {
+    return e.itemStack;
+  }
+  static void updateItemEntityStack(W &world, GridEntity &e,
+                                    ItemStack nextStack, bool discardIfEmpty) {
+    e.itemStack = std::move(nextStack);
+    if (discardIfEmpty && e.itemStack.empty()) {
+      e.discard();
+      world.markEntityRemoved();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // DispenserCore Traits
+  // -------------------------------------------------------------------------
+  using DispenserHandle = GridContainerBlockEntity;
+
+  static DispenserHandle *dispenserAt(W &world, Pos pos) noexcept {
+    auto *c = world.containerAt(pos);
+    if (!c)
+      return nullptr;
+    return (c->inv.kind == ContainerKind::Dispenser ||
+            c->inv.kind == ContainerKind::Dropper)
+               ? c
+               : nullptr;
+  }
+  static int dispenserSize(const DispenserHandle &d) noexcept {
+    return d.inv.size();
+  }
+  static const ItemStack &dispenserGetItem(const DispenserHandle &d,
+                                           int slot) noexcept {
+    return d.inv.getItem(slot);
+  }
+  static void dispenserSetItem(DispenserHandle &d, int slot,
+                               const ItemStack &stack) {
+    d.inv.setItem(slot, stack);
+  }
+  static int dispenserMaxStackSize(const DispenserHandle &d,
+                                   const ItemStack &stack) noexcept {
+    return d.inv.maxStackSize(stack);
+  }
+  static void setDispenserChanged(W &world, DispenserHandle &d) {
+    world.setContainerChanged(d.pos);
+  }
+  static void unpackDispenserLoot(W &, DispenserHandle &) noexcept {}
+
+  static int randomNextInt(W &world, int bound) {
+    return world.random.nextInt(bound);
+  }
+  static double randomNextDouble(W &world) noexcept {
+    return world.random.nextDouble();
+  }
+  static double randomNextGaussian(W &world) noexcept {
+    return world.random.nextGaussian();
+  }
+
+  static bool tntExplodes(const W &world) noexcept {
+    return world.rules.tntExplodes;
+  }
+  static bool waterEvaporates(const W &world) noexcept {
+    return world.waterEvaporates();
+  }
+  static bool isBlockReplaceable(const W &, const BlockState &state) noexcept {
+    return state.block().metadata().replaceable;
+  }
+  static bool faceSturdy(W &world, Pos pos, const BlockState &state,
+                         Direction dir) {
+    return tuff::faceSturdyT(world, pos, state, dir, SupportType::Full);
+  }
+  static bool hasTag(const W &world, const BlockState &state,
+                     BlockTag tag) noexcept {
+    return world.hasTag(state, tag);
+  }
+
+  static bool isBlockPlacementObstructedByEntity(W &world, Pos target) {
+    const Aabb box{static_cast<double>(target.x),
+                   static_cast<double>(target.y),
+                   static_cast<double>(target.z),
+                   target.x + 1.0,
+                   target.y + 1.0,
+                   target.z + 1.0};
+    for (const GridEntity *e : world.entitiesIn(box)) {
+      if (!e || e->isRemoved() || e->isItemEntity())
+        continue;
+      if (box.intersects(e->boundingBox()))
+        return true;
+    }
+    return false;
+  }
+
+  static void emitDispenseEvents(W &, Pos, Direction, int) noexcept {}
+  static void logDispense(W &world, Pos pos, std::string_view kind,
+                          std::string_view detail) {
+    if (world.traceUpdates)
+      world.log.push_back({std::string(kind), pos, std::string(detail)});
+  }
+
+  static void spawnDispensedItem(W &world, Pos, Vec3 spawnPos, ItemStack stack,
+                                 Vec3 motion) {
+    world.spawnItemEntity(spawnPos, std::move(stack), motion, 10);
+  }
+  static void spawnDispensedTnt(W &world, Pos target) {
+    world.spawnPrimedTntOnly(target, 80);
+  }
+  static bool spawnDispensedMinecart(W &world, Vec3 cartPos, const Item &item,
+                                     const ItemStack &) {
+    if (&item == &Items::MINECART) {
+      world.addGridEntity(GridEntity::makeMinecart(cartPos));
+      return true;
+    }
+    return false;
+  }
+
+  static void onBucketFluidPlaced(W &, Pos, const Fluid &) noexcept {}
+  static void onBucketFluidEvaporated(W &, Pos) noexcept {}
+  static void onFluidPickedUp(W &world, Pos pos, Pos, const Item &picked) {
+    logDispense(world, pos, "dispense_pickup", picked.name());
+  }
+  static void hurtFlintAndSteel(W &, ItemStack &stack) {
+    if (!stack.isDamageableItem())
+      return;
+    const int limit = stack.maxDamage();
+    if (limit <= 0)
+      return;
+    const int nextDamage = std::clamp(stack.damageValue() + 1, 0, limit);
+    if (nextDamage >= limit) {
+      --stack.count;
+      if (stack.count <= 0) {
+        stack = {};
+      } else {
+        stack = withItemDamage(std::move(stack), 0);
+      }
+    } else {
+      stack = withItemDamage(std::move(stack), nextDamage);
+    }
+  }
+  static bool isPortalPlacementAt(W &, Pos, Direction) noexcept {
+    return false;
+  }
+  static void onFlintAndSteelPlacedFire(W &world, Pos pos, const BlockState &,
+                                        Pos, bool soul) {
+    logDispense(world, pos, "dispense_fire",
+                soul ? "minecraft:soul_fire" : "minecraft:fire");
+  }
+  static void onFlintAndSteelLitBlock(W &world, Pos pos, const BlockState &,
+                                      Pos, const BlockState &targetState) {
+    logDispense(world, pos, "dispense_ignite_block", targetState.name());
+  }
+  static void onFlintAndSteelIgnitedTnt(W &world, Pos pos) {
+    logDispense(world, pos, "dispense_ignite_tnt", "minecraft:tnt");
+  }
+  static void onShulkerBoxDispensed(W &world, Pos, const BlockState &,
+                                    Pos target, const BlockState &placed,
+                                    const ItemStack &stack) {
+    if (!stack.components)
+      return;
+    if (!stack.components->blockState.empty()) {
+      BlockState modified = world.getBlock(target);
+      if (modified.sameBlock(placed)) {
+        for (const auto &[k, v] : stack.components->blockState) {
+          if (modified.hasProperty(k))
+            modified = modified.with(k, v);
+        }
+        if (modified != world.getBlock(target))
+          world.setBlock(target, modified, 2);
+      }
+    }
+    if (!stack.components->containerItems.empty()) {
+      if (auto *be = world.containerAt(target)) {
+        const int limit = std::min(
+            be->inv.size(),
+            static_cast<int>(stack.components->containerItems.size()));
+        for (int i = 0; i < limit; ++i) {
+          be->inv.setItem(
+              i, stack.components->containerItems[static_cast<std::size_t>(i)]);
+        }
+        world.setContainerChanged(target);
+      }
+    }
+  }
+  static void onDispenserFail(W &world, Pos pos, const BlockState &) {
+    logDispense(world, pos, "dispense_fail", "");
+  }
+  static void onDropperFail(W &world, Pos pos) {
+    logDispense(world, pos, "drop_fail", "");
+  }
+  static std::optional<bool> tryDropperInsertExtra(W &, Pos, Direction,
+                                                   const ItemStack &) noexcept {
+    return std::nullopt;
+  }
+  static std::optional<ItemStack>
+  tryHostCustomDispense(W &, Pos, const BlockState &, Direction,
+                        DispenserHandle &, int, const Item &,
+                        const ItemStack &) noexcept {
+    return std::nullopt;
+  }
+
+  // -------------------------------------------------------------------------
+  // CrafterCore Traits
+  // -------------------------------------------------------------------------
+  using CrafterHandle = GridContainerBlockEntity;
+
+  static CrafterHandle *crafterAt(W &world, Pos pos) noexcept {
+    auto *c = world.containerAt(pos);
+    return (c && c->inv.kind == ContainerKind::Crafter) ? c : nullptr;
+  }
+  static const ItemStack &crafterGetItem(const CrafterHandle &c,
+                                         int slot) noexcept {
+    return c.inv.getItem(slot);
+  }
+  static void crafterSetItem(CrafterHandle &c, int slot,
+                             const ItemStack &stack) {
+    c.inv.setItem(slot, stack);
+  }
+  static void setCrafterChanged(W &world, CrafterHandle &c) {
+    world.setContainerChanged(c.pos);
+  }
+  static void setCrafterTriggered(W &world, Pos pos, bool triggered) noexcept {
+    if (auto *c = crafterAt(world, pos))
+      c->crafterTriggered = triggered;
+  }
+  static int crafterCraftingTicksRemaining(const CrafterHandle &c) noexcept {
+    return c.crafterCraftingTicksRemaining;
+  }
+  static void setCrafterCraftingTicksRemaining(CrafterHandle &c,
+                                               int ticks) noexcept {
+    c.crafterCraftingTicksRemaining = ticks;
+  }
+  static int crafterAnalogSignal(const W &world, Pos pos) noexcept {
+    if (const auto *c = world.containerAt(pos);
+        c && c->inv.kind == ContainerKind::Crafter) {
+      return c->inv.crafterAnalogSignal();
+    }
+    return 0;
+  }
+  static std::optional<SimCraftingMatch>
+  matchCraftingRecipe(W &world, Pos, CrafterHandle &crafter) {
+    return world.matchCrafting(crafter.inv.items);
+  }
+  static std::optional<ItemStack>
+  tryCrafterInsertExtra(W &, Pos, const ItemStack &) noexcept {
+    return std::nullopt;
+  }
+  static void emitCrafterCraftEvents(W &world, Pos pos, Direction) {
+    logDispense(world, pos, "crafter_craft", "");
+  }
+  static void emitCrafterFailEvent(W &world, Pos pos) {
+    logDispense(world, pos, "crafter_fail", "");
+  }
+
+  // -------------------------------------------------------------------------
+  // FurnaceCore Traits
+  // -------------------------------------------------------------------------
+  using FurnaceHandle = GridContainerBlockEntity;
+
+  static ContainerKind furnaceKind(const FurnaceHandle &f) noexcept {
+    return f.inv.kind;
+  }
+  static int furnaceLitTimeRemaining(const FurnaceHandle &f) noexcept {
+    return f.litTimeRemaining;
+  }
+  static void setFurnaceLitTimeRemaining(FurnaceHandle &f, int v) noexcept {
+    f.litTimeRemaining = v;
+  }
+  static int furnaceLitTotalTime(const FurnaceHandle &f) noexcept {
+    return f.litTotalTime;
+  }
+  static void setFurnaceLitTotalTime(FurnaceHandle &f, int v) noexcept {
+    f.litTotalTime = v;
+  }
+  static int furnaceCookingTimer(const FurnaceHandle &f) noexcept {
+    return f.cookingTimer;
+  }
+  static void setFurnaceCookingTimer(FurnaceHandle &f, int v) noexcept {
+    f.cookingTimer = v;
+  }
+  static int furnaceCookingTotalTime(const FurnaceHandle &f) noexcept {
+    return f.cookingTotalTime;
+  }
+  static void setFurnaceCookingTotalTime(FurnaceHandle &f, int v) noexcept {
+    f.cookingTotalTime = v;
+  }
+  static const ItemStack &furnaceGetItem(const FurnaceHandle &f,
+                                         int slot) noexcept {
+    return f.inv.getItem(slot);
+  }
+  static void setFurnaceSlotItem(W &world, FurnaceHandle &f, int slot,
+                                 const ItemStack &stack) {
+    world.setContainerSlotInternal(f, slot, stack);
+  }
+  static int furnaceMaxStackSize(const FurnaceHandle &f,
+                                 const ItemStack &stack) noexcept {
+    return f.inv.maxStackSize(stack);
+  }
+  static void setFurnaceChanged(W &world, FurnaceHandle &f) {
+    world.setContainerChanged(f.pos);
+  }
+  static std::optional<SimSmeltingMatch>
+  matchSmeltingRecipe(W &world, FurnaceHandle &f, const ItemStack &ingredient) {
+    return world.matchSmelting(f.inv.kind, ingredient);
+  }
+  static void onFurnaceRecipeCooked(W &, FurnaceHandle &,
+                                    const std::string &) noexcept {}
+};
+
+} // namespace sim
+
+template <std::size_t SizeX, std::size_t SizeZ>
+using FixedGridContainerTraits =
+    sim::ContainerWorldTraits<FixedGridWorld<SizeX, SizeZ>>;
 
 } // namespace tuff

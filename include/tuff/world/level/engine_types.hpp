@@ -63,6 +63,8 @@ public:
   void setSeed(std::int64_t seed) {
     state_ = (static_cast<std::uint64_t>(seed) ^ 0x5deece66dULL) &
              ((1ULL << 48) - 1);
+    haveNextNextGaussian_ = false;
+    nextNextGaussian_ = 0.0;
   }
   int nextInt();
   int nextInt(int bound);
@@ -72,10 +74,13 @@ public:
   double nextDouble(double min, double max) {
     return min + nextDouble() * (max - min);
   }
+  double nextGaussian();
 
 private:
   std::uint32_t next(int bits);
   std::uint64_t state_ = 0;
+  double nextNextGaussian_ = 0.0;
+  bool haveNextNextGaussian_ = false;
 };
 // 实体姿态枚举，数值与原版 26.1 协议元数据保持一致。
 enum class Pose : std::uint8_t {

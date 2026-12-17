@@ -154,6 +154,7 @@ add_library(tuff_simulation STATIC
   src/core/geometry.cpp
   src/simulation/block_mutation.cpp
   src/simulation/collision_kernel.cpp
+  src/simulation/container_inventory.cpp
   src/simulation/entity_spatial_index.cpp
   src/simulation/entity_tick_pass.cpp
   src/simulation/fire_core.cpp
@@ -169,7 +170,7 @@ add_library(tuff_simulation STATIC
   src/world/fluid/fluid.cpp
 )
 target_include_directories(tuff_simulation PUBLIC include PRIVATE src)
-target_link_libraries(tuff_simulation PUBLIC tuff_scheduling)
+target_link_libraries(tuff_simulation PUBLIC tuff_scheduling tuff_item_data)
 set_target_properties(tuff_simulation PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
 if(MSVC)
   target_compile_options(tuff_simulation PRIVATE /W4 /utf-8)
@@ -1117,6 +1118,46 @@ if(BUILD_TESTING)
     target_compile_options(standalone_mechanism_sculk_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
   endif()
   add_test(NAME standalone_mechanism_sculk COMMAND standalone_mechanism_sculk_test)
+
+  add_executable(standalone_container_storage_test tests/standalone_container_storage_test.cpp)
+  target_link_libraries(standalone_container_storage_test PRIVATE tuff_simulation tuff_allocator)
+  set_target_properties(standalone_container_storage_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  if(MSVC)
+    target_compile_options(standalone_container_storage_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(standalone_container_storage_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME standalone_container_storage COMMAND standalone_container_storage_test)
+
+  add_executable(standalone_hopper_test tests/standalone_hopper_test.cpp)
+  target_link_libraries(standalone_hopper_test PRIVATE tuff_simulation tuff_allocator)
+  set_target_properties(standalone_hopper_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  if(MSVC)
+    target_compile_options(standalone_hopper_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(standalone_hopper_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME standalone_hopper COMMAND standalone_hopper_test)
+
+  add_executable(standalone_dispenser_dropper_test tests/standalone_dispenser_dropper_test.cpp)
+  target_link_libraries(standalone_dispenser_dropper_test PRIVATE tuff_simulation tuff_allocator)
+  set_target_properties(standalone_dispenser_dropper_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  if(MSVC)
+    target_compile_options(standalone_dispenser_dropper_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(standalone_dispenser_dropper_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME standalone_dispenser_dropper COMMAND standalone_dispenser_dropper_test)
+
+  add_executable(standalone_crafter_furnace_test tests/standalone_crafter_furnace_test.cpp)
+  target_link_libraries(standalone_crafter_furnace_test PRIVATE tuff_simulation tuff_allocator)
+  set_target_properties(standalone_crafter_furnace_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  if(MSVC)
+    target_compile_options(standalone_crafter_furnace_test PRIVATE /UNDEBUG /W4 /utf-8)
+  else()
+    target_compile_options(standalone_crafter_furnace_test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME standalone_crafter_furnace COMMAND standalone_crafter_furnace_test)
 
   add_executable(fixed_grid_differential_test tests/fixed_grid_differential_test.cpp)
   target_link_libraries(fixed_grid_differential_test PRIVATE tuff_core tuff_simulation tuff_allocator)
