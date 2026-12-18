@@ -351,6 +351,36 @@ struct ProtocolBaseMeta {
   std::vector<int> pendingDirty;
 };
 
+struct SectionMetaSummary {
+  bool empty = true;
+  std::uint16_t unknown = 0;
+};
+
+// 工作线程独占的单区块聚合状态：将原本按 chunkKey 重复建索引的 9 张工作线程哈希表/集合
+// （directChunks / lastReadyBlock / lastReadySky / protocolBaseBlock / protocolBaseSky /
+//  batchMetaCache_ / persistedLightChunks / readyChunks / neighborDeferrals）合并为单表。
+struct WorkerChunkState {
+  DirectChunkMeta direct;
+  std::shared_ptr<LightChunkSnapshot> lastReadyBlock;
+  std::shared_ptr<LightChunkSnapshot> lastReadySky;
+  ProtocolBaseMeta protocolBaseBlock;
+  ProtocolBaseMeta protocolBaseSky;
+  mutable std::uint64_t batchMetaEpoch = 0;
+  mutable std::vector<SectionMetaSummary> batchMetaSections;
+  std::uint32_t neighborDeferrals = 0;
+  bool hasDirect = false;
+  bool geometryReady = false;
+  bool persistedLight = false;
+
+  bool empty() const noexcept {
+    return !hasDirect && !lastReadyBlock && !lastReadySky && !geometryReady &&
+           !persistedLight && !protocolBaseBlock.hasBase &&
+           protocolBaseBlock.pendingDirty.empty() &&
+           !protocolBaseSky.hasBase && protocolBaseSky.pendingDirty.empty() &&
+           neighborDeferrals == 0 && batchMetaSections.empty();
+  }
+};
+
 // 工作线程经 `resultQueue` 投递给主线程的单层发布项。
 struct LayerResult {
   LightLayer layer = LightLayer::Block;
@@ -530,30 +560,21 @@ struct DirectSectionCache {
 struct LightEngineHost {
   LightEngineHost(
       int minSection, int sectionCount, const LightOpticalTable &table,
-      const FlatMap<std::uint64_t, DirectChunkMeta, UInt64Hash> &directMeta,
+      const FlatMap<std::uint64_t, WorkerChunkState, UInt64Hash> &chunks,
       const LightWorkerOptions::DirectWorldGeometrySource &directSource,
-      const FlatMap<std::uint64_t, std::shared_ptr<LightChunkSnapshot>,
-                    UInt64Hash> &readyBlock,
-      const FlatMap<std::uint64_t, std::shared_ptr<LightChunkSnapshot>,
-                    UInt64Hash> &readySky,
       std::uint64_t &queueEntries, std::uint64_t &unloadedSkips,
       DirectSectionCache *sharedDirectCache = nullptr)
       : minBlockSectionY(minSection), blockSectionCount(sectionCount),
-        opticalTable(table), directChunks(directMeta),
-        directWorld(directSource), lastReadyBlock(readyBlock),
-        lastReadySky(readySky), lightQueueEntries(queueEntries),
+        opticalTable(table), workerChunks(chunks),
+        directWorld(directSource), lightQueueEntries(queueEntries),
         unloadedNeighborSkips(unloadedSkips),
         directCache_(sharedDirectCache) {}
 
   int minBlockSectionY = 0;
   int blockSectionCount = 0;
   const LightOpticalTable &opticalTable;
-  const FlatMap<std::uint64_t, DirectChunkMeta, UInt64Hash> &directChunks;
+  const FlatMap<std::uint64_t, WorkerChunkState, UInt64Hash> &workerChunks;
   LightWorkerOptions::DirectWorldGeometrySource directWorld{};
-  const FlatMap<std::uint64_t, std::shared_ptr<LightChunkSnapshot>, UInt64Hash>
-      &lastReadyBlock;
-  const FlatMap<std::uint64_t, std::shared_ptr<LightChunkSnapshot>, UInt64Hash>
-      &lastReadySky;
   std::uint64_t &lightQueueEntries;
   std::uint64_t &unloadedNeighborSkips;
 
