@@ -248,16 +248,15 @@ ItemUseResult goatHornUse(World &world, const Item &, ItemStack &stack,
   GoatHornDef inlineDef{};
   const GoatHornDef *def = nullptr;
   if (stack.components) {
-    if (stack.components->instrumentId)
-      id = *stack.components->instrumentId;
-    if (const auto it = stack.components->extraComponents.find("minecraft:instrument");
-        it != stack.components->extraComponents.end()) {
-      if (it->second.isString()) {
-        id = it->second.asStringView();
+    if (const auto *instId = stack.components->get<ComponentId::Instrument>())
+      id = *instId;
+    if (const nbt::Tag *instTag = stack.components->getExtra(ComponentId::Instrument)) {
+      if (instTag->isString()) {
+        id = instTag->asStringView();
       } else {
-        const auto *sound = it->second.get("sound_event");
-        const auto seconds = nbt_util::getReal(it->second, "use_duration");
-        const auto range = nbt_util::getReal(it->second, "range");
+        const auto *sound = instTag->get("sound_event");
+        const auto seconds = nbt_util::getReal(*instTag, "use_duration");
+        const auto range = nbt_util::getReal(*instTag, "range");
         if (!sound || !seconds || !range || !std::isfinite(*seconds) ||
             !std::isfinite(*range) || *seconds <= 0 || *range <= 0)
           return {InteractionOutcome::Fail, {}, {}};
@@ -417,9 +416,11 @@ ItemUseResult writableBookUse(World &, const Item &, ItemStack &,
 
 ItemUseResult writtenBookUse(World &world, const Item &, ItemStack &stack,
                              const ItemUseParams &params) {
-  if (stack.components && stack.components->writtenBookContent &&
-      !stack.components->writtenBookContent->resolved) {
-    WrittenBookContent content = *stack.components->writtenBookContent;
+  if (const auto *wb = stack.components
+                           ? stack.components->get<ComponentId::WrittenBookContent>()
+                           : nullptr;
+      wb && !wb->resolved) {
+    WrittenBookContent content = *wb;
     if (params.player) {
       command::Context context;
       context.world = &world;
@@ -470,9 +471,9 @@ bool editBookItem(ItemStack &stack, const std::vector<std::string> &pages,
   if (title && bookEditTextFits(*title, kBookEditMaxTitleLength)) {
     ItemComponentData comp =
         stack.components ? *stack.components : ItemComponentData{};
-    comp.writableBookPages.clear();
-    comp.writtenBookContent = WrittenBookContent{
-        *title, std::string(author), 0, std::move(sanitizedPages), false};
+    comp.clear(ComponentId::WritableBookContent);
+    comp.set<ComponentId::WrittenBookContent>(WrittenBookContent{
+        *title, std::string(author), 0, std::move(sanitizedPages), false});
     stack.setItem(&Items::WRITTEN_BOOK);
     stack = withItemComponents(std::move(stack), std::move(comp));
     return true;
@@ -517,11 +518,12 @@ ItemUseResult emptyMapUse(World &world, const Item &, ItemStack &stack,
 }
 
 bool updateHeldMap(World &world, const ServerPlayer &player, ItemStack &stack) {
-  if (!stack.is(Items::FILLED_MAP) || !stack.components ||
-      !stack.components->mapId) {
+  const auto *mapId =
+      stack.components ? stack.components->get<ComponentId::MapId>() : nullptr;
+  if (!stack.is(Items::FILLED_MAP) || !mapId) {
     return false;
   }
-  MapItemSavedData *data = world.getMapData(*stack.components->mapId);
+  MapItemSavedData *data = world.getMapData(*mapId);
   if (!data || data->locked)
     return false;
   if (!data->dimension.empty() && data->dimension != world.dimensionId())
@@ -579,11 +581,13 @@ ItemUseResult compassUseOn(World &world, const Item &, ItemStack &stack,
 }
 
 void tickLodestoneCompass(World &world, ItemStack &stack) {
-  if (!stack.is(Items::COMPASS) || !stack.components ||
-      !stack.components->lodestoneTracker ||
+  const auto *ltPtr =
+      stack.components ? stack.components->get<ComponentId::LodestoneTracker>()
+                       : nullptr;
+  if (!stack.is(Items::COMPASS) || !ltPtr ||
       itemIsComponentRemoved(stack, "minecraft:lodestone_tracker"))
     return;
-  const LodestoneTracker &lt = *stack.components->lodestoneTracker;
+  const LodestoneTracker &lt = *ltPtr;
   if (!lt.tracked || !lt.target)
     return;
   if (!lt.target->dimension.empty() &&
@@ -838,9 +842,9 @@ bool handleDebugStickInteraction(World &world, ServerPlayer *player,
   ItemComponentData comp =
       stack.components ? *stack.components : ItemComponentData{};
   nbt::Tag stickState = nbt::Tag::makeCompound();
-  if (auto it = comp.extraComponents.find("minecraft:debug_stick_state");
-      it != comp.extraComponents.end() && it->second.isCompound()) {
-    stickState = it->second;
+  if (const nbt::Tag *ds = comp.getExtra(ComponentId::DebugStickState);
+      ds && ds->isCompound()) {
+    stickState = *ds;
   }
 
   std::size_t propIdx = 0;
@@ -875,7 +879,7 @@ bool handleDebugStickInteraction(World &world, ServerPlayer *player,
     world.setBlock(pos, newState, 18);
     if (!foundSelected) {
       nbt_util::putTag(stickState, state.name(), nbt_util::strTag(prop.name()));
-      comp.extraComponents["minecraft:debug_stick_state"] = std::move(stickState);
+      comp.setExtra(ComponentId::DebugStickState, std::move(stickState));
       stack = withItemComponents(std::move(stack), std::move(comp));
     }
     return true;
@@ -888,7 +892,7 @@ bool handleDebugStickInteraction(World &world, ServerPlayer *player,
           : (backward ? (props.size() - 1) : 0);
   nbt_util::putTag(stickState, state.name(),
                    nbt_util::strTag(props[nextPropIdx].name()));
-  comp.extraComponents["minecraft:debug_stick_state"] = std::move(stickState);
+  comp.setExtra(ComponentId::DebugStickState, std::move(stickState));
   stack = withItemComponents(std::move(stack), std::move(comp));
   return true;
 }

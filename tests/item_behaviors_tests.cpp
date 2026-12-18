@@ -105,7 +105,7 @@ void testPotionRegistryAndPotions() {
   loadFloor(world);
   auto player = makePlayer(world, {4.5, 64.0, 4.5}, false);
   ItemStack swift = makePotionStack("minecraft:potion", "swiftness", 1);
-  CHECK(swift.components && swift.components->potionId == "minecraft:swiftness");
+  CHECK(swift.components && swift.components->get<ComponentId::PotionContents>() && swift.components->get<ComponentId::PotionContents>()->potionId == "minecraft:swiftness");
   ItemUseParams up;
   up.eyePos = {4.5, 65.62, 4.5};
   up.player = player.get();
@@ -260,14 +260,14 @@ void testSpawnEggsAndMobBuckets() {
     adult->setPos({6.5, 64.0, 10.5});
     world.addEntity(adult);
     ItemComponentData eggComponents;
-    eggComponents.customName = "Baby";
+    eggComponents.setCustomName("Baby");
     nbt::Tag entityData = nbt::Tag::makeCompound();
     entityData.put("id", nbt::Tag::makeString(type));
     entityData.put("Age", nbt::Tag::makeInt(0));
-    eggComponents.extraComponents.emplace("minecraft:entity_data", std::move(entityData));
+    eggComponents.setExtra("minecraft:entity_data", std::move(entityData));
     nbt::Tag customData = nbt::Tag::makeCompound();
     customData.put("calf_test", nbt::Tag::makeByte(1));
-    eggComponents.extraComponents.emplace("minecraft:custom_data", customData);
+    eggComponents.setExtra("minecraft:custom_data", customData);
     ItemStack egg = withItemComponents(itemStack(*eggItem), std::move(eggComponents));
     const std::size_t before = world.entities.size();
     CHECK(interactItemOnLivingEntity(world, egg, *player, *adult).consumesAction());
@@ -301,8 +301,7 @@ void testSpawnEggsAndMobBuckets() {
   CHECK(bucketedCod->isRemoved());
   const ItemStack &scooped = player->getItemBySlot(EquipmentSlot::MainHand);
   CHECK(scooped.id() == "minecraft:cod_bucket");
-  CHECK(scooped.components && scooped.components->customName &&
-        *scooped.components->customName == "Nemo");
+  CHECK(scooped.components && scooped.components->customNamePlain() == "Nemo");
 }
 
 void testCowDyeNameTagShearsAndCarvedPumpkin() {
@@ -460,10 +459,10 @@ void testBowCrossbowTridentAndArmorSwap() {
   CHECK(releaseUsingItem(world, crossbow, up, 25).outcome ==
         InteractionOutcome::Success);
   CHECK(arrows.count == 2);
-  CHECK(crossbow.components && crossbow.components->chargedProjectiles.size() == 1);
+  CHECK(crossbow.components && crossbow.components->get<ComponentId::ChargedProjectiles>() && crossbow.components->get<ComponentId::ChargedProjectiles>()->size() == 1);
 
   CHECK(useItemInAir(world, crossbow, up).outcome == InteractionOutcome::Consume);
-  CHECK(crossbow.components && crossbow.components->chargedProjectiles.empty());
+  CHECK(!crossbow.components || !crossbow.components->get<ComponentId::ChargedProjectiles>() || crossbow.components->get<ComponentId::ChargedProjectiles>()->empty());
   CHECK(crossbow.damageValue() == 1);
   auto *cbArrow = dynamic_cast<Arrow *>(world.entities.back().get());
   CHECK(cbArrow != nullptr && cbArrow->isCritArrow());
@@ -473,8 +472,8 @@ void testBowCrossbowTridentAndArmorSwap() {
   CHECK(useItemInAir(world, crossbow, up).useDurationTicks == kCrossbowUseTicks);
   onUseTickItem(world, crossbow, up, kCrossbowUseTicks - 25);
   onUseTickItem(world, crossbow, up, kCrossbowUseTicks - 26);
-  CHECK(crossbow.components && crossbow.components->chargedProjectiles.size() == 1);
-  CHECK(crossbow.components->chargedProjectiles.front().is(Items::FIREWORK_ROCKET));
+  CHECK(crossbow.components && crossbow.components->get<ComponentId::ChargedProjectiles>() && crossbow.components->get<ComponentId::ChargedProjectiles>()->size() == 1);
+CHECK(crossbow.components->get<ComponentId::ChargedProjectiles>()->front().is(Items::FIREWORK_ROCKET));
   CHECK(player->getItemBySlot(EquipmentSlot::OffHand).count == 1 && arrows.count == 2);
 
   // TridentItem: <10t pass, >=10t throw ThrownTrident
@@ -507,8 +506,8 @@ void testBowCrossbowTridentAndArmorSwap() {
         "minecraft:golden_chestplate");
 
   ItemComponentData afterShot;
-  afterShot.extraComponents.emplace("minecraft:use_remainder",
-                                     nbt::Tag::makeString("minecraft:diamond"));
+  afterShot.setExtra("minecraft:use_remainder",
+nbt::Tag::makeString("minecraft:diamond"));
   bow = withItemComponents(itemStack(Items::BOW), std::move(afterShot));
   bow = withItemDamage(bow, bow.maxDamage() - 1);
   bow = withItemUseCooldown(std::move(bow), 0.5f, "minecraft:test_bow");
@@ -533,7 +532,7 @@ void testItemUseArithmeticBounds() {
   onUseTickItem(world, crossbow, params, kCrossbowUseTicks);
   CHECK(releaseUsingItem(world, crossbow, params, 0).outcome ==
         InteractionOutcome::Success);
-  CHECK(crossbow.components && crossbow.components->chargedProjectiles.size() == 1);
+  CHECK(crossbow.components && crossbow.components->get<ComponentId::ChargedProjectiles>() && crossbow.components->get<ComponentId::ChargedProjectiles>()->size() == 1);
 
   params.creative = false;
   ItemStack pearl = withItemUseCooldown(itemStack(Items::ENDER_PEARL, 2),
@@ -550,7 +549,7 @@ void testItemUseArithmeticBounds() {
   ItemComponentData legacy;
   nbt::Tag cooldown = nbt::Tag::makeCompound();
   cooldown.put("seconds", nbt::Tag::makeDouble(std::numeric_limits<double>::max()));
-  legacy.extraComponents.emplace("minecraft:use_cooldown", std::move(cooldown));
+  legacy.setExtra("minecraft:use_cooldown", std::move(cooldown));
   const ItemStack stick = withItemComponents(itemStack(Items::STICK, 1), legacy);
   applyItemUseCooldown(stick, player.get());
   CHECK(player->cooldowns.remainingTicks("minecraft:stick") ==
@@ -578,7 +577,7 @@ void testFilledContainersAndDisplacedArmorDrop() {
   };
 
   ItemComponentData potionData;
-  potionData.potionId = "minecraft:water";
+  potionData.getOrEmplace<ComponentId::PotionContents>().potionId = "minecraft:water";
   const ItemStack waterPotion =
       withItemComponents(itemStack(Items::POTION, 1), std::move(potionData));
   ItemStack bottles = itemStack(Items::GLASS_BOTTLE, 2);
@@ -593,13 +592,13 @@ void testFilledContainersAndDisplacedArmorDrop() {
   CHECK(world.getBlock({5, 63, 5}).is(Blocks::AIR));
 
   ItemComponentData armorData;
-  armorData.customName = "Old helmet";
-  armorData.damage = 5;
-  armorData.enchantments.emplace("minecraft:protection", 3);
+  armorData.setCustomName("Old helmet");
+armorData.set<ComponentId::Damage>(5);
+armorData.getOrEmplace<ComponentId::Enchantments>().emplace("minecraft:protection", 3);
   nbt::Tag trim = nbt::Tag::makeCompound();
   trim.put("material", nbt::Tag::makeString("minecraft:gold"));
   trim.put("pattern", nbt::Tag::makeString("minecraft:sentry"));
-  armorData.extraComponents.emplace("minecraft:trim", std::move(trim));
+  armorData.setExtra("minecraft:trim", std::move(trim));
   const ItemStack oldHelmet =
       withItemComponents(itemStack(Items::IRON_HELMET, 1), std::move(armorData));
   player->setItemSlot(EquipmentSlot::Head, oldHelmet);
@@ -1738,10 +1737,10 @@ void testBundleMechanics() {
   CHECK(bundleOccupancy(bundle) == 18);
   ItemStack dirt5 = itemStack(Items::DIRT, 5);
   CHECK(bundleTryInsert(bundle, dirt5) == 5); // merges with dirt -> moves to front
-  CHECK(bundle.components && bundle.components->bundleContents.size() == 2);
-  CHECK(bundle.components->bundleContents[0].is(Items::DIRT));
-  CHECK(bundle.components->bundleContents[0].count == 15);
-  CHECK(bundle.components->bundleContents[1].is(Items::ENDER_PEARL));
+  CHECK(bundle.components && bundle.components->get<ComponentId::BundleContents>() && bundle.components->get<ComponentId::BundleContents>()->size() == 2);
+CHECK((*bundle.components->get<ComponentId::BundleContents>())[0].is(Items::DIRT));
+CHECK((*bundle.components->get<ComponentId::BundleContents>())[0].count == 15);
+CHECK((*bundle.components->get<ComponentId::BundleContents>())[1].is(Items::ENDER_PEARL));
   CHECK(bundleOccupancy(bundle) == 23);
 
   // Nested bundle insert & selectedIndex removal
@@ -1833,7 +1832,7 @@ void testBundleMechanics() {
 
 ItemStack patchComponent(ItemStack stack, std::string id, nbt::Tag value) {
   ItemComponentData components = stack.components ? *stack.components : ItemComponentData{};
-  components.extraComponents.insert_or_assign(std::move(id), std::move(value));
+  components.setExtra(id, std::move(value));
   return withItemComponents(std::move(stack), std::move(components));
 }
 
@@ -1901,7 +1900,7 @@ void testEffectiveItemUseComponents() {
       CHECK(!player->cooldowns.isOnCooldown("minecraft:test_drink"));
       CHECK(finishUsingItem(world, held, air).consumesAction());
     }
-    CHECK(held.is(Items::BOWL) && held.count == 2 && held.components->customName == "Cup");
+    CHECK(held.is(Items::BOWL) && held.count == 2 && held.components->customNamePlain() == "Cup");
     CHECK(!player->hasEffect(MobEffectId::Absorption));
     CHECK(player->hasEffect(MobEffectId::Speed));
     CHECK(player->cooldowns.remainingTicks("minecraft:test_drink") == 25);
@@ -2027,23 +2026,23 @@ void testBooksMapsAndLodestoneCompass() {
     manyPages[0] = std::string(1100, 'a');
     CHECK(editBookItem(book, manyPages, std::nullopt, "Tester"));
     CHECK(book.is(Items::WRITABLE_BOOK));
-    CHECK(book.components && book.components->writableBookPages.size() == 100);
-    CHECK(book.components->writableBookPages[0].size() == 1024);
+    CHECK(book.components && book.components->get<ComponentId::WritableBookContent>() && book.components->get<ComponentId::WritableBookContent>()->pages.size() == 100);
+CHECK(book.components->get<ComponentId::WritableBookContent>()->pages[0].size() == 1024);
 
     CHECK(editBookItem(book, {"Page 1", "Page 2"}, std::string("My Story"),
                        "Tester"));
     CHECK(book.is(Items::WRITTEN_BOOK));
-    CHECK(book.components && book.components->writtenBookContent.has_value());
-    CHECK(book.components->writtenBookContent->generation == 0);
-    CHECK(book.components->writtenBookContent->author == "Tester");
-    CHECK(book.components->writtenBookContent->title == "My Story");
-    CHECK(book.components->writtenBookContent->pages.size() == 2);
-    CHECK(!book.components->writtenBookContent->resolved);
+    CHECK(book.components && book.components->has(ComponentId::WrittenBookContent));
+CHECK(book.components->get<ComponentId::WrittenBookContent>()->generation == 0);
+CHECK(book.components->get<ComponentId::WrittenBookContent>()->author == "Tester");
+CHECK(book.components->get<ComponentId::WrittenBookContent>()->title == "My Story");
+CHECK(book.components->get<ComponentId::WrittenBookContent>()->pages.size() == 2);
+CHECK(!book.components->get<ComponentId::WrittenBookContent>()->resolved);
 
     World world;
     ItemUseParams up;
     CHECK(useItemInAir(world, book, up).outcome == InteractionOutcome::Success);
-    CHECK(book.components->writtenBookContent->resolved);
+    CHECK(book.components->get<ComponentId::WrittenBookContent>()->resolved);
   }
   {
     const std::string han = "\xE6\xB1\x89";
@@ -2064,7 +2063,7 @@ void testBooksMapsAndLodestoneCompass() {
       CHECK(!bookEditTextFits(page + glyph, kBookEditMaxPageLength));
       ItemStack book = itemStack(Items::WRITABLE_BOOK);
       CHECK(editBookItem(book, {page, page + glyph}, title, "Tester"));
-      const auto &content = *book.components->writtenBookContent;
+      const auto &content = *book.components->get<ComponentId::WrittenBookContent>();
       CHECK(content.title == title && content.pages.size() == 2);
       CHECK(content.pages[0] == page && content.pages[1] == page);
     }
@@ -2089,7 +2088,7 @@ void testBooksMapsAndLodestoneCompass() {
     ItemUseParams use;
     use.player = player.get();
     CHECK(useItemInAir(world, book, use).consumesAction());
-    const auto &opened = *book.components->writtenBookContent;
+    const auto &opened = *book.components->get<ComponentId::WrittenBookContent>();
     CHECK(opened.resolved && opened.pages[0] == player->username && opened.pages[1] == "42");
     CHECK(opened.rawPageTags[0]->contains("bold") &&
           !opened.rawPageTags[0]->contains("selector"));
@@ -2119,9 +2118,9 @@ void testBooksMapsAndLodestoneCompass() {
     CHECK(useItemInAir(world, emptyMap, up).outcome ==
           InteractionOutcome::Success);
     CHECK(emptyMap.is(Items::FILLED_MAP));
-    CHECK(emptyMap.components && emptyMap.components->mapId.has_value());
-    const MapItemSavedData *mapData =
-        world.getMapData(*emptyMap.components->mapId);
+    CHECK(emptyMap.components && emptyMap.components->has(ComponentId::MapId));
+const MapItemSavedData *mapData =
+world.getMapData(*emptyMap.components->get<ComponentId::MapId>());
     CHECK(mapData != nullptr);
     bool hasNonZeroColor = false;
     for (std::uint8_t c : mapData->colors) {
@@ -2156,11 +2155,11 @@ void testBooksMapsAndLodestoneCompass() {
     CHECK(useItemOnBlock(world, compass1, on).outcome ==
           InteractionOutcome::Success);
     CHECK(cap.findSound("minecraft:item.lodestone_compass.lock") != nullptr);
-    CHECK(compass1.components && compass1.components->lodestoneTracker);
-    CHECK(compass1.components->lodestoneTracker->tracked);
-    CHECK(compass1.components->lodestoneTracker->target.has_value());
-    CHECK(compass1.components->lodestoneTracker->target->pos == lodePos);
-    CHECK(compass1.components->lodestoneTracker->target->dimension ==
+    CHECK(compass1.components && compass1.components->has(ComponentId::LodestoneTracker));
+CHECK(compass1.components->get<ComponentId::LodestoneTracker>()->tracked);
+CHECK(compass1.components->get<ComponentId::LodestoneTracker>()->target.has_value());
+CHECK(compass1.components->get<ComponentId::LodestoneTracker>()->target->pos == lodePos);
+CHECK(compass1.components->get<ComponentId::LodestoneTracker>()->target->dimension ==
           world.dimensionId());
 
     // Lodestone Compass (count > 1 split)
@@ -2173,17 +2172,17 @@ void testBooksMapsAndLodestoneCompass() {
     CHECK(useItemOnBlock(world, compass3, on).outcome ==
           InteractionOutcome::Success);
     CHECK(compass3.count == 2);
-    CHECK(!compass3.components || !compass3.components->lodestoneTracker);
+    CHECK(!compass3.components || !compass3.components->has(ComponentId::LodestoneTracker));
     CHECK(splitGiven.size() == 1);
     CHECK(splitGiven[0].is(Items::COMPASS) && splitGiven[0].count == 1);
-    CHECK(splitGiven[0].components && splitGiven[0].components->lodestoneTracker);
-    CHECK(splitGiven[0].components->lodestoneTracker->target->pos == lodePos);
+    CHECK(splitGiven[0].components && splitGiven[0].components->has(ComponentId::LodestoneTracker));
+CHECK(splitGiven[0].components->get<ComponentId::LodestoneTracker>()->target->pos == lodePos);
 
     // Breaking lodestone and calling tickLodestoneCompass clears target
     world.setBlock(lodePos, Blocks::AIR.defaultState(), 3);
     tickLodestoneCompass(world, compass1);
-    CHECK(compass1.components && compass1.components->lodestoneTracker);
-    CHECK(!compass1.components->lodestoneTracker->target.has_value());
+    CHECK(compass1.components && compass1.components->has(ComponentId::LodestoneTracker));
+CHECK(!compass1.components->get<ComponentId::LodestoneTracker>()->target.has_value());
   }
 }
 
@@ -2315,10 +2314,10 @@ void testProtocolBlockFallbackSwingAndInventory(
       11, withItemLodestoneTracker(compass, {otherDimension, true}));
   session.tick();
   CHECK(session.inventory()[9].components &&
-        session.inventory()[9].components->lodestoneTracker &&
-        !session.inventory()[9].components->lodestoneTracker->target);
-  CHECK(session.inventory()[10].components->lodestoneTracker->target == target);
-  CHECK(session.inventory()[11].components->lodestoneTracker->target ==
+        session.inventory()[9].components->get<ComponentId::LodestoneTracker>() &&
+!session.inventory()[9].components->get<ComponentId::LodestoneTracker>()->target);
+CHECK(session.inventory()[10].components->get<ComponentId::LodestoneTracker>()->target == target);
+CHECK(session.inventory()[11].components->get<ComponentId::LodestoneTracker>()->target ==
         otherDimension);
 }
 
@@ -2406,9 +2405,8 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
     session.receive(net::frame(creativeSlotId, pkt.data));
     const ItemStack &slot0 = session.inventory()[0];
     CHECK(slot0.id() == "minecraft:potion");
-    CHECK(slot0.components && slot0.components->customName &&
-          *slot0.components->customName == "Elixir");
-    CHECK(slot0.components->potionId == "minecraft:strong_healing");
+    CHECK(slot0.components && slot0.components->customNamePlain() == "Elixir");
+CHECK(slot0.components->get<ComponentId::PotionContents>() && slot0.components->get<ComponentId::PotionContents>()->potionId == "minecraft:strong_healing");
 
     // Verify clientbound set_player_inventory round-trip encoding
     const auto outPkts = drainPackets(session);
@@ -2650,7 +2648,7 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
           entry.serializer == EntityDataSerializer::ItemStack) {
         const auto &st = std::get<ItemStack>(entry.value);
         CHECK(st.id() == "minecraft:splash_potion" && st.components &&
-              st.components->potionId == "minecraft:healing");
+              st.components->get<ComponentId::PotionContents>() && st.components->get<ComponentId::PotionContents>()->potionId == "minecraft:healing");
         hasPotSlot8 = true;
       }
     }
@@ -2777,9 +2775,9 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
     CHECK(world.getBlock(target).isAir() && world.entities.size() == before + 1);
     const auto *drop = dynamic_cast<const ItemEntity *>(world.entities.back().get());
     CHECK(drop && drop->item.is(Items::RED_SHULKER_BOX) && drop->item.components);
-    CHECK(drop->item.components->customName == "Keep");
-    CHECK(drop->item.components->containerItems.size() > 4);
-    CHECK(drop->item.components->containerItems[4] == itemStack(Items::DIAMOND, 2));
+    CHECK(drop->item.components->customNamePlain() == "Keep");
+CHECK(drop->item.components->get<ComponentId::Container>() && drop->item.components->get<ComponentId::Container>()->size() > 4);
+CHECK((*drop->item.components->get<ComponentId::Container>())[4] == itemStack(Items::DIAMOND, 2));
 
     auto loot = std::make_shared<LootTableRegistry>();
     std::string error;
@@ -2803,8 +2801,8 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
         const auto *lootDrop = dynamic_cast<const ItemEntity *>(world.entities.back().get());
         CHECK(lootDrop && lootDrop->item.is(Items::RED_SHULKER_BOX));
         const auto &patch = *lootDrop->item.components;
-        CHECK(patch.customName == "Named");
-        CHECK(std::ranges::any_of(patch.containerItems, [](const ItemStack &stack) {
+        CHECK(patch.customNamePlain() == "Named");
+CHECK(patch.get<ComponentId::Container>() && std::ranges::any_of(*patch.get<ComponentId::Container>(), [](const ItemStack &stack) {
           return stack == itemStack(Items::EMERALD);
         }));
         CHECK(!itemHasComponent(lootDrop->item, "minecraft:container_loot"));
@@ -2860,7 +2858,7 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
     instrument.put("use_duration", nbt::Tag::makeFloat(0.5f));
     instrument.put("range", nbt::Tag::makeFloat(32.0f));
     instrument.put("description", nbt::Tag::makeString("Inline horn"));
-    patch.extraComponents.emplace("minecraft:instrument", instrument);
+    patch.setExtra(ComponentId::Instrument, instrument);
     setCreativeItem(43, withItemComponents(itemStack(Items::GOAT_HORN), std::move(patch)));
     const auto &horn = session.inventory()[7];
     CHECK(horn.is(Items::GOAT_HORN));
@@ -2919,9 +2917,9 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
     click(0, 1, 0);
     CHECK(horse->getItemBySlot(EquipmentSlot::Saddle).empty());
     const auto &bundle = session.carriedItem();
-    CHECK(bundle.components && bundle.components->bundleContents.size() == 2);
-    CHECK(bundle.components->bundleContents[0] == itemStack(Items::DIAMOND, 2));
-    CHECK(bundle.components->bundleContents[1] == itemStack(Items::EMERALD));
+    CHECK(bundle.components && bundle.components->get<ComponentId::BundleContents>() && bundle.components->get<ComponentId::BundleContents>()->size() == 2);
+CHECK((*bundle.components->get<ComponentId::BundleContents>())[0] == itemStack(Items::DIAMOND, 2));
+CHECK((*bundle.components->get<ComponentId::BundleContents>())[1] == itemStack(Items::EMERALD));
     player->stopRiding();
   }
 
@@ -3011,9 +3009,9 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
     beeOcc.put("entity_data", std::move(beeData));
     beeOcc.put("ticks_in_hive", nbt::Tag::makeInt(5));
     beeOcc.put("min_ticks_in_hive", nbt::Tag::makeInt(600));
-    hiveComp.extraComponents["minecraft:bees"] = nbt::Tag::makeList(10, {beeOcc});
-    hiveComp.blockState["honey_level"] = "3";
-    hiveComp.customName = "Apiary";
+    hiveComp.setExtra("minecraft:bees", nbt::Tag::makeList(10, {beeOcc}));
+hiveComp.getOrEmplace<ComponentId::BlockState>()["honey_level"] = "3";
+hiveComp.setCustomName("Apiary");
     player->setInventoryItem(
         0, withItemComponents(itemStack(Items::BEE_NEST, 1), std::move(hiveComp)));
     sendUseOn(hiveFloor, Direction::Up, 42);
@@ -3033,12 +3031,13 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
         dynamic_cast<const ItemEntity *>(world.entities.back().get());
     CHECK(hiveDrop != nullptr && hiveDrop->item.is(Items::BEE_NEST) &&
           hiveDrop->item.components);
-    CHECK(hiveDrop->item.components->blockState.count("honey_level") == 1 &&
-          hiveDrop->item.components->blockState.at("honey_level") == "3");
-    auto beesIt =
-        hiveDrop->item.components->extraComponents.find("minecraft:bees");
-    CHECK(beesIt != hiveDrop->item.components->extraComponents.end() &&
-          beesIt->second.isList() && beesIt->second.asList().size() == 1);
+    CHECK(hiveDrop->item.components->get<ComponentId::BlockState>() &&
+hiveDrop->item.components->get<ComponentId::BlockState>()->count("honey_level") == 1 &&
+hiveDrop->item.components->get<ComponentId::BlockState>()->at("honey_level") == "3");
+    const auto *beesTag =
+hiveDrop->item.components->getExtra("minecraft:bees");
+CHECK(beesTag != nullptr &&
+beesTag->isList() && beesTag->asList().size() == 1);
 
     // Creative break of occupied hive with blockDrops=false drops nothing.
     world.setBlock(hivePos,
@@ -3062,8 +3061,8 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
     const Pos headPos{6, 64, 5};
     world.setBlock(headPos, Blocks::AIR.defaultState(), 3);
     ItemComponentData skullComp;
-    skullComp.extraComponents["minecraft:note_block_sound"] =
-        nbt::Tag::makeString("minecraft:entity.creeper.primed");
+    skullComp.setExtra("minecraft:note_block_sound",
+nbt::Tag::makeString("minecraft:entity.creeper.primed"));
     player->setInventoryItem(
         0, withItemComponents(itemStack(Items::PLAYER_HEAD, 1),
                               std::move(skullComp)));
@@ -3078,14 +3077,15 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
     const Pos shulkerPos{7, 64, 5};
     world.setBlock(shulkerPos, Blocks::AIR.defaultState(), 3);
     ItemComponentData shulkerComp;
-    shulkerComp.containerItems.resize(27);
-    shulkerComp.containerItems[0] = itemStack(Items::GOLD_INGOT, 3);
+    auto &shulkerItems = shulkerComp.getOrEmplace<ComponentId::Container>();
+shulkerItems.resize(27);
+shulkerItems[0] = itemStack(Items::GOLD_INGOT, 3);
     nbt::Tag lockTag = nbt::Tag::makeCompound();
     lockTag.put("items", nbt::Tag::makeString("minecraft:tripwire_hook"));
-    shulkerComp.extraComponents["minecraft:lock"] = lockTag;
+    shulkerComp.setExtra("minecraft:lock", lockTag);
     nbt::Tag customData = nbt::Tag::makeCompound();
     customData.put("tag", nbt::Tag::makeString("keep"));
-    shulkerComp.extraComponents["minecraft:custom_data"] = customData;
+    shulkerComp.setExtra("minecraft:custom_data", customData);
     player->setInventoryItem(
         0, withItemComponents(itemStack(Items::SHULKER_BOX, 1),
                               std::move(shulkerComp)));
@@ -3369,8 +3369,8 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
       beData.put("id", nbt::Tag::makeString("minecraft:jukebox"));
       beData.put("RecordItem",
                  encodeItemStackNbt(itemStack(Items::MUSIC_DISC_13, 1), true));
-      jukeComp.extraComponents["minecraft:block_entity_data"] =
-          std::move(beData);
+      jukeComp.setExtra("minecraft:block_entity_data",
+std::move(beData));
       player->setInventoryItem(
           0, withItemComponents(itemStack(Items::JUKEBOX, 1),
                                 std::move(jukeComp)));
@@ -3390,8 +3390,8 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
       nbt::Tag beData = nbt::Tag::makeCompound();
       beData.put("id", nbt::Tag::makeString("minecraft:command_block"));
       beData.put("Command", nbt::Tag::makeString("say allowed"));
-      cmdComp.extraComponents["minecraft:block_entity_data"] =
-          std::move(beData);
+      cmdComp.setExtra("minecraft:block_entity_data",
+std::move(beData));
       const ItemStack cmdItem = withItemComponents(
           itemStack(Items::COMMAND_BLOCK, 1), std::move(cmdComp));
 
@@ -3425,8 +3425,8 @@ void testProtocol775SessionItems(const std::filesystem::path &protoDir) {
       beeOcc.put("entity_data", std::move(beeData));
       beeOcc.put("ticks_in_hive", nbt::Tag::makeInt(0));
       beeOcc.put("min_ticks_in_hive", nbt::Tag::makeInt(600));
-      hiveComp.extraComponents["minecraft:bees"] =
-          nbt::Tag::makeList(10, {beeOcc});
+      hiveComp.setExtra("minecraft:bees",
+nbt::Tag::makeList(10, {beeOcc}));
       player->setInventoryItem(
           0, withItemComponents(itemStack(Items::BEEHIVE, 1),
                                 std::move(hiveComp)));
@@ -3585,8 +3585,8 @@ void testStorageIntegrationHooks() {
     world.setBlockEntity(loaded);
     auto lectern = lecternEntityAt(world, lecternPos);
     CHECK(lectern != nullptr && lectern->book.components &&
-          lectern->book.components->writtenBookContent);
-    const auto &resolved = *lectern->book.components->writtenBookContent;
+          lectern->book.components->has(ComponentId::WrittenBookContent));
+const auto &resolved = *lectern->book.components->get<ComponentId::WrittenBookContent>();
     CHECK(resolved.resolved);
     CHECK(resolved.pages.size() == 1 && resolved.pages[0] == "99");
   }
@@ -3616,8 +3616,8 @@ void testStorageIntegrationHooks() {
 
     registerCustomJukeboxSong({"test:hopper_tune", 10.0f, 7, 77});
     ItemComponentData customComp;
-    customComp.extraComponents["minecraft:jukebox_playable"] =
-        nbt::Tag::makeString("test:hopper_tune");
+    customComp.setExtra("minecraft:jukebox_playable",
+nbt::Tag::makeString("test:hopper_tune"));
     hopper->setItem(
         0, withItemComponents(itemStack(Items::STICK, 1), std::move(customComp)));
     hopper->setChanged(world);

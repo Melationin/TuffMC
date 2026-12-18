@@ -171,7 +171,9 @@ ItemUseResult tridentReleaseUsingFull(World &world, const Item &,
                                     : AbstractArrow::Pickup::Allowed;
   trident->loyalty = static_cast<std::uint8_t>(
       std::clamp(stack.enchantmentLevel("minecraft:loyalty"), 0, 127));
-  trident->foil = stack.components && !stack.components->enchantments.empty();
+  const auto *tridentEnch =
+      stack.components ? stack.components->get<ComponentId::Enchantments>() : nullptr;
+  trident->foil = tridentEnch && !tridentEnch->empty();
   trident->syncDataFields();
   world.addEntity(std::move(trident));
   world.playSound("minecraft:item.trident.throw", SoundSource::Players,
@@ -379,21 +381,21 @@ KineticWeaponSpec resolveKineticWeaponSpec(const Item &item,
                                            const ItemStack &stack) {
   KineticWeaponSpec spec;
   if (stack.components) {
-    if (auto it = stack.components->extraComponents.find("minecraft:kinetic_weapon");
-        it != stack.components->extraComponents.end() && it->second.isCompound()) {
+    if (const nbt::Tag *kw = stack.components->getExtra(ComponentId::KineticWeapon);
+        kw && kw->isCompound()) {
       spec.contactCooldownTicks = static_cast<int>(
-          nbt_util::getInt(it->second, "contact_cooldown_ticks").value_or(10));
+          nbt_util::getInt(*kw, "contact_cooldown_ticks").value_or(10));
       spec.delayTicks = static_cast<int>(
-          nbt_util::getInt(it->second, "delay_ticks").value_or(0));
-      spec.dismount = readKineticCondition(it->second, "dismount_conditions");
-      spec.knockback = readKineticCondition(it->second, "knockback_conditions");
-      spec.damage = readKineticCondition(it->second, "damage_conditions");
+          nbt_util::getInt(*kw, "delay_ticks").value_or(0));
+      spec.dismount = readKineticCondition(*kw, "dismount_conditions");
+      spec.knockback = readKineticCondition(*kw, "knockback_conditions");
+      spec.damage = readKineticCondition(*kw, "damage_conditions");
       spec.forwardMovement =
-          readKineticFloat(it->second, "forward_movement").value_or(0.0f);
+          readKineticFloat(*kw, "forward_movement").value_or(0.0f);
       spec.damageMultiplier =
-          readKineticFloat(it->second, "damage_multiplier").value_or(1.0f);
-      spec.sound = readKineticSoundId(it->second, "sound");
-      spec.hitSound = readKineticSoundId(it->second, "hit_sound");
+          readKineticFloat(*kw, "damage_multiplier").value_or(1.0f);
+      spec.sound = readKineticSoundId(*kw, "sound");
+      spec.hitSound = readKineticSoundId(*kw, "hit_sound");
       return spec;
     }
   }
@@ -459,16 +461,16 @@ KineticWeaponSpec resolveKineticWeaponSpec(const Item &item,
 SpearAttackRangeSpec resolveSpearAttackRange(const ItemStack &stack) {
   SpearAttackRangeSpec r;
   if (stack.components) {
-    if (auto it = stack.components->extraComponents.find("minecraft:attack_range");
-        it != stack.components->extraComponents.end() && it->second.isCompound()) {
-      r.minReach = readKineticFloat(it->second, "min_reach").value_or(0.0f);
-      r.maxReach = readKineticFloat(it->second, "max_reach").value_or(3.0f);
+    if (const nbt::Tag *ar = stack.components->getExtra(ComponentId::AttackRange);
+        ar && ar->isCompound()) {
+      r.minReach = readKineticFloat(*ar, "min_reach").value_or(0.0f);
+      r.maxReach = readKineticFloat(*ar, "max_reach").value_or(3.0f);
       r.minCreativeReach =
-          readKineticFloat(it->second, "min_creative_reach").value_or(0.0f);
+          readKineticFloat(*ar, "min_creative_reach").value_or(0.0f);
       r.maxCreativeReach =
-          readKineticFloat(it->second, "max_creative_reach").value_or(5.0f);
+          readKineticFloat(*ar, "max_creative_reach").value_or(5.0f);
       r.hitboxMargin =
-          readKineticFloat(it->second, "hitbox_margin").value_or(0.3f);
+          readKineticFloat(*ar, "hitbox_margin").value_or(0.3f);
     }
   }
   return r;

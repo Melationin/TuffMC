@@ -192,7 +192,7 @@ GlowItemFrame::GlowItemFrame(Pos attachPos, Direction direction)
 
 Aabb ItemFrame::calculateBoundingBox(Pos pos, Direction direction) const {
   const bool hasMap = !framedItem_.empty() && framedItem_.components &&
-                      framedItem_.components->mapId.has_value();
+                      framedItem_.components->has(ComponentId::MapId);
   return hangingWallBox(pos, direction, hasMap ? 1.0 : 0.75);
 }
 
@@ -259,10 +259,10 @@ bool ItemFrame::interact(World &world, ServerPlayer &player, bool offhand) {
   const bool hasHeldItem = !held.empty();
   if (!frameHasItem) {
     if (hasHeldItem && !isRemoved()) {
-      if (held.is(Items::FILLED_MAP) && held.components &&
-          held.components->mapId.has_value()) {
-        if (const MapItemSavedData *data =
-                world.getMapData(*held.components->mapId);
+      if (const auto *mid = (held.is(Items::FILLED_MAP) && held.components)
+                                ? held.components->get<ComponentId::MapId>()
+                                : nullptr) {
+        if (const MapItemSavedData *data = world.getMapData(*mid);
             data && data->decorations.size() >= 256) {
           return false;
         }

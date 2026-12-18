@@ -668,7 +668,7 @@ void testAnalogOutputBatch5StorageTypes() {
       disc.components ? std::make_shared<ItemComponentData>(*disc.components)
                       : std::make_shared<ItemComponentData>();
   nbt::Tag song = nbt::Tag::makeString("minecraft:cat");
-  components->extraComponents["minecraft:jukebox_playable"] = std::move(song);
+  components->setExtra("minecraft:jukebox_playable", std::move(song));
   disc.components = components;
   jukebox->item = disc;
   // `JukeboxSongs.CAT` 的 comparatorOutput == 2。

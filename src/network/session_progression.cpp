@@ -376,15 +376,7 @@ void applyTrackedContext(const SessionProgression *owner, TriggerContext &ctx) {
 }
 
 std::filesystem::path resolveRecipeDirectoryWithFallback() {
-  std::filesystem::path primary = discoverDefaultRecipeDirectory();
-  std::error_code ec;
-  if (std::filesystem::is_directory(primary, ec))
-    return primary;
-  const std::filesystem::path fallback(
-      "/home/zhddsj/cpp/redstone-cpp/assets/recipe26_1");
-  if (std::filesystem::is_directory(fallback, ec))
-    return fallback;
-  return primary;
+  return discoverDefaultRecipeDirectory();
 }
 
 } // namespace

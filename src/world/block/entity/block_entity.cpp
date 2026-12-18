@@ -1981,14 +1981,21 @@ bool matchLockComponentSubPredicate(const std::string &normKey,
     return true;
   }
   if (normKey == "minecraft:enchantments") {
-    if (!held.components || held.components->enchantments.empty())
+    const auto *ench = held.components
+                           ? held.components->get<ComponentId::Enchantments>()
+                           : nullptr;
+    if (!ench || ench->empty())
       return reqVal.isList() && reqVal.asList().empty();
-    return matchLockEnchantments(reqVal, held.components->enchantments);
+    return matchLockEnchantments(reqVal, *ench);
   }
   if (normKey == "minecraft:stored_enchantments") {
-    if (!held.components || held.components->storedEnchantments.empty())
+    const auto *ench =
+        held.components
+            ? held.components->get<ComponentId::StoredEnchantments>()
+            : nullptr;
+    if (!ench || ench->empty())
       return reqVal.isList() && reqVal.asList().empty();
-    return matchLockEnchantments(reqVal, held.components->storedEnchantments);
+    return matchLockEnchantments(reqVal, *ench);
   }
   if (normKey == "minecraft:custom_data") {
     if (!heldComps || !heldComps->isCompound())
@@ -2007,7 +2014,10 @@ bool matchLockComponentSubPredicate(const std::string &normKey,
     return nbtSubsetMatches(reqVal, *actual);
   }
   if (normKey == "minecraft:potion_contents") {
-    if (!held.components || held.components->potionId.empty())
+    const auto *pc = held.components
+                         ? held.components->get<ComponentId::PotionContents>()
+                         : nullptr;
+    if (!pc || pc->potionId.empty())
       return false;
     const nbt::Tag *potSpec = &reqVal;
     if (reqVal.isCompound()) {
@@ -2018,7 +2028,7 @@ bool matchLockComponentSubPredicate(const std::string &normKey,
                                             ? *heldComps->get(normKey)
                                             : nbt::Tag{});
     }
-    return matchIdOrHolderSet(*potSpec, held.components->potionId);
+    return matchIdOrHolderSet(*potSpec, pc->potionId);
   }
   if (normKey == "minecraft:attribute_modifiers") {
     if (!heldComps || !heldComps->isCompound())
@@ -2046,9 +2056,11 @@ bool matchLockComponentSubPredicate(const std::string &normKey,
     if (!held.components)
       return false;
     std::vector<ItemStack> nonEmpty;
-    for (const ItemStack &it : held.components->containerItems) {
-      if (!it.empty())
-        nonEmpty.push_back(it);
+    if (const auto *ci = held.components->get<ComponentId::Container>()) {
+      for (const ItemStack &it : *ci) {
+        if (!it.empty())
+          nonEmpty.push_back(it);
+      }
     }
     if (!reqVal.isCompound())
       return false;
@@ -2064,16 +2076,20 @@ bool matchLockComponentSubPredicate(const std::string &normKey,
     if (!reqVal.isCompound())
       return false;
     if (const nbt::Tag *itemsPred = reqVal.get("items")) {
-      return matchLockCollectionPredicate(*itemsPred,
-                                          held.components->bundleContents,
+      static const ItemStackList kEmptyList;
+      const auto *bc = held.components->get<ComponentId::BundleContents>();
+      return matchLockCollectionPredicate(*itemsPred, bc ? *bc : kEmptyList,
                                           matchLockItemPredicateTag);
     }
     return true;
   }
   if (normKey == "minecraft:written_book_content") {
-    if (!held.components || !held.components->writtenBookContent.has_value())
+    const auto *bookPtr =
+        held.components ? held.components->get<ComponentId::WrittenBookContent>()
+                        : nullptr;
+    if (!bookPtr)
       return false;
-    const WrittenBookContent &book = *held.components->writtenBookContent;
+    const WrittenBookContent &book = *bookPtr;
     if (!reqVal.isCompound())
       return false;
     if (const nbt::Tag *author = reqVal.get("author");
@@ -2111,8 +2127,10 @@ bool matchLockComponentSubPredicate(const std::string &normKey,
     if (!reqVal.isCompound())
       return false;
     if (const nbt::Tag *pagesPred = reqVal.get("pages")) {
+      static const std::vector<std::string> kEmptyPages;
+      const auto *wb = held.components->get<ComponentId::WritableBookContent>();
       return matchLockCollectionPredicate(
-          *pagesPred, held.components->writableBookPages,
+          *pagesPred, wb ? wb->pages : kEmptyPages,
           [](const nbt::Tag &req, const std::string &page) {
             return req.isString() && req.asStringView() == page;
           });
@@ -2120,9 +2138,12 @@ bool matchLockComponentSubPredicate(const std::string &normKey,
     return true;
   }
   if (normKey == "minecraft:fireworks") {
-    if (!held.components || !held.components->fireworks.has_value())
+    const auto *fwPtr = held.components
+                            ? held.components->get<ComponentId::Fireworks>()
+                            : nullptr;
+    if (!fwPtr)
       return false;
-    const FireworksData &fw = *held.components->fireworks;
+    const FireworksData &fw = *fwPtr;
     if (!reqVal.isCompound())
       return false;
     if (const nbt::Tag *dur = reqVal.get("flight_duration");
@@ -2136,10 +2157,12 @@ bool matchLockComponentSubPredicate(const std::string &normKey,
     return true;
   }
   if (normKey == "minecraft:firework_explosion") {
-    if (!held.components || !held.components->fireworkExplosion.has_value())
+    const auto *fe = held.components
+                         ? held.components->get<ComponentId::FireworkExplosion>()
+                         : nullptr;
+    if (!fe)
       return false;
-    return matchLockFireworkExplosion(reqVal,
-                                      *held.components->fireworkExplosion);
+    return matchLockFireworkExplosion(reqVal, *fe);
   }
   if (normKey == "minecraft:trim") {
     if (!heldComps || !heldComps->isCompound())
@@ -2280,10 +2303,10 @@ bool canUnlockContainer(const std::optional<nbt::Tag> &lockKey,
     const std::string_view secret = lockKey->asStringView();
     if (secret.empty())
       return true;
-    return !held.empty() && held.components &&
-           held.components->customName.has_value() &&
-           !held.components->customNameTag.has_value() &&
-           *held.components->customName == secret;
+    const nbt::Tag *cnTag =
+        held.components ? held.components->customNameTag() : nullptr;
+    return !held.empty() && cnTag && cnTag->isString() &&
+           cnTag->asStringView() == secret;
   }
   if (!lockKey->isCompound())
     return false;
@@ -2424,14 +2447,16 @@ void removeBlockEntityComponentsFromTag(BlockEntityType type, nbt::Tag &tag) {
 
 BlockState applyBlockStateComponent(const BlockState &placedState,
                                     const ItemStack &stack) {
-  if (!stack.components || stack.components->blockState.empty() ||
-      !placedState.isSchemaState()) {
+  const auto *bs = stack.components
+                       ? stack.components->get<ComponentId::BlockState>()
+                       : nullptr;
+  if (!bs || bs->empty() || !placedState.isSchemaState()) {
     return placedState;
   }
   const Block &block = placedState.block();
   const StateDefinition &def = block.stateDefinition();
   std::uint32_t variant = placedState.variant();
-  for (const auto &[propName, propVal] : stack.components->blockState) {
+  for (const auto &[propName, propVal] : *bs) {
     std::uint32_t nextVariant = variant;
     if (def.with(variant, propName, propVal, nextVariant))
       variant = nextVariant;
@@ -2448,16 +2473,8 @@ bool applyTypedBlockEntityData(World &world, Pos pos,
       itemIsComponentRemoved(stack, "minecraft:block_entity_data")) {
     return false;
   }
-  const nbt::Tag *customData = nullptr;
-  if (auto it =
-          stack.components->extraComponents.find("minecraft:block_entity_data");
-      it != stack.components->extraComponents.end()) {
-    customData = &it->second;
-  } else if (auto it2 =
-                 stack.components->extraComponents.find("block_entity_data");
-             it2 != stack.components->extraComponents.end()) {
-    customData = &it2->second;
-  }
+  const nbt::Tag *customData =
+      stack.components->getExtra(ComponentId::BlockEntityData);
   if (!customData || !customData->isCompound())
     return false;
   const nbt::Tag *idTag = customData->get("id");
@@ -2544,10 +2561,10 @@ void applyItemComponentsToBlockEntity(BlockEntity &entity,
     return (val && !val->isEnd()) ? val : nullptr;
   };
   auto extractCustomNameTag = [&]() -> std::optional<nbt::Tag> {
-    if (comp.customNameTag && !comp.customNameTag->isEnd())
-      return *comp.customNameTag;
-    if (comp.customName && !comp.customName->empty())
-      return nbt::Tag::makeString(*comp.customName);
+    if (const nbt::Tag *cnTag = comp.customNameTag(); cnTag && !cnTag->isEnd()) {
+      if (!cnTag->isString() || !cnTag->asStringView().empty())
+        return *cnTag;
+    }
     if (const nbt::Tag *cn = findComp("minecraft:custom_name"))
       return *cn;
     return std::nullopt;
@@ -2593,13 +2610,13 @@ void applyItemComponentsToBlockEntity(BlockEntity &entity,
     if (const nbt::Tag *lockTag = findComp("minecraft:lock")) {
       container.lockKey = *lockTag;
     }
-    if (!comp.containerItems.empty()) {
+    if (const auto *ci = comp.get<ComponentId::Container>();
+        ci && !ci->empty()) {
       const std::size_t n = std::min<std::size_t>(
-          comp.containerItems.size(),
-          static_cast<std::size_t>(container.containerSize()));
+          ci->size(), static_cast<std::size_t>(container.containerSize()));
       for (std::size_t i = 0; i < n; ++i) {
-        if (!comp.containerItems[i].empty())
-          container.setItem(static_cast<int>(i), comp.containerItems[i]);
+        if (!(*ci)[i].empty())
+          container.setItem(static_cast<int>(i), (*ci)[i]);
       }
     }
     if (isRandomizable) {
@@ -2662,8 +2679,9 @@ void applyItemComponentsToBlockEntity(BlockEntity &entity,
       if (pot.decorationsEmpty())
         pot.hasSherds = false;
     }
-    if (!comp.containerItems.empty() && !comp.containerItems[0].empty())
-      pot.item = comp.containerItems[0];
+    if (const auto *ci = comp.get<ComponentId::Container>();
+        ci && !ci->empty() && !(*ci)[0].empty())
+      pot.item = (*ci)[0];
     if (const nbt::Tag *lootTag = findComp("minecraft:container_loot")) {
       parseContainerLoot(*lootTag, pot.lootTable, pot.lootTableSeed);
     }
@@ -2721,29 +2739,35 @@ void applyItemComponentsToBlockEntity(BlockEntity &entity,
   } else if (entity.type == BlockEntityType::Campfire) {
     auto &campfire = static_cast<CampfireBlockEntity &>(entity);
     markImplicit("minecraft:container");
-    const std::size_t n =
-        std::min<std::size_t>(comp.containerItems.size(), campfire.items.size());
-    for (std::size_t i = 0; i < n; ++i) {
-      if (!comp.containerItems[i].empty())
-        campfire.items[i] = comp.containerItems[i];
+    if (const auto *ci = comp.get<ComponentId::Container>()) {
+      const std::size_t n =
+          std::min<std::size_t>(ci->size(), campfire.items.size());
+      for (std::size_t i = 0; i < n; ++i) {
+        if (!(*ci)[i].empty())
+          campfire.items[i] = (*ci)[i];
+      }
     }
   } else if (entity.type == BlockEntityType::ChiseledBookshelf) {
     auto &shelf = static_cast<ChiseledBookShelfBlockEntity &>(entity);
     markImplicit("minecraft:container");
-    const std::size_t n =
-        std::min<std::size_t>(comp.containerItems.size(), shelf.items.size());
-    for (std::size_t i = 0; i < n; ++i) {
-      if (!comp.containerItems[i].empty())
-        shelf.items[i] = comp.containerItems[i];
+    if (const auto *ci = comp.get<ComponentId::Container>()) {
+      const std::size_t n =
+          std::min<std::size_t>(ci->size(), shelf.items.size());
+      for (std::size_t i = 0; i < n; ++i) {
+        if (!(*ci)[i].empty())
+          shelf.items[i] = (*ci)[i];
+      }
     }
   } else if (entity.type == BlockEntityType::Shelf) {
     auto &shelf = static_cast<ShelfBlockEntity &>(entity);
     markImplicit("minecraft:container");
-    const std::size_t n =
-        std::min<std::size_t>(comp.containerItems.size(), shelf.items.size());
-    for (std::size_t i = 0; i < n; ++i) {
-      if (!comp.containerItems[i].empty())
-        shelf.items[i] = comp.containerItems[i];
+    if (const auto *ci = comp.get<ComponentId::Container>()) {
+      const std::size_t n =
+          std::min<std::size_t>(ci->size(), shelf.items.size());
+      for (std::size_t i = 0; i < n; ++i) {
+        if (!(*ci)[i].empty())
+          shelf.items[i] = (*ci)[i];
+      }
     }
   }
 

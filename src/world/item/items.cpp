@@ -77,81 +77,6 @@ std::string canonicalComponentId(std::string_view key) {
   return canonicalId(key);
 }
 
-void clearAddedComponentField(ItemComponentData &data,
-                              const std::string &canonicalKey) {
-  if (canonicalKey == "minecraft:max_stack_size") {
-    data.maxStackSize.reset();
-  } else if (canonicalKey == "minecraft:max_damage") {
-    data.maxDamage.reset();
-  } else if (canonicalKey == "minecraft:damage") {
-    data.damage = 0;
-    data.hasExplicitDamage = false;
-  } else if (canonicalKey == "minecraft:unbreakable") {
-    data.unbreakable = false;
-  } else if (canonicalKey == "minecraft:custom_name") {
-    data.customName.reset();
-    data.customNameTag.reset();
-  } else if (canonicalKey == "minecraft:item_name") {
-    data.itemName.reset();
-    data.itemNameTag.reset();
-  } else if (canonicalKey == "minecraft:repair_cost") {
-    data.repairCost.reset();
-  } else if (canonicalKey == "minecraft:enchantments") {
-    data.enchantments.clear();
-  } else if (canonicalKey == "minecraft:stored_enchantments") {
-    data.storedEnchantments.clear();
-  } else if (canonicalKey == "minecraft:block_state") {
-    data.blockState.clear();
-  } else if (canonicalKey == "minecraft:potion_contents") {
-    data.potionId.clear();
-    data.potionCustomColor.reset();
-    data.potionCustomEffects.clear();
-    data.potionCustomName.reset();
-  } else if (canonicalKey == "minecraft:dyed_color") {
-    data.dyedColor.reset();
-  } else if (canonicalKey == "minecraft:container") {
-    data.containerItems.clear();
-  } else if (canonicalKey == "minecraft:bundle_contents") {
-    data.bundleContents.clear();
-  } else if (canonicalKey == "minecraft:charged_projectiles") {
-    data.chargedProjectiles.clear();
-  } else if (canonicalKey == "minecraft:map_id") {
-    data.mapId.reset();
-  } else if (canonicalKey == "minecraft:writable_book_content") {
-    data.writableBookPages.clear();
-    data.writableBookFilteredPages.clear();
-  } else if (canonicalKey == "minecraft:written_book_content") {
-    data.writtenBookContent.reset();
-  } else if (canonicalKey == "minecraft:instrument") {
-    data.instrumentId.reset();
-  } else if (canonicalKey == "minecraft:lodestone_tracker") {
-    data.lodestoneTracker.reset();
-  } else if (canonicalKey == "minecraft:firework_explosion") {
-    data.fireworkExplosion.reset();
-  } else if (canonicalKey == "minecraft:fireworks") {
-    data.fireworks.reset();
-  } else if (canonicalKey == "minecraft:use_cooldown") {
-    data.useCooldown.reset();
-  }
-  data.extraComponents.erase(canonicalKey);
-  data.explicitEmptyComponents.erase(canonicalKey);
-}
-
-void normalizeComponentPatch(ItemComponentData &data) {
-  if (data.removedComponents.empty())
-    return;
-  for (std::string &entry : data.removedComponents)
-    entry = canonicalComponentId(entry);
-  std::erase_if(data.removedComponents,
-                [](const std::string &s) { return s.empty(); });
-  std::sort(data.removedComponents.begin(), data.removedComponents.end());
-  data.removedComponents.erase(
-      std::unique(data.removedComponents.begin(), data.removedComponents.end()),
-      data.removedComponents.end());
-  for (const std::string &removedKey : data.removedComponents)
-    clearAddedComponentField(data, removedKey);
-}
-
 const nbt::Tag *prototypeComponent(const Item &item, std::string_view key) {
   const nbt::Tag &data = detail::itemPrototypeData();
   const nbt::Tag *itemPatch = data.get("items")->get(item.name());
@@ -259,59 +184,6 @@ bool matchesPrototype(const Item &item, std::string_view key,
   return false;
 }
 
-bool hasModeledComponentValue(const ItemComponentData &c, std::string_view key) {
-  if (key == "minecraft:max_stack_size" && c.maxStackSize)
-    return true;
-  if (key == "minecraft:max_damage" && c.maxDamage)
-    return true;
-  if (key == "minecraft:damage" && (c.damage > 0 || c.hasExplicitDamage))
-    return true;
-  if (key == "minecraft:unbreakable" && c.unbreakable)
-    return true;
-  if (key == "minecraft:custom_name" && (c.customName || c.customNameTag))
-    return true;
-  if (key == "minecraft:item_name" && (c.itemName || c.itemNameTag))
-    return true;
-  if (key == "minecraft:repair_cost" && c.repairCost)
-    return true;
-  if (key == "minecraft:enchantments" && !c.enchantments.empty())
-    return true;
-  if (key == "minecraft:stored_enchantments" && !c.storedEnchantments.empty())
-    return true;
-  if (key == "minecraft:block_state" && !c.blockState.empty())
-    return true;
-  if (key == "minecraft:potion_contents" &&
-      (!c.potionId.empty() || c.potionCustomColor ||
-       !c.potionCustomEffects.empty() || c.potionCustomName))
-    return true;
-  if (key == "minecraft:dyed_color" && c.dyedColor)
-    return true;
-  if (key == "minecraft:container" && !c.containerItems.empty())
-    return true;
-  if (key == "minecraft:bundle_contents" && !c.bundleContents.empty())
-    return true;
-  if (key == "minecraft:charged_projectiles" && !c.chargedProjectiles.empty())
-    return true;
-  if (key == "minecraft:map_id" && c.mapId)
-    return true;
-  if (key == "minecraft:writable_book_content" &&
-      (!c.writableBookPages.empty() || !c.writableBookFilteredPages.empty()))
-    return true;
-  if (key == "minecraft:written_book_content" && c.writtenBookContent)
-    return true;
-  if (key == "minecraft:instrument" && c.instrumentId)
-    return true;
-  if (key == "minecraft:lodestone_tracker" && c.lodestoneTracker)
-    return true;
-  if (key == "minecraft:firework_explosion" && c.fireworkExplosion)
-    return true;
-  if (key == "minecraft:fireworks" && c.fireworks)
-    return true;
-  if (key == "minecraft:use_cooldown" && c.useCooldown)
-    return true;
-  return false;
-}
-
 bool hasPrototypeDefaultEmpty(const Item &item, std::string_view key) {
   const auto *value = prototypeComponent(item, key);
   if (!value)
@@ -327,79 +199,149 @@ bool hasPrototypeDefaultEmpty(const Item &item, std::string_view key) {
   return value->asCompound().empty();
 }
 
+bool isEmptyContainerEntry(const PatchEntry &e) noexcept {
+  switch (e.kind) {
+  case ComponentValueKind::EnchantmentMap:
+    return e.rawPtr<CopyableBox<EnchantmentMap>>()->get()->empty();
+  case ComponentValueKind::BlockStateMap:
+    return e.rawPtr<CopyableBox<BlockStateMap>>()->get()->empty();
+  case ComponentValueKind::PotionContents:
+    return e.rawPtr<CopyableBox<PotionContentsData>>()->get()->empty();
+  case ComponentValueKind::ItemStackList:
+    return e.rawPtr<ItemStackList>()->empty();
+  case ComponentValueKind::WritableBook:
+    return e.rawPtr<CopyableBox<WritableBookContent>>()->get()->empty();
+  default:
+    return false;
+  }
+}
+
 void normalizeComponentPatchForItem(ItemComponentData &data, const Item *item) {
-  normalizeComponentPatch(data);
-  if (auto it = data.extraComponents.find("minecraft:custom_data");
-      it != data.extraComponents.end() && it->second.isString()) {
+  if (auto *cdEntry = data.findEntryMut(ComponentId::CustomData);
+      cdEntry && cdEntry->kind == ComponentValueKind::NbtTag &&
+      cdEntry->asNbt()->isString()) {
     if (const auto parser = gCustomDataParser.load(std::memory_order_acquire)) {
-      if (auto parsed = parser(it->second.asStringView()))
-        it->second = std::move(*parsed);
+      if (auto parsed = parser(cdEntry->asNbt()->asStringView()))
+        *cdEntry->asNbtMut() = std::move(*parsed);
     }
   }
-  if (data.damage > 0)
-    data.hasExplicitDamage = false;
   if (!item)
     return;
-  std::erase_if(data.removedComponents, [item](const std::string &key) {
-    return !itemPrototypeHasComponent(*item, key);
-  });
-  if (data.maxStackSize == item->maxStackSize())
-    data.maxStackSize.reset();
-  if (item->maxDamage() > 0) {
-    if (data.maxDamage == item->maxDamage())
-      data.maxDamage.reset();
-    if (data.damage == 0)
-      data.hasExplicitDamage = false;
-  }
-  if (data.repairCost == 0)
-    data.repairCost.reset();
-  if (data.itemNameTag &&
-      matchesPrototype(*item, "minecraft:item_name", *data.itemNameTag)) {
-    data.itemNameTag.reset();
-    data.itemName.reset();
-  }
-  if (!data.blockState.empty()) {
-    const auto *value = prototypeComponent(*item, "minecraft:block_state");
-    if (value && value->isCompound() &&
-        data.blockState.size() == value->asCompound().size() &&
-        std::all_of(data.blockState.begin(), data.blockState.end(),
-                    [value](const auto &entry) {
-                      const auto property =
-                          nbt_util::getString(*value, entry.first);
-                      return property && *property == entry.second;
-                    })) {
-      data.blockState.clear();
+
+  // Iterate entries and erase entries that match prototype defaults or are
+  // redundant removals.
+  std::vector<ComponentId> toClear;
+  for (const PatchEntry &e : data.entries) {
+    const std::string_view key = componentNameById(e.id);
+    if (e.isRemoved()) {
+      if (!itemPrototypeHasComponent(*item, key))
+        toClear.push_back(e.id);
+      continue;
+    }
+    switch (e.id) {
+    case ComponentId::MaxStackSize:
+      if (const auto *v = e.asPtr<ComponentId::MaxStackSize>();
+          v && *v == item->maxStackSize())
+        toClear.push_back(e.id);
+      break;
+    case ComponentId::MaxDamage:
+      if (item->maxDamage() > 0) {
+        if (const auto *v = e.asPtr<ComponentId::MaxDamage>();
+            v && *v == item->maxDamage())
+          toClear.push_back(e.id);
+      }
+      break;
+    case ComponentId::Damage:
+      if (item->maxDamage() > 0) {
+        if (const auto *v = e.asPtr<ComponentId::Damage>(); v && *v == 0)
+          toClear.push_back(e.id);
+      }
+      break;
+    case ComponentId::RepairCost:
+      if (const auto *v = e.asPtr<ComponentId::RepairCost>(); v && *v == 0)
+        toClear.push_back(e.id);
+      break;
+    case ComponentId::ItemName:
+      if (const auto *tag = e.asNbt();
+          tag && !tag->isString() &&
+          matchesPrototype(*item, "minecraft:item_name", *tag))
+        toClear.push_back(e.id);
+      break;
+    case ComponentId::BlockState:
+      if (const auto *bs = e.asPtr<ComponentId::BlockState>()) {
+        if (bs->empty()) {
+          if (hasPrototypeDefaultEmpty(*item, key))
+            toClear.push_back(e.id);
+        } else {
+          const auto *value = prototypeComponent(*item, "minecraft:block_state");
+          if (value && value->isCompound() &&
+              bs->size() == value->asCompound().size() &&
+              std::all_of(bs->begin(), bs->end(), [value](const auto &entry) {
+                const auto property = nbt_util::getString(*value, entry.first);
+                return property && *property == entry.second;
+              })) {
+            toClear.push_back(e.id);
+          }
+        }
+      }
+      break;
+    case ComponentId::Instrument:
+      if (e.kind == ComponentValueKind::String) {
+        const auto *inst = e.asPtr<ComponentId::Instrument>();
+        const auto *value = prototypeComponent(*item, "minecraft:instrument");
+        if (inst && value && value->isString() &&
+            value->asStringView() == *inst)
+          toClear.push_back(e.id);
+      } else if (e.kind == ComponentValueKind::NbtTag) {
+        if (matchesPrototype(*item, key, *e.asNbt()))
+          toClear.push_back(e.id);
+      }
+      break;
+    case ComponentId::Fireworks:
+      if (item == &Items::FIREWORK_ROCKET) {
+        if (const auto *fw = e.asPtr<ComponentId::Fireworks>();
+            fw && *fw == FireworksData{1, {}})
+          toClear.push_back(e.id);
+      }
+      break;
+    case ComponentId::UseCooldown:
+      if (item->useCooldownSeconds() > 0.0f) {
+        if (const auto *cd = e.asPtr<ComponentId::UseCooldown>();
+            cd && *cd == UseCooldownData{item->useCooldownSeconds(), {}})
+          toClear.push_back(e.id);
+      }
+      break;
+    default:
+      if (e.kind == ComponentValueKind::NbtTag &&
+          e.id != ComponentId::CustomName) {
+        if (matchesPrototype(*item, key, *e.asNbt()))
+          toClear.push_back(e.id);
+      } else if (isEmptyContainerEntry(e) &&
+                 hasPrototypeDefaultEmpty(*item, key)) {
+        toClear.push_back(e.id);
+      }
+      break;
     }
   }
-  if (data.instrumentId) {
-    const auto *value = prototypeComponent(*item, "minecraft:instrument");
-    const auto direct = data.extraComponents.find("minecraft:instrument");
-    if ((direct != data.extraComponents.end() && direct->second.isCompound()) ||
-        (value && value->isString() && value->asStringView() == *data.instrumentId))
-      data.instrumentId.reset();
+  for (ComponentId cid : toClear)
+    data.clear(cid);
+
+  if (data.unknownPatch) {
+    std::erase_if(data.unknownPatch->removedComponents,
+                  [item](const std::string &key) {
+                    return !itemPrototypeHasComponent(*item, key);
+                  });
+    std::erase_if(data.unknownPatch->extraComponents,
+                  [item](const auto &entry) {
+                    return matchesPrototype(*item, entry.first, entry.second);
+                  });
+    if (data.unknownPatch->empty())
+      data.unknownPatch = CopyableBox<UnknownPatchData>{};
   }
-  if (item == &Items::FIREWORK_ROCKET && data.fireworks == FireworksData{1, {}})
-    data.fireworks.reset();
-  if (data.useCooldown && item->useCooldownSeconds() > 0.0f &&
-      *data.useCooldown == UseCooldownData{item->useCooldownSeconds(), {}}) {
-    data.useCooldown.reset();
-  }
-  std::erase_if(data.explicitEmptyComponents,
-                [item, &data](const std::string &key) {
-                  return hasModeledComponentValue(data, key) ||
-                         hasPrototypeDefaultEmpty(*item, key);
-                });
-  std::erase_if(data.extraComponents, [item](const auto &entry) {
-    return matchesPrototype(*item, entry.first, entry.second);
-  });
 }
 
 bool mayNeedItemComponentNormalization(const ItemComponentData &data) {
-  return data.maxStackSize || data.maxDamage || data.hasExplicitDamage ||
-         data.repairCost || data.itemNameTag || !data.blockState.empty() ||
-         data.instrumentId || data.fireworks || data.useCooldown ||
-         !data.removedComponents.empty() || !data.explicitEmptyComponents.empty() ||
-         !data.extraComponents.empty();
+  return !data.entries.empty() || static_cast<bool>(data.unknownPatch);
 }
 
 std::shared_ptr<const ItemComponentData>
@@ -432,12 +374,11 @@ float sumAttributeModifierExtra(const ItemStack &stack,
                                 std::string_view attributeType) {
   if (!stack.components)
     return 0.0f;
-  const auto it =
-      stack.components->extraComponents.find("minecraft:attribute_modifiers");
-  if (it == stack.components->extraComponents.end() || !it->second.isList())
+  const nbt::Tag *tag = stack.components->getExtra(ComponentId::AttributeModifiers);
+  if (!tag || !tag->isList())
     return 0.0f;
   float total = 0.0f;
-  for (const nbt::Tag &entry : it->second.asList()) {
+  for (const nbt::Tag &entry : tag->asList()) {
     if (!entry.isCompound())
       continue;
     const auto typeStr = nbt_util::getString(entry, "type");
@@ -453,6 +394,35 @@ float sumAttributeModifierExtra(const ItemStack &stack,
                                     : static_cast<float>(amountTag->asReal());
   }
   return total;
+}
+
+void appendPlainTextFromTag(const nbt::Tag &tag, std::string &text,
+                            int depth = 0) {
+  if (depth >= 64)
+    return;
+  if (tag.isString()) {
+    text.append(tag.asStringView());
+  } else if (tag.isList()) {
+    for (const nbt::Tag &entry : tag.asList()) {
+      if (entry.isCompound() && entry.asCompound().size() == 1) {
+        if (const nbt::Tag *inner = entry.get("")) {
+          appendPlainTextFromTag(*inner, text, depth + 1);
+          continue;
+        }
+      }
+      appendPlainTextFromTag(entry, text, depth + 1);
+    }
+  } else if (tag.isCompound()) {
+    for (std::string_view key :
+         {"text", "fallback", "translate", "selector", "keybind", "nbt"}) {
+      if (auto value = nbt_util::getString(tag, key)) {
+        text.append(*value);
+        break;
+      }
+    }
+    if (const nbt::Tag *extra = tag.get("extra"); extra && extra->isList())
+      appendPlainTextFromTag(*extra, text, depth + 1);
+  }
 }
 
 } // namespace
@@ -586,83 +556,438 @@ std::span<const ToolRuleDef> Item::toolRules() const {
                                             meta_.toolRuleCount);
 }
 
+// ---- PatchEntry lifecycle & equality ---------------------------------------
+
+void PatchEntry::destroyValue() noexcept {
+  switch (kind) {
+  case ComponentValueKind::Removed:
+  case ComponentValueKind::Unit:
+  case ComponentValueKind::Int32:
+  case ComponentValueKind::Uint32:
+    break;
+  case ComponentValueKind::String:
+    rawPtr<std::string>()->~basic_string();
+    break;
+  case ComponentValueKind::NbtTag:
+    rawPtr<nbt::Tag>()->~Tag();
+    break;
+  case ComponentValueKind::ItemStackList:
+    rawPtr<ItemStackList>()->~ItemStackList();
+    break;
+  case ComponentValueKind::EnchantmentMap:
+    rawPtr<CopyableBox<EnchantmentMap>>()->~CopyableBox();
+    break;
+  case ComponentValueKind::BlockStateMap:
+    rawPtr<CopyableBox<BlockStateMap>>()->~CopyableBox();
+    break;
+  case ComponentValueKind::PotionContents:
+    rawPtr<CopyableBox<PotionContentsData>>()->~CopyableBox();
+    break;
+  case ComponentValueKind::WritableBook:
+    rawPtr<CopyableBox<WritableBookContent>>()->~CopyableBox();
+    break;
+  case ComponentValueKind::WrittenBook:
+    rawPtr<CopyableBox<WrittenBookContent>>()->~CopyableBox();
+    break;
+  case ComponentValueKind::LodestoneTracker:
+    rawPtr<CopyableBox<LodestoneTracker>>()->~CopyableBox();
+    break;
+  case ComponentValueKind::FireworkExplosion:
+    rawPtr<CopyableBox<FireworkExplosionData>>()->~CopyableBox();
+    break;
+  case ComponentValueKind::Fireworks:
+    rawPtr<CopyableBox<FireworksData>>()->~CopyableBox();
+    break;
+  case ComponentValueKind::UseCooldown:
+    rawPtr<CopyableBox<UseCooldownData>>()->~CopyableBox();
+    break;
+  }
+  kind = ComponentValueKind::Removed;
+}
+
+void PatchEntry::copyValueFrom(const PatchEntry &other) {
+  switch (other.kind) {
+  case ComponentValueKind::Removed:
+  case ComponentValueKind::Unit:
+    break;
+  case ComponentValueKind::Int32:
+    ::new (static_cast<void *>(storage))
+        std::int32_t(*other.rawPtr<std::int32_t>());
+    break;
+  case ComponentValueKind::Uint32:
+    ::new (static_cast<void *>(storage))
+        std::uint32_t(*other.rawPtr<std::uint32_t>());
+    break;
+  case ComponentValueKind::String:
+    ::new (static_cast<void *>(storage))
+        std::string(*other.rawPtr<std::string>());
+    break;
+  case ComponentValueKind::NbtTag:
+    ::new (static_cast<void *>(storage)) nbt::Tag(*other.rawPtr<nbt::Tag>());
+    break;
+  case ComponentValueKind::ItemStackList:
+    ::new (static_cast<void *>(storage))
+        ItemStackList(*other.rawPtr<ItemStackList>());
+    break;
+  case ComponentValueKind::EnchantmentMap:
+    ::new (static_cast<void *>(storage)) CopyableBox<EnchantmentMap>(
+        *other.rawPtr<CopyableBox<EnchantmentMap>>());
+    break;
+  case ComponentValueKind::BlockStateMap:
+    ::new (static_cast<void *>(storage)) CopyableBox<BlockStateMap>(
+        *other.rawPtr<CopyableBox<BlockStateMap>>());
+    break;
+  case ComponentValueKind::PotionContents:
+    ::new (static_cast<void *>(storage)) CopyableBox<PotionContentsData>(
+        *other.rawPtr<CopyableBox<PotionContentsData>>());
+    break;
+  case ComponentValueKind::WritableBook:
+    ::new (static_cast<void *>(storage)) CopyableBox<WritableBookContent>(
+        *other.rawPtr<CopyableBox<WritableBookContent>>());
+    break;
+  case ComponentValueKind::WrittenBook:
+    ::new (static_cast<void *>(storage)) CopyableBox<WrittenBookContent>(
+        *other.rawPtr<CopyableBox<WrittenBookContent>>());
+    break;
+  case ComponentValueKind::LodestoneTracker:
+    ::new (static_cast<void *>(storage)) CopyableBox<LodestoneTracker>(
+        *other.rawPtr<CopyableBox<LodestoneTracker>>());
+    break;
+  case ComponentValueKind::FireworkExplosion:
+    ::new (static_cast<void *>(storage)) CopyableBox<FireworkExplosionData>(
+        *other.rawPtr<CopyableBox<FireworkExplosionData>>());
+    break;
+  case ComponentValueKind::Fireworks:
+    ::new (static_cast<void *>(storage))
+        CopyableBox<FireworksData>(*other.rawPtr<CopyableBox<FireworksData>>());
+    break;
+  case ComponentValueKind::UseCooldown:
+    ::new (static_cast<void *>(storage)) CopyableBox<UseCooldownData>(
+        *other.rawPtr<CopyableBox<UseCooldownData>>());
+    break;
+  }
+  id = other.id;
+  kind = other.kind;
+}
+
+void PatchEntry::moveValueFrom(PatchEntry &&other) noexcept {
+  switch (other.kind) {
+  case ComponentValueKind::Removed:
+  case ComponentValueKind::Unit:
+    break;
+  case ComponentValueKind::Int32:
+    ::new (static_cast<void *>(storage))
+        std::int32_t(*other.rawPtr<std::int32_t>());
+    break;
+  case ComponentValueKind::Uint32:
+    ::new (static_cast<void *>(storage))
+        std::uint32_t(*other.rawPtr<std::uint32_t>());
+    break;
+  case ComponentValueKind::String:
+    ::new (static_cast<void *>(storage))
+        std::string(std::move(*other.rawPtr<std::string>()));
+    break;
+  case ComponentValueKind::NbtTag:
+    ::new (static_cast<void *>(storage))
+        nbt::Tag(std::move(*other.rawPtr<nbt::Tag>()));
+    break;
+  case ComponentValueKind::ItemStackList:
+    ::new (static_cast<void *>(storage))
+        ItemStackList(std::move(*other.rawPtr<ItemStackList>()));
+    break;
+  case ComponentValueKind::EnchantmentMap:
+    ::new (static_cast<void *>(storage)) CopyableBox<EnchantmentMap>(
+        std::move(*other.rawPtr<CopyableBox<EnchantmentMap>>()));
+    break;
+  case ComponentValueKind::BlockStateMap:
+    ::new (static_cast<void *>(storage)) CopyableBox<BlockStateMap>(
+        std::move(*other.rawPtr<CopyableBox<BlockStateMap>>()));
+    break;
+  case ComponentValueKind::PotionContents:
+    ::new (static_cast<void *>(storage)) CopyableBox<PotionContentsData>(
+        std::move(*other.rawPtr<CopyableBox<PotionContentsData>>()));
+    break;
+  case ComponentValueKind::WritableBook:
+    ::new (static_cast<void *>(storage)) CopyableBox<WritableBookContent>(
+        std::move(*other.rawPtr<CopyableBox<WritableBookContent>>()));
+    break;
+  case ComponentValueKind::WrittenBook:
+    ::new (static_cast<void *>(storage)) CopyableBox<WrittenBookContent>(
+        std::move(*other.rawPtr<CopyableBox<WrittenBookContent>>()));
+    break;
+  case ComponentValueKind::LodestoneTracker:
+    ::new (static_cast<void *>(storage)) CopyableBox<LodestoneTracker>(
+        std::move(*other.rawPtr<CopyableBox<LodestoneTracker>>()));
+    break;
+  case ComponentValueKind::FireworkExplosion:
+    ::new (static_cast<void *>(storage)) CopyableBox<FireworkExplosionData>(
+        std::move(*other.rawPtr<CopyableBox<FireworkExplosionData>>()));
+    break;
+  case ComponentValueKind::Fireworks:
+    ::new (static_cast<void *>(storage)) CopyableBox<FireworksData>(
+        std::move(*other.rawPtr<CopyableBox<FireworksData>>()));
+    break;
+  case ComponentValueKind::UseCooldown:
+    ::new (static_cast<void *>(storage)) CopyableBox<UseCooldownData>(
+        std::move(*other.rawPtr<CopyableBox<UseCooldownData>>()));
+    break;
+  }
+  id = other.id;
+  kind = other.kind;
+}
+
+PatchEntry::PatchEntry(const PatchEntry &other) { copyValueFrom(other); }
+PatchEntry::PatchEntry(PatchEntry &&other) noexcept {
+  moveValueFrom(std::move(other));
+}
+PatchEntry &PatchEntry::operator=(const PatchEntry &other) {
+  if (this == &other)
+    return *this;
+  destroyValue();
+  copyValueFrom(other);
+  return *this;
+}
+PatchEntry &PatchEntry::operator=(PatchEntry &&other) noexcept {
+  if (this == &other)
+    return *this;
+  destroyValue();
+  moveValueFrom(std::move(other));
+  return *this;
+}
+PatchEntry::~PatchEntry() { destroyValue(); }
+
+bool PatchEntry::operator==(const PatchEntry &other) const {
+  if (id != other.id || kind != other.kind)
+    return false;
+  switch (kind) {
+  case ComponentValueKind::Removed:
+  case ComponentValueKind::Unit:
+    return true;
+  case ComponentValueKind::Int32:
+    return *rawPtr<std::int32_t>() == *other.rawPtr<std::int32_t>();
+  case ComponentValueKind::Uint32:
+    return *rawPtr<std::uint32_t>() == *other.rawPtr<std::uint32_t>();
+  case ComponentValueKind::String:
+    return *rawPtr<std::string>() == *other.rawPtr<std::string>();
+  case ComponentValueKind::NbtTag:
+    return nbt_util::tagsEqual(*rawPtr<nbt::Tag>(), *other.rawPtr<nbt::Tag>());
+  case ComponentValueKind::ItemStackList:
+    return *rawPtr<ItemStackList>() == *other.rawPtr<ItemStackList>();
+  case ComponentValueKind::EnchantmentMap:
+    return *rawPtr<CopyableBox<EnchantmentMap>>() ==
+           *other.rawPtr<CopyableBox<EnchantmentMap>>();
+  case ComponentValueKind::BlockStateMap:
+    return *rawPtr<CopyableBox<BlockStateMap>>() ==
+           *other.rawPtr<CopyableBox<BlockStateMap>>();
+  case ComponentValueKind::PotionContents:
+    return *rawPtr<CopyableBox<PotionContentsData>>() ==
+           *other.rawPtr<CopyableBox<PotionContentsData>>();
+  case ComponentValueKind::WritableBook:
+    return *rawPtr<CopyableBox<WritableBookContent>>() ==
+           *other.rawPtr<CopyableBox<WritableBookContent>>();
+  case ComponentValueKind::WrittenBook:
+    return *rawPtr<CopyableBox<WrittenBookContent>>() ==
+           *other.rawPtr<CopyableBox<WrittenBookContent>>();
+  case ComponentValueKind::LodestoneTracker:
+    return *rawPtr<CopyableBox<LodestoneTracker>>() ==
+           *other.rawPtr<CopyableBox<LodestoneTracker>>();
+  case ComponentValueKind::FireworkExplosion:
+    return *rawPtr<CopyableBox<FireworkExplosionData>>() ==
+           *other.rawPtr<CopyableBox<FireworkExplosionData>>();
+  case ComponentValueKind::Fireworks:
+    return *rawPtr<CopyableBox<FireworksData>>() ==
+           *other.rawPtr<CopyableBox<FireworksData>>();
+  case ComponentValueKind::UseCooldown:
+    return *rawPtr<CopyableBox<UseCooldownData>>() ==
+           *other.rawPtr<CopyableBox<UseCooldownData>>();
+  }
+  return false;
+}
+
+bool UnknownPatchData::operator==(const UnknownPatchData &other) const {
+  if (removedComponents != other.removedComponents ||
+      extraComponents.size() != other.extraComponents.size())
+    return false;
+  for (const auto &[k, v] : extraComponents) {
+    const auto it = other.extraComponents.find(k);
+    if (it == other.extraComponents.end() ||
+        !nbt_util::tagsEqual(v, it->second))
+      return false;
+  }
+  return true;
+}
+
+// ---- ItemComponentData methods ---------------------------------------------
+
+const nbt::Tag *
+ItemComponentData::getExtra(std::string_view key) const noexcept {
+  if (key.empty())
+    return nullptr;
+  if (auto cid = componentIdByName(key)) {
+    return getExtra(*cid);
+  }
+  if (!unknownPatch || unknownPatch->extraComponents.empty())
+    return nullptr;
+  const std::string canonical = canonicalId(key);
+  const auto it = unknownPatch->extraComponents.find(canonical);
+  return it != unknownPatch->extraComponents.end() ? &it->second : nullptr;
+}
+
+nbt::Tag &ItemComponentData::setExtra(std::string_view key, nbt::Tag value) {
+  if (auto cid = componentIdByName(key)) {
+    return setExtra(*cid, std::move(value));
+  }
+  auto &up = ensureUnknownPatch();
+  const std::string canonical = canonicalId(key);
+  std::erase(up.removedComponents, canonical);
+  auto [it, _] = up.extraComponents.insert_or_assign(canonical, std::move(value));
+  return it->second;
+}
+
+bool ItemComponentData::eraseExtra(std::string_view key) noexcept {
+  if (key.empty())
+    return false;
+  if (auto cid = componentIdByName(key)) {
+    return eraseExtra(*cid);
+  }
+  if (!unknownPatch || unknownPatch->extraComponents.empty())
+    return false;
+  const bool erased = unknownPatch->extraComponents.erase(canonicalId(key)) > 0;
+  if (erased && unknownPatch->empty())
+    unknownPatch = CopyableBox<UnknownPatchData>{};
+  return erased;
+}
+
+bool ItemComponentData::hasAnyExtra() const noexcept {
+  for (const PatchEntry &e : entries) {
+    if (e.kind == ComponentValueKind::NbtTag &&
+        e.id != ComponentId::CustomName && e.id != ComponentId::ItemName)
+      return true;
+  }
+  return unknownPatch && !unknownPatch->extraComponents.empty();
+}
+
+std::size_t ItemComponentData::extraCount() const noexcept {
+  std::size_t n = 0;
+  for (const PatchEntry &e : entries) {
+    if (e.kind == ComponentValueKind::NbtTag &&
+        e.id != ComponentId::CustomName && e.id != ComponentId::ItemName)
+      ++n;
+  }
+  if (unknownPatch)
+    n += unknownPatch->extraComponents.size();
+  return n;
+}
+
 bool ItemComponentData::isComponentRemoved(
     std::string_view componentId) const noexcept {
-  if (removedComponents.empty() || componentId.empty())
+  if (componentId.empty())
     return false;
   if (componentId.front() == '!')
     componentId.remove_prefix(1);
   if (componentId.empty())
     return false;
-  const bool hasNamespace = componentId.find(':') != std::string_view::npos;
-  for (const std::string &entry : removedComponents) {
-    if (hasNamespace) {
-      if (entry == componentId)
-        return true;
-    } else {
-      constexpr std::string_view kPrefix = "minecraft:";
-      if (entry.size() == kPrefix.size() + componentId.size() &&
-          std::string_view(entry).starts_with(kPrefix) &&
-          std::string_view(entry).substr(kPrefix.size()) == componentId) {
-        return true;
-      }
-    }
+  if (auto cid = componentIdByName(componentId)) {
+    return isRemoved(*cid);
   }
-  return false;
+  if (!unknownPatch || unknownPatch->removedComponents.empty())
+    return false;
+  const std::string key = canonicalId(componentId);
+  return std::binary_search(unknownPatch->removedComponents.begin(),
+                            unknownPatch->removedComponents.end(), key);
 }
 
 void ItemComponentData::markComponentRemoved(std::string_view componentId) {
-  const std::string key = canonicalComponentId(componentId);
+  if (componentId.empty())
+    return;
+  if (componentId.front() == '!')
+    componentId.remove_prefix(1);
+  if (componentId.empty())
+    return;
+  if (auto cid = componentIdByName(componentId)) {
+    markRemoved(*cid);
+    return;
+  }
+  const std::string key = canonicalId(componentId);
   if (key.empty())
     return;
-  clearAddedComponentField(*this, key);
-  const auto it = std::lower_bound(removedComponents.begin(),
-                                   removedComponents.end(), key);
-  if (it == removedComponents.end() || *it != key)
-    removedComponents.insert(it, key);
+  auto &up = ensureUnknownPatch();
+  up.extraComponents.erase(key);
+  const auto it = std::lower_bound(up.removedComponents.begin(),
+                                   up.removedComponents.end(), key);
+  if (it == up.removedComponents.end() || *it != key)
+    up.removedComponents.insert(it, key);
 }
 
 void ItemComponentData::unmarkComponentRemoved(std::string_view componentId) {
-  if (removedComponents.empty())
+  if (componentId.empty())
     return;
-  const std::string key = canonicalComponentId(componentId);
-  if (key.empty())
+  if (componentId.front() == '!')
+    componentId.remove_prefix(1);
+  if (componentId.empty())
     return;
-  std::erase(removedComponents, key);
+  if (auto cid = componentIdByName(componentId)) {
+    unmarkRemoved(*cid);
+    return;
+  }
+  if (!unknownPatch || unknownPatch->removedComponents.empty())
+    return;
+  const std::string key = canonicalId(componentId);
+  std::erase(unknownPatch->removedComponents, key);
+  if (unknownPatch->empty())
+    unknownPatch = CopyableBox<UnknownPatchData>{};
+}
+
+bool ItemComponentData::hasAnyRemoved() const noexcept {
+  for (const PatchEntry &e : entries) {
+    if (e.isRemoved())
+      return true;
+  }
+  return unknownPatch && !unknownPatch->removedComponents.empty();
+}
+
+std::string ItemComponentData::extractPlainText(const nbt::Tag &tag) {
+  std::string out;
+  appendPlainTextFromTag(tag, out);
+  return out;
+}
+
+std::optional<std::string> ItemComponentData::customNamePlain() const {
+  const nbt::Tag *tag = get<ComponentId::CustomName>();
+  if (!tag || (!tag->isString() && !tag->isCompound() && !tag->isList()))
+    return std::nullopt;
+  return extractPlainText(*tag);
+}
+
+std::optional<std::string> ItemComponentData::itemNamePlain() const {
+  const nbt::Tag *tag = get<ComponentId::ItemName>();
+  if (!tag || (!tag->isString() && !tag->isCompound() && !tag->isList()))
+    return std::nullopt;
+  return extractPlainText(*tag);
+}
+
+void ItemComponentData::setCustomName(std::string text) {
+  set<ComponentId::CustomName>(nbt_util::strTag(std::move(text)));
+}
+
+void ItemComponentData::setItemName(std::string text) {
+  set<ComponentId::ItemName>(nbt_util::strTag(std::move(text)));
 }
 
 bool ItemComponentData::operator==(const ItemComponentData &other) const {
-  if (maxStackSize != other.maxStackSize || maxDamage != other.maxDamage ||
-      damage != other.damage || hasExplicitDamage != other.hasExplicitDamage ||
-      unbreakable != other.unbreakable ||
-      customName != other.customName || itemName != other.itemName ||
-      customNameTag != other.customNameTag || itemNameTag != other.itemNameTag ||
-      repairCost != other.repairCost || enchantments != other.enchantments ||
-      storedEnchantments != other.storedEnchantments ||
-      blockState != other.blockState || potionId != other.potionId ||
-      potionCustomColor != other.potionCustomColor ||
-      potionCustomEffects != other.potionCustomEffects ||
-      potionCustomName != other.potionCustomName ||
-      dyedColor != other.dyedColor || containerItems != other.containerItems ||
-      bundleContents != other.bundleContents ||
-      chargedProjectiles != other.chargedProjectiles ||
-      mapId != other.mapId || writableBookPages != other.writableBookPages ||
-      writableBookFilteredPages != other.writableBookFilteredPages ||
-      writtenBookContent != other.writtenBookContent ||
-      instrumentId != other.instrumentId ||
-      lodestoneTracker != other.lodestoneTracker ||
-      fireworkExplosion != other.fireworkExplosion ||
-      fireworks != other.fireworks || useCooldown != other.useCooldown ||
-      removedComponents != other.removedComponents ||
-      explicitEmptyComponents != other.explicitEmptyComponents ||
-      extraComponents.size() != other.extraComponents.size())
+  if (touchedMask != other.touchedMask || entries.size() != other.entries.size())
     return false;
-  for (const auto &[k, v] : extraComponents) {
-    auto it = other.extraComponents.find(k);
-    if (it == other.extraComponents.end() || !nbt_util::tagsEqual(v, it->second))
+  for (std::size_t i = 0; i < entries.size(); ++i) {
+    if (entries[i] != other.entries[i])
       return false;
   }
-  return true;
+  const bool aEmpty = !unknownPatch || unknownPatch->empty();
+  const bool bEmpty = !other.unknownPatch || other.unknownPatch->empty();
+  if (aEmpty && bEmpty)
+    return true;
+  if (aEmpty != bEmpty)
+    return false;
+  return *unknownPatch == *other.unknownPatch;
 }
 
 const Item &airItem() { return Items::AIR; }
@@ -759,10 +1084,11 @@ void ItemStack::setItem(const Item *item) {
 
 int ItemStack::maxStackSize() const {
   if (components) {
-    if (components->isComponentRemoved("minecraft:max_stack_size"))
+    const auto q = components->query<ComponentId::MaxStackSize>();
+    if (q.isRemoved())
       return 1;
-    if (components->maxStackSize)
-      return std::clamp(*components->maxStackSize, 1, 99);
+    if (q.isPresent())
+      return std::clamp(*q.value, 1, 99);
   }
   if (const Item *it = item())
     return it->maxStackSize();
@@ -771,10 +1097,11 @@ int ItemStack::maxStackSize() const {
 
 int ItemStack::maxDamage() const {
   if (components) {
-    if (components->isComponentRemoved("minecraft:max_damage"))
+    const auto q = components->query<ComponentId::MaxDamage>();
+    if (q.isRemoved())
       return 0;
-    if (components->maxDamage)
-      return std::max(0, *components->maxDamage);
+    if (q.isPresent())
+      return std::max(0, *q.value);
   }
   if (const Item *it = item())
     return it->maxDamage();
@@ -782,9 +1109,12 @@ int ItemStack::maxDamage() const {
 }
 
 int ItemStack::damageValue() const {
-  if (!components || components->isComponentRemoved("minecraft:damage"))
+  if (!components)
     return 0;
-  return std::clamp(components->damage, 0, maxDamage());
+  const auto *dmg = components->get<ComponentId::Damage>();
+  if (!dmg)
+    return 0;
+  return std::clamp(*dmg, 0, maxDamage());
 }
 
 bool ItemStack::isDamaged() const {
@@ -794,17 +1124,14 @@ bool ItemStack::isDamaged() const {
 bool ItemStack::isDamageableItem() const {
   if (empty() || maxDamage() <= 0 || isUnbreakable())
     return false;
-  if (components && components->isComponentRemoved("minecraft:damage"))
+  if (components && components->isRemoved(ComponentId::Damage))
     return false;
   return item_->maxDamage() > 0 ||
-         (components &&
-          (components->hasExplicitDamage || components->damage > 0));
+         (components && components->has(ComponentId::Damage));
 }
 
 bool ItemStack::isUnbreakable() const {
-  return components &&
-         !components->isComponentRemoved("minecraft:unbreakable") &&
-         components->unbreakable;
+  return components && components->has(ComponentId::Unbreakable);
 }
 
 bool ItemStack::isSameItem(const ItemStack &other) const {
@@ -832,12 +1159,14 @@ float ItemStack::compostChance() const {
 }
 
 int ItemStack::enchantmentLevel(std::string_view enchantmentId) const {
-  if (!components || components->enchantments.empty() ||
-      components->isComponentRemoved("minecraft:enchantments"))
+  if (!components)
+    return 0;
+  const auto *enchs = components->get<ComponentId::Enchantments>();
+  if (!enchs || enchs->empty())
     return 0;
   const std::string key = canonicalId(enchantmentId);
-  const auto it = components->enchantments.find(key);
-  return it == components->enchantments.end() ? 0 : std::max(0, it->second);
+  const auto it = enchs->find(key);
+  return it == enchs->end() ? 0 : std::max(0, it->second);
 }
 
 bool ItemStack::hasNonEmptyComponents() const {
@@ -928,18 +1257,22 @@ bool itemIsComponentRemoved(const ItemStack &stack,
 bool itemHasComponent(const ItemStack &stack, std::string_view componentId) {
   if (stack.empty() || !stack.item() || componentId.empty())
     return false;
+  if (auto cid = componentIdByName(componentId)) {
+    if (stack.components) {
+      if (stack.components->isRemoved(*cid))
+        return false;
+      if (stack.components->has(*cid))
+        return true;
+    }
+    return itemPrototypeHasComponent(*stack.item(), componentNameById(*cid));
+  }
   const std::string key = canonicalComponentId(componentId);
   if (key.empty())
     return false;
-  if (stack.components && stack.components->isComponentRemoved(key))
-    return false;
   if (stack.components) {
-    const auto &c = *stack.components;
-    if (c.explicitEmptyComponents.contains(key))
-      return true;
-    if (hasModeledComponentValue(c, key))
-      return true;
-    if (c.extraComponents.contains(key))
+    if (stack.components->isComponentRemoved(key))
+      return false;
+    if (stack.components->hasExtra(key))
       return true;
   }
   return itemPrototypeHasComponent(*stack.item(), key);
@@ -948,11 +1281,12 @@ bool itemHasComponent(const ItemStack &stack, std::string_view componentId) {
 bool itemIsFood(const ItemStack &stack) {
   if (stack.empty() || !stack.item())
     return false;
-  if (itemIsComponentRemoved(stack, "minecraft:food"))
-    return false;
-  if (stack.components &&
-      stack.components->extraComponents.contains("minecraft:food"))
-    return true;
+  if (stack.components) {
+    if (stack.components->isRemoved(ComponentId::Food))
+      return false;
+    if (stack.components->has(ComponentId::Food))
+      return true;
+  }
   return stack.item()->isFood();
 }
 
@@ -960,10 +1294,10 @@ int itemFoodNutrition(const ItemStack &stack) {
   if (!itemIsFood(stack))
     return 0;
   if (stack.components) {
-    const auto it = stack.components->extraComponents.find("minecraft:food");
-    if (it != stack.components->extraComponents.end() && it->second.isCompound()) {
-      return static_cast<int>(
-          std::max<std::int64_t>(0, nbt_util::getInt(it->second, "nutrition").value_or(0)));
+    if (const nbt::Tag *food = stack.components->getExtra(ComponentId::Food);
+        food && food->isCompound()) {
+      return static_cast<int>(std::max<std::int64_t>(
+          0, nbt_util::getInt(*food, "nutrition").value_or(0)));
     }
   }
   return stack.item()->nutrition();
@@ -973,9 +1307,9 @@ float itemFoodSaturation(const ItemStack &stack) {
   if (!itemIsFood(stack))
     return 0.0f;
   if (stack.components) {
-    const auto it = stack.components->extraComponents.find("minecraft:food");
-    if (it != stack.components->extraComponents.end() && it->second.isCompound()) {
-      const nbt::Tag *satTag = nbt_util::getField(it->second, "saturation");
+    if (const nbt::Tag *food = stack.components->getExtra(ComponentId::Food);
+        food && food->isCompound()) {
+      const nbt::Tag *satTag = nbt_util::getField(*food, "saturation");
       if (satTag && satTag->isNumeric()) {
         return satTag->isInteger() ? static_cast<float>(satTag->asNumber())
                                    : static_cast<float>(satTag->asReal());
@@ -990,9 +1324,9 @@ bool itemCanAlwaysEat(const ItemStack &stack) {
   if (!itemIsFood(stack))
     return false;
   if (stack.components) {
-    const auto it = stack.components->extraComponents.find("minecraft:food");
-    if (it != stack.components->extraComponents.end() && it->second.isCompound())
-      return nbt_util::getBool(it->second, "can_always_eat").value_or(false);
+    if (const nbt::Tag *food = stack.components->getExtra(ComponentId::Food);
+        food && food->isCompound())
+      return nbt_util::getBool(*food, "can_always_eat").value_or(false);
   }
   return stack.item()->canAlwaysEat();
 }
@@ -1000,11 +1334,12 @@ bool itemCanAlwaysEat(const ItemStack &stack) {
 bool itemIsConsumable(const ItemStack &stack) {
   if (stack.empty() || !stack.item())
     return false;
-  if (itemIsComponentRemoved(stack, "minecraft:consumable"))
-    return false;
-  if (stack.components &&
-      stack.components->extraComponents.contains("minecraft:consumable"))
-    return true;
+  if (stack.components) {
+    if (stack.components->isRemoved(ComponentId::Consumable))
+      return false;
+    if (stack.components->has(ComponentId::Consumable))
+      return true;
+  }
   return itemPrototypeHasComponent(*stack.item(), "minecraft:consumable");
 }
 
@@ -1012,12 +1347,10 @@ float itemConsumeSeconds(const ItemStack &stack) {
   if (!itemIsConsumable(stack))
     return 0.0f;
   if (stack.components) {
-    const auto it =
-        stack.components->extraComponents.find("minecraft:consumable");
-    if (it != stack.components->extraComponents.end() &&
-        it->second.isCompound()) {
-      const nbt::Tag *secTag =
-          nbt_util::getField(it->second, "consume_seconds");
+    if (const nbt::Tag *cons =
+            stack.components->getExtra(ComponentId::Consumable);
+        cons && cons->isCompound()) {
+      const nbt::Tag *secTag = nbt_util::getField(*cons, "consume_seconds");
       if (secTag && secTag->isNumeric()) {
         const float sec = secTag->isInteger()
                               ? static_cast<float>(secTag->asNumber())
@@ -1034,55 +1367,60 @@ float itemConsumeSeconds(const ItemStack &stack) {
 float itemAttackDamageBonus(const ItemStack &stack) {
   if (stack.empty() || !stack.item())
     return 0.0f;
-  if (itemIsComponentRemoved(stack, "minecraft:attribute_modifiers"))
-    return 0.0f;
-  if (stack.components &&
-      stack.components->extraComponents.contains("minecraft:attribute_modifiers"))
-    return sumAttributeModifierExtra(stack, "minecraft:attack_damage");
+  if (stack.components) {
+    if (stack.components->isRemoved(ComponentId::AttributeModifiers))
+      return 0.0f;
+    if (stack.components->has(ComponentId::AttributeModifiers))
+      return sumAttributeModifierExtra(stack, "minecraft:attack_damage");
+  }
   return stack.item()->attackDamageBonus();
 }
 
 float itemAttackSpeedModifier(const ItemStack &stack) {
   if (stack.empty() || !stack.item())
     return 0.0f;
-  if (itemIsComponentRemoved(stack, "minecraft:attribute_modifiers"))
-    return 0.0f;
-  if (stack.components &&
-      stack.components->extraComponents.contains("minecraft:attribute_modifiers"))
-    return sumAttributeModifierExtra(stack, "minecraft:attack_speed");
+  if (stack.components) {
+    if (stack.components->isRemoved(ComponentId::AttributeModifiers))
+      return 0.0f;
+    if (stack.components->has(ComponentId::AttributeModifiers))
+      return sumAttributeModifierExtra(stack, "minecraft:attack_speed");
+  }
   return stack.item()->attackSpeedModifier();
 }
 
 float itemArmorValue(const ItemStack &stack) {
   if (stack.empty() || !stack.item())
     return 0.0f;
-  if (itemIsComponentRemoved(stack, "minecraft:attribute_modifiers"))
-    return 0.0f;
-  if (stack.components &&
-      stack.components->extraComponents.contains("minecraft:attribute_modifiers"))
-    return sumAttributeModifierExtra(stack, "minecraft:armor");
+  if (stack.components) {
+    if (stack.components->isRemoved(ComponentId::AttributeModifiers))
+      return 0.0f;
+    if (stack.components->has(ComponentId::AttributeModifiers))
+      return sumAttributeModifierExtra(stack, "minecraft:armor");
+  }
   return stack.item()->armorValue();
 }
 
 float itemArmorToughness(const ItemStack &stack) {
   if (stack.empty() || !stack.item())
     return 0.0f;
-  if (itemIsComponentRemoved(stack, "minecraft:attribute_modifiers"))
-    return 0.0f;
-  if (stack.components &&
-      stack.components->extraComponents.contains("minecraft:attribute_modifiers"))
-    return sumAttributeModifierExtra(stack, "minecraft:armor_toughness");
+  if (stack.components) {
+    if (stack.components->isRemoved(ComponentId::AttributeModifiers))
+      return 0.0f;
+    if (stack.components->has(ComponentId::AttributeModifiers))
+      return sumAttributeModifierExtra(stack, "minecraft:armor_toughness");
+  }
   return stack.item()->armorToughness();
 }
 
 float itemKnockbackResistance(const ItemStack &stack) {
   if (stack.empty() || !stack.item())
     return 0.0f;
-  if (itemIsComponentRemoved(stack, "minecraft:attribute_modifiers"))
-    return 0.0f;
-  if (stack.components &&
-      stack.components->extraComponents.contains("minecraft:attribute_modifiers"))
-    return sumAttributeModifierExtra(stack, "minecraft:knockback_resistance");
+  if (stack.components) {
+    if (stack.components->isRemoved(ComponentId::AttributeModifiers))
+      return 0.0f;
+    if (stack.components->has(ComponentId::AttributeModifiers))
+      return sumAttributeModifierExtra(stack, "minecraft:knockback_resistance");
+  }
   return stack.item()->knockbackResistance();
 }
 
@@ -1090,11 +1428,13 @@ ItemStack withItemDamage(ItemStack stack, int damage) {
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
-  data->unmarkComponentRemoved("minecraft:damage");
   const int limit = stack.maxDamage();
-  data->damage = limit > 0 ? std::clamp(damage, 0, limit) : std::max(0, damage);
-  data->hasExplicitDamage =
-      data->damage == 0 && stack.item()->maxDamage() <= 0;
+  const int clamped =
+      limit > 0 ? std::clamp(damage, 0, limit) : std::max(0, damage);
+  if (clamped == 0 && stack.item()->maxDamage() > 0)
+    data->clear(ComponentId::Damage);
+  else
+    data->set<ComponentId::Damage>(clamped);
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
 }
@@ -1103,9 +1443,7 @@ ItemStack withItemUnbreakable(ItemStack stack, bool unbreakable) {
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
-  if (unbreakable)
-    data->unmarkComponentRemoved("minecraft:unbreakable");
-  data->unbreakable = unbreakable;
+  data->setUnbreakable(unbreakable);
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
 }
@@ -1114,9 +1452,7 @@ ItemStack withItemCustomName(ItemStack stack, std::string name) {
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
-  data->unmarkComponentRemoved("minecraft:custom_name");
-  data->customName = std::move(name);
-  data->customNameTag.reset();
+  data->setCustomName(std::move(name));
   stack.components = std::move(data);
   return stack;
 }
@@ -1126,9 +1462,10 @@ ItemStack withItemBlockState(ItemStack stack,
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
-  if (!props.empty())
-    data->unmarkComponentRemoved("minecraft:block_state");
-  data->blockState = std::move(props);
+  if (props.empty())
+    data->clear(ComponentId::BlockState);
+  else
+    data->set<ComponentId::BlockState>(std::move(props));
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
 }
@@ -1140,11 +1477,13 @@ ItemStack withItemEnchantment(ItemStack stack, std::string enchantmentId,
   auto data = cloneOrCreateComponents(stack);
   const std::string key = canonicalId(enchantmentId);
   if (level <= 0) {
-    data->enchantments.erase(key);
+    if (auto *enchs = data->getMut<ComponentId::Enchantments>()) {
+      enchs->erase(key);
+      if (enchs->empty())
+        data->clear(ComponentId::Enchantments);
+    }
   } else {
-    data->unmarkComponentRemoved("minecraft:enchantments");
-    data->explicitEmptyComponents.erase("minecraft:enchantments");
-    data->enchantments[key] = level;
+    data->getOrEmplace<ComponentId::Enchantments>()[key] = level;
   }
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
@@ -1154,8 +1493,7 @@ ItemStack withItemMapId(ItemStack stack, int mapId) {
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
-  data->unmarkComponentRemoved("minecraft:map_id");
-  data->mapId = mapId;
+  data->set<ComponentId::MapId>(mapId);
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
 }
@@ -1165,10 +1503,13 @@ ItemStack withItemWritableBook(ItemStack stack,
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
-  if (!pages.empty())
-    data->unmarkComponentRemoved("minecraft:writable_book_content");
-  data->writableBookPages = std::move(pages);
-  data->writableBookFilteredPages.clear();
+  if (pages.empty()) {
+    data->clear(ComponentId::WritableBookContent);
+  } else {
+    WritableBookContent book;
+    book.pages = std::move(pages);
+    data->set<ComponentId::WritableBookContent>(std::move(book));
+  }
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
 }
@@ -1177,8 +1518,7 @@ ItemStack withItemWrittenBook(ItemStack stack, WrittenBookContent content) {
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
-  data->unmarkComponentRemoved("minecraft:written_book_content");
-  data->writtenBookContent = std::move(content);
+  data->set<ComponentId::WrittenBookContent>(std::move(content));
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
 }
@@ -1187,13 +1527,10 @@ ItemStack withItemInstrument(ItemStack stack, std::string instrumentId) {
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
-  data->extraComponents.erase("minecraft:instrument");
-  if (instrumentId.empty()) {
-    data->instrumentId.reset();
-  } else {
-    data->unmarkComponentRemoved("minecraft:instrument");
-    data->instrumentId = canonicalId(instrumentId);
-  }
+  if (instrumentId.empty())
+    data->clear(ComponentId::Instrument);
+  else
+    data->set<ComponentId::Instrument>(canonicalId(instrumentId));
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
 }
@@ -1202,8 +1539,7 @@ ItemStack withItemLodestoneTracker(ItemStack stack, LodestoneTracker tracker) {
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
-  data->unmarkComponentRemoved("minecraft:lodestone_tracker");
-  data->lodestoneTracker = std::move(tracker);
+  data->set<ComponentId::LodestoneTracker>(std::move(tracker));
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
 }
@@ -1212,8 +1548,7 @@ ItemStack withItemFireworks(ItemStack stack, FireworksData fireworks) {
   if (stack.empty())
     return stack;
   auto data = cloneOrCreateComponents(stack);
-  data->unmarkComponentRemoved("minecraft:fireworks");
-  data->fireworks = std::move(fireworks);
+  data->set<ComponentId::Fireworks>(std::move(fireworks));
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
 }
@@ -1224,14 +1559,13 @@ ItemStack withItemUseCooldown(ItemStack stack, float seconds,
     return stack;
   auto data = cloneOrCreateComponents(stack);
   if (seconds <= 0.0f) {
-    data->useCooldown.reset();
+    data->clear(ComponentId::UseCooldown);
   } else {
-    data->unmarkComponentRemoved("minecraft:use_cooldown");
     UseCooldownData cd;
     cd.seconds = seconds;
     if (cooldownGroup && !cooldownGroup->empty())
       cd.cooldownGroup = canonicalId(*cooldownGroup);
-    data->useCooldown = std::move(cd);
+    data->set<ComponentId::UseCooldown>(std::move(cd));
   }
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
@@ -1242,13 +1576,11 @@ ItemStack withItemBundleContents(ItemStack stack, std::vector<ItemStack> items) 
     return stack;
   auto data = cloneOrCreateComponents(stack);
   std::erase_if(items, [](const ItemStack &s) { return s.empty(); });
-  const std::string key = "minecraft:bundle_contents";
-  data->unmarkComponentRemoved(key);
-  data->extraComponents.erase(key);
-  data->explicitEmptyComponents.erase(key);
-  if (items.empty() && !itemPrototypeHasComponent(*stack.item(), key))
-    data->explicitEmptyComponents.insert(key);
-  data->bundleContents = std::move(items);
+  if (items.empty() &&
+      itemPrototypeHasComponent(*stack.item(), "minecraft:bundle_contents"))
+    data->clear(ComponentId::BundleContents);
+  else
+    data->set<ComponentId::BundleContents>(std::move(items));
   stack.components = data->empty() ? nullptr : std::move(data);
   return stack;
 }

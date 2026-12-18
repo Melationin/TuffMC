@@ -118,13 +118,13 @@ void testCauldrons() {
     // 1) Dyed leather tunic: 3 -> 2
     ItemStack tunic = itemStack("minecraft:leather_chestplate", 1);
     auto tunicComp = std::make_shared<ItemComponentData>();
-    tunicComp->dyedColor = 0xFF0000u;
+    tunicComp->set<ComponentId::DyedColor>(0xFF0000u);
     tunic.components = std::move(tunicComp);
     inv[1] = tunic;
     ctx.heldItem = &inv[1];
     ctx.selectedHotbarSlot = 1;
     assert(world.getBlock(p).block().useItemOn(world, p, world.getBlock(p), ctx));
-    assert(!inv[1].components || !inv[1].components->dyedColor.has_value());
+    assert(!inv[1].components || !inv[1].components->has(ComponentId::DyedColor));
     assert(world.getBlock(p).getView("level") == "2");
 
     // 2) Banner with 2 patterns: 2 -> 1, pops last layer
@@ -139,8 +139,8 @@ void testCauldrons() {
     layers.emplace_back(std::move(p1));
     layers.emplace_back(std::move(p2));
     auto bannerComp = std::make_shared<ItemComponentData>();
-    bannerComp->extraComponents["minecraft:banner_patterns"] =
-        nbt::Tag::makeList(10, std::move(layers));
+    bannerComp->setExtra("minecraft:banner_patterns",
+        nbt::Tag::makeList(10, std::move(layers)));
     banner.components = std::move(bannerComp);
     inv[2] = banner;
     ctx.heldItem = &inv[2];
@@ -149,15 +149,15 @@ void testCauldrons() {
     assert(world.getBlock(p).getView("level") == "1");
     assert(inv[2].components);
     const auto &remLayers =
-        inv[2].components->extraComponents.at("minecraft:banner_patterns")
-            .asList();
+        inv[2].components->getExtra("minecraft:banner_patterns")
+            ->asList();
     assert(remLayers.size() == 1);
     assert(remLayers[0].get("color")->asString() == "red");
 
     // 3) Colored shulker box preserving containerItems: 1 -> empty cauldron
     ItemStack shulker = itemStack("minecraft:red_shulker_box", 1);
     auto shulkerComp = std::make_shared<ItemComponentData>();
-    shulkerComp->containerItems.push_back(itemStack("minecraft:diamond", 3));
+    shulkerComp->getOrEmplace<ComponentId::Container>().push_back(itemStack("minecraft:diamond", 3));
     shulker.components = std::move(shulkerComp);
     inv[3] = shulker;
     ctx.heldItem = &inv[3];
@@ -165,8 +165,8 @@ void testCauldrons() {
     assert(world.getBlock(p).block().useItemOn(world, p, world.getBlock(p), ctx));
     assert(world.getBlock(p).is(Blocks::CAULDRON));
     assert(inv[3].id() == "minecraft:shulker_box");
-    assert(inv[3].components && inv[3].components->containerItems.size() == 1);
-    assert(inv[3].components->containerItems[0].id() == "minecraft:diamond");
+    assert(inv[3].components && inv[3].components->get<ComponentId::Container>() && inv[3].components->get<ComponentId::Container>()->size() == 1);
+    assert((*inv[3].components->get<ComponentId::Container>())[0].id() == "minecraft:diamond");
   }
 
   // Underwater blocks filling with lava/powder_snow bucket.

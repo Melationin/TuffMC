@@ -243,8 +243,9 @@ void testMerchantOffersAndTrades() {
       });
   require(enchantTradeEquipment(equipment, tradeRandom) && expected.components &&
               equipment.result.components &&
-              equipment.result.components->enchantments ==
-                  expected.components->enchantments &&
+              equipment.result.components->get<ComponentId::Enchantments>() && expected.components->get<ComponentId::Enchantments>() &&
+              *equipment.result.components->get<ComponentId::Enchantments>() ==
+                  *expected.components->get<ComponentId::Enchantments>() &&
               equipment.baseCostA.count == 1 + enchantingLevel,
           "enchanted trade must use sampled levels for modifiers and price");
   equipment.result = ItemStack(Items::POTATO);

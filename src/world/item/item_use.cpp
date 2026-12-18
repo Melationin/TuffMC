@@ -71,8 +71,7 @@ const nbt::Tag *itemComponentOverride(const ItemStack &stack,
                                       std::string_view id) {
   if (!stack.components || itemIsComponentRemoved(stack, id))
     return nullptr;
-  const auto it = stack.components->extraComponents.find(std::string(id));
-  return it == stack.components->extraComponents.end() ? nullptr : &it->second;
+  return stack.components->getExtra(id);
 }
 
 BlockState copyMatchingProperties(const BlockState &from, const Block &to) {
@@ -407,9 +406,9 @@ bool growCrop(World &world, Pos pos) {
 }
 
 void applyEntityItemComponents(Entity &entity, const ItemStack &stack) {
-  if (stack.components && stack.components->customName &&
-      !itemIsComponentRemoved(stack, "minecraft:custom_name")) {
-    entity.setCustomName(*stack.components->customName);
+  if (stack.components && !itemIsComponentRemoved(stack, "minecraft:custom_name")) {
+    if (const auto name = stack.components->customNamePlain())
+      entity.setCustomName(*name);
   }
   if (const auto *data = itemComponentOverride(stack, "minecraft:custom_data");
       data && data->isCompound() && !data->asCompound().empty()) {
@@ -1497,17 +1496,19 @@ void restoreMobBucketData(World &world, Entity &entity, const ItemStack &stack) 
   if (auto *fish = dynamic_cast<AbstractFish *>(&entity))
     fish->setFromBucket(true);
 
-  if (stack.components && stack.components->customName &&
-      !stack.components->customName->empty()) {
-    entity.setCustomName(*stack.components->customName);
+  if (stack.components) {
+    if (const auto name = stack.components->customNamePlain();
+        name && !name->empty()) {
+      entity.setCustomName(*name);
+    }
   }
   if (!stack.components)
     return;
 
-  const auto &extra = stack.components->extraComponents;
-  if (auto it = extra.find("minecraft:bucket_entity_data");
-      it != extra.end() && it->second.isCompound()) {
-    const nbt::Tag &tag = it->second;
+  if (const nbt::Tag *bed =
+          stack.components->getExtra(ComponentId::BucketEntityData);
+      bed && bed->isCompound()) {
+    const nbt::Tag &tag = *bed;
     auto boolField = [&](std::string_view key) -> std::optional<bool> {
       const nbt::Tag *f = tag.get(key);
       if (!f || !f->isNumeric())
@@ -1555,18 +1556,17 @@ void restoreMobBucketData(World &world, Entity &entity, const ItemStack &stack) 
   }
 
   if (axolotl) {
-    if (const auto it = extra.find("minecraft:axolotl/variant");
-        it != extra.end()) {
+    if (const nbt::Tag *it = stack.components->getExtra(ComponentId::AxolotlVariant)) {
       constexpr std::array<std::string_view, 5> variants{
           "lucy", "wild", "gold", "cyan", "blue"};
-      if (it->second.isString()) {
+      if (it->isString()) {
         const auto match = std::find(variants.begin(), variants.end(),
-                                     it->second.asStringView());
+                                     it->asStringView());
         if (match != variants.end())
           axolotl->setVariant(static_cast<Axolotl::Variant>(
               match - variants.begin()));
-      } else if (it->second.isInteger()) {
-        const auto variant = it->second.asNumber();
+      } else if (it->isInteger()) {
+        const auto variant = it->asNumber();
         if (variant >= 0 && variant < static_cast<std::int64_t>(variants.size()))
           axolotl->setVariant(static_cast<Axolotl::Variant>(variant));
       }
@@ -1574,17 +1574,17 @@ void restoreMobBucketData(World &world, Entity &entity, const ItemStack &stack) 
   }
 
   if (auto *salmon = dynamic_cast<Salmon *>(&entity)) {
-    if (auto it = extra.find("minecraft:salmon/size"); it != extra.end()) {
-      if (it->second.isString()) {
-        const std::string_view s = it->second.asStringView();
+    if (const nbt::Tag *it = stack.components->getExtra(ComponentId::SalmonSize)) {
+      if (it->isString()) {
+        const std::string_view s = it->asStringView();
         if (s == "small")
           salmon->setVariantId(0);
         else if (s == "large")
           salmon->setVariantId(2);
         else
           salmon->setVariantId(1);
-      } else if (it->second.isNumeric()) {
-        salmon->setVariantId(static_cast<int>(it->second.asNumber()));
+      } else if (it->isNumeric()) {
+        salmon->setVariantId(static_cast<int>(it->asNumber()));
       }
     }
   }
@@ -1592,40 +1592,37 @@ void restoreMobBucketData(World &world, Entity &entity, const ItemStack &stack) 
   if (auto *fish = dynamic_cast<TropicalFish *>(&entity)) {
     int packed = fish->getPackedVariant();
     bool changed = false;
-    if (auto it = extra.find("minecraft:tropical_fish/pattern");
-        it != extra.end()) {
+    if (const nbt::Tag *it = stack.components->getExtra(ComponentId::TropicalFishPattern)) {
       std::optional<int> pat;
-      if (it->second.isString())
-        pat = tropicalFishPatternPackedFromName(it->second.asStringView());
-      else if (it->second.isNumeric())
-        pat = static_cast<int>(it->second.asNumber());
+      if (it->isString())
+        pat = tropicalFishPatternPackedFromName(it->asStringView());
+      else if (it->isNumeric())
+        pat = static_cast<int>(it->asNumber());
       if (pat) {
         packed = (*pat & 0xFFFF) | (packed & ~0xFFFF);
         changed = true;
       }
     }
-    if (auto it = extra.find("minecraft:tropical_fish/base_color");
-        it != extra.end()) {
+    if (const nbt::Tag *it = stack.components->getExtra(ComponentId::TropicalFishBaseColor)) {
       std::optional<int> col;
-      if (it->second.isString()) {
-        if (auto d = dyeColorFromComponentName(it->second.asStringView()))
+      if (it->isString()) {
+        if (auto d = dyeColorFromComponentName(it->asStringView()))
           col = *d;
-      } else if (it->second.isNumeric()) {
-        col = static_cast<int>(it->second.asNumber()) & 0xFF;
+      } else if (it->isNumeric()) {
+        col = static_cast<int>(it->asNumber()) & 0xFF;
       }
       if (col) {
         packed = (packed & ~(0xFF << 16)) | ((*col & 0xFF) << 16);
         changed = true;
       }
     }
-    if (auto it = extra.find("minecraft:tropical_fish/pattern_color");
-        it != extra.end()) {
+    if (const nbt::Tag *it = stack.components->getExtra(ComponentId::TropicalFishPatternColor)) {
       std::optional<int> col;
-      if (it->second.isString()) {
-        if (auto d = dyeColorFromComponentName(it->second.asStringView()))
+      if (it->isString()) {
+        if (auto d = dyeColorFromComponentName(it->asStringView()))
           col = *d;
-      } else if (it->second.isNumeric()) {
-        col = static_cast<int>(it->second.asNumber()) & 0xFF;
+      } else if (it->isNumeric()) {
+        col = static_cast<int>(it->asNumber()) & 0xFF;
       }
       if (col) {
         packed = (packed & ~(0xFF << 24)) | ((*col & 0xFF) << 24);
@@ -1753,11 +1750,11 @@ ItemUseResult nameTagInteractLivingEntity(World &, const Item &,
   ItemUseResult result;
   if (!stack.components ||
       itemIsComponentRemoved(stack, "minecraft:custom_name") ||
-      (!stack.components->customName && !stack.components->customNameTag) ||
+      !stack.components->customNameTag() ||
       !target.type().canSerialize)
     return result;
   if (target.isAlive()) {
-    target.setCustomName(stack.components->customName.value_or(""));
+    target.setCustomName(stack.components->customNamePlain().value_or(""));
     if (auto *mob = dynamic_cast<Mob *>(&target))
       mob->setPersistenceRequired();
     shrinkOne(stack, creative);
@@ -2004,8 +2001,11 @@ std::optional<ItemStack> crossbowAmmo(const ItemUseParams &params, bool consume)
 ItemUseResult crossbowUse(World &world, const Item &, ItemStack &stack,
                           const ItemUseParams &params) {
   ItemUseResult result;
-  if (stack.components && !stack.components->chargedProjectiles.empty()) {
-    const auto projectiles = stack.components->chargedProjectiles;
+  if (const auto *cp = stack.components
+                           ? stack.components->get<ComponentId::ChargedProjectiles>()
+                           : nullptr;
+      cp && !cp->empty()) {
+    const auto projectiles = *cp;
     const std::size_t count = projectiles.size();
     const float maxAngle =
         stack.enchantmentLevel("minecraft:multishot") > 0 ? 10.0f : 0.0f;
@@ -2019,7 +2019,7 @@ ItemUseResult crossbowUse(World &world, const Item &, ItemStack &stack,
     const ItemStack weaponCopy = stack;
 
     ItemComponentData comp = *stack.components;
-    comp.chargedProjectiles.clear();
+    comp.clear(ComponentId::ChargedProjectiles);
     stack = withItemComponents(std::move(stack), std::move(comp));
 
     bool hasFirework = false;
@@ -2099,7 +2099,8 @@ void crossbowOnUseTick(World &world, const Item &, ItemStack &stack,
                       const ItemUseParams &params, int remainingUseTicks) {
   if (static_cast<std::int64_t>(kCrossbowUseTicks) - remainingUseTicks <
           crossbowChargeTicks(stack) ||
-      (stack.components && !stack.components->chargedProjectiles.empty()))
+      (stack.components && stack.components->get<ComponentId::ChargedProjectiles>() &&
+       !stack.components->get<ComponentId::ChargedProjectiles>()->empty()))
     return;
   auto ammo = crossbowAmmo(params, !params.creative);
   if ((!ammo || ammo->empty()) && params.creative) {
@@ -2113,8 +2114,9 @@ void crossbowOnUseTick(World &world, const Item &, ItemStack &stack,
   comp.unmarkComponentRemoved("minecraft:charged_projectiles");
   const int shotCount =
       stack.enchantmentLevel("minecraft:multishot") > 0 ? 3 : 1;
+  auto &charged = comp.getOrEmplace<ComponentId::ChargedProjectiles>();
   for (int i = 0; i < shotCount; ++i) {
-    comp.chargedProjectiles.push_back(*ammo);
+    charged.push_back(*ammo);
   }
   stack = withItemComponents(std::move(stack), std::move(comp));
   world.playSound("minecraft:item.crossbow.loading_end", SoundSource::Players,
@@ -2125,7 +2127,8 @@ void crossbowOnUseTick(World &world, const Item &, ItemStack &stack,
 ItemUseResult crossbowReleaseUsing(World &, const Item &, ItemStack &stack,
                                    const ItemUseParams &, int useTicks) {
   if (useTicks >= crossbowChargeTicks(stack) && stack.components &&
-      !stack.components->chargedProjectiles.empty())
+      stack.components->get<ComponentId::ChargedProjectiles>() &&
+      !stack.components->get<ComponentId::ChargedProjectiles>()->empty())
     return {InteractionOutcome::Success, {}, {}};
   return {};
 }
@@ -2333,14 +2336,7 @@ ItemUseResult knowledgeBookUse(World &world, const Item &, ItemStack &stack,
   std::vector<std::string> recipeIds;
   bool hasInvalidEntry = false;
   if (stack.components && !itemIsComponentRemoved(stack, "minecraft:recipes")) {
-    const nbt::Tag *recipesTag = nullptr;
-    if (const auto it = stack.components->extraComponents.find("minecraft:recipes");
-        it != stack.components->extraComponents.end()) {
-      recipesTag = &it->second;
-    } else if (const auto it2 = stack.components->extraComponents.find("recipes");
-               it2 != stack.components->extraComponents.end()) {
-      recipesTag = &it2->second;
-    }
+    const nbt::Tag *recipesTag = stack.components->getExtra(ComponentId::Recipes);
     if (recipesTag && recipesTag->isList()) {
       const auto &list = recipesTag->asList();
       recipeIds.reserve(list.size());
@@ -2408,13 +2404,16 @@ std::optional<BlockState> blockStateForCopperWaxOff(const BlockState &oldState) 
 
 BlockState applyItemBlockStateComponent(const ItemStack &stack,
                                           BlockState placedState) {
-  if (!stack.components || stack.components->blockState.empty())
+  const auto *bs = stack.components
+                       ? stack.components->get<ComponentId::BlockState>()
+                       : nullptr;
+  if (!bs || bs->empty())
     return placedState;
   if (!placedState.isSchemaState())
     return placedState;
   const Block &owner = placedState.block();
   const StateDefinition &def = owner.stateDefinition();
-  for (const auto &[k, v] : stack.components->blockState) {
+  for (const auto &[k, v] : *bs) {
     std::uint32_t nextVariant = 0;
     if (def.with(placedState.variant(), k, v, nextVariant))
       placedState = BlockState::fromId(owner.firstState() + nextVariant);
@@ -2735,15 +2734,15 @@ void applyItemUseCooldown(const ItemStack &stack, ServerPlayer *player) {
   if (!player || !itemHasComponent(stack, "minecraft:use_cooldown"))
     return;
   if (stack.components) {
-    if (stack.components->useCooldown) {
-      const int ticks = useCooldownTicks(stack.components->useCooldown->seconds);
+    if (const auto *cd = stack.components->get<ComponentId::UseCooldown>()) {
+      const int ticks = useCooldownTicks(cd->seconds);
       if (ticks > 0)
         player->cooldowns.addCooldown(stack, ticks);
       return;
     }
-    if (auto it = stack.components->extraComponents.find("minecraft:use_cooldown");
-        it != stack.components->extraComponents.end() && it->second.isCompound()) {
-      if (auto seconds = nbt_util::getReal(it->second, "seconds")) {
+    if (const nbt::Tag *cdTag = stack.components->getExtra(ComponentId::UseCooldown);
+        cdTag && cdTag->isCompound()) {
+      if (auto seconds = nbt_util::getReal(*cdTag, "seconds")) {
         const int ticks = useCooldownTicks(*seconds);
         if (ticks > 0)
           player->cooldowns.addCooldown(stack, ticks);

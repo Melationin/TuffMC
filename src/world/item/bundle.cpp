@@ -67,9 +67,8 @@ Weight bundleItemWeightImpl(const ItemStack &stack, int depth) {
                      bundleOccupancyImpl(stack, depth + 1));
   }
   if (stack.components && !itemIsComponentRemoved(stack, "minecraft:bees")) {
-    if (const auto it = stack.components->extraComponents.find("minecraft:bees");
-        it != stack.components->extraComponents.end() && it->second.isList() &&
-        !it->second.asList().empty()) {
+    if (const nbt::Tag *bees = stack.components->getExtra(ComponentId::Bees);
+        bees && bees->isList() && !bees->asList().empty()) {
       return kFullWeight;
     }
   }
@@ -78,13 +77,16 @@ Weight bundleItemWeightImpl(const ItemStack &stack, int depth) {
 }
 
 Weight bundleOccupancyImpl(const ItemStack &bundle, int depth) {
-  if (!bundle.components || bundle.components->bundleContents.empty())
+  const auto *bc = bundle.components
+                       ? bundle.components->get<ComponentId::BundleContents>()
+                       : nullptr;
+  if (!bc || bc->empty())
     return {};
   // A deeper chain already consumes a full bundle in nesting weight alone.
   if (depth >= kMaxBundleRecursionDepth)
     return kFullWeight;
   Weight total{};
-  for (const ItemStack &inner : bundle.components->bundleContents) {
+  for (const ItemStack &inner : *bc) {
     if (!inner.empty()) {
       total = addWeight(total,
                         scaledWeight(bundleItemWeightImpl(inner, depth),
@@ -167,9 +169,11 @@ int bundleTryInsert(ItemStack &bundle, ItemStack &inserted) {
   if (amountToAdd <= 0)
     return 0;
 
+  const auto *existingBc =
+      bundle.components ? bundle.components->get<ComponentId::BundleContents>()
+                        : nullptr;
   std::vector<ItemStack> contents =
-      bundle.components ? bundle.components->bundleContents
-                        : std::vector<ItemStack>{};
+      existingBc ? *existingBc : std::vector<ItemStack>{};
 
   const int matchIndex = findMatchingStackIndex(contents, inserted);
   if (matchIndex >= 0) {
@@ -192,11 +196,13 @@ int bundleTryInsert(ItemStack &bundle, ItemStack &inserted) {
 }
 
 ItemStack bundleRemoveOne(ItemStack &bundle, int selectedIndex) {
-  if (!hasBundleContents(bundle) || !bundle.components ||
-      bundle.components->bundleContents.empty()) {
+  const auto *bc = bundle.components
+                       ? bundle.components->get<ComponentId::BundleContents>()
+                       : nullptr;
+  if (!hasBundleContents(bundle) || !bc || bc->empty()) {
     return {};
   }
-  std::vector<ItemStack> contents = bundle.components->bundleContents;
+  std::vector<ItemStack> contents = *bc;
   const int removeIndex =
       (selectedIndex >= 0 &&
        selectedIndex < static_cast<int>(contents.size()))
@@ -209,11 +215,13 @@ ItemStack bundleRemoveOne(ItemStack &bundle, int selectedIndex) {
 }
 
 std::vector<ItemStack> bundleDropAll(ItemStack &bundle) {
-  if (!hasBundleContents(bundle) || !bundle.components ||
-      bundle.components->bundleContents.empty()) {
+  const auto *bc = bundle.components
+                       ? bundle.components->get<ComponentId::BundleContents>()
+                       : nullptr;
+  if (!hasBundleContents(bundle) || !bc || bc->empty()) {
     return {};
   }
-  std::vector<ItemStack> dropped = bundle.components->bundleContents;
+  std::vector<ItemStack> dropped = *bc;
   bundle = withItemBundleContents(std::move(bundle), {});
   return dropped;
 }

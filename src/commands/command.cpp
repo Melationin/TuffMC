@@ -1500,7 +1500,7 @@ int runEnchant(const Context &context, Source &source,
     }
     ItemComponentData data =
         held.components ? *held.components : ItemComponentData{};
-    data.enchantments[std::string(spec->id)] = level;
+    data.getOrEmplace<ComponentId::Enchantments>()[std::string(spec->id)] = level;
     held = withItemComponents(std::move(held), std::move(data));
     living->setItemSlot(EquipmentSlot::MainHand, std::move(held));
     ++success;

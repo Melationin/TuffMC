@@ -429,7 +429,7 @@ void testOminousKey() {
   const Pos pos2{8, 64, 4};
   auto customOminous = placeVault(world, pos2, ominous);
   ItemComponentData comp;
-  comp.customName = "SpecialKey";
+  comp.setCustomName("SpecialKey");
   customOminous->config.keyItem =
       withItemComponents(itemStack("minecraft:trial_key", 1), comp);
   for (int i = 0; i < 5 && stateAt(world, pos2) != VaultState::Active; ++i)

@@ -99,8 +99,10 @@ void testBarterLootTableAndTags() {
     if (s.id() == "minecraft:enchanted_book") {
       P_CHECK(s.count == 1);
       P_CHECK(s.components != nullptr);
-      const auto it = s.components->storedEnchantments.find("minecraft:soul_speed");
-      P_CHECK(it != s.components->storedEnchantments.end());
+      const auto *se = s.components->get<ComponentId::StoredEnchantments>();
+      P_CHECK(se != nullptr);
+      const auto it = se->find("minecraft:soul_speed");
+      P_CHECK(it != se->end());
       P_CHECK(it->second >= 1 && it->second <= 3);
       sawSoulSpeedBook = true;
     } else if (s.id() == "minecraft:iron_boots") {
@@ -110,15 +112,16 @@ void testBarterLootTableAndTags() {
       sawSoulSpeedBoots = true;
     } else if (s.id() == "minecraft:potion") {
       P_CHECK(s.count == 1 && s.components != nullptr);
-      if (s.components->potionId == "minecraft:fire_resistance")
+      const auto *pc = s.components->get<ComponentId::PotionContents>();
+      if (pc && pc->potionId == "minecraft:fire_resistance")
         sawFireResPotion = true;
-      else if (s.components->potionId == "minecraft:water")
+      else if (pc && pc->potionId == "minecraft:water")
         sawWaterPotion = true;
       else
         P_CHECK(false);
     } else if (s.id() == "minecraft:splash_potion") {
       P_CHECK(s.count == 1 && s.components != nullptr);
-      P_CHECK(s.components->potionId == "minecraft:fire_resistance");
+      P_CHECK(s.components->get<ComponentId::PotionContents>() && s.components->get<ComponentId::PotionContents>()->potionId == "minecraft:fire_resistance");
       sawFireResSplash = true;
     } else if (s.id() == "minecraft:iron_nugget") {
       P_CHECK(s.count >= 10 && s.count <= 36);

@@ -4,6 +4,7 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/mob_effects.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
+#include "tuff/world/item/item_component_data.hpp"
 #include "tuff/world/item/item_stack.hpp"
 #include "tuff/world/level/engine_types.hpp"
 #include "tuff/core/nbt.hpp"
@@ -263,118 +264,6 @@ inline constexpr std::size_t kBookEditMaxPages = 100;
 inline constexpr std::size_t kBookEditMaxPageLength = 1024;
 inline constexpr std::size_t kBookEditMaxTitleLength = 32;
 bool bookEditTextFits(std::string_view text, std::size_t maxCodeUnits);
-
-// 成书内容组件（对应 26.1 `WrittenBookContent`）。
-struct WrittenBookContent {
-  std::string title;
-  std::string author;
-  int generation = 0;
-  std::vector<std::string> pages;
-  bool resolved = false;
-  std::optional<std::string> filteredTitle{};
-  // Indexed by page when populated. Plain raw pages use the pages vector.
-  std::vector<std::optional<nbt::Tag>> rawPageTags{};
-  std::vector<std::optional<nbt::Tag>> filteredPageTags{};
-  bool operator==(const WrittenBookContent &) const = default;
-};
-
-// 磁石指南针追踪目标组件（对应 26.1 `LodestoneTracker`）。
-struct LodestoneTracker {
-  struct GlobalPos {
-    std::string dimension;
-    Pos pos{};
-    bool operator==(const GlobalPos &) const = default;
-  };
-  std::optional<GlobalPos> target;
-  bool tracked = true;
-  bool operator==(const LodestoneTracker &) const = default;
-};
-
-// 烟火之星爆炸形态组件（对应 26.1 `FireworkExplosion`）。
-struct FireworkExplosionData {
-  std::uint8_t shape = 0;
-  std::vector<std::int32_t> colors;
-  std::vector<std::int32_t> fadeColors;
-  bool hasTrail = false;
-  bool hasTwinkle = false;
-  bool operator==(const FireworkExplosionData &) const = default;
-};
-
-// 烟花火箭组件（对应 26.1 `Fireworks`）。
-struct FireworksData {
-  std::uint8_t flightDuration = 1;
-  std::vector<FireworkExplosionData> explosions;
-  bool operator==(const FireworksData &) const = default;
-};
-
-// 物品冷却组件（对应 26.1 `UseCooldown`）。
-struct UseCooldownData {
-  float seconds = 0.0f;
-  std::optional<std::string> cooldownGroup;
-  bool operator==(const UseCooldownData &) const = default;
-};
-
-// 单个 ItemStack 的可变组件数据（对应 26.1 DataComponents），用于表示附魔、耐久损耗、
-// 自定义名称、预设方块状态、容器内容及未显式建模的扩展 NBT 组件。
-struct ItemComponentData {
-  std::optional<int> maxStackSize;
-  std::optional<int> maxDamage;
-  int damage = 0;
-  bool unbreakable = false;
-  std::optional<std::string> customName;
-  std::optional<std::string> itemName;
-  std::optional<int> repairCost;
-  std::map<std::string, int> enchantments;
-  std::map<std::string, int> storedEnchantments;
-  std::map<std::string, std::string> blockState;
-  std::string potionId;
-  std::optional<std::int32_t> potionCustomColor;
-  std::vector<MobEffectInstance> potionCustomEffects;
-  std::optional<std::string> potionCustomName;
-  std::optional<std::uint32_t> dyedColor;
-  std::vector<ItemStack> containerItems;
-  std::vector<ItemStack> bundleContents;
-  std::vector<ItemStack> chargedProjectiles;
-  std::optional<int> mapId;
-  std::vector<std::string> writableBookPages;
-  std::optional<WrittenBookContent> writtenBookContent;
-  std::optional<std::string> instrumentId;
-  std::optional<LodestoneTracker> lodestoneTracker;
-  std::optional<FireworkExplosionData> fireworkExplosion;
-  std::optional<FireworksData> fireworks;
-  std::optional<UseCooldownData> useCooldown;
-  std::map<std::string, nbt::Tag> extraComponents;
-  /// 显式移除的组件 ID 列表（对应 26.1 `DataComponentPatch` 中的 `!minecraft:<id>`），
-  /// 按规范化 `minecraft:<id>` 升序去重存储；常见空场景下零堆分配。
-  std::vector<std::string> removedComponents;
-  std::vector<std::optional<std::string>> writableBookFilteredPages;
-  std::optional<nbt::Tag> customNameTag;
-  std::optional<nbt::Tag> itemNameTag;
-  bool hasExplicitDamage = false;
-  // These modeled fields use empty containers for both absent and empty.
-  std::set<std::string, std::less<>> explicitEmptyComponents;
-
-  bool isComponentRemoved(std::string_view componentId) const noexcept;
-  void markComponentRemoved(std::string_view componentId);
-  void unmarkComponentRemoved(std::string_view componentId);
-
-  bool empty() const noexcept {
-    return !maxStackSize && !maxDamage && damage == 0 && !hasExplicitDamage &&
-           !unbreakable && !customName && !itemName && !customNameTag &&
-           !itemNameTag && !repairCost && enchantments.empty() &&
-           storedEnchantments.empty() && blockState.empty() &&
-           potionId.empty() && !potionCustomColor &&
-           potionCustomEffects.empty() && !potionCustomName && !dyedColor &&
-           containerItems.empty() && bundleContents.empty() &&
-           chargedProjectiles.empty() && !mapId && writableBookPages.empty() &&
-           writableBookFilteredPages.empty() && !writtenBookContent &&
-           !instrumentId && !lodestoneTracker &&
-           !fireworkExplosion && !fireworks && !useCooldown &&
-           extraComponents.empty() && removedComponents.empty() &&
-           explicitEmptyComponents.empty();
-  }
-  bool operator==(const ItemComponentData &other) const;
-};
 
 // 物品注册表中的不可变类型单例：封装 ItemMetadata 查询与工具/标签判定；
 // 实例唯一存在，因此可直接通过指针地址比较物品类型是否相同。

@@ -83,7 +83,7 @@ ContainerBlockEntity *containerAt(World &world, Pos pos) {
 }
 
 int stackDamage(const ItemStack &s) noexcept {
-  return s.components ? s.components->damage : 0;
+  return s.components ? s.components->damageOrZero() : 0;
 }
 
 Source makeAdminSource(int perm, std::string name, World *world, Vec3 pos) {
@@ -162,10 +162,11 @@ void testDispenserBehaviors() {
                    3);
 
     ItemComponentData comp;
-    comp.customName = "PackedBox";
-    comp.containerItems.resize(27);
-    comp.containerItems[0] = itemStack(Items::DIAMOND, 3);
-    comp.extraComponents["minecraft:lock"] = nbt::Tag::makeString("SecretKey");
+    comp.setCustomName("PackedBox");
+    auto &citems = comp.getOrEmplace<ComponentId::Container>();
+    citems.resize(27);
+    citems[0] = itemStack(Items::DIAMOND, 3);
+    comp.setExtra("minecraft:lock", nbt::Tag::makeString("SecretKey"));
     ItemStack shulkerItem =
         withItemComponents(itemStack(Items::RED_SHULKER_BOX, 1), std::move(comp));
 
@@ -219,7 +220,7 @@ void testDispenserBehaviors() {
     world.setBlock(dispPos.relative(Direction::North), Blocks::AIR.defaultState(),
                    3);
     ItemComponentData pcomp;
-    pcomp.potionId = "minecraft:healing";
+    pcomp.getOrEmplace<ComponentId::PotionContents>().potionId = "minecraft:healing";
     triggerDispenserAt(
         world, dispPos, Direction::North,
         withItemComponents(itemStack(Items::LINGERING_POTION, 1), std::move(pcomp)),
@@ -342,7 +343,7 @@ void testDispenserBehaviors() {
     const Pos targetPos{11, 66, 8};
     world.setBlock(targetPos, Blocks::COARSE_DIRT.defaultState(), 3);
     ItemComponentData wcomp;
-    wcomp.potionId = "minecraft:water";
+    wcomp.getOrEmplace<ComponentId::PotionContents>().potionId = "minecraft:water";
     triggerDispenserAt(
         world, dispPos, Direction::East,
         withItemComponents(itemStack(Items::POTION, 1), std::move(wcomp)),
@@ -1284,11 +1285,11 @@ void testS3CReauditDispenserFixes() {
     world.setBlock(targetPos.relative(Direction::Down),
                    Blocks::STONE.defaultState(), 3);
     ItemComponentData comp;
-    comp.blockState["facing"] = "south";
+    comp.getOrEmplace<ComponentId::BlockState>()["facing"] = "south";
     nbt::Tag beData = nbt::Tag::makeCompound();
     beData.put("id", nbt::Tag::makeString("minecraft:shulker_box"));
     beData.put("CustomName", nbt::Tag::makeString("FromBlockEntityData"));
-    comp.extraComponents["minecraft:block_entity_data"] = std::move(beData);
+    comp.setExtra("minecraft:block_entity_data", std::move(beData));
     triggerDispenserAt(
         world, dispPos, Direction::East,
         withItemComponents(itemStack(Items::SHULKER_BOX, 1), std::move(comp)),
@@ -1496,7 +1497,7 @@ void testS3CReauditDispenserFixes() {
     world.setBlock(targetPos.relative(Direction::Down),
                    Blocks::STONE.defaultState(), 3);
     ItemComponentData unbComp;
-    unbComp.enchantments["minecraft:unbreaking"] = 3;
+    unbComp.getOrEmplace<ComponentId::Enchantments>()["minecraft:unbreaking"] = 3;
     ItemStack steel = withItemComponents(itemStack(Items::FLINT_AND_STEEL, 1),
                                          std::move(unbComp));
     world.setBlock(dispPos,

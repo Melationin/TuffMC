@@ -288,11 +288,11 @@ void testItemModifyAndNewCommands() {
   require(chest != nullptr, "chest BE missing");
   const ItemStack &chestStack = chest->getItem(0);
   require(chestStack.count == 12 && chestStack.components &&
-              chestStack.components->customName == std::string("Golden Gift"),
+              chestStack.components->customNamePlain() == std::string("Golden Gift"),
           "/item modify block set_count + set_name failed");
-  require(chestStack.components->extraComponents.contains("minecraft:lore") &&
-              chestStack.components->extraComponents.contains("minecraft:custom_data") &&
-              chestStack.components->extraComponents.contains("minecraft:enchantment_glint_override"),
+  require(chestStack.components->hasExtra("minecraft:lore") &&
+chestStack.components->hasExtra("minecraft:custom_data") &&
+chestStack.components->hasExtra("minecraft:enchantment_glint_override"),
           "/item modify block set_lore/set_custom_data/set_components missing");
 
   // /item modify entity with registered modifier + inline enchant_randomly
@@ -301,15 +301,15 @@ void testItemModifyAndNewCommands() {
                 src, ctx) == 1,
           "/item modify entity registered modifier should succeed");
   ItemStack held = alice->getItemBySlot(EquipmentSlot::MainHand);
-  require(held.components && held.components->customName == std::string("Blade") &&
-              held.components->damage > 0 &&
-              held.components->extraComponents.contains("minecraft:custom_data"),
+  require(held.components && held.components->customNamePlain() == std::string("Blade") &&
+held.components->damageOrZero() > 0 &&
+held.components->hasExtra("minecraft:custom_data"),
           "/item modify registered modifier effects missing");
   require(d.run(R"(item modify entity Alice weapon.mainhand {"function":"minecraft:enchant_randomly","options":["minecraft:sharpness"]})",
                 src, ctx) == 1,
           "/item modify inline enchant_randomly should succeed");
   held = alice->getItemBySlot(EquipmentSlot::MainHand);
-  require(held.components && held.components->enchantments.contains("minecraft:sharpness"),
+  require(held.components && held.components->get<ComponentId::Enchantments>() && held.components->get<ComponentId::Enchantments>()->contains("minecraft:sharpness"),
           "enchant_randomly should add sharpness");
 
   // /stopsound wired callback
@@ -510,13 +510,13 @@ void testLootConditionsFunctionsEntriesAndEnvAttr(
     if (compDrops[i].is(itemByName("minecraft:emerald"))) {
       sawEmerald = true;
       require(compDrops[i].components &&
-                  compDrops[i].components->customName == std::string("Architect") &&
-                  compDrops[i].components->extraComponents.contains("minecraft:lore"),
+                  compDrops[i].components->customNamePlain() == std::string("Architect") &&
+compDrops[i].components->hasExtra("minecraft:lore"),
               "set_item + copy_name + set_lore mismatch");
     } else if (compDrops[i].is(itemByName("minecraft:player_head"))) {
       sawHead = true;
       require(compDrops[i].components &&
-                  compDrops[i].components->extraComponents.contains("minecraft:profile"),
+                  compDrops[i].components->hasExtra("minecraft:profile"),
               "fill_player_head must populate minecraft:profile");
     } else {
       require(false, "unexpected item in group pool");
@@ -527,19 +527,20 @@ void testLootConditionsFunctionsEntriesAndEnvAttr(
           "sequence must emit gold_nugget and stop at failing diamond condition");
   require(compDrops[11].is(itemByName("minecraft:chest")) &&
               compDrops[11].components &&
-              !compDrops[11].components->containerItems.empty() &&
-              compDrops[11].components->containerItems[0].is(
+              compDrops[11].components->get<ComponentId::Container>() &&
+!compDrops[11].components->get<ComponentId::Container>()->empty() &&
+(*compDrops[11].components->get<ComponentId::Container>())[0].is(
                   itemByName("minecraft:iron_ingot")) &&
-              compDrops[11].components->containerItems[0].count == 3 &&
-              compDrops[11].components->extraComponents.contains("minecraft:container_loot") &&
-              compDrops[11].components->extraComponents.contains("minecraft:attribute_modifiers"),
+              (*compDrops[11].components->get<ComponentId::Container>())[0].count == 3 &&
+compDrops[11].components->hasExtra("minecraft:container_loot") &&
+compDrops[11].components->hasExtra("minecraft:attribute_modifiers"),
           "chest set_contents + set_loot_table + set_attributes mismatch");
   require(compDrops[12].is(itemByName("minecraft:firework_rocket")) &&
               compDrops[12].components &&
-              compDrops[12].components->fireworks.has_value() &&
-              compDrops[12].components->fireworks->flightDuration == 2 &&
-              compDrops[12].components->fireworks->explosions.size() == 1 &&
-              compDrops[12].components->fireworks->explosions[0].hasTwinkle,
+              compDrops[12].components->get<ComponentId::Fireworks>() &&
+compDrops[12].components->get<ComponentId::Fireworks>()->flightDuration == 2 &&
+compDrops[12].components->get<ComponentId::Fireworks>()->explosions.size() == 1 &&
+compDrops[12].components->get<ComponentId::Fireworks>()->explosions[0].hasTwinkle,
           "firework_rocket set_fireworks mismatch");
 
   // Directly verify set_contents + set_loot_table + set_attributes + set_fireworks
@@ -554,8 +555,8 @@ void testLootConditionsFunctionsEntriesAndEnvAttr(
       std::make_shared<std::vector<LootEntry>>(std::vector<LootEntry>{innerEntry});
   ItemStack chestOut =
       applyLootFunction(fnContents, makeStack("minecraft:chest", 1), lctx);
-  require(chestOut.components && !chestOut.components->containerItems.empty() &&
-              chestOut.components->containerItems[0].is(
+  require(chestOut.components && chestOut.components->get<ComponentId::Container>() && !chestOut.components->get<ComponentId::Container>()->empty() &&
+(*chestOut.components->get<ComponentId::Container>())[0].is(
                   itemByName("minecraft:iron_ingot")),
           "set_contents must populate containerItems");
 
@@ -564,7 +565,7 @@ void testLootConditionsFunctionsEntriesAndEnvAttr(
   fnLoot.id = "minecraft:chests/simple_dungeon";
   fnLoot.lootTableSeed = 12345;
   chestOut = applyLootFunction(fnLoot, std::move(chestOut), lctx);
-  require(chestOut.components->extraComponents.contains("minecraft:container_loot"),
+  require(chestOut.components->hasExtra("minecraft:container_loot"),
           "set_loot_table must write minecraft:container_loot");
 
   LootFunctionNode fnFw;
@@ -577,10 +578,10 @@ void testLootConditionsFunctionsEntriesAndEnvAttr(
   fnFw.hasFireworkExplosions = true;
   ItemStack rocket =
       applyLootFunction(fnFw, makeStack("minecraft:firework_rocket", 1), lctx);
-  require(rocket.components && rocket.components->fireworks.has_value() &&
-              rocket.components->fireworks->flightDuration == 2 &&
-              rocket.components->fireworks->explosions.size() == 1 &&
-              rocket.components->fireworks->explosions[0].hasTwinkle,
+  require(rocket.components && rocket.components->get<ComponentId::Fireworks>() &&
+rocket.components->get<ComponentId::Fireworks>()->flightDuration == 2 &&
+rocket.components->get<ComponentId::Fireworks>()->explosions.size() == 1 &&
+rocket.components->get<ComponentId::Fireworks>()->explosions[0].hasTwinkle,
           "set_fireworks mismatch");
 }
 
@@ -588,15 +589,15 @@ void testLockCodeComponentSubPredicates() {
   // 1. damage sub-predicate + enchantments + custom_data + potion_contents + container + written_book + fireworks + attributes
   ItemStack sword = makeStack("minecraft:diamond_sword", 1);
   ItemComponentData comp;
-  comp.damage = 25;
-  comp.enchantments["minecraft:sharpness"] = 4;
+  comp.set<ComponentId::Damage>(25);
+comp.getOrEmplace<ComponentId::Enchantments>()["minecraft:sharpness"] = 4;
   nbt::Tag custom = nbt::Tag::makeCompound();
   nbt::Tag quest = nbt::Tag::makeCompound();
   quest.put("stage", nbt::Tag::makeIntKind(3, 2));
   quest.put("extra", nbt::Tag::makeString("ignored"));
   custom.put("quest", std::move(quest));
   custom.put("owner", nbt::Tag::makeString("Tester"));
-  comp.extraComponents["minecraft:custom_data"] = std::move(custom);
+  comp.setExtra("minecraft:custom_data", std::move(custom));
 
   nbt::Tag attrMod = nbt::Tag::makeCompound();
   attrMod.put("type", nbt::Tag::makeString("minecraft:attack_damage"));
@@ -605,7 +606,7 @@ void testLockCodeComponentSubPredicates() {
   attrMod.put("operation", nbt::Tag::makeString("add_value"));
   attrMod.put("slot", nbt::Tag::makeString("mainhand"));
   nbt::Tag attrList = nbt::Tag::makeList(10, {std::move(attrMod)});
-  comp.extraComponents["minecraft:attribute_modifiers"] = std::move(attrList);
+  comp.setExtra("minecraft:attribute_modifiers", std::move(attrList));
   sword = withItemComponents(std::move(sword), std::move(comp));
 
   nbt::Tag lock = nbt::Tag::makeCompound();
@@ -656,7 +657,7 @@ void testLockCodeComponentSubPredicates() {
 
   // Failing damage check
   ItemComponentData brokenComp = *sword.components;
-  brokenComp.damage = 1500;
+  brokenComp.set<ComponentId::Damage>(1500);
   ItemStack brokenSword =
       withItemComponents(makeStack("minecraft:diamond_sword", 1), brokenComp);
   require(!canUnlockContainer(lock, brokenSword),
@@ -667,9 +668,9 @@ void testLockCodeComponentSubPredicates() {
   ItemComponentData boxComp;
   ItemStack inner = makeStack("minecraft:potion", 1);
   ItemComponentData potComp;
-  potComp.potionId = "minecraft:healing";
+  potComp.getOrEmplace<ComponentId::PotionContents>().potionId = "minecraft:healing";
   inner = withItemComponents(std::move(inner), std::move(potComp));
-  boxComp.containerItems = {inner};
+  boxComp.set<ComponentId::Container>(ItemStackList{inner});
   box = withItemComponents(std::move(box), std::move(boxComp));
 
   nbt::Tag innerPred = nbt::Tag::makeCompound();
@@ -691,8 +692,8 @@ void testLockCodeComponentSubPredicates() {
 
   ItemStack book = makeStack("minecraft:written_book", 1);
   ItemComponentData bookComp;
-  bookComp.writtenBookContent =
-      WrittenBookContent{"Diary", "Notch", 0, {"p1", "p2"}, true};
+  bookComp.set<ComponentId::WrittenBookContent>(
+WrittenBookContent{"Diary", "Notch", 0, {"p1", "p2"}, true});
   book = withItemComponents(std::move(book), std::move(bookComp));
   nbt::Tag bookLock = nbt::Tag::makeCompound();
   nbt::Tag bookPreds = nbt::Tag::makeCompound();

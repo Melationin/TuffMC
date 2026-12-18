@@ -111,7 +111,7 @@ void testPillager() {
   world.addEntity(target);
   {
     ItemComponentData loaded;
-    loaded.chargedProjectiles.push_back(ItemStack(Items::ARROW, 1));
+    loaded.getOrEmplace<ComponentId::ChargedProjectiles>().push_back(ItemStack(Items::ARROW, 1));
     pillager->setItemSlot(
         EquipmentSlot::MainHand,
         withItemComponents(pillager->getItemBySlot(EquipmentSlot::MainHand),
@@ -138,11 +138,10 @@ void testPillager() {
   for (const auto &e : findByType(world, "minecraft:item")) {
     if (auto *ie = dynamic_cast<ItemEntity *>(e.get())) {
       if (ie->item.is(Items::OMINOUS_BOTTLE) && ie->item.components) {
-        auto it = ie->item.components->extraComponents.find(
-            "minecraft:ominous_bottle_amplifier");
-        if (it != ie->item.components->extraComponents.end() &&
-            it->second.isInteger()) {
-          const int amp = static_cast<int>(it->second.asNumber());
+        if (const auto *ampTag = ie->item.components->getExtra(
+                "minecraft:ominous_bottle_amplifier");
+            ampTag != nullptr && ampTag->isInteger()) {
+          const int amp = static_cast<int>(ampTag->asNumber());
           IAR_CHECK(amp >= 0 && amp <= 4);
           droppedBottle = true;
         }
@@ -622,9 +621,10 @@ void testOminousBottleAndRaiderHierarchy() {
     const ItemStack buffedCrossbow =
         pillager->getItemBySlot(EquipmentSlot::MainHand);
     if (buffedCrossbow.components &&
-        buffedCrossbow.components->enchantments.count(
+        buffedCrossbow.components->get<ComponentId::Enchantments>() &&
+        buffedCrossbow.components->get<ComponentId::Enchantments>()->count(
             "minecraft:quick_charge") > 0 &&
-        buffedCrossbow.components->enchantments.at("minecraft:quick_charge") ==
+        buffedCrossbow.components->get<ComponentId::Enchantments>()->at("minecraft:quick_charge") ==
             2) {
       gotQuickCharge2 = true;
       break;
@@ -635,8 +635,8 @@ void testOminousBottleAndRaiderHierarchy() {
   // Drinking Ominous Bottle grants BadOmen matching ominous_bottle_amplifier.
   ItemStack bottle{Items::OMINOUS_BOTTLE, 1};
   auto comps = std::make_shared<ItemComponentData>();
-  comps->extraComponents["minecraft:ominous_bottle_amplifier"] =
-      nbt::Tag::makeInt(3);
+  comps->setExtra("minecraft:ominous_bottle_amplifier",
+      nbt::Tag::makeInt(3));
   bottle.components = std::move(comps);
   IAR_CHECK(consumeFoodItem(world, bottle, player.get(), false) ==
             InteractionOutcome::Consume);
@@ -656,7 +656,7 @@ void testRaidBannerPickupAndUnbuffedCrossbow() {
   world.addEntity(pillager);
 
   ItemComponentData loaded;
-  loaded.chargedProjectiles.push_back(ItemStack(Items::ARROW, 1));
+  loaded.getOrEmplace<ComponentId::ChargedProjectiles>().push_back(ItemStack(Items::ARROW, 1));
   const ItemStack crossbow =
       withItemComponents(ItemStack(Items::CROSSBOW, 1), std::move(loaded));
   pillager->setItemSlot(EquipmentSlot::MainHand, crossbow);
@@ -752,9 +752,9 @@ void testWitchHeldPotionAndHealCooldown() {
           ++drinks;
       };
   ItemComponentData potion;
-  potion.potionId = "minecraft:swiftness";
-  potion.extraComponents["minecraft:potion_duration_scale"] =
-      nbt::Tag::makeFloat(0.5f);
+  potion.getOrEmplace<ComponentId::PotionContents>().potionId = "minecraft:swiftness";
+  potion.setExtra("minecraft:potion_duration_scale",
+      nbt::Tag::makeFloat(0.5f));
   witch->setItemSlot(EquipmentSlot::MainHand,
                     withItemComponents(ItemStack(Items::POTION, 1),
                                        std::move(potion)));

@@ -298,8 +298,8 @@ ItemStack makeEnchantedBook(std::initializer_list<std::pair<std::string, int>> e
                             std::optional<int> repairCost = std::nullopt) {
   ItemComponentData comp;
   for (const auto &[id, lvl] : enchs)
-    comp.storedEnchantments[id] = lvl;
-  comp.repairCost = repairCost;
+    comp.getOrEmplace<ComponentId::StoredEnchantments>()[id] = lvl;
+  if (repairCost) comp.set<ComponentId::RepairCost>(*repairCost);
   return withItemComponents(itemStack(Items::ENCHANTED_BOOK, 1), std::move(comp));
 }
 
@@ -366,9 +366,9 @@ void testAnvilMenu(const ProtocolData &data) {
   require(content && content->slots[2].is(Items::DIAMOND_SWORD),
           "renamed sword in result slot");
   require(content->slots[2].components &&
-              content->slots[2].components->customName == "6Excalibur",
+              content->slots[2].components->customNamePlain() == "6Excalibur",
           "section sign stripped from customName");
-  require(!content->slots[2].components->repairCost.has_value(),
+  require(!content->slots[2].components->has(ComponentId::RepairCost),
           "rename-only does not bump repairCost");
   require(collectContainerData(pkts, data, cid)[0] == 1,
           "rename-only cost == 1");
@@ -381,7 +381,7 @@ void testAnvilMenu(const ProtocolData &data) {
   require(session.playerEntity()->experienceLevel == 19,
           "rename deducted 1 XP level");
   require(session.inventory()[0].components &&
-              session.inventory()[0].components->customName == "6Excalibur",
+              session.inventory()[0].components->customNamePlain() == "6Excalibur",
           "renamed sword placed in inventory");
   require(!levelEvents.empty() &&
               (levelEvents.back().type == LevelEvents::SOUND_ANVIL_USED ||
@@ -399,7 +399,7 @@ void testAnvilMenu(const ProtocolData &data) {
   require(content && content->slots[2].is(Items::DIAMOND_SWORD),
           "clear-rename result present");
   require(!content->slots[2].components ||
-              !content->slots[2].components->customName.has_value(),
+              !content->slots[2].components->has(ComponentId::CustomName),
           "empty rename clears customName");
   sendContainerClick(session, data, cid, 2, 0, 0);
   sendContainerClick(session, data, cid, 30, 0, 0);
@@ -467,7 +467,7 @@ void testAnvilMenu(const ProtocolData &data) {
               content->slots[2].enchantmentLevel("minecraft:sharpness") == 4,
           "sharpness 3 + sharpness 3 merges to sharpness 4");
   require(content->slots[2].components &&
-              content->slots[2].components->repairCost == 1,
+              content->slots[2].components->get<ComponentId::RepairCost>() && *content->slots[2].components->get<ComponentId::RepairCost>() == 1,
           "result repairCost updated to 1");
   require(collectContainerData(pkts, data, cid)[0] == 4,
           "book merge cost == 4");
@@ -486,7 +486,7 @@ void testAnvilMenu(const ProtocolData &data) {
               content->slots[2].enchantmentLevel("minecraft:smite") == 0,
           "compatible unbreaking added while incompatible smite rejected");
   require(content->slots[2].components &&
-              content->slots[2].components->repairCost == 7,
+              content->slots[2].components->get<ComponentId::RepairCost>() && *content->slots[2].components->get<ComponentId::RepairCost>() == 7,
           "prior work penalty updated to max(1,3)*2+1 = 7");
   require(collectContainerData(pkts, data, cid)[0] == 6,
           "combined tax + unbreaking + incompatible penalty == 6");
@@ -496,8 +496,8 @@ void testAnvilMenu(const ProtocolData &data) {
   (void)drainPackets(session);
 
   ItemComponentData expComp;
-  expComp.repairCost = 39;
-  expComp.enchantments["minecraft:sharpness"] = 1;
+  expComp.set<ComponentId::RepairCost>(39);
+  expComp.getOrEmplace<ComponentId::Enchantments>()["minecraft:sharpness"] = 1;
   ItemStack expensiveSword =
       withItemComponents(itemStack(Items::DIAMOND_SWORD, 1), expComp);
   session.setGameMode(1);
@@ -617,10 +617,11 @@ void testGrindstoneMenu(const ProtocolData &data) {
 
   // 1. Disenchant sword with Sharpness 3 + Unbreaking 2 + Vanishing Curse + repairCost=7
   ItemComponentData swordComp;
-  swordComp.enchantments["minecraft:sharpness"] = 3;    // minCost(3) = 23
-  swordComp.enchantments["minecraft:unbreaking"] = 2;   // minCost(2) = 13
-  swordComp.enchantments["minecraft:vanishing_curse"] = 1; // curse preserved
-  swordComp.repairCost = 7;
+  auto &se = swordComp.getOrEmplace<ComponentId::Enchantments>();
+  se["minecraft:sharpness"] = 3;
+  se["minecraft:unbreaking"] = 2;
+  se["minecraft:vanishing_curse"] = 1;
+  swordComp.set<ComponentId::RepairCost>(7);
   ItemStack cursedSword =
       withItemComponents(itemStack(Items::DIAMOND_SWORD, 1), swordComp);
 
@@ -660,7 +661,7 @@ void testGrindstoneMenu(const ProtocolData &data) {
               content->slots[2].enchantmentLevel("minecraft:sharpness") == 0 &&
               content->slots[2].enchantmentLevel("minecraft:unbreaking") == 0 &&
               content->slots[2].enchantmentLevel("minecraft:vanishing_curse") == 1 &&
-              content->slots[2].components->repairCost == 1,
+              content->slots[2].components->get<ComponentId::RepairCost>() && *content->slots[2].components->get<ComponentId::RepairCost>() == 1,
           "grindstone strips non-curses, preserves curse, sets repairCost=1");
 
   levelEvents.clear();
@@ -704,7 +705,7 @@ void testGrindstoneMenu(const ProtocolData &data) {
   require(content && content->slots[2].is(Items::BOOK) &&
               !EnchantmentHelper::hasAnyEnchantments(content->slots[2]) &&
               (!content->slots[2].components ||
-               !content->slots[2].components->repairCost.has_value()),
+               !content->slots[2].components->has(ComponentId::RepairCost)),
           "curse-free enchanted_book disenchants into plain book");
   sendContainerClose(session, data, cid);
   (void)drainPackets(session);
@@ -889,7 +890,7 @@ void testSmithingTableMenu(const ProtocolData &data) {
           "quick_move routed template/base/addition into slots 0/1/2");
   require(content->slots[3].is(Items::DIAMOND_CHESTPLATE) &&
               content->slots[3].components &&
-              content->slots[3].components->extraComponents.contains(
+              content->slots[3].components->hasExtra(
                   "minecraft:trim"),
           "smithing trim result populated with minecraft:trim (wire round-tripped)");
 
@@ -918,8 +919,8 @@ void testSmithingTableMenu(const ProtocolData &data) {
               content->slots[3].enchantmentLevel("minecraft:protection") == 4 &&
               content->slots[3].damageValue() == 25 &&
               content->slots[3].components &&
-              content->slots[3].components->customName == "Aegis" &&
-              content->slots[3].components->extraComponents.contains(
+              content->slots[3].components->customNamePlain() == "Aegis" &&
+              content->slots[3].components->hasExtra(
                   "minecraft:trim"),
           "netherite upgrade preserved enchants, customName, damage, and trim");
   sendContainerClose(session, data, cid);
@@ -1091,7 +1092,7 @@ void testStage1S5BRegressions(const ProtocolData &data) {
   require(collectContainerData(pkts, data, anCid)[0] == 1,
           "S5B-P1-4: default name does not add +1 naming cost to repair");
   require(!content->slots[2].components ||
-              !content->slots[2].components->customName.has_value(),
+              !content->slots[2].components->has(ComponentId::CustomName),
           "S5B-P1-4: default name does not attach customName component");
 
   // 2. S5B-P0-13 (Anvil): both input slots occupied -> shift-clicking cobblestone from

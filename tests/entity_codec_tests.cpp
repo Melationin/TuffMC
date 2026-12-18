@@ -531,9 +531,10 @@ void testRejections() {
         dynamic_cast<const ItemEntity *>(materialized.entity.get());
     require(materialized.status == DecodeStatus::Ok && itemEnt != nullptr &&
                 itemEnt->item.components &&
-                !itemEnt->item.components->extraComponents.empty() &&
-                itemEnt->item.components->extraComponents.at("minecraft:custom")
-                        .asStringView() == "x",
+                itemEnt->item.components->hasAnyExtra() &&
+                itemEnt->item.components->getExtra("minecraft:custom") != nullptr &&
+                itemEnt->item.components->getExtra("minecraft:custom")
+                        ->asStringView() == "x",
             "component-bearing item entity preserves custom components");
   }
   nbt::RootTag badComponents = fixture();

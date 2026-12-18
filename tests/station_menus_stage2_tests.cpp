@@ -282,10 +282,10 @@ extractBannerPatterns(const ItemStack &stack) {
   std::vector<std::string> out;
   if (stack.empty() || !stack.components)
     return out;
-  auto it = stack.components->extraComponents.find("minecraft:banner_patterns");
-  if (it == stack.components->extraComponents.end() || !it->second.isList())
+  const auto *bp = stack.components->getExtra("minecraft:banner_patterns");
+  if (!bp || !bp->isList())
     return out;
-  for (const nbt::Tag &entry : it->second.asList()) {
+  for (const nbt::Tag &entry : bp->asList()) {
     if (!entry.isCompound())
       continue;
     const auto pat = nbt_util::getString(entry, "pattern");
@@ -313,7 +313,7 @@ void testBannerPatternsWireRoundTrip(const ProtocolData &data) {
   nbt_util::putTag(l1, "color", nbt_util::strTag("black"));
   list.asList().push_back(std::move(l0));
   list.asList().push_back(std::move(l1));
-  comp.extraComponents["minecraft:banner_patterns"] = std::move(list);
+  comp.setExtra("minecraft:banner_patterns", std::move(list));
   ItemStack banner =
       withItemComponents(itemStack(Items::WHITE_BANNER, 1), std::move(comp));
 
@@ -462,7 +462,7 @@ void testLoomMenu(const ProtocolData &data) {
     nbt_util::putTag(layer, "color", nbt_util::strTag("blue"));
     sixList.asList().push_back(std::move(layer));
   }
-  sixComp.extraComponents["minecraft:banner_patterns"] = std::move(sixList);
+  sixComp.setExtra("minecraft:banner_patterns", std::move(sixList));
   setCreativeSlot(
       session, data, 40,
       withItemComponents(itemStack(Items::WHITE_BANNER, 1), std::move(sixComp)));
@@ -533,11 +533,11 @@ void testCartographyTableMenu(const ProtocolData &data) {
   content = lastContainerContent(pkts, data, cid);
   require(content && content->slots[2].is(Items::FILLED_MAP) &&
               content->slots[2].components &&
-              content->slots[2].components->extraComponents.contains(
+              content->slots[2].components->hasExtra(
                   "minecraft:map_post_processing") &&
-              content->slots[2]
-                      .components->extraComponents.at(
-                          "minecraft:map_post_processing")
+              (*content->slots[2]
+                      .components->getExtra(
+                          "minecraft:map_post_processing"))
                       .asNumber() == 1,
           "zoom preview has map_post_processing=1 (SCALE)");
 
@@ -549,11 +549,11 @@ void testCartographyTableMenu(const ProtocolData &data) {
     sendContainerClick(session, data, cid, 2, 0, 0); // pickup result
     require(session.carriedItem().is(Items::FILLED_MAP) &&
                 session.carriedItem().components &&
-                session.carriedItem().components->mapId.has_value(),
+                session.carriedItem().components->has(ComponentId::MapId),
             "zoomed map returned");
-    const int newId = *session.carriedItem().components->mapId;
+    const int newId = *session.carriedItem().components->get<ComponentId::MapId>();
     require(newId != curMapId, "zoom allocated new map ID");
-    require(!session.carriedItem().components->extraComponents.contains(
+    require(!session.carriedItem().components->hasExtra(
                 "minecraft:map_post_processing"),
             "post processing tag cleared after craft");
     const MapItemSavedData *md = world.getMapData(newId);
@@ -586,12 +586,12 @@ void testCartographyTableMenu(const ProtocolData &data) {
   content = lastContainerContent(pkts, data, cid);
   require(content && content->slots[2].is(Items::FILLED_MAP) &&
               content->slots[2].count == 2 && content->slots[2].components &&
-              content->slots[2].components->mapId == curMapId,
+              content->slots[2].components->get<ComponentId::MapId>() && *content->slots[2].components->get<ComponentId::MapId>() == curMapId,
           "clone preview has count=2 and same map_id");
   sendContainerClick(session, data, cid, 2, 0, 0);
   require(session.carriedItem().is(Items::FILLED_MAP) &&
               session.carriedItem().count == 2 &&
-              session.carriedItem().components->mapId == curMapId,
+              session.carriedItem().components->get<ComponentId::MapId>() && *session.carriedItem().components->get<ComponentId::MapId>() == curMapId,
           "cloned 2 maps with same map_id");
   // Split 1 back into slot 0 (right-click) and stash the other in empty main inv slot 15
   sendContainerClick(session, data, cid, 0, 1, 0);
@@ -605,17 +605,17 @@ void testCartographyTableMenu(const ProtocolData &data) {
   content = lastContainerContent(pkts, data, cid);
   require(content && content->slots[2].is(Items::FILLED_MAP) &&
               content->slots[2].components &&
-              content->slots[2]
-                      .components->extraComponents.at(
-                          "minecraft:map_post_processing")
+              (*content->slots[2]
+                      .components->getExtra(
+                          "minecraft:map_post_processing"))
                       .asNumber() == 0,
           "lock preview has map_post_processing=0 (LOCK)");
   sendContainerClick(session, data, cid, 2, 0, 0);
   require(session.carriedItem().is(Items::FILLED_MAP) &&
               session.carriedItem().components &&
-              session.carriedItem().components->mapId.has_value(),
+              session.carriedItem().components->has(ComponentId::MapId),
           "locked map obtained");
-  const int lockedId = *session.carriedItem().components->mapId;
+  const int lockedId = *session.carriedItem().components->get<ComponentId::MapId>();
   const MapItemSavedData *lockedData = world.getMapData(lockedId);
   require(lockedData && lockedData->locked && lockedData->colors[0] == 42,
           "locked MapItemSavedData has locked=true and copied pixels");
@@ -1309,7 +1309,7 @@ void testS5BCraftingOffhandAndLimitedCrafting(const ProtocolData &data) {
     sendContainerClick(session, data, 0, 2, 0, 0);
     require(session.craftingOutput().is(Items::LEATHER_HELMET) &&
                 session.craftingOutput().components &&
-                session.craftingOutput().components->dyedColor.has_value(),
+                session.craftingOutput().components->has(ComponentId::DyedColor),
             "F1-R5: unlocked leather_helmet_dyed crafts dyed helmet under limitedCrafting");
   }
 }

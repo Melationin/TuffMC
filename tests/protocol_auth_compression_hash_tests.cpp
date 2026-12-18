@@ -718,15 +718,16 @@ void testCrc32cAndHashedStack(const ProtocolData &data) {
   // 3. HashedStack wire round-trip & component matching.
   {
     ItemComponentData comp;
-    comp.damage = 12;
-    comp.unbreakable = true;
-    comp.customName = "§bBlade";
-    comp.enchantments["minecraft:sharpness"] = 3;
-    comp.useCooldown = UseCooldownData{1.5f, "minecraft:ender_pearl"};
-    comp.fireworkExplosion =
-        FireworkExplosionData{2, {0xFF0000}, {0x00FF00}, true, false};
-    comp.potionId = "minecraft:healing";
-    comp.potionCustomEffects.emplace_back(MobEffectId::Speed, 100, 1, false,
+    comp.set<ComponentId::Damage>(12);
+    comp.setUnbreakable(true);
+    comp.setCustomName("§bBlade");
+    comp.getOrEmplace<ComponentId::Enchantments>()["minecraft:sharpness"] = 3;
+    comp.set<ComponentId::UseCooldown>(UseCooldownData{1.5f, "minecraft:ender_pearl"});
+    comp.set<ComponentId::FireworkExplosion>(
+        FireworkExplosionData{2, {0xFF0000}, {0x00FF00}, true, false});
+    auto &pot = comp.getOrEmplace<ComponentId::PotionContents>();
+    pot.potionId = "minecraft:healing";
+    pot.customEffects.emplace_back(MobEffectId::Speed, 100, 1, false,
                                           true, false);
     const ItemStack sword =
         withItemComponents(itemStack("diamond_sword", 1), comp);
@@ -782,10 +783,11 @@ void testCrc32cAndHashedStack(const ProtocolData &data) {
   // 4. Container components nested ItemStackTemplate hashing.
   {
     ItemComponentData innerComp;
-    innerComp.damage = 5;
+    innerComp.set<ComponentId::Damage>(5);
     ItemComponentData boxComp;
-    boxComp.containerItems.resize(2);
-    boxComp.containerItems[0] =
+    auto &boxItems = boxComp.getOrEmplace<ComponentId::Container>();
+    boxItems.resize(2);
+    boxItems[0] =
         withItemComponents(itemStack("iron_pickaxe", 1), innerComp);
     const ItemStack shulker =
         withItemComponents(itemStack("shulker_box", 1), boxComp);
@@ -794,9 +796,10 @@ void testCrc32cAndHashedStack(const ProtocolData &data) {
 
     ItemComponentData boxComp2;
     ItemComponentData innerComp2 = innerComp;
-    innerComp2.damage = 6;
-    boxComp2.containerItems.resize(2);
-    boxComp2.containerItems[0] =
+    innerComp2.set<ComponentId::Damage>(6);
+    auto &boxItems2 = boxComp2.getOrEmplace<ComponentId::Container>();
+    boxItems2.resize(2);
+    boxItems2[0] =
         withItemComponents(itemStack("iron_pickaxe", 1), innerComp2);
     const ItemStack shulker2 =
         withItemComponents(itemStack("shulker_box", 1), boxComp2);
@@ -816,9 +819,9 @@ void testCrc32cAndHashedStack(const ProtocolData &data) {
     assert(chest != nullptr);
 
     ItemComponentData swordComp;
-    swordComp.damage = 7;
-    swordComp.customName = "§eSunblade";
-    swordComp.enchantments["minecraft:sharpness"] = 4;
+    swordComp.set<ComponentId::Damage>(7);
+    swordComp.setCustomName("§eSunblade");
+    swordComp.getOrEmplace<ComponentId::Enchantments>()["minecraft:sharpness"] = 4;
     const ItemStack sword =
         withItemComponents(itemStack("diamond_sword", 1), swordComp);
     chest->items[0] = sword;

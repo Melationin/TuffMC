@@ -1182,13 +1182,8 @@ bool LecternBlockEntity::hasBook() const {
   if (book.empty())
     return false;
   if (book.components) {
-    if (book.components->writtenBookContent ||
-        !book.components->writableBookPages.empty()) {
-      return true;
-    }
-    const auto &extra = book.components->extraComponents;
-    if (extra.contains("minecraft:written_book_content") ||
-        extra.contains("minecraft:writable_book_content")) {
+    if (book.components->has(ComponentId::WrittenBookContent) ||
+        book.components->has(ComponentId::WritableBookContent)) {
       return true;
     }
   }
@@ -1199,18 +1194,17 @@ int LecternBlockEntity::pageCountOf(const ItemStack &stack) {
   // `getPageCount`：优先 `written_book_content.pages.size()`，否则 `writable_book_content`。
   if (stack.empty() || !stack.components)
     return 0;
-  if (stack.components->writtenBookContent)
-    return static_cast<int>(stack.components->writtenBookContent->pages.size());
-  if (!stack.components->writableBookPages.empty())
-    return static_cast<int>(stack.components->writableBookPages.size());
-  const auto &extra = stack.components->extraComponents;
-  for (std::string_view key :
-       {"minecraft:written_book_content", "minecraft:writable_book_content"}) {
-    auto it = extra.find(std::string(key));
-    if (it == extra.end())
+  if (const auto *wb = stack.components->get<ComponentId::WrittenBookContent>())
+    return static_cast<int>(wb->pages.size());
+  if (const auto *wr = stack.components->get<ComponentId::WritableBookContent>();
+      wr && !wr->pages.empty())
+    return static_cast<int>(wr->pages.size());
+  for (ComponentId cid :
+       {ComponentId::WrittenBookContent, ComponentId::WritableBookContent}) {
+    const nbt::Tag *tag = stack.components->getExtra(cid);
+    if (!tag)
       continue;
-    if (const nbt::Tag *pages = it->second.get("pages");
-        pages && pages->isList())
+    if (const nbt::Tag *pages = tag->get("pages"); pages && pages->isList())
       return static_cast<int>(pages->asList().size());
     return 0;
   }
@@ -1381,9 +1375,9 @@ ItemStack resolveWrittenBookForLectern(World &world, Pos pos, ItemStack stack,
   source.permissionLevel = 2; // LevelBasedPermissionSet.GAMEMASTER
   source.silent = true;
 
-  if (stack.components->writtenBookContent &&
-      !stack.components->writtenBookContent->resolved) {
-    WrittenBookContent content = *stack.components->writtenBookContent;
+  if (const auto *wb = stack.components->get<ComponentId::WrittenBookContent>();
+      wb && !wb->resolved) {
+    WrittenBookContent content = *wb;
     const auto resolveList = [&](std::vector<std::optional<nbt::Tag>> &pages,
                                  bool raw) {
       for (std::size_t i = 0; i < pages.size(); ++i) {
@@ -1421,9 +1415,10 @@ void LecternBlockEntity::setBook(World &world, Pos pos, const ItemStack &stack,
 
 void LecternBlockEntity::resolveBookInWorld(World &world, Pos pos,
                                             Entity *resolutionContext) {
-  if (book.empty() || !book.components ||
-      !book.components->writtenBookContent ||
-      book.components->writtenBookContent->resolved) {
+  const auto *wb = book.components
+                       ? book.components->get<ComponentId::WrittenBookContent>()
+                       : nullptr;
+  if (book.empty() || !wb || wb->resolved) {
     return;
   }
   book = resolveWrittenBookForLectern(world, pos, std::move(book),
@@ -1491,13 +1486,12 @@ std::string JukeboxBlockEntity::songIdOf(const ItemStack &stack) {
       itemIsComponentRemoved(stack, "minecraft:jukebox_playable"))
     return {};
   if (stack.components) {
-    const auto &extra = stack.components->extraComponents;
-    if (auto it = extra.find("minecraft:jukebox_playable"); it != extra.end()) {
+    if (const nbt::Tag *jp = stack.components->getExtra(ComponentId::JukeboxPlayable)) {
       // `JukeboxSong.CODEC` 是 `RegistryFixedCodec`：写盘直接是资源位置字符串。
       std::string rawId;
-      if (it->second.isString()) {
-        rawId = it->second.asString();
-      } else if (const nbt::Tag *song = it->second.get("song");
+      if (jp->isString()) {
+        rawId = jp->asString();
+      } else if (const nbt::Tag *song = jp->get("song");
                  song && song->isString()) {
         // 兼容 `{song: "..."}` 形态。
         rawId = song->asString();
@@ -7571,10 +7565,9 @@ lecternGetStateForPlacement(World &, const Block &block,
   bool hasBook = false;
   if (const auto *player = dynamic_cast<const ServerPlayer *>(ctx.sourceEntity);
       player && player->creative && ctx.heldItem && ctx.heldItem->components) {
-    const auto &extra = ctx.heldItem->components->extraComponents;
-    if (auto it = extra.find("minecraft:block_entity_data");
-        it != extra.end() && it->second.isCompound() &&
-        it->second.get("Book") != nullptr) {
+    if (const nbt::Tag *bed =
+            ctx.heldItem->components->getExtra(ComponentId::BlockEntityData);
+        bed && bed->isCompound() && bed->get("Book") != nullptr) {
       hasBook = true;
     }
   }
@@ -8019,10 +8012,9 @@ BlockState shelfUpdateShape(World &world, Pos pos, const BlockState &state,
 bool shelfItemEmitsInteractVibration(const ItemStack &stack) {
   if (stack.empty() || !stack.components)
     return true;
-  const auto &extra = stack.components->extraComponents;
-  if (auto it = extra.find("minecraft:use_effects");
-      it != extra.end() && it->second.isCompound()) {
-    return nbt_util::getBool(it->second, "interact_vibrations").value_or(true);
+  if (const nbt::Tag *ue = stack.components->getExtra(ComponentId::UseEffects);
+      ue && ue->isCompound()) {
+    return nbt_util::getBool(*ue, "interact_vibrations").value_or(true);
   }
   return true;
 }
@@ -8686,9 +8678,8 @@ std::string spawnerEggEntityType(const ItemStack &stack) {
       itemIsComponentRemoved(stack, "minecraft:entity_data"))
     return {};
   if (stack.components) {
-    const auto it = stack.components->extraComponents.find("minecraft:entity_data");
-    if (it != stack.components->extraComponents.end()) {
-      const auto id = nbt_util::getString(it->second, "id");
+    if (const nbt::Tag *ed = stack.components->getExtra(ComponentId::EntityData)) {
+      const auto id = nbt_util::getString(*ed, "id");
       if (!id || id->empty())
         return {};
       const std::string typeId = canonicalName(std::string(*id));

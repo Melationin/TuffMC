@@ -360,19 +360,21 @@ static void itemStackStreamCodec(const std::filesystem::path &assets) {
     pick = withItemEnchantment(pick, "minecraft:efficiency", 5);
 
     ItemComponentData potionComp;
-    potionComp.potionId = "minecraft:healing";
-    potionComp.potionCustomColor = 0x123456;
+    auto &pc = potionComp.getOrEmplace<ComponentId::PotionContents>();
+    pc.potionId = "minecraft:healing";
+    pc.customColor = 0x123456;
     MobEffectInstance top(MobEffectId::Speed, 100, 1, false, true, true);
     top.hiddenEffect =
         std::make_unique<MobEffectInstance>(MobEffectId::Speed, 200, 0);
-    potionComp.potionCustomEffects.push_back(std::move(top));
+    pc.customEffects.push_back(std::move(top));
     const ItemStack potion =
         withItemComponents(itemStack("minecraft:potion", 1), potionComp);
 
     ItemComponentData boxComp;
-    boxComp.containerItems.resize(2);
-    boxComp.containerItems[0] = itemStack("minecraft:diamond", 12);
-    boxComp.containerItems[1] = pick;
+    auto &boxItems = boxComp.getOrEmplace<ComponentId::Container>();
+    boxItems.resize(2);
+    boxItems[0] = itemStack("minecraft:diamond", 12);
+    boxItems[1] = pick;
     const ItemStack shulker =
         withItemComponents(itemStack("minecraft:shulker_box", 1), boxComp);
 
@@ -430,67 +432,77 @@ static void allWireComponentsRoundTrip(const std::filesystem::path &assets) {
   assert(registry.instrumentName(4) == "minecraft:ponder_goat_horn");
 
   ItemComponentData comp;
-  comp.maxStackSize = 16;                                   // 1
-  comp.maxDamage = 250;                                     // 2
-  comp.damage = 7;                                          // 3
-  comp.unbreakable = true;                                  // 4
-  comp.customName = "All Components";                       // 6
-  comp.itemName = "All Components Item Name";               // 9
-  comp.enchantments = {{"minecraft:efficiency", 5},
-                       {"minecraft:unbreaking", 3}};        // 13
-  comp.repairCost = 12;                                     // 19
-  comp.storedEnchantments = {{"minecraft:sharpness", 4},
-                             {"minecraft:mending", 1}};     // 42
-  comp.dyedColor = 0x12345678u;                             // 44
-  comp.mapId = 42;                                          // 46
-  comp.chargedProjectiles.push_back(itemStack("minecraft:arrow", 64));
-  comp.chargedProjectiles.push_back(
+  comp.set<ComponentId::MaxStackSize>(16);                  // 1
+  comp.set<ComponentId::MaxDamage>(250);                    // 2
+  comp.set<ComponentId::Damage>(7);                         // 3
+  comp.setUnbreakable(true);                                // 4
+  comp.setCustomName("All Components");                     // 6
+  comp.setItemName("All Components Item Name");             // 9
+  comp.set<ComponentId::Enchantments>(EnchantmentMap{
+      {"minecraft:efficiency", 5},
+      {"minecraft:unbreaking", 3}});                        // 13
+  comp.set<ComponentId::RepairCost>(12);                    // 19
+  comp.set<ComponentId::StoredEnchantments>(EnchantmentMap{
+      {"minecraft:sharpness", 4},
+      {"minecraft:mending", 1}});                           // 42
+  comp.set<ComponentId::DyedColor>(0x12345678u);            // 44
+  comp.set<ComponentId::MapId>(42);                         // 46
+  comp.getOrEmplace<ComponentId::ChargedProjectiles>().push_back(
+      itemStack("minecraft:arrow", 64));
+  comp.getOrEmplace<ComponentId::ChargedProjectiles>().push_back(
       itemStack("minecraft:spectral_arrow", 1));            // 49
-  comp.bundleContents.push_back(
+  comp.getOrEmplace<ComponentId::BundleContents>().push_back(
       withItemCustomName(itemStack("minecraft:stone", 3), "Packed")); // 50
-  comp.bundleContents.push_back(itemStack("minecraft:diamond", 2));
-  comp.potionId = "minecraft:healing";                      // 51
-  comp.potionCustomColor = 0x0A0B0C;
-  comp.potionCustomName = "all_wire_brew";
+  comp.getOrEmplace<ComponentId::BundleContents>().push_back(
+      itemStack("minecraft:diamond", 2));
   {
+    auto &pot = comp.getOrEmplace<ComponentId::PotionContents>();
+    pot.potionId = "minecraft:healing";                     // 51
+    pot.customColor = 0x0A0B0C;
+    pot.customName = "all_wire_brew";
     MobEffectInstance top(MobEffectId::Speed, 100, 1, false, true, true);
     top.hiddenEffect =
         std::make_unique<MobEffectInstance>(MobEffectId::Speed, 200, 0, true,
                                             false, false);
-    comp.potionCustomEffects.push_back(std::move(top));
-    comp.potionCustomEffects.push_back(
+    pot.customEffects.push_back(std::move(top));
+    pot.customEffects.push_back(
         MobEffectInstance(MobEffectId::Regeneration, 600, 2, true, true, false));
   }
-  comp.writableBookPages = {"Draft page 1", "Draft page 2"}; // 54
-  comp.writtenBookContent = WrittenBookContent{
+  comp.getOrEmplace<ComponentId::WritableBookContent>().pages = {
+      "Draft page 1", "Draft page 2"};                      // 54
+  comp.set<ComponentId::WrittenBookContent>(WrittenBookContent{
       "Chronicle",
       "Alex",
       1,
       {"Chapter 1", "Chapter 2"},
       true,
-  };                                                        // 55
-  comp.instrumentId = "minecraft:ponder_goat_horn";         // 61
-  comp.lodestoneTracker = LodestoneTracker{
+  });                                                       // 55
+  comp.set<ComponentId::Instrument>(std::string("minecraft:ponder_goat_horn")); // 61
+  comp.set<ComponentId::LodestoneTracker>(LodestoneTracker{
       LodestoneTracker::GlobalPos{"minecraft:the_nether", Pos{12, 64, -34}},
       true,
-  };                                                        // 67
-  comp.fireworkExplosion = FireworkExplosionData{
+  });                                                       // 67
+  comp.set<ComponentId::FireworkExplosion>(FireworkExplosionData{
       2,
       {11743532, 2437522},
       {4312372},
       true,
       true,
-  };                                                        // 68
-  comp.fireworks = FireworksData{
+  });                                                       // 68
+  comp.set<ComponentId::Fireworks>(FireworksData{
       3,
       {FireworkExplosionData{1, {16711680}, {255}, false, true}},
-  };                                                        // 69
-  comp.containerItems.resize(3);                            // 75
-  comp.containerItems[0] = itemStack("minecraft:diamond", 12);
-  comp.containerItems[1] = itemStack("minecraft:iron_sword", 1);
-  comp.containerItems[2] = withItemCustomName(
-      withItemDamage(itemStack("minecraft:iron_sword", 1), 7), "Blade");
-  comp.blockState = {{"facing", "north"}, {"waterlogged", "true"}}; // 76
+  });                                                       // 69
+  {
+    auto &citems = comp.getOrEmplace<ComponentId::Container>(); // 75
+    citems.resize(3);
+    citems[0] = itemStack("minecraft:diamond", 12);
+    citems[1] = itemStack("minecraft:iron_sword", 1);
+    citems[2] = withItemCustomName(
+        withItemDamage(itemStack("minecraft:iron_sword", 1), 7), "Blade");
+  }
+  comp.set<ComponentId::BlockState>(BlockStateMap{
+      {"facing", "north"}, {"waterlogged", "true"}});       // 76
 
   const ItemStack original =
       withItemComponents(itemStack("minecraft:diamond_pickaxe", 1), comp);
@@ -522,38 +534,38 @@ static void allWireComponentsRoundTrip(const std::filesystem::path &assets) {
   assert(back.item() == original.item());
   assert(back.components);
   const ItemComponentData &d = *back.components;
-  assert(d.maxStackSize == 16);
-  assert(d.maxDamage == 250);
-  assert(d.damage == 7);
-  assert(d.unbreakable);
-  assert(d.customName == "All Components");
-  assert(d.itemName == "All Components Item Name");
-  assert(d.enchantments == comp.enchantments);
-  assert(d.repairCost == 12);
-  assert(d.storedEnchantments == comp.storedEnchantments);
-  assert(d.dyedColor == 0x12345678u);
-  assert(d.mapId == 42);
-  assert(d.chargedProjectiles.size() == 2);
-  assert(d.chargedProjectiles[0].is("minecraft:arrow"));
-  assert(d.chargedProjectiles[0].count == 64);
-  assert(d.bundleContents.size() == 2);
-  assert(d.bundleContents[0].is("minecraft:stone"));
-  assert(d.bundleContents[0].components->customName == "Packed");
-  assert(d.potionId == "minecraft:healing");
-  assert(d.potionCustomColor == 0x0A0B0C);
-  assert(d.potionCustomName == "all_wire_brew");
-  assert(d.potionCustomEffects.size() == 2);
-  assert(d.potionCustomEffects[0].hiddenEffect != nullptr);
-  assert(d.writableBookPages == comp.writableBookPages);
-  assert(d.writtenBookContent == comp.writtenBookContent);
-  assert(d.instrumentId == "minecraft:ponder_goat_horn");
-  assert(d.lodestoneTracker == comp.lodestoneTracker);
-  assert(d.fireworkExplosion == comp.fireworkExplosion);
-  assert(d.fireworks == comp.fireworks);
-  assert(d.containerItems.size() == 3);
-  assert(d.containerItems[0].is("minecraft:diamond"));
-  assert(d.containerItems[2].components->customName == "Blade");
-  assert(d.blockState == comp.blockState);
+  assert(d.get<ComponentId::MaxStackSize>() && *d.get<ComponentId::MaxStackSize>() == 16);
+  assert(d.get<ComponentId::MaxDamage>() && *d.get<ComponentId::MaxDamage>() == 250);
+  assert(d.damageOrZero() == 7);
+  assert(d.isUnbreakable());
+  assert(d.customNamePlain() == "All Components");
+  assert(d.itemNamePlain() == "All Components Item Name");
+  assert(*d.get<ComponentId::Enchantments>() == *comp.get<ComponentId::Enchantments>());
+  assert(d.get<ComponentId::RepairCost>() && *d.get<ComponentId::RepairCost>() == 12);
+  assert(*d.get<ComponentId::StoredEnchantments>() == *comp.get<ComponentId::StoredEnchantments>());
+  assert(d.get<ComponentId::DyedColor>() && *d.get<ComponentId::DyedColor>() == 0x12345678u);
+  assert(d.get<ComponentId::MapId>() && *d.get<ComponentId::MapId>() == 42);
+  assert(d.get<ComponentId::ChargedProjectiles>()->size() == 2);
+  assert((*d.get<ComponentId::ChargedProjectiles>())[0].is("minecraft:arrow"));
+  assert((*d.get<ComponentId::ChargedProjectiles>())[0].count == 64);
+  assert(d.get<ComponentId::BundleContents>()->size() == 2);
+  assert((*d.get<ComponentId::BundleContents>())[0].is("minecraft:stone"));
+  assert((*d.get<ComponentId::BundleContents>())[0].components->customNamePlain() == "Packed");
+  assert(d.get<ComponentId::PotionContents>()->potionId == "minecraft:healing");
+  assert(d.get<ComponentId::PotionContents>()->customColor == 0x0A0B0C);
+  assert(d.get<ComponentId::PotionContents>()->customName == "all_wire_brew");
+  assert(d.get<ComponentId::PotionContents>()->customEffects.size() == 2);
+  assert(d.get<ComponentId::PotionContents>()->customEffects[0].hiddenEffect != nullptr);
+  assert(d.get<ComponentId::WritableBookContent>()->pages == comp.get<ComponentId::WritableBookContent>()->pages);
+  assert(*d.get<ComponentId::WrittenBookContent>() == *comp.get<ComponentId::WrittenBookContent>());
+  assert(*d.get<ComponentId::Instrument>() == "minecraft:ponder_goat_horn");
+  assert(*d.get<ComponentId::LodestoneTracker>() == *comp.get<ComponentId::LodestoneTracker>());
+  assert(*d.get<ComponentId::FireworkExplosion>() == *comp.get<ComponentId::FireworkExplosion>());
+  assert(*d.get<ComponentId::Fireworks>() == *comp.get<ComponentId::Fireworks>());
+  assert(d.get<ComponentId::Container>()->size() == 3);
+  assert((*d.get<ComponentId::Container>())[0].is("minecraft:diamond"));
+  assert((*d.get<ComponentId::Container>())[2].components->customNamePlain() == "Blade");
+  assert(*d.get<ComponentId::BlockState>() == *comp.get<ComponentId::BlockState>());
 
   // 再编码一次必须与原字节完全相同（写/读完全对称）。
   Writer reencoded;
@@ -566,7 +578,7 @@ static void allWireComponentsRoundTrip(const std::filesystem::path &assets) {
   // Extra edge cases: LodestoneTracker with nullopt target & compound text page in WrittenBookContent.
   {
     ItemComponentData edge;
-    edge.lodestoneTracker = LodestoneTracker{std::nullopt, false};
+    edge.set<ComponentId::LodestoneTracker>(LodestoneTracker{std::nullopt, false});
     const ItemStack compass =
         withItemComponents(itemStack("minecraft:compass", 1), edge);
     Writer ew;
@@ -575,7 +587,7 @@ static void allWireComponentsRoundTrip(const std::filesystem::path &assets) {
     const ItemStack backCompass = readItemStack(er, registry);
     assert(er.empty());
     assert(backCompass.components &&
-           backCompass.components->lodestoneTracker == edge.lodestoneTracker);
+           backCompass.components->get<ComponentId::LodestoneTracker>() && *backCompass.components->get<ComponentId::LodestoneTracker>() == *edge.get<ComponentId::LodestoneTracker>());
 
     // Manually encode written_book_content with TAG_Compound {text:"P1"} page followed by resolved=true.
     Writer bw;
@@ -598,10 +610,10 @@ static void allWireComponentsRoundTrip(const std::filesystem::path &assets) {
     Reader br(bw.data);
     const ItemStack backBook = readItemStack(br, registry);
     assert(br.empty());
-    assert(backBook.components && backBook.components->writtenBookContent);
-    assert(backBook.components->writtenBookContent->pages ==
+    assert(backBook.components && backBook.components->has(ComponentId::WrittenBookContent));
+    assert(backBook.components->get<ComponentId::WrittenBookContent>()->pages ==
            std::vector<std::string>{"P1"});
-    assert(backBook.components->writtenBookContent->resolved == true);
+    assert(backBook.components->get<ComponentId::WrittenBookContent>()->resolved == true);
   }
 }
 

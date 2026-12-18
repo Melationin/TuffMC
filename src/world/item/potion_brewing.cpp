@@ -157,9 +157,12 @@ constexpr auto kPotionMixes = std::to_array<PotionMix>({
 std::string normalizedPotionId(const ItemStack &stack) {
   if (itemIsComponentRemoved(stack, "minecraft:potion_contents"))
     return {};
-  if (!stack.components || stack.components->potionId.empty())
+  const auto *pc = stack.components
+                       ? stack.components->get<ComponentId::PotionContents>()
+                       : nullptr;
+  if (!pc || pc->potionId.empty())
     return {};
-  const PotionDef *def = potionByName(stack.components->potionId);
+  const PotionDef *def = potionByName(pc->potionId);
   return def ? std::string(def->name) : std::string{};
 }
 

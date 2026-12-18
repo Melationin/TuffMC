@@ -268,10 +268,14 @@ bool Allay::allayConsidersItemEqual(const ItemStack &a,
     return false;
   if (!a.isSameItem(b))
     return false;
-  const std::string pA =
-      a.components ? a.components->potionId : std::string{};
-  const std::string pB =
-      b.components ? b.components->potionId : std::string{};
+  const auto *pcA = a.components
+                        ? a.components->get<ComponentId::PotionContents>()
+                        : nullptr;
+  const auto *pcB = b.components
+                        ? b.components->get<ComponentId::PotionContents>()
+                        : nullptr;
+  const std::string pA = pcA ? pcA->potionId : std::string{};
+  const std::string pB = pcB ? pcB->potionId : std::string{};
   return pA == pB;
 }
 

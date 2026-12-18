@@ -88,18 +88,18 @@ std::string readSoundIdField(const nbt::Tag &tag, std::string_view key) {
 ResolvedAttackRange resolveAttackRange(const ItemStack &weapon,
                                        const ServerPlayer &player) {
   if (weapon.components) {
-    if (auto it = weapon.components->extraComponents.find("minecraft:attack_range");
-        it != weapon.components->extraComponents.end() && it->second.isCompound()) {
+    if (const nbt::Tag *tag = weapon.components->getExtra(ComponentId::AttackRange);
+        tag && tag->isCompound()) {
       ResolvedAttackRange r;
-      r.minReach = readFloatField(it->second, "min_reach").value_or(0.0f);
-      r.maxReach = readFloatField(it->second, "max_reach").value_or(3.0f);
+      r.minReach = readFloatField(*tag, "min_reach").value_or(0.0f);
+      r.maxReach = readFloatField(*tag, "max_reach").value_or(3.0f);
       r.minCreativeReach =
-          readFloatField(it->second, "min_creative_reach").value_or(0.0f);
+          readFloatField(*tag, "min_creative_reach").value_or(0.0f);
       r.maxCreativeReach =
-          readFloatField(it->second, "max_creative_reach").value_or(5.0f);
+          readFloatField(*tag, "max_creative_reach").value_or(5.0f);
       r.hitboxMargin =
-          readFloatField(it->second, "hitbox_margin").value_or(0.3f);
-      r.mobFactor = readFloatField(it->second, "mob_factor").value_or(1.0f);
+          readFloatField(*tag, "hitbox_margin").value_or(0.3f);
+      r.mobFactor = readFloatField(*tag, "mob_factor").value_or(1.0f);
       return r;
     }
   }
@@ -113,15 +113,15 @@ ResolvedAttackRange resolveAttackRange(const ItemStack &weapon,
 ResolvedPiercingWeapon resolvePiercingWeapon(const ItemStack &weapon) {
   ResolvedPiercingWeapon p;
   if (weapon.components) {
-    if (auto it =
-            weapon.components->extraComponents.find("minecraft:piercing_weapon");
-        it != weapon.components->extraComponents.end() && it->second.isCompound()) {
+    if (const nbt::Tag *tag =
+            weapon.components->getExtra(ComponentId::PiercingWeapon);
+        tag && tag->isCompound()) {
       p.present = true;
       p.dealsKnockback =
-          nbt_util::getBool(it->second, "deals_knockback").value_or(true);
-      p.dismounts = nbt_util::getBool(it->second, "dismounts").value_or(false);
-      p.sound = readSoundIdField(it->second, "sound");
-      p.hitSound = readSoundIdField(it->second, "hit_sound");
+          nbt_util::getBool(*tag, "deals_knockback").value_or(true);
+      p.dismounts = nbt_util::getBool(*tag, "dismounts").value_or(false);
+      p.sound = readSoundIdField(*tag, "sound");
+      p.hitSound = readSoundIdField(*tag, "hit_sound");
       return p;
     }
   }
@@ -229,14 +229,7 @@ std::optional<DamageKind> damageKindFromItemComponent(const ItemStack &weapon) {
       itemIsComponentRemoved(weapon, "minecraft:damage_type")) {
     return std::nullopt;
   }
-  const nbt::Tag *tag = nullptr;
-  if (auto it = weapon.components->extraComponents.find("minecraft:damage_type");
-      it != weapon.components->extraComponents.end()) {
-    tag = &it->second;
-  } else if (auto it2 = weapon.components->extraComponents.find("damage_type");
-             it2 != weapon.components->extraComponents.end()) {
-    tag = &it2->second;
-  }
+  const nbt::Tag *tag = weapon.components->getExtra(ComponentId::DamageType);
   if (!tag || !tag->isString())
     return std::nullopt;
   const std::string id = canonicalName(std::string(tag->asStringView()));
@@ -505,14 +498,13 @@ std::string ItemCooldowns::cooldownGroupFor(const ItemStack &stack) {
   if (stack.empty())
     return {};
   if (stack.components) {
-    if (stack.components->useCooldown &&
-        stack.components->useCooldown->cooldownGroup &&
-        !stack.components->useCooldown->cooldownGroup->empty()) {
-      return *stack.components->useCooldown->cooldownGroup;
+    if (const auto *uc = stack.components->get<ComponentId::UseCooldown>();
+        uc && uc->cooldownGroup && !uc->cooldownGroup->empty()) {
+      return *uc->cooldownGroup;
     }
-    if (auto it = stack.components->extraComponents.find("minecraft:use_cooldown");
-        it != stack.components->extraComponents.end() && it->second.isCompound()) {
-      if (auto grp = nbt_util::getString(it->second, "cooldown_group");
+    if (const nbt::Tag *tag = stack.components->getExtra(ComponentId::UseCooldown);
+        tag && tag->isCompound()) {
+      if (auto grp = nbt_util::getString(*tag, "cooldown_group");
           grp && !grp->empty()) {
         if (grp->find(':') != std::string_view::npos)
           return std::string(*grp);
@@ -815,12 +807,12 @@ bool ServerPlayer::cannotAttackWithItem(const ItemStack &stack,
     minCharge = 1.0f;
   }
   if (stack.components) {
-    if (auto it =
-            stack.components->extraComponents.find("minecraft:minimum_attack_charge");
-        it != stack.components->extraComponents.end() && it->second.isNumeric()) {
-      minCharge = it->second.isInteger()
-                      ? static_cast<float>(it->second.asNumber())
-                      : static_cast<float>(it->second.asReal());
+    if (const nbt::Tag *tag =
+            stack.components->getExtra(ComponentId::MinimumAttackCharge);
+        tag && tag->isNumeric()) {
+      minCharge = tag->isInteger()
+                      ? static_cast<float>(tag->asNumber())
+                      : static_cast<float>(tag->asReal());
     }
   }
   if (minCharge <= 0.0f)

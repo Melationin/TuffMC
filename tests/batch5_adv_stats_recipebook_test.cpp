@@ -58,11 +58,18 @@ nbt::Tag readNetworkNbtField(Reader &r) {
 std::filesystem::path resolveProtocolDir(const char *arg) {
   std::filesystem::path p = arg ? std::filesystem::path(arg)
                                 : std::filesystem::path("assets/protocol775");
-  if (!std::filesystem::exists(p / "packet_ids.tsv")) {
-    const std::filesystem::path fallback(
-        "/home/zhddsj/cpp/redstone-cpp/assets/protocol775");
-    if (std::filesystem::exists(fallback / "packet_ids.tsv"))
-      return fallback;
+  std::error_code ec;
+  if (std::filesystem::exists(p / "packet_ids.tsv", ec))
+    return p;
+  std::filesystem::path cur = std::filesystem::current_path(ec);
+  for (int i = 0; i < 6 && !cur.empty(); ++i) {
+    const auto cand = cur / "assets/protocol775";
+    if (std::filesystem::exists(cand / "packet_ids.tsv", ec))
+      return cand;
+    const auto parent = cur.parent_path();
+    if (parent == cur)
+      break;
+    cur = parent;
   }
   return p;
 }
@@ -1176,8 +1183,8 @@ void testRecipeBookAndKnowledgeBook() {
   std::vector<nbt::Tag> recipeList;
   recipeList.push_back(nbt::Tag::makeString("minecraft:crafting_table"));
   recipeList.push_back(nbt::Tag::makeString("minecraft:furnace"));
-  comp->extraComponents.emplace("minecraft:recipes",
-                                nbt::Tag::makeList(8, std::move(recipeList)));
+  comp->setExtra("minecraft:recipes",
+                 nbt::Tag::makeList(8, std::move(recipeList)));
   ItemStack kb = itemStack("minecraft:knowledge_book", 1);
   kb.components = comp;
   const auto kbRes = book.applyKnowledgeBook(kb);
@@ -1228,8 +1235,8 @@ void testRecipeBookAndKnowledgeBook() {
         std::vector<nbt::Tag> list;
         for (const auto &r : recipes)
           list.push_back(nbt::Tag::makeString(r));
-        c->extraComponents.emplace("minecraft:recipes",
-                                   nbt::Tag::makeList(8, std::move(list)));
+        c->setExtra("minecraft:recipes",
+                    nbt::Tag::makeList(8, std::move(list)));
         st.components = std::move(c);
       }
       return st;
@@ -1281,7 +1288,7 @@ void testRecipeBookAndKnowledgeBook() {
     {
       ItemStack explicitEmpty = itemStack(Items::KNOWLEDGE_BOOK, 1);
       auto c = std::make_shared<ItemComponentData>();
-      c->extraComponents.emplace("minecraft:recipes", nbt::Tag::makeList(8, {}));
+      c->setExtra("minecraft:recipes", nbt::Tag::makeList(8, {}));
       explicitEmpty.components = c;
       const ItemUseResult survEmptyRes =
           useItemInAir(world, explicitEmpty, survivalParams);

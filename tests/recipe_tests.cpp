@@ -218,18 +218,18 @@ void testCraftingGridAndShapelessBounds() {
 void testCraftingRepairCustomDurability() {
   const RecipeRegistry &reg = defaultRecipeRegistry();
   ItemComponentData first;
-  first.maxDamage = 1'000'000'000;
-  first.damage = 900'000'000;
-  first.unbreakable = true;
+  first.set<ComponentId::MaxDamage>(1'000'000'000);
+first.set<ComponentId::Damage>(900'000'000);
+first.setUnbreakable(true);
   ItemComponentData second;
-  second.maxDamage = 2'000'000'000;
-  second.damage = 1'900'000'000;
+  second.set<ComponentId::MaxDamage>(2'000'000'000);
+second.set<ComponentId::Damage>(1'900'000'000);
   const ItemStack sword = itemStack("minecraft:iron_sword");
   std::array<ItemStack, 2> grid{withItemComponents(sword, first),
                                 withItemComponents(sword, second)};
   const auto match = reg.matchCrafting(2, 1, grid);
   assert(match && match->repairSpecial && match->result.components);
-  assert(match->result.components->maxDamage == 2'000'000'000);
+  assert(match->result.components->get<ComponentId::MaxDamage>() && *match->result.components->get<ComponentId::MaxDamage>() == 2'000'000'000);
   assert(match->result.damageValue() == 1'700'000'000);
   assert(!match->result.isUnbreakable());
 
@@ -240,7 +240,7 @@ void testCraftingRepairCustomDurability() {
     assert(!reg.matchCrafting(2, 1, grid));
   }
 
-  second.damage = 0;
+  second.set<ComponentId::Damage>(0);
   grid.fill(withItemComponents(sword, second));
   const auto undamaged = reg.matchCrafting(2, 1, grid);
   assert(undamaged && undamaged->result.maxDamage() == 2'000'000'000);
@@ -344,8 +344,7 @@ void testResultTemplateComponents() {
   const std::array stewGrid{itemStack("bowl")};
   const auto stew = reg.matchCrafting(1, 1, stewGrid);
   assert(stew && stew->result.components);
-  const auto &effects = stew->result.components->extraComponents
-                            .at("minecraft:suspicious_stew_effects").asList();
+  const auto &effects = stew->result.components->getExtra("minecraft:suspicious_stew_effects")->asList();
   assert(effects.size() == 1 && nbt_util::getInt(effects.front(), "duration") == 100);
 
   assert(reg.loadSingleJson("transform", R"({
@@ -359,14 +358,14 @@ void testResultTemplateComponents() {
   base = withItemDamage(base, 25);
   base = withItemEnchantment(base, "sharpness", 3);
   auto baseComponents = *base.components;
-  baseComponents.repairCost = 7;
+  baseComponents.set<ComponentId::RepairCost>(7);
   base = withItemComponents(base, std::move(baseComponents));
   const auto transform = reg.matchSmithing({}, base, {});
   assert(transform && transform->result.damageValue() == 10);
   assert(transform->result.enchantmentLevel("sharpness") == 0);
   assert(!itemHasComponent(transform->result, "custom_name"));
-  assert(transform->result.components->repairCost == 7);
-  assert(transform->result.components->extraComponents.contains("minecraft:custom_data"));
+  assert(transform->result.components->get<ComponentId::RepairCost>() && *transform->result.components->get<ComponentId::RepairCost>() == 7);
+assert(transform->result.components->hasExtra("minecraft:custom_data"));
 
   assert(reg.loadSingleJson("imbue", R"({
     "type":"crafting_imbue","source":"lingering_potion","material":"arrow",
@@ -377,11 +376,11 @@ void testResultTemplateComponents() {
   std::array<ItemStack, 9> arrows;
   arrows.fill(itemStack("arrow"));
   ItemComponentData potion;
-  potion.potionId = "minecraft:strong_healing";
+  potion.getOrEmplace<ComponentId::PotionContents>().potionId = "minecraft:strong_healing";
   arrows[4] = withItemComponents(itemStack("lingering_potion"), std::move(potion));
   auto imbue = reg.matchCrafting(3, 3, arrows);
-  assert(imbue && imbue->result.components->customName == "Infused" &&
-         imbue->result.components->potionId == "minecraft:strong_healing");
+  assert(imbue && imbue->result.components->customNamePlain() == "Infused" &&
+imbue->result.components->get<ComponentId::PotionContents>() && imbue->result.components->get<ComponentId::PotionContents>()->potionId == "minecraft:strong_healing");
   arrows[4] = withRemovedItemComponent(arrows[4], "minecraft:potion_contents");
   imbue = reg.matchCrafting(3, 3, arrows);
   assert(imbue && !itemHasComponent(imbue->result, "minecraft:potion_contents"));
@@ -403,9 +402,9 @@ void testMapCloningAndTransmuteInputPrecedence() {
          clone->result.isSameItemSameComponents(map));
   inputs[1] = withItemMapId(map, 43);
   const auto nextClone = vanilla.matchCrafting(2, 1, inputs);
-  assert(nextClone && nextClone->result.components->mapId == 43);
+  assert(nextClone && nextClone->result.components->get<ComponentId::MapId>() && *nextClone->result.components->get<ComponentId::MapId>() == 43);
   auto patch = *map.components;
-  patch.maxStackSize = 1;
+  patch.set<ComponentId::MaxStackSize>(1);
   inputs[1] = withItemComponents(map, std::move(patch));
   assert(!vanilla.matchCrafting(2, 1, inputs));
 
@@ -458,7 +457,7 @@ void testRemaindersTransmuteImbueAndRepairSpecial() {
     box = withItemCustomName(box, "Loot Stash");
     ItemComponentData comp =
         box.components ? *box.components : ItemComponentData{};
-    comp.containerItems.push_back(itemStack("minecraft:diamond", 3));
+    comp.getOrEmplace<ComponentId::Container>().push_back(itemStack("minecraft:diamond", 3));
     box = withItemComponents(box, std::move(comp));
 
     std::array<ItemStack, 4> grid{
@@ -470,18 +469,18 @@ void testRemaindersTransmuteImbueAndRepairSpecial() {
     auto m = reg.matchCrafting(2, 2, grid);
     assert(m && m->result.id() == "minecraft:red_shulker_box" &&
            m->result.count == 1);
-    assert(m->result.components && m->result.components->customName &&
-           *m->result.components->customName == "Loot Stash");
-    assert(m->result.components->containerItems.size() == 1 &&
-           m->result.components->containerItems[0].id() == "minecraft:diamond" &&
-           m->result.components->containerItems[0].count == 3);
+    assert(m->result.components && m->result.components->customNamePlain() == "Loot Stash");
+assert(m->result.components->get<ComponentId::Container>() &&
+m->result.components->get<ComponentId::Container>()->size() == 1 &&
+(*m->result.components->get<ComponentId::Container>())[0].id() == "minecraft:diamond" &&
+(*m->result.components->get<ComponentId::Container>())[0].count == 3);
   }
 
   // Imbue: 8 arrows around lingering_potion -> 8 tipped_arrow with same potionId
   {
     ItemStack linger = itemStack("minecraft:lingering_potion", 1);
     ItemComponentData pcomp;
-    pcomp.potionId = "minecraft:strong_healing";
+    pcomp.getOrEmplace<ComponentId::PotionContents>().potionId = "minecraft:strong_healing";
     linger = withItemComponents(linger, std::move(pcomp));
 
     std::array<ItemStack, 9> grid{
@@ -499,7 +498,7 @@ void testRemaindersTransmuteImbueAndRepairSpecial() {
     assert(m && m->result.id() == "minecraft:tipped_arrow" &&
            m->result.count == 8);
     assert(m->result.components &&
-           m->result.components->potionId == "minecraft:strong_healing");
+           m->result.components->get<ComponentId::PotionContents>() && m->result.components->get<ComponentId::PotionContents>()->potionId == "minecraft:strong_healing");
   }
 
   // RepairItem: two damaged iron_sword -> combined remaining + 5%, keeps curses only
@@ -516,12 +515,13 @@ void testRemaindersTransmuteImbueAndRepairSpecial() {
     const int maxDmg = s1.item()->maxDamage(); // 250 for iron_sword
     const int expectedRemaining =
         std::min(maxDmg, (maxDmg - 200) + (maxDmg - 200) + maxDmg * 5 / 100);
-    const int actualDamage = m->result.components ? m->result.components->damage : 0;
+    const int actualDamage = m->result.components ? m->result.components->damageOrZero() : 0;
     assert(actualDamage == std::max(0, maxDmg - expectedRemaining));
     assert(m->result.components);
-    assert(m->result.components->enchantments.count("minecraft:sharpness") == 0);
-    assert(m->result.components->enchantments.at("minecraft:binding_curse") == 1);
-    assert(m->result.components->enchantments.at("minecraft:vanishing_curse") == 1);
+    assert(m->result.components->get<ComponentId::Enchantments>() &&
+m->result.components->get<ComponentId::Enchantments>()->count("minecraft:sharpness") == 0);
+assert(m->result.components->get<ComponentId::Enchantments>()->at("minecraft:binding_curse") == 1);
+assert(m->result.components->get<ComponentId::Enchantments>()->at("minecraft:vanishing_curse") == 1);
   }
 }
 
@@ -608,8 +608,7 @@ void testStonecuttingAndSmithing() {
            m->result.count == 1);
     assert(m->result.damageValue() == 42);
     assert(m->result.enchantmentLevel("minecraft:efficiency") == 5);
-    assert(m->result.components && m->result.components->customName &&
-           *m->result.components->customName == "Tunnel Bore");
+    assert(m->result.components && m->result.components->customNamePlain() == "Tunnel Bore");
 
     // Missing template or wrong addition -> no match
     assert(!reg.matchSmithing(ItemStack{}, pick,
@@ -632,13 +631,12 @@ void testStonecuttingAndSmithing() {
            m->result.count == 1);
     assert(m->result.enchantmentLevel("minecraft:protection") == 4);
     assert(m->result.components);
-    const auto &extra = m->result.components->extraComponents;
-    auto trimIt = extra.find("minecraft:trim");
-    assert(trimIt != extra.end() && trimIt->second.type() == 10);
-    assert(nbt_util::getString(trimIt->second, "material") ==
-           "minecraft:emerald");
-    assert(nbt_util::getString(trimIt->second, "pattern") ==
-           "minecraft:bolt");
+    const auto *trimPtr = m->result.components->getExtra("minecraft:trim");
+assert(trimPtr != nullptr && trimPtr->type() == 10);
+assert(nbt_util::getString(*trimPtr, "material") ==
+"minecraft:emerald");
+assert(nbt_util::getString(*trimPtr, "pattern") ==
+"minecraft:bolt");
 
     // Re-applying identical trim returns nullopt
     assert(!reg.matchSmithing(
@@ -651,7 +649,7 @@ void testStonecuttingAndSmithing() {
         m->result, itemStack("minecraft:diamond", 1));
     assert(m2 && m2->kind == RecipeKind::SmithingTrim);
     const auto &trim2 =
-        m2->result.components->extraComponents.at("minecraft:trim");
+        *m2->result.components->getExtra("minecraft:trim");
     assert(nbt_util::getString(trim2, "material") == "minecraft:diamond");
     assert(nbt_util::getString(trim2, "pattern") == "minecraft:silence");
   }
@@ -680,7 +678,7 @@ void testEffectiveTrimMaterial() {
       continue;
     }
     assert(trimmed && trimmed->result.components);
-    const auto &trim = trimmed->result.components->extraComponents.at("minecraft:trim");
+    const auto &trim = *trimmed->result.components->getExtra("minecraft:trim");
     const auto *material = nbt_util::getField(trim, "material");
     assert(material);
     if (material->isString())
@@ -708,10 +706,9 @@ void testCraftingDyeAndDecoratedPot() {
     assert(m1 && m1->kind == RecipeKind::CraftingDye &&
            m1->result.id() == "minecraft:leather_boots");
     assert(m1->result.damageValue() == 7);
-    assert(m1->result.components && m1->result.components->customName &&
-           *m1->result.components->customName == "Swift Boots");
+    assert(m1->result.components && m1->result.components->customNamePlain() == "Swift Boots");
     // Red dye diffuse color: 11546150 (0xB02E26: r=176, g=46, b=38)
-    assert(m1->result.components->dyedColor == 11546150u);
+    assert(m1->result.components->get<ComponentId::DyedColor>() && *m1->result.components->get<ComponentId::DyedColor>() == 11546150u);
 
     // Re-dye with blue_dye (0x3C44AA: r=60, g=68, b=170):
     // avg = (118, 57, 104), avgInt = (176+170)/2 = 173, resInt = 118
@@ -723,9 +720,9 @@ void testCraftingDyeAndDecoratedPot() {
         {},
     };
     auto m2 = reg.matchCrafting(2, 2, grid2);
-    assert(m2 && m2->result.components && m2->result.components->dyedColor);
+    assert(m2 && m2->result.components && m2->result.components->has(ComponentId::DyedColor));
     const std::uint32_t expectedMixed = (173u << 16) | (83u << 8) | 152u;
-    assert(*m2->result.components->dyedColor == expectedMixed);
+    assert(*m2->result.components->get<ComponentId::DyedColor>() == expectedMixed);
 
     // Negative: two leather boots cannot dye together
     std::array<ItemStack, 4> bad{
@@ -755,7 +752,7 @@ void testCraftingDyeAndDecoratedPot() {
     assert(m->result.id() == "minecraft:decorated_pot" && m->result.count == 1);
     assert(m->result.components);
     const auto &dec =
-        m->result.components->extraComponents.at("minecraft:pot_decorations");
+        *m->result.components->getExtra("minecraft:pot_decorations");
     assert(dec.type() == 9 && dec.asList().size() == 4);
     assert(dec.asList()[0].asStringView() == "minecraft:angler_pottery_sherd");
     assert(dec.asList()[1].asStringView() == "minecraft:brick");
@@ -776,7 +773,7 @@ void testBannerBookAndShieldSpecials() {
     ItemStack patterned = itemStack("minecraft:red_banner", 1);
     patterned = withItemCustomName(patterned, "Royal Standard");
     ItemComponentData pComp = *patterned.components;
-    pComp.extraComponents["minecraft:banner_patterns"] = makeBannerPatterns(2);
+    pComp.setExtra("minecraft:banner_patterns", makeBannerPatterns(2));
     patterned = withItemComponents(patterned, std::move(pComp));
 
     ItemStack blank = itemStack("minecraft:red_banner", 1);
@@ -784,9 +781,8 @@ void testBannerBookAndShieldSpecials() {
     auto m = reg.matchCrafting(2, 2, grid);
     assert(m && m->kind == RecipeKind::CraftingSpecialBannerDuplicate);
     assert(m->result.id() == "minecraft:red_banner" && m->result.count == 1);
-    assert(m->result.components && m->result.components->customName &&
-           *m->result.components->customName == "Royal Standard");
-    assert(m->result.components->extraComponents.at("minecraft:banner_patterns")
+    assert(m->result.components && m->result.components->customNamePlain() == "Royal Standard");
+assert((*m->result.components->getExtra("minecraft:banner_patterns"))
                .asList().size() == 2);
 
     auto rems = RecipeRegistry::remainingItemsForCrafting(grid, *m);
@@ -794,13 +790,13 @@ void testBannerBookAndShieldSpecials() {
     assert(rems[0].empty());
     assert(rems[1].id() == "minecraft:red_banner" && rems[1].count == 1);
     assert(rems[1].components &&
-           rems[1].components->extraComponents.at("minecraft:banner_patterns")
+           (*rems[1].components->getExtra("minecraft:banner_patterns"))
                .asList().size() == 2);
 
     // Negative: > 6 layers, two blank, or mismatched color
     ItemStack over7 = itemStack("minecraft:red_banner", 1);
     ItemComponentData c7;
-    c7.extraComponents["minecraft:banner_patterns"] = makeBannerPatterns(7);
+    c7.setExtra("minecraft:banner_patterns", makeBannerPatterns(7));
     over7 = withItemComponents(over7, std::move(c7));
     std::array<ItemStack, 4> bad7{blank, over7, {}, {}};
     assert(!reg.matchCrafting(2, 2, bad7));
@@ -824,17 +820,16 @@ void testBannerBookAndShieldSpecials() {
     auto m = reg.matchCrafting(2, 2, grid);
     assert(m && m->kind == RecipeKind::CraftingSpecialBookCloning);
     assert(m->result.id() == "minecraft:written_book" && m->result.count == 3);
-    assert(m->result.components && m->result.components->customName &&
-           *m->result.components->customName == "Signed Copy");
-    assert(m->result.components->writtenBookContent.has_value());
-    assert(m->result.components->writtenBookContent->generation == 1);
-    assert(m->result.components->writtenBookContent->title == "Redstone Manual");
+    assert(m->result.components && m->result.components->customNamePlain() == "Signed Copy");
+assert(m->result.components->has(ComponentId::WrittenBookContent));
+assert(m->result.components->get<ComponentId::WrittenBookContent>()->generation == 1);
+assert(m->result.components->get<ComponentId::WrittenBookContent>()->title == "Redstone Manual");
 
     auto rems = RecipeRegistry::remainingItemsForCrafting(grid, *m);
     assert(rems[0].empty());
     assert(rems[1].id() == "minecraft:written_book" && rems[1].count == 1);
-    assert(rems[1].components && rems[1].components->writtenBookContent &&
-           rems[1].components->writtenBookContent->generation == 0);
+    assert(rems[1].components && rems[1].components->get<ComponentId::WrittenBookContent>() &&
+rems[1].components->get<ComponentId::WrittenBookContent>()->generation == 0);
     assert(rems[2].empty() && rems[3].empty());
 
     // Generation 2 cannot be cloned
@@ -850,7 +845,7 @@ void testBannerBookAndShieldSpecials() {
     shield = withItemEnchantment(shield, "minecraft:unbreaking", 3);
     ItemStack banner = itemStack("minecraft:blue_banner", 1);
     ItemComponentData bComp;
-    bComp.extraComponents["minecraft:banner_patterns"] = makeBannerPatterns(1);
+    bComp.setExtra("minecraft:banner_patterns", makeBannerPatterns(1));
     banner = withItemComponents(banner, std::move(bComp));
 
     std::array<ItemStack, 4> grid{shield, banner, {}, {}};
@@ -860,9 +855,8 @@ void testBannerBookAndShieldSpecials() {
     assert(m->result.damageValue() == 15);
     assert(m->result.enchantmentLevel("minecraft:unbreaking") == 3);
     assert(m->result.components);
-    const auto &sExtra = m->result.components->extraComponents;
-    assert(sExtra.at("minecraft:base_color").asStringView() == "blue");
-    assert(sExtra.at("minecraft:banner_patterns").asList().size() == 1);
+    assert(m->result.components->getExtra("minecraft:base_color")->asStringView() == "blue");
+assert(m->result.components->getExtra("minecraft:banner_patterns")->asList().size() == 1);
 
     // Already decorated shield cannot be decorated again
     std::array<ItemStack, 4> bad{m->result, banner, {}, {}};
@@ -873,7 +867,7 @@ void testBannerBookAndShieldSpecials() {
 void testEffectiveDyeComponents() {
   const auto &reg = defaultRecipeRegistry();
   ItemComponentData overrideDye;
-  overrideDye.extraComponents["minecraft:dye"] = nbt::Tag::makeString("blue");
+  overrideDye.setExtra("minecraft:dye", nbt::Tag::makeString("blue"));
   ItemComponentData removedDye;
   removedDye.markComponentRemoved("minecraft:dye");
 
@@ -886,11 +880,11 @@ void testEffectiveDyeComponents() {
     assert(dyed && dyed->result.components);
     const auto &data = *dyed->result.components;
     if (input == "leather_boots") {
-      assert(data.dyedColor == 3949738u);
+      assert(data.get<ComponentId::DyedColor>() && *data.get<ComponentId::DyedColor>() == 3949738u);
     } else {
-      assert(data.fireworkExplosion);
-      const auto &colors = input == "gunpowder" ? data.fireworkExplosion->colors
-                                                : data.fireworkExplosion->fadeColors;
+      assert(data.has(ComponentId::FireworkExplosion));
+const auto &colors = input == "gunpowder" ? data.get<ComponentId::FireworkExplosion>()->colors
+: data.get<ComponentId::FireworkExplosion>()->fadeColors;
       assert(colors.size() == 1 && colors.front() == 2437522);
     }
     grid[1] = withItemComponents(itemStack("red_dye"), removedDye);
@@ -918,8 +912,8 @@ void testFireworksAndMapExtending() {
     auto m = reg.matchCrafting(3, 3, starGrid);
     assert(m && m->kind == RecipeKind::CraftingSpecialFireworkStar);
     assert(m->result.id() == "minecraft:firework_star" && m->result.count == 1);
-    assert(m->result.components && m->result.components->fireworkExplosion);
-    const auto &exp = *m->result.components->fireworkExplosion;
+    assert(m->result.components && m->result.components->has(ComponentId::FireworkExplosion));
+const auto &exp = *m->result.components->get<ComponentId::FireworkExplosion>();
     assert(exp.shape == 2); // star
     assert(exp.colors.size() == 2);
     assert(exp.colors[0] == 11743532); // red firework color
@@ -945,8 +939,8 @@ void testFireworksAndMapExtending() {
     auto m = reg.matchCrafting(2, 2, fadeGrid);
     assert(m && m->kind == RecipeKind::CraftingSpecialFireworkStarFade);
     assert(m->result.id() == "minecraft:firework_star" && m->result.count == 1);
-    assert(m->result.components && m->result.components->fireworkExplosion);
-    const auto &exp = *m->result.components->fireworkExplosion;
+    assert(m->result.components && m->result.components->has(ComponentId::FireworkExplosion));
+const auto &exp = *m->result.components->get<ComponentId::FireworkExplosion>();
     assert(exp.shape == 2); // star
     assert(exp.fadeColors.size() == 2);
     assert(exp.fadeColors[0] == 4312372);
@@ -965,8 +959,8 @@ void testFireworksAndMapExtending() {
     auto m = reg.matchCrafting(2, 2, rocketGrid);
     assert(m && m->kind == RecipeKind::CraftingSpecialFireworkRocket);
     assert(m->result.id() == "minecraft:firework_rocket" && m->result.count == 3);
-    assert(m->result.components && m->result.components->fireworks);
-    const auto &fw = *m->result.components->fireworks;
+    assert(m->result.components && m->result.components->has(ComponentId::Fireworks));
+const auto &fw = *m->result.components->get<ComponentId::Fireworks>();
     assert(fw.flightDuration == 2);
     assert(fw.explosions.size() == 1);
 
@@ -1010,13 +1004,12 @@ void testFireworksAndMapExtending() {
     assert(m && m->kind == RecipeKind::CraftingSpecialMapExtending);
     assert(m->result.id() == "minecraft:filled_map" && m->result.count == 1);
     assert(m->result.components);
-    assert(m->result.components->mapId == 17);
-    const auto &mExtra = m->result.components->extraComponents;
-    assert(mExtra.at("minecraft:map_post_processing").asNumber() == 1);
+    assert(m->result.components->get<ComponentId::MapId>() && *m->result.components->get<ComponentId::MapId>() == 17);
+assert(m->result.components->getExtra("minecraft:map_post_processing")->asNumber() == 1);
 
     applyMapPostProcessing(world, m->result);
     assert(!itemHasComponent(m->result, "minecraft:map_post_processing"));
-    const int scaledId = *m->result.components->mapId;
+    const int scaledId = *m->result.components->get<ComponentId::MapId>();
     assert(scaledId != 17 && world.getMapData(17)->scale == 1);
     assert(world.getMapData(scaledId) && world.getMapData(scaledId)->scale == 2);
   }

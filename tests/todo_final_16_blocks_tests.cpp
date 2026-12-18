@@ -124,13 +124,13 @@ nbt::Tag parseSnbt(std::string_view snbt) {
 ItemStack makeStackWithExtraComponent(const Item &item, std::string key,
                                       nbt::Tag value) {
   auto comp = std::make_shared<ItemComponentData>();
-  comp->extraComponents.emplace(std::move(key), std::move(value));
+  comp->setExtra(key, std::move(value));
   return ItemStack(&item, 1, std::move(comp));
 }
 
 ItemStack makeSilkTouchPickaxe() {
   auto comp = std::make_shared<ItemComponentData>();
-  comp->enchantments["minecraft:silk_touch"] = 1;
+  comp->getOrEmplace<ComponentId::Enchantments>()["minecraft:silk_touch"] = 1;
   return ItemStack(&Items::DIAMOND_PICKAXE, 1, std::move(comp));
 }
 

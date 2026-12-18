@@ -1129,11 +1129,11 @@ bool cauldronUseItemOnImpl(World &world, Pos pos, const BlockState &state,
       return true;
     }
     if (itemHasTag(itemId, "minecraft:cauldron_can_remove_dye").value_or(false)) {
-      if (!held.components || !held.components->dyedColor.has_value())
+      if (!held.components || !held.components->has(ComponentId::DyedColor))
         return false;
       ItemStack washed = held;
       auto comp = std::make_shared<ItemComponentData>(*held.components);
-      comp->dyedColor.reset();
+      comp->clear(ComponentId::DyedColor);
       washed.components = comp->empty() ? nullptr : std::move(comp);
       if (!cauldronReplaceActiveHand(ctx, isOffHand, washed)) {
         if (!ctx.creative && ctx.consumeHeldItem)
@@ -1147,20 +1147,19 @@ bool cauldronUseItemOnImpl(World &world, Pos pos, const BlockState &state,
     if (itemHasTag(itemId, "minecraft:banners").value_or(false)) {
       if (!held.components)
         return false;
-      const auto it =
-          held.components->extraComponents.find("minecraft:banner_patterns");
-      if (it == held.components->extraComponents.end() || !it->second.isList() ||
-          it->second.asList().empty()) {
+      const nbt::Tag *bp = held.components->getExtra(ComponentId::BannerPatterns);
+      if (!bp || !bp->isList() || bp->asList().empty()) {
         return false;
       }
       ItemStack cleaned = held;
       cleaned.count = 1;
       auto comp = std::make_shared<ItemComponentData>(*held.components);
-      auto &layers =
-          comp->extraComponents["minecraft:banner_patterns"].asList();
-      layers.pop_back();
-      if (layers.empty())
-        comp->extraComponents.erase("minecraft:banner_patterns");
+      nbt::Tag updated = *bp;
+      updated.asList().pop_back();
+      if (updated.asList().empty())
+        comp->clear(ComponentId::BannerPatterns);
+      else
+        comp->setExtra(ComponentId::BannerPatterns, std::move(updated));
       cleaned.components = comp->empty() ? nullptr : std::move(comp);
       cauldronCreateFilledResult(world, pos, ctx, isOffHand, cleaned, false);
       cauldronLowerFillLevel(world, pos, state);
@@ -1227,9 +1226,12 @@ void waterTickWithBubble(World &world, Pos pos, const BlockState &state,
 }
 
 bool toolHasEnchantmentTag(const ItemStack &tool, std::string_view tag) {
-  if (tool.empty() || !tool.components)
+  const auto *ench = tool.components
+                         ? tool.components->get<ComponentId::Enchantments>()
+                         : nullptr;
+  if (tool.empty() || !ench)
     return false;
-  for (const auto &[id, lvl] : tool.components->enchantments) {
+  for (const auto &[id, lvl] : *ench) {
     if (lvl <= 0)
       continue;
     if (const auto *spec = findEnchantmentSpec(id);

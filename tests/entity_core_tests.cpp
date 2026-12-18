@@ -3692,8 +3692,8 @@ void testArmorStandDecorativeDamageAndPose() {
   auto components = std::make_shared<ItemComponentData>();
   auto equippable = nbt::Tag::makeCompound();
   equippable.put("slot", nbt::Tag::makeString("head"));
-  components->extraComponents.emplace("minecraft:equippable", equippable);
-  components->enchantments["minecraft:vanishing_curse"] = 1;
+  components->setExtra("minecraft:equippable", equippable);
+  components->getOrEmplace<ComponentId::Enchantments>()["minecraft:vanishing_curse"] = 1;
   player.setItemSlot(EquipmentSlot::MainHand, ItemStack(Items::STICK, 1, components));
   assert(stand.interactAt(world, player, {}));
   assert(stand.getItemBySlot(EquipmentSlot::Head).is(Items::STICK));
@@ -3718,7 +3718,7 @@ void testArmorStandDecorativeDamageAndPose() {
   assert(world.entities.size() == 1);
   const auto *drop = dynamic_cast<const ItemEntity *>(world.entities.front().get());
   assert(drop && drop->item.is("minecraft:armor_stand"));
-  assert(drop->item.components && drop->item.components->customName == "Named Stand");
+  assert(drop->item.components && drop->item.components->customNamePlain() == "Named Stand");
 
   ArmorStand noDrops(world, {5.5, 64, 4.5});
   noDrops.setItemSlot(EquipmentSlot::Head, itemStack("stone"));
@@ -3752,7 +3752,7 @@ void testHangingDecorationsAndLeashes() {
   assert(!ItemFrame(anchor, Direction::South).survives(world));
 
   auto map = std::make_shared<ItemComponentData>();
-  map->mapId = 3;
+  map->set<ComponentId::MapId>(3);
   const Aabb edge{4.94, 64.4, 4.01, 4.98, 64.6, 4.05};
   assert(world.entitiesIn(edge).empty());
   frame->setFramedItem(world, ItemStack(Items::FILLED_MAP, 1, map));

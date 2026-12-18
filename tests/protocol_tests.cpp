@@ -1670,15 +1670,20 @@ void batch1PlayerInteractionFixes(const ProtocolData &data) {
     const ItemStack &parsed = session.inventory()[0];
     assert(parsed.id() == "minecraft:red_shulker_box");
     assert(parsed.components != nullptr);
-    assert(parsed.components->itemName && *parsed.components->itemName == "TreasureBox");
-    assert(parsed.components->enchantments.at("minecraft:efficiency") == 3);
-    assert(parsed.components->storedEnchantments.at("minecraft:silk_touch") == 1);
-    assert(parsed.components->chargedProjectiles.size() == 1 &&
-           parsed.components->chargedProjectiles[0].id() == "minecraft:arrow");
-    assert(parsed.components->containerItems.size() == 1 &&
-           parsed.components->containerItems[0].id() == "minecraft:diamond" &&
-           parsed.components->containerItems[0].count == 5);
-    assert(parsed.components->blockState.at("facing") == "north");
+    assert(parsed.components->itemNamePlain() == "TreasureBox");
+    assert(parsed.components->get<ComponentId::Enchantments>() &&
+           parsed.components->get<ComponentId::Enchantments>()->at("minecraft:efficiency") == 3);
+    assert(parsed.components->get<ComponentId::StoredEnchantments>() &&
+           parsed.components->get<ComponentId::StoredEnchantments>()->at("minecraft:silk_touch") == 1);
+    assert(parsed.components->get<ComponentId::ChargedProjectiles>() &&
+           parsed.components->get<ComponentId::ChargedProjectiles>()->size() == 1 &&
+           (*parsed.components->get<ComponentId::ChargedProjectiles>())[0].id() == "minecraft:arrow");
+    assert(parsed.components->get<ComponentId::Container>() &&
+           parsed.components->get<ComponentId::Container>()->size() == 1 &&
+           (*parsed.components->get<ComponentId::Container>())[0].id() == "minecraft:diamond" &&
+           (*parsed.components->get<ComponentId::Container>())[0].count == 5);
+    assert(parsed.components->get<ComponentId::BlockState>() &&
+           parsed.components->get<ComponentId::BlockState>()->at("facing") == "north");
 
     bool sawSetInv0 = false;
     for (auto &bytes : session.takeOutput()) {
@@ -1767,9 +1772,10 @@ void batch1PlayerInteractionFixes(const ProtocolData &data) {
     const auto *drop = dynamic_cast<const ItemEntity *>(world.entities.back().get());
     assert(drop != nullptr && drop->item.id() == "minecraft:red_shulker_box");
     assert(drop->item.components &&
-           !drop->item.components->containerItems.empty() &&
-           drop->item.components->containerItems[0].id() == "minecraft:diamond" &&
-           drop->item.components->containerItems[0].count == 5);
+           drop->item.components->get<ComponentId::Container>() &&
+           !drop->item.components->get<ComponentId::Container>()->empty() &&
+           (*drop->item.components->get<ComponentId::Container>())[0].id() == "minecraft:diamond" &&
+           (*drop->item.components->get<ComponentId::Container>())[0].count == 5);
     session.playerEntity()->creative = true;
   }
 
@@ -1870,10 +1876,10 @@ void batch1PlayerInteractionFixes(const ProtocolData &data) {
     sendContainerClick(session, data, 0, 9, 0, 0);  // Put Alpha back
     assert(session.inventory()[9].count == 1 &&
            session.inventory()[9].components &&
-           *session.inventory()[9].components->customName == "Alpha");
+           session.inventory()[9].components->customNamePlain() == "Alpha");
     assert(session.inventory()[10].count == 1 &&
            session.inventory()[10].components &&
-           *session.inventory()[10].components->customName == "Beta");
+           session.inventory()[10].components->customNamePlain() == "Beta");
   }
 
   // 5. Doors, Trapdoors, Daylight Detector, Composter, Sneaking, Portal side-face, BoundingBox
@@ -2589,7 +2595,7 @@ int main(int argc, char **argv) {
     for (int s = 0; s < 36; ++s) {
       if (es.inventory()[s].id() == "minecraft:diamond_sword" &&
           es.inventory()[s].components &&
-          !es.inventory()[s].components->enchantments.empty()) {
+          es.inventory()[s].components->get<ComponentId::Enchantments>() && !es.inventory()[s].components->get<ComponentId::Enchantments>()->empty()) {
         foundEnchantedSword = true;
         if (s < 9)
           swordHotbarSlot = s;
@@ -2621,7 +2627,7 @@ int main(int argc, char **argv) {
     for (int s = 0; s < 36; ++s) {
       if (es.inventory()[s].id() == "minecraft:enchanted_book" &&
           es.inventory()[s].components &&
-          !es.inventory()[s].components->storedEnchantments.empty()) {
+          es.inventory()[s].components->get<ComponentId::StoredEnchantments>() && !es.inventory()[s].components->get<ComponentId::StoredEnchantments>()->empty()) {
         sawEnchantedBook = true;
       }
     }
@@ -2714,11 +2720,13 @@ int main(int argc, char **argv) {
       es.setGameMode(0);
       assert(es.inventory()[8].id() == "minecraft:potion");
       assert(es.inventory()[8].components != nullptr);
-      assert(es.inventory()[8].components->potionId == "minecraft:healing");
-      assert(es.inventory()[8].components->potionCustomColor == 0x112233);
-      assert(es.inventory()[8].components->potionCustomName == "elixir");
-      assert(es.inventory()[8].components->potionCustomEffects.size() == 1);
-      assert(es.inventory()[8].components->potionCustomEffects[0].effect == MobEffectId::Speed);
+      const auto *pot8 = es.inventory()[8].components->get<ComponentId::PotionContents>();
+      assert(pot8 != nullptr);
+      assert(pot8->potionId == "minecraft:healing");
+      assert(pot8->customColor == 0x112233);
+      assert(pot8->customName == "elixir");
+      assert(pot8->customEffects.size() == 1);
+      assert(pot8->customEffects[0].effect == MobEffectId::Speed);
       es.takeOutput();
     }
 

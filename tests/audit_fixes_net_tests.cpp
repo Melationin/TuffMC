@@ -343,7 +343,7 @@ void testAudit2_ItemWireAndCreativeSlot(const ProtocolData &data) {
   (void)session.takeOutput();
 
   ItemComponentData comp99;
-  comp99.maxStackSize = 99;
+  comp99.set<ComponentId::MaxStackSize>(99);
   ItemStack stack80 = withItemComponents(itemStack(Items::STONE, 80), comp99);
   sendCreativeSlotRaw(session, data, 36, stack80);
   require(!session.closed() && session.inventory()[0].is(Items::STONE) &&
@@ -601,8 +601,9 @@ void testAudit11_BundleMenuClickClampAndEnchantCount(const ProtocolData &data) {
           "armor slot 5 clamped bundle extract to count 1");
   require(isBundleItem(session.carriedItem()) &&
               session.carriedItem().components &&
-              session.carriedItem().components->bundleContents.size() == 1 &&
-              session.carriedItem().components->bundleContents[0].count == 63,
+              session.carriedItem().components->get<ComponentId::BundleContents>() &&
+              session.carriedItem().components->get<ComponentId::BundleContents>()->size() == 1 &&
+              (*session.carriedItem().components->get<ComponentId::BundleContents>())[0].count == 63,
           "excess 63 pumpkins returned to bundle");
   sendContainerClick(session, data, 0, 37, 0, 0); // put pumpkinBundle back
 
@@ -616,8 +617,9 @@ void testAudit11_BundleMenuClickClampAndEnchantCount(const ProtocolData &data) {
   // Note bundle should now have 63 books remaining, slot 0 should have 1 book.
   require(isBundleItem(session.carriedItem()) &&
               session.carriedItem().components &&
-              session.carriedItem().components->bundleContents.size() == 1 &&
-              session.carriedItem().components->bundleContents[0].count == 63,
+              session.carriedItem().components->get<ComponentId::BundleContents>() &&
+              session.carriedItem().components->get<ComponentId::BundleContents>()->size() == 1 &&
+              (*session.carriedItem().components->get<ComponentId::BundleContents>())[0].count == 63,
           "enchanting slot 0 clamped bundle extraction: 63 books stay in bundle");
 
   // Pick enchanted/inserted book out of slot 0? Enchant it with lapis?
@@ -940,7 +942,7 @@ void testAudit13_NbtStringsArenaAndDepth512(const ProtocolData &data) {
           "nbtTranslate rejects >65535B arg");
 
   ItemComponentData overNameComp;
-  overNameComp.customName = over65k;
+  overNameComp.setCustomName(over65k);
   std::vector<std::pair<int, Writer>> encoded;
   require(throwsAny([&]() {
             encodeItemComponents(data.registry, overNameComp, encoded);

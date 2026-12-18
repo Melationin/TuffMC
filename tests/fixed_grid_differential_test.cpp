@@ -1703,8 +1703,9 @@ void testScenario15DispenserBucketTntQcAndShulkerParity() {
   h.setBlock(shulkerDisp,
              Blocks::DISPENSER.defaultState().with("facing", "east"));
   ItemComponentData scomp;
-  scomp.containerItems.resize(27);
-  scomp.containerItems[0] = ItemStack(Items::REDSTONE, 5);
+  auto &sitems = scomp.getOrEmplace<ComponentId::Container>();
+  sitems.resize(27);
+  sitems[0] = ItemStack(Items::REDSTONE, 5);
   setBothItem(
       shulkerDisp, 0,
       withItemComponents(ItemStack(Items::RED_SHULKER_BOX, 1), std::move(scomp)));

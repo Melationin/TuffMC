@@ -222,8 +222,10 @@ PiglinArmPose Piglin::getArmPose() const {
     return PiglinArmPose::CrossbowCharge;
   const ItemStack &mainHand = getItemBySlot(EquipmentSlot::MainHand);
   if (!mainHand.empty() && mainHand.is(Items::CROSSBOW) &&
-      mainHand.components && !mainHand.components->chargedProjectiles.empty()) {
-    return PiglinArmPose::CrossbowHold;
+      mainHand.components) {
+    const auto *cp = mainHand.components->get<ComponentId::ChargedProjectiles>();
+    if (cp && !cp->empty())
+      return PiglinArmPose::CrossbowHold;
   }
   return PiglinArmPose::Default;
 }
@@ -300,10 +302,12 @@ bool Piglin::canReplaceCurrentItem(const ItemStack &newItem,
     if (newDef->attackDamageBonus() != curDef->attackDamageBonus())
       return newDef->attackDamageBonus() > curDef->attackDamageBonus();
   }
-  const bool newEnch =
-      newItem.components && !newItem.components->enchantments.empty();
-  const bool curEnch =
-      currentItem.components && !currentItem.components->enchantments.empty();
+  const auto *newEnchMap =
+      newItem.components ? newItem.components->get<ComponentId::Enchantments>() : nullptr;
+  const auto *curEnchMap =
+      currentItem.components ? currentItem.components->get<ComponentId::Enchantments>() : nullptr;
+  const bool newEnch = newEnchMap && !newEnchMap->empty();
+  const bool curEnch = curEnchMap && !curEnchMap->empty();
   if (newEnch != curEnch)
     return newEnch;
   return newItem.damageValue() < currentItem.damageValue();

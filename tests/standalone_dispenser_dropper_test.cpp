@@ -321,8 +321,9 @@ void testDispenserCoreBehaviors() {
                   Blocks::DISPENSER.defaultState().with("facing", "east"), 3);
 
     ItemComponentData comp;
-    comp.containerItems.resize(27);
-    comp.containerItems[0] = ItemStack(Items::DIAMOND, 4);
+    auto &items = comp.getOrEmplace<ComponentId::Container>();
+    items.resize(27);
+    items[0] = ItemStack(Items::DIAMOND, 4);
     ItemStack redShulker =
         withItemComponents(ItemStack(Items::RED_SHULKER_BOX, 1), std::move(comp));
     grid.setContainerItem(dispPos, 0, redShulker);

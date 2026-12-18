@@ -530,10 +530,12 @@ std::optional<EquipmentSlot> resolveMobEquipSlot(const ItemStack &stack) {
 
 bool canReplaceEqualEquipment(const ItemStack &newItem,
                               const ItemStack &current) {
-  const std::size_t newEnchCount =
-      newItem.components ? newItem.components->enchantments.size() : 0u;
-  const std::size_t curEnchCount =
-      current.components ? current.components->enchantments.size() : 0u;
+  const auto *newEnch =
+      newItem.components ? newItem.components->get<ComponentId::Enchantments>() : nullptr;
+  const auto *curEnch =
+      current.components ? current.components->get<ComponentId::Enchantments>() : nullptr;
+  const std::size_t newEnchCount = newEnch ? newEnch->size() : 0u;
+  const std::size_t curEnchCount = curEnch ? curEnch->size() : 0u;
   if (newEnchCount != curEnchCount)
     return newEnchCount > curEnchCount;
   const int newDmg = newItem.damageValue();
@@ -541,9 +543,9 @@ bool canReplaceEqualEquipment(const ItemStack &newItem,
   if (newDmg != curDmg)
     return newDmg < curDmg;
   const bool newHasName =
-      newItem.components && newItem.components->customName.has_value();
+      newItem.components && newItem.components->has(ComponentId::CustomName);
   const bool curHasName =
-      current.components && current.components->customName.has_value();
+      current.components && current.components->has(ComponentId::CustomName);
   return newHasName && !curHasName;
 }
 
@@ -1098,14 +1100,7 @@ std::optional<DamageKind> mobWeaponDamageKind(const ItemStack &weapon) {
       itemIsComponentRemoved(weapon, "minecraft:damage_type")) {
     return std::nullopt;
   }
-  const nbt::Tag *tag = nullptr;
-  if (auto it = weapon.components->extraComponents.find("minecraft:damage_type");
-      it != weapon.components->extraComponents.end()) {
-    tag = &it->second;
-  } else if (auto it2 = weapon.components->extraComponents.find("damage_type");
-             it2 != weapon.components->extraComponents.end()) {
-    tag = &it2->second;
-  }
+  const nbt::Tag *tag = weapon.components->getExtra(ComponentId::DamageType);
   if (!tag || !tag->isString())
     return std::nullopt;
   const std::string id = canonicalName(std::string(tag->asStringView()));
@@ -1431,7 +1426,7 @@ void Mob::dropCustomDeathLoot(World &world, const DamageSource &source,
               maxDmg - world.random.nextInt(1 + world.random.nextInt(bound));
           ItemComponentData data =
               stack.components ? *stack.components : ItemComponentData{};
-          data.damage = std::max(0, dmgVal);
+          data.set<ComponentId::Damage>(std::max(0, dmgVal));
           stack = withItemComponents(std::move(stack), std::move(data));
         }
         spawnAtLocation(world, stack);

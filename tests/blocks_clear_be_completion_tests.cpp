@@ -414,7 +414,7 @@ void testLecternCompletion(const ProtocolData &data) {
   ItemStack book = itemStack(Items::WRITABLE_BOOK, 1);
   {
     ItemComponentData comps;
-    comps.writableBookPages = {"Page0", "Page1", "Page2", "Page3", "Page4"};
+    comps.getOrEmplace<ComponentId::WritableBookContent>().pages = {"Page0", "Page1", "Page2", "Page3", "Page4"};
     book = withItemComponents(std::move(book), std::move(comps));
   }
 
@@ -503,8 +503,8 @@ void testLecternCompletion(const ProtocolData &data) {
     beData.put("id", nbt::Tag::makeString("minecraft:lectern"));
     beData.put("Book", encodeItemStackNbt(book, true));
     beData.put("Page", nbt::Tag::makeInt(2));
-    comps.extraComponents.emplace("minecraft:block_entity_data",
-                                  std::move(beData));
+    comps.setExtra("minecraft:block_entity_data",
+                   std::move(beData));
     lecternItem = withItemComponents(std::move(lecternItem), std::move(comps));
   }
   BlockPlaceContext gmCtx;
@@ -1379,7 +1379,7 @@ void testOperatorTestSpawner10(const ProtocolData &data) {
     ItemStack tbItem = itemStack(Items::TEST_BLOCK, 1);
     {
       ItemComponentData comps;
-      comps.blockState["mode"] = "fail";
+      comps.getOrEmplace<ComponentId::BlockState>()["mode"] = "fail";
       tbItem = withItemComponents(std::move(tbItem), std::move(comps));
     }
     BlockPlaceContext tbCtx;

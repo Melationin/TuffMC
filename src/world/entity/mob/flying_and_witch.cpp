@@ -755,13 +755,12 @@ float witchPotionDurationScale(const ItemStack &stack) {
   constexpr std::string_view key = "minecraft:potion_duration_scale";
   if (!stack.components || itemIsComponentRemoved(stack, key))
     return 1.0f;
-  const auto &extra = stack.components->extraComponents;
-  const auto it = extra.find(std::string(key));
-  if (it == extra.end() || !it->second.isNumeric())
+  const nbt::Tag *tag = stack.components->getExtra(ComponentId::PotionDurationScale);
+  if (!tag || !tag->isNumeric())
     return 1.0f;
-  const double scale = it->second.isInteger()
-                           ? static_cast<double>(it->second.asNumber())
-                           : it->second.asReal();
+  const double scale = tag->isInteger()
+                           ? static_cast<double>(tag->asNumber())
+                           : tag->asReal();
   return scale >= 0.0 && scale <= std::numeric_limits<float>::max()
              ? static_cast<float>(scale)
              : 1.0f;
@@ -941,7 +940,9 @@ void Witch::performRangedAttack(World &world, LivingEntity &target,
   }
 
   ItemComponentData comp;
-  comp.potionId = std::move(potionId);
+  PotionContentsData pc;
+  pc.potionId = std::move(potionId);
+  comp.set<ComponentId::PotionContents>(std::move(pc));
   auto potion = std::make_shared<ThrownPotion>(withItemComponents(
       itemStack("minecraft:splash_potion", 1), std::move(comp)));
   potion->setOwner(this);

@@ -882,7 +882,7 @@ void testBeehiveExplosionAndLecternOrder() {
     auto lectern = lecternEntityAt(world, pos);
     assert(lectern != nullptr);
     ItemComponentData bookComp;
-    bookComp.writableBookPages = {"p1", "p2", "p3"};
+    bookComp.getOrEmplace<ComponentId::WritableBookContent>().pages = {"p1", "p2", "p3"};
     lectern->setBook(
         withItemComponents(itemStack("minecraft:writable_book", 1), bookComp));
 

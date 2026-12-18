@@ -197,11 +197,10 @@ bool itemStackCanBeHurtBy(const ItemStack &stack, const DamageSource &source) {
   if (stack.components) {
     if (stack.components->isComponentRemoved("minecraft:damage_resistant"))
       return true;
-    const auto it =
-        stack.components->extraComponents.find("minecraft:damage_resistant");
-    if (it != stack.components->extraComponents.end() &&
-        it->second.isCompound()) {
-      if (const nbt::Tag *types = it->second.get("types")) {
+    if (const nbt::Tag *dr =
+            stack.components->getExtra(ComponentId::DamageResistant);
+        dr && dr->isCompound()) {
+      if (const nbt::Tag *types = dr->get("types")) {
         if (types->isString())
           return !damageSourceMatchesResistanceEntry(source,
                                                      types->asStringView());
@@ -288,16 +287,22 @@ bool ItemEntity::hurtServer(World &world, const DamageSource &source,
     if (item.components) {
       const bool isBlockItem =
           item.item() != nullptr && item.item()->primaryBlock() != nullptr;
-      if (isBundleItem(item) && !item.components->bundleContents.empty()) {
-        std::vector<ItemStack> contents = item.components->bundleContents;
+      if (const auto *bc = isBundleItem(item)
+                               ? item.components->get<ComponentId::BundleContents>()
+                               : nullptr;
+          bc && !bc->empty()) {
+        std::vector<ItemStack> contents = *bc;
         ItemComponentData cleared = *item.components;
-        cleared.bundleContents.clear();
+        cleared.clear(ComponentId::BundleContents);
         item = withItemComponents(std::move(item), std::move(cleared));
         onContainerDestroyed(world, position, contents);
-      } else if (isBlockItem && !item.components->containerItems.empty()) {
-        std::vector<ItemStack> contents = item.components->containerItems;
+      } else if (const auto *ci = isBlockItem
+                                      ? item.components->get<ComponentId::Container>()
+                                      : nullptr;
+                 ci && !ci->empty()) {
+        std::vector<ItemStack> contents = *ci;
         ItemComponentData cleared = *item.components;
-        cleared.containerItems.clear();
+        cleared.clear(ComponentId::Container);
         item = withItemComponents(std::move(item), std::move(cleared));
         onContainerDestroyed(world, position, contents);
       }

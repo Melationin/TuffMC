@@ -979,7 +979,7 @@ void testDispenserRegistryAndBehaviors() {
   for (const char *pid : {"minecraft:water", "minecraft:healing"}) {
     clearEntities();
     ItemComponentData potComp;
-    potComp.potionId = pid;
+    potComp.getOrEmplace<ComponentId::PotionContents>().potionId = pid;
     ItemStack splash =
         withItemComponents(itemStack(Items::SPLASH_POTION, 1), std::move(potComp));
     fireDispenser(splash);
@@ -990,7 +990,7 @@ void testDispenserRegistryAndBehaviors() {
       if (e && !e->isRemoved() && e->typeName() == "minecraft:splash_potion") {
         auto *pot = dynamic_cast<ThrownPotion *>(e.get());
         assert(pot != nullptr);
-        assert(pot->item.components && pot->item.components->potionId == pid);
+        assert(pot->item.components && pot->item.components->get<ComponentId::PotionContents>() && pot->item.components->get<ComponentId::PotionContents>()->potionId == pid);
         assert(pot->isWater() == (std::string_view(pid) == "minecraft:water"));
         checkedPotion = true;
       }
@@ -1183,7 +1183,7 @@ void testDispenserRegistryAndBehaviors() {
   assert(disp->getItem(0).id() == "minecraft:potion" &&
          disp->getItem(0).count == 1);
   assert(disp->getItem(0).components &&
-         disp->getItem(0).components->potionId == "minecraft:water");
+         disp->getItem(0).components->get<ComponentId::PotionContents>() && disp->getItem(0).components->get<ComponentId::PotionContents>()->potionId == "minecraft:water");
 
   w.setBlock(targetPos, airState(), 3);
   w.removeBlock({12, 64, 10}, false);
@@ -1574,7 +1574,7 @@ void testS3CP0ContainerAndDispenserParityFixes() {
     World w;
     setupPlatform(w);
     ItemComponentData stackComp;
-    stackComp.maxStackSize = 99;
+    stackComp.set<ComponentId::MaxStackSize>(99);
     ItemStack stone99 = withItemComponents(itemStack(Items::STONE, 99), stackComp);
     assert(stone99.maxStackSize() == 99 && stone99.count == 99);
 
@@ -1782,16 +1782,15 @@ void testS3CP0ContainerAndDispenserParityFixes() {
     nbt::Tag richName = nbt::Tag::makeCompound();
     richName.put("text", nbt::Tag::makeString("LootBox"));
     richName.put("italic", nbt::Tag::makeByte(0));
-    comp.customName = "LootBox";
-    comp.customNameTag = richName;
-    comp.extraComponents["minecraft:lock"] = nbt::Tag::makeString("DispKey");
+    comp.setCustomNameTag(richName);
+    comp.setExtra("minecraft:lock", nbt::Tag::makeString("DispKey"));
     nbt::Tag lootComp = nbt::Tag::makeCompound();
     lootComp.put("loot_table", nbt::Tag::makeString("minecraft:chests/igloo_chest"));
     lootComp.put("seed", nbt::Tag::makeLong(777));
-    comp.extraComponents["minecraft:container_loot"] = std::move(lootComp);
+    comp.setExtra("minecraft:container_loot", std::move(lootComp));
     nbt::Tag customData = nbt::Tag::makeCompound();
     customData.put("marker", nbt::Tag::makeInt(1));
-    comp.extraComponents["minecraft:custom_data"] = std::move(customData);
+    comp.setExtra("minecraft:custom_data", std::move(customData));
 
     disp->setItem(
         0, withItemComponents(itemStack(Items::RED_SHULKER_BOX, 1), std::move(comp)));
@@ -1823,7 +1822,7 @@ void testS3CP0ContainerAndDispenserParityFixes() {
     assert(disp != nullptr);
 
     ItemComponentData arrowComp;
-    arrowComp.potionId = "minecraft:poison";
+    arrowComp.getOrEmplace<ComponentId::PotionContents>().potionId = "minecraft:poison";
     ItemStack tipped =
         withItemComponents(itemStack(Items::TIPPED_ARROW, 4), std::move(arrowComp));
     disp->setItem(0, tipped);
@@ -1840,7 +1839,7 @@ void testS3CP0ContainerAndDispenserParityFixes() {
     assert(spawnedArrow->pickupItemStack().is(Items::TIPPED_ARROW));
     assert(spawnedArrow->pickupItemStack().count == 1);
     assert(spawnedArrow->pickupItemStack().components &&
-           spawnedArrow->pickupItemStack().components->potionId ==
+           spawnedArrow->pickupItemStack().components->get<ComponentId::PotionContents>() && spawnedArrow->pickupItemStack().components->get<ComponentId::PotionContents>()->potionId ==
                "minecraft:poison");
     assert(spawnedArrow->effectColor != -1);
     assert(!spawnedArrow->customEffects.empty());
@@ -2200,7 +2199,7 @@ void testS3CP1ContainerAndDispenserParityFixes() {
     nbt::Tag entData = nbt::Tag::makeCompound();
     entData.put("id", nbt::Tag::makeString("minecraft:sheep"));
     entData.put("NoAI", nbt::Tag::makeByte(1));
-    eggComp.extraComponents["minecraft:entity_data"] = std::move(entData);
+    eggComp.setExtra("minecraft:entity_data", std::move(entData));
     disp->setItem(0, withItemComponents(itemStack(Items::PIG_SPAWN_EGG, 1),
                                         std::move(eggComp)));
     dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
@@ -2253,7 +2252,7 @@ void testS3CP1ContainerAndDispenserParityFixes() {
     disp->setItem(0, itemStack(Items::GLASS_BOTTLE, 1));
     dispenserTick(w, dispPos, w.getBlock(dispPos), rng);
     assert(disp->getItem(0).is(Items::POTION) && disp->getItem(0).components &&
-           disp->getItem(0).components->potionId == "minecraft:water");
+           disp->getItem(0).components->get<ComponentId::PotionContents>() && disp->getItem(0).components->get<ComponentId::PotionContents>()->potionId == "minecraft:water");
 
     // S3C-P1-33: Empty bucket emits FluidPickup; TNT emits EntityPlace.
     ge.clear();
@@ -2318,7 +2317,7 @@ void testS3CP1ContainerAndDispenserParityFixes() {
     nbt::Tag eqTag = nbt::Tag::makeCompound();
     eqTag.put("slot", nbt::Tag::makeString("head"));
     eqTag.put("dispensable", nbt::Tag::makeByte(1));
-    customEq.extraComponents["minecraft:equippable"] = std::move(eqTag);
+    customEq.setExtra("minecraft:equippable", std::move(eqTag));
     disp->setItem(0, withItemComponents(itemStack(Items::STONE, 1),
                                         std::move(customEq)));
     dispenserTick(w, dispPos, w.getBlock(dispPos), rng);

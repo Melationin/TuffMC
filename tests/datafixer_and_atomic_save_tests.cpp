@@ -331,11 +331,11 @@ void testPre118ChunkUpgradeAndDecode(const std::filesystem::path &scratch) {
           "nested chest ItemStack migrated tag/Count to components/count");
   const auto decodedSword = decodeItemStackNbt(sword);
   require(decodedSword.has_value() && decodedSword->components != nullptr &&
-              decodedSword->components->damage == 15 &&
-              decodedSword->components->repairCost == 3 &&
-              decodedSword->components->unbreakable &&
-              decodedSword->components->customName == "Excalibur" &&
-              decodedSword->components->enchantments.at("minecraft:sharpness") == 5,
+              decodedSword->components->damageOrZero() == 15 &&
+              decodedSword->components->get<ComponentId::RepairCost>() && *decodedSword->components->get<ComponentId::RepairCost>() == 3 &&
+              decodedSword->components->isUnbreakable() &&
+              decodedSword->components->customNamePlain() == "Excalibur" &&
+              decodedSword->components->get<ComponentId::Enchantments>() && decodedSword->components->get<ComponentId::Enchantments>()->at("minecraft:sharpness") == 5,
           "upgraded ItemStack decodes cleanly via item_nbt_codec");
 
   const nbt::Tag *ents = decoded.root.value.get("entities");
@@ -454,10 +454,11 @@ void testEntityBlockEntityItemAndPassthrough(const std::filesystem::path &scratc
           "upgraded item updates DataVersion to 4786");
   const auto decodedPotion = decodeItemStackNbt(potionItem);
   require(decodedPotion.has_value() && decodedPotion->components != nullptr &&
-              decodedPotion->components->potionId == "minecraft:healing" &&
-              decodedPotion->components->potionCustomColor == 0xFF00AA &&
-              decodedPotion->components->potionCustomEffects.size() == 1 &&
-              decodedPotion->components->potionCustomEffects[0].effect ==
+              decodedPotion->components->get<ComponentId::PotionContents>() &&
+              decodedPotion->components->get<ComponentId::PotionContents>()->potionId == "minecraft:healing" &&
+              decodedPotion->components->get<ComponentId::PotionContents>()->customColor == 0xFF00AA &&
+              decodedPotion->components->get<ComponentId::PotionContents>()->customEffects.size() == 1 &&
+              decodedPotion->components->get<ComponentId::PotionContents>()->customEffects[0].effect ==
                   MobEffectId::Regeneration,
           "upgraded potion ItemStack round-trips through decodeItemStackNbt");
 

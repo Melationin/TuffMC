@@ -191,25 +191,23 @@ ItemStack Raid::getOminousBannerInstance() {
     items.push_back(std::move(entry));
   }
   ItemComponentData comp;
-  comp.itemName = "block.minecraft.ominous_banner";
-  comp.extraComponents.emplace("minecraft:banner_patterns", std::move(list));
-  comp.extraComponents.emplace("minecraft:rarity",
-                               nbt::Tag::makeString("uncommon"));
+  comp.setItemName("block.minecraft.ominous_banner");
+  comp.setExtra(ComponentId::BannerPatterns, std::move(list));
+  comp.setExtra(ComponentId::Rarity, nbt::Tag::makeString("uncommon"));
   return withItemComponents(ItemStack(Items::WHITE_BANNER, 1), std::move(comp));
 }
 
 bool Raid::isOminousBanner(const ItemStack &stack) {
   if (!stack.is(Items::WHITE_BANNER) || !stack.components)
     return false;
-  if (stack.components->itemName.has_value() &&
-      *stack.components->itemName != "block.minecraft.ominous_banner") {
+  if (const auto in = stack.components->itemNamePlain();
+      in.has_value() && *in != "block.minecraft.ominous_banner") {
     return false;
   }
-  const auto it =
-      stack.components->extraComponents.find("minecraft:banner_patterns");
-  if (it == stack.components->extraComponents.end() || !it->second.isList())
+  const nbt::Tag *bp = stack.components->getExtra(ComponentId::BannerPatterns);
+  if (!bp || !bp->isList())
     return false;
-  const auto &list = it->second.asList();
+  const auto &list = bp->asList();
   const auto &expected = ominousBannerLayers();
   if (list.size() != expected.size())
     return false;

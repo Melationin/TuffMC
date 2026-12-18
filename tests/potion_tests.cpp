@@ -62,13 +62,15 @@ void testMobEffectMetadataAndPotionContents() {
 
   // Custom color, custom name, and nested hidden_effect NBT round-trip.
   ItemComponentData comp;
-  comp.potionId = "minecraft:healing";
-  comp.potionCustomColor = 0x123456;
-  comp.potionCustomName = "custom_elixir";
+  PotionContentsData pc;
+  pc.potionId = "minecraft:healing";
+  pc.customColor = 0x123456;
+  pc.customName = "custom_elixir";
   MobEffectInstance hidden(MobEffectId::Speed, 200, 0, true, false, false);
   MobEffectInstance top(MobEffectId::Speed, 100, 1, false, true, true);
   top.hiddenEffect = std::make_unique<MobEffectInstance>(hidden);
-  comp.potionCustomEffects.push_back(std::move(top));
+  pc.customEffects.push_back(std::move(top));
+  comp.set<ComponentId::PotionContents>(std::move(pc));
   ItemStack custom = withItemComponents(itemStack("minecraft:potion", 1), std::move(comp));
 
   check(!potionIsWaterOnly(custom), "healing + custom effects is not water");
@@ -79,11 +81,13 @@ void testMobEffectMetadataAndPotionContents() {
   const nbt::Tag encoded = encodeItemStackNbt(custom, true);
   const auto decoded = decodeItemStackNbt(encoded);
   check(decoded.has_value() && decoded->components != nullptr, "potion NBT decode");
-  check(decoded->components->potionId == "minecraft:healing", "NBT potion id");
-  check(decoded->components->potionCustomColor == 0x123456, "NBT custom_color");
-  check(decoded->components->potionCustomName == "custom_elixir", "NBT custom_name");
-  check(decoded->components->potionCustomEffects.size() == 1, "NBT custom_effects count");
-  const auto &rt = decoded->components->potionCustomEffects[0];
+  const auto *dpc = decoded->components->get<ComponentId::PotionContents>();
+  check(dpc != nullptr, "NBT potion_contents present");
+  check(dpc->potionId == "minecraft:healing", "NBT potion id");
+  check(dpc->customColor == 0x123456, "NBT custom_color");
+  check(dpc->customName == "custom_elixir", "NBT custom_name");
+  check(dpc->customEffects.size() == 1, "NBT custom_effects count");
+  const auto &rt = dpc->customEffects[0];
   check(rt.effect == MobEffectId::Speed && rt.amplifier == 1 && rt.duration == 100 &&
             !rt.ambient && rt.visible && rt.showIcon && rt.hiddenEffect != nullptr &&
             rt.hiddenEffect->duration == 200 && rt.hiddenEffect->ambient &&
@@ -396,11 +400,13 @@ void testDrinkingPotionScaleAndAttribution() {
   for (const auto &[scale, expected] :
        {std::pair{0.0f, 1}, std::pair{0.5f, 50}, std::pair{1.0f, 101}}) {
     ItemComponentData components;
-    components.potionId = "minecraft:harming";
-    components.potionCustomEffects.emplace_back(MobEffectId::Speed, 101, 0);
-    components.potionCustomEffects.emplace_back(MobEffectId::NightVision, -1, 0);
-    components.extraComponents.emplace("minecraft:potion_duration_scale",
-                                        nbt::Tag::makeFloat(scale));
+    PotionContentsData pc;
+    pc.potionId = "minecraft:harming";
+    pc.customEffects.emplace_back(MobEffectId::Speed, 101, 0);
+    pc.customEffects.emplace_back(MobEffectId::NightVision, -1, 0);
+    components.set<ComponentId::PotionContents>(std::move(pc));
+    components.setExtra(ComponentId::PotionDurationScale,
+                        nbt::Tag::makeFloat(scale));
     ItemStack potion = withItemComponents(itemStack(Items::POTION), std::move(components));
     if (scale == 1.0f)
       potion = withRemovedItemComponent(std::move(potion), "minecraft:potion_duration_scale");
@@ -430,12 +436,14 @@ void testSplashPreservesDuplicatesAndDerivesIcons() {
   world.addEntity(target);
 
   ItemComponentData components;
-  components.potionId = "minecraft:healing";
-  components.potionCustomEffects = {
+  PotionContentsData pc;
+  pc.potionId = "minecraft:healing";
+  pc.customEffects = {
       potionByName("healing")->effects.front(),
       {MobEffectId::Speed, 200, 0, false, false, true},
       {MobEffectId::Strength, 200, 0, false, true, false},
   };
+  components.set<ComponentId::PotionContents>(std::move(pc));
   Splash splash(withItemComponents(itemStack(Items::SPLASH_POTION), std::move(components)));
   splash.setPos(feet);
   splash.onHitPotion(world, target.get(), feet);
@@ -458,23 +466,28 @@ void testPotionBrewingAndBrewingStand() {
 
   check(PotionBrewing::hasMix(water, wart), "water + nether_wart valid");
   const ItemStack awkward = PotionBrewing::mix(wart, water);
-  check(awkward.components && awkward.components->potionId == "minecraft:awkward",
+  auto potionIdOf = [](const ItemStack &s) -> std::string_view {
+    if (!s.components) return {};
+    const auto *p = s.components->get<ComponentId::PotionContents>();
+    return p ? std::string_view(p->potionId) : std::string_view{};
+  };
+  check(potionIdOf(awkward) == "minecraft:awkward",
         "water + nether_wart -> awkward");
 
   check(PotionBrewing::hasMix(awkward, breeze), "awkward + breeze_rod valid");
   const ItemStack wind = PotionBrewing::mix(breeze, awkward);
-  check(wind.components && wind.components->potionId == "minecraft:wind_charged",
+  check(potionIdOf(wind) == "minecraft:wind_charged",
         "awkward + breeze_rod -> wind_charged");
-  check(PotionBrewing::mix(breeze, water).components->potionId == "minecraft:mundane",
+  check(potionIdOf(PotionBrewing::mix(breeze, water)) == "minecraft:mundane",
         "water + breeze_rod -> mundane");
 
   const ItemStack splashWind = PotionBrewing::mix(gunpowder, wind);
   check(splashWind.id() == "minecraft:splash_potion" &&
-            splashWind.components->potionId == "minecraft:wind_charged",
+            potionIdOf(splashWind) == "minecraft:wind_charged",
         "gunpowder converts to splash_potion");
   const ItemStack lingWind = PotionBrewing::mix(breath, splashWind);
   check(lingWind.id() == "minecraft:lingering_potion" &&
-            lingWind.components->potionId == "minecraft:wind_charged",
+            potionIdOf(lingWind) == "minecraft:wind_charged",
         "dragon_breath converts to lingering_potion");
   check(PotionBrewing::isBrewingFuel(powder), "blaze_powder is brewing_fuel");
 
@@ -515,7 +528,7 @@ void testPotionBrewingAndBrewingStand() {
 
   check(stand->brewTime == 0, "brew completes at 400 ticks");
   check(stand->getItem(0).id() == "minecraft:lingering_potion" &&
-            stand->getItem(0).components->potionId == "minecraft:awkward",
+            potionIdOf(stand->getItem(0)) == "minecraft:awkward",
         "splash_potion brewed to lingering_potion");
   // S3C-P1-8: consuming the last dragon_breath shrinks before querying item
   // remainder (resolves to AIR), so slot 3 empties with no extra glass bottle.

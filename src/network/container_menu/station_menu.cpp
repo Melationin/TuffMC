@@ -195,22 +195,24 @@ std::string anvilHoverName(const ItemStack &st) {
   if (st.empty())
     return {};
   if (st.components) {
-    if (st.components->customName && !st.components->customName->empty())
-      return *st.components->customName;
-    if (st.components->writtenBookContent &&
-        !isBlankAnvilText(st.components->writtenBookContent->title)) {
-      return st.components->writtenBookContent->title;
+    if (const auto cn = st.components->customNamePlain(); cn && !cn->empty())
+      return *cn;
+    if (const auto *wb = st.components->get<ComponentId::WrittenBookContent>();
+        wb && !isBlankAnvilText(wb->title)) {
+      return wb->title;
     }
-    if (st.components->itemName && !st.components->itemName->empty())
-      return *st.components->itemName;
+    if (const auto in = st.components->itemNamePlain(); in && !in->empty())
+      return *in;
   }
   return formatDefaultItemDisplayName(st.id());
 }
 
 int repairCostOf(const ItemStack &st) {
-  if (st.empty() || !st.components || !st.components->repairCost)
+  const auto *rc = st.components ? st.components->get<ComponentId::RepairCost>()
+                                 : nullptr;
+  if (st.empty() || !rc)
     return 0;
-  return std::max(0, *st.components->repairCost);
+  return std::max(0, *rc);
 }
 
 int calculateIncreasedRepairCost(int baseCost) {
@@ -224,8 +226,10 @@ enchantmentsForCrafting(const ItemStack &st) {
   static const std::map<std::string, int> kEmpty;
   if (!EnchantmentHelper::canStoreEnchantments(st) || !st.components)
     return kEmpty;
-  return st.is(Items::ENCHANTED_BOOK) ? st.components->storedEnchantments
-                                      : st.components->enchantments;
+  const auto *m = st.is(Items::ENCHANTED_BOOK)
+                      ? st.components->get<ComponentId::StoredEnchantments>()
+                      : st.components->get<ComponentId::Enchantments>();
+  return m ? *m : kEmpty;
 }
 
 ItemStack setItemEnchantmentsForCrafting(ItemStack st,
@@ -234,18 +238,25 @@ ItemStack setItemEnchantmentsForCrafting(ItemStack st,
     return st;
   ItemComponentData comp =
       st.components ? *st.components : ItemComponentData{};
-  if (st.is(Items::ENCHANTED_BOOK))
-    comp.storedEnchantments = std::move(enchs);
-  else
-    comp.enchantments = std::move(enchs);
+  if (st.is(Items::ENCHANTED_BOOK)) {
+    if (enchs.empty())
+      comp.clear(ComponentId::StoredEnchantments);
+    else
+      comp.set<ComponentId::StoredEnchantments>(std::move(enchs));
+  } else {
+    if (enchs.empty())
+      comp.clear(ComponentId::Enchantments);
+    else
+      comp.set<ComponentId::Enchantments>(std::move(enchs));
+  }
   return withItemComponents(std::move(st), std::move(comp));
 }
 
 ItemStack removeItemCustomName(ItemStack st) {
-  if (st.empty() || !st.components || !st.components->customName)
+  if (st.empty() || !st.components || !st.components->customNameTag())
     return st;
   ItemComponentData comp = *st.components;
-  comp.customName.reset();
+  comp.clear(ComponentId::CustomName);
   return withItemComponents(std::move(st), std::move(comp));
 }
 
@@ -263,24 +274,31 @@ ItemStack grindstoneRemoveNonCurses(ItemStack item) {
   ItemComponentData comp =
       item.components ? *item.components : ItemComponentData{};
   if (item.is(Items::ENCHANTED_BOOK) && kept.empty()) {
-    comp.storedEnchantments.clear();
-    comp.enchantments.clear();
-    comp.repairCost.reset();
+    comp.clear(ComponentId::StoredEnchantments);
+    comp.clear(ComponentId::Enchantments);
+    comp.clear(ComponentId::RepairCost);
     return withItemComponents(itemStack(Items::BOOK, item.count),
                               std::move(comp));
   }
-  if (item.is(Items::ENCHANTED_BOOK))
-    comp.storedEnchantments = kept;
-  else
-    comp.enchantments = kept;
+  if (item.is(Items::ENCHANTED_BOOK)) {
+    if (kept.empty())
+      comp.clear(ComponentId::StoredEnchantments);
+    else
+      comp.set<ComponentId::StoredEnchantments>(kept);
+  } else {
+    if (kept.empty())
+      comp.clear(ComponentId::Enchantments);
+    else
+      comp.set<ComponentId::Enchantments>(kept);
+  }
 
   int repairCost = 0;
   for (std::size_t i = 0; i < kept.size(); ++i)
     repairCost = calculateIncreasedRepairCost(repairCost);
   if (repairCost > 0)
-    comp.repairCost = repairCost;
+    comp.set<ComponentId::RepairCost>(repairCost);
   else
-    comp.repairCost.reset();
+    comp.clear(ComponentId::RepairCost);
   return withItemComponents(std::move(item), std::move(comp));
 }
 
@@ -378,9 +396,9 @@ std::optional<std::string_view> loomDyeColorName(const ItemStack &st) {
   if (st.empty())
     return std::nullopt;
   if (st.components) {
-    if (auto it = st.components->extraComponents.find("minecraft:dye");
-        it != st.components->extraComponents.end() && it->second.isString()) {
-      std::string_view col = it->second.asStringView();
+    if (const nbt::Tag *dyeTag = st.components->getExtra(ComponentId::Dye);
+        dyeTag && dyeTag->isString()) {
+      std::string_view col = dyeTag->asStringView();
       if (col.starts_with("minecraft:"))
         col.remove_prefix(10);
       for (const auto &m : kLoomDyes) {
@@ -402,18 +420,17 @@ std::vector<std::string> loomPatternsForItem(const ItemStack &st) {
   if (st.empty())
     return {};
   if (st.components) {
-    if (auto it = st.components->extraComponents.find(
-            "minecraft:provides_banner_patterns");
-        it != st.components->extraComponents.end()) {
-      if (it->second.isString() && !it->second.asStringView().empty()) {
-        std::string_view s = it->second.asStringView();
+    if (const nbt::Tag *pbp =
+            st.components->getExtra(ComponentId::ProvidesBannerPatterns)) {
+      if (pbp->isString() && !pbp->asStringView().empty()) {
+        std::string_view s = pbp->asStringView();
         if (s.starts_with('#'))
           s.remove_prefix(1);
         if (s.find("pattern_item/") == std::string_view::npos)
           return {canonicalName(std::string(s))};
-      } else if (it->second.isList()) {
+      } else if (pbp->isList()) {
         std::vector<std::string> out;
-        for (const nbt::Tag &e : it->second.asList()) {
+        for (const nbt::Tag &e : pbp->asList()) {
           if (e.isString() && !e.asStringView().empty())
             out.push_back(canonicalName(std::string(e.asStringView())));
         }
@@ -444,10 +461,10 @@ loomSelectablePatternsFor(const ItemStack &patternStack) {
 std::size_t bannerLayerCount(const ItemStack &st) {
   if (st.empty() || !st.components)
     return 0;
-  auto it = st.components->extraComponents.find("minecraft:banner_patterns");
-  if (it == st.components->extraComponents.end() || !it->second.isList())
+  const nbt::Tag *bp = st.components->getExtra(ComponentId::BannerPatterns);
+  if (!bp || !bp->isList())
     return 0;
-  return it->second.asList().size();
+  return bp->asList().size();
 }
 
 void finalizeStationResult(World &world, StationMenuKind kind,
@@ -495,11 +512,11 @@ bool isLoomPatternItem(const ItemStack &st) {
 std::optional<int> mapIdOfStack(const ItemStack &st) {
   if (st.empty() || !st.components)
     return std::nullopt;
-  if (st.components->mapId)
-    return st.components->mapId;
-  if (auto it = st.components->extraComponents.find("minecraft:map_id");
-      it != st.components->extraComponents.end() && it->second.isInteger()) {
-    return static_cast<int>(it->second.asNumber());
+  if (const auto *mid = st.components->get<ComponentId::MapId>())
+    return *mid;
+  if (const nbt::Tag *midTag = st.components->getExtra(ComponentId::MapId);
+      midTag && midTag->isInteger()) {
+    return static_cast<int>(midTag->asNumber());
   }
   return std::nullopt;
 }
@@ -790,8 +807,10 @@ void Session::containerButtonClick(Reader &in) {
   ItemComponentData nextData =
       enchanted.components ? *enchanted.components : ItemComponentData{};
   if (EnchantmentHelper::canStoreEnchantments(enchanted)) {
-    auto &enchantments = enchanted.is(Items::ENCHANTED_BOOK)
-                             ? nextData.storedEnchantments : nextData.enchantments;
+    auto &enchantments =
+        enchanted.is(Items::ENCHANTED_BOOK)
+            ? nextData.getOrEmplace<ComponentId::StoredEnchantments>()
+            : nextData.getOrEmplace<ComponentId::Enchantments>();
     for (const auto &inst : chosen) {
       auto &level = enchantments[std::string(inst.spec->id)];
       level = std::max(level, inst.level);
@@ -1409,8 +1428,10 @@ void Session::updateAnvilResult() {
       result = withItemCustomName(std::move(result),
                                   *openContainer_->anvilItemName);
     }
-  } else if (input.components && input.components->customName &&
-             !input.components->customName->empty()) {
+  } else if (const auto inputCn = input.components
+                                      ? input.components->customNamePlain()
+                                      : std::optional<std::string>{};
+             inputCn && !inputCn->empty()) {
     namingCost = 1;
     price += namingCost;
     result = removeItemCustomName(std::move(result));
@@ -1443,9 +1464,9 @@ void Session::updateAnvilResult() {
     ItemComponentData comp =
         result.components ? *result.components : ItemComponentData{};
     if (baseCost > 0)
-      comp.repairCost = baseCost;
+      comp.set<ComponentId::RepairCost>(baseCost);
     else
-      comp.repairCost.reset();
+      comp.clear(ComponentId::RepairCost);
     result = withItemComponents(std::move(result), std::move(comp));
   }
 
@@ -1494,8 +1515,12 @@ void Session::updateGrindstoneResult() {
     ItemComponentData comp =
         merged.components ? *merged.components : ItemComponentData{};
     if (merged.item() && durability != merged.item()->maxDamage())
-      comp.maxDamage = durability;
-    comp.damage = std::max(durability - remaining, 0);
+      comp.set<ComponentId::MaxDamage>(durability);
+    const int newDmg = std::max(durability - remaining, 0);
+    if (newDmg > 0)
+      comp.set<ComponentId::Damage>(newDmg);
+    else
+      comp.clear(ComponentId::Damage);
     merged = withItemComponents(std::move(merged), std::move(comp));
   }
   std::map<std::string, int> mergedEnchants = enchantmentsForCrafting(merged);
@@ -1577,15 +1602,15 @@ void Session::setupLoomResultSlot(std::string_view patternId) {
       ItemComponentData comp =
           result.components ? *result.components : ItemComponentData{};
       nbt::Tag listTag = nbt::Tag::makeList(10);
-      if (auto it = comp.extraComponents.find("minecraft:banner_patterns");
-          it != comp.extraComponents.end() && it->second.isList()) {
-        listTag = it->second;
+      if (const nbt::Tag *bp = comp.getExtra(ComponentId::BannerPatterns);
+          bp && bp->isList()) {
+        listTag = *bp;
       }
       nbt::Tag layer = nbt_util::compoundTag();
       nbt_util::putTag(layer, "pattern", nbt_util::strTag(patternId));
       nbt_util::putTag(layer, "color", nbt_util::strTag(*colorName));
       listTag.asList().push_back(std::move(layer));
-      comp.extraComponents["minecraft:banner_patterns"] = std::move(listTag);
+      comp.setExtra(ComponentId::BannerPatterns, std::move(listTag));
       result = withItemComponents(std::move(result), std::move(comp));
     }
   }
@@ -1672,8 +1697,7 @@ void Session::updateCartographyResult() {
     result.count = 1;
     ItemComponentData comp =
         result.components ? *result.components : ItemComponentData{};
-    comp.extraComponents["minecraft:map_post_processing"] =
-        nbt_util::int32Tag(1);
+    comp.setExtra(ComponentId::MapPostProcessing, nbt_util::int32Tag(1));
     openContainer_->stationSlots[2] =
         withItemComponents(std::move(result), std::move(comp));
   } else if (additionalStack.is(Items::GLASS_PANE) && !mapData->locked) {
@@ -1681,18 +1705,16 @@ void Session::updateCartographyResult() {
     result.count = 1;
     ItemComponentData comp =
         result.components ? *result.components : ItemComponentData{};
-    comp.extraComponents["minecraft:map_post_processing"] =
-        nbt_util::int32Tag(0);
+    comp.setExtra(ComponentId::MapPostProcessing, nbt_util::int32Tag(0));
     openContainer_->stationSlots[2] =
         withItemComponents(std::move(result), std::move(comp));
   } else if (additionalStack.is(Items::MAP)) {
     ItemStack result = mapStack;
     result.count = 2;
     if (result.components &&
-        result.components->extraComponents.contains(
-            "minecraft:map_post_processing")) {
+        result.components->has(ComponentId::MapPostProcessing)) {
       ItemComponentData comp = *result.components;
-      comp.extraComponents.erase("minecraft:map_post_processing");
+      comp.clear(ComponentId::MapPostProcessing);
       result = withItemComponents(std::move(result), std::move(comp));
     }
     openContainer_->stationSlots[2] = std::move(result);
@@ -1889,8 +1911,7 @@ void Session::handleStationResultPickup(MenuClickContext &ctx, int buttonNum) {
       openContainer_->stationSlots[static_cast<std::size_t>(rSlot)];
   const bool allocatesNewMap =
       ctx.stationKind == StationMenuKind::Cartography && preview.components &&
-      preview.components->extraComponents.contains(
-          "minecraft:map_post_processing");
+      preview.components->has(ComponentId::MapPostProcessing);
   const bool canHold =
       carriedItem_.empty() ||
       (!allocatesNewMap && carriedItem_.isSameItemSameComponents(preview) &&
@@ -1964,8 +1985,7 @@ void Session::handleStationResultQuickMove(MenuClickContext &ctx) {
       break;
     const bool allocatesNewMap =
         ctx.stationKind == StationMenuKind::Cartography && preview.components &&
-        preview.components->extraComponents.contains(
-            "minecraft:map_post_processing");
+        preview.components->has(ComponentId::MapPostProcessing);
     if (allocatesNewMap) {
       bool hasEmptySlot = false;
       for (int s = ctx.externalCount; s < ctx.totalSlots; ++s) {

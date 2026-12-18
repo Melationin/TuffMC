@@ -99,10 +99,8 @@ bool hasPotionContentsData(const ItemStack &stack) noexcept {
       !stack.components) {
     return false;
   }
-  return !stack.components->potionId.empty() ||
-         stack.components->potionCustomColor.has_value() ||
-         !stack.components->potionCustomEffects.empty() ||
-         stack.components->potionCustomName.has_value();
+  const auto *pc = stack.components->get<ComponentId::PotionContents>();
+  return pc && !pc->empty();
 }
 
 MobEffectInstance scaleArrowEffectDuration(const MobEffectInstance &eff,
@@ -135,18 +133,18 @@ std::optional<std::string> chickenVariantFromEggStack(const ItemStack &stack) {
     return std::nullopt;
   }
   if (stack.components) {
-    const auto it =
-        stack.components->extraComponents.find("minecraft:chicken/variant");
-    if (it != stack.components->extraComponents.end()) {
-      if (it->second.isString()) {
-        std::string v(it->second.asStringView());
+    const nbt::Tag *tag =
+        stack.components->getExtra(ComponentId::ChickenVariant);
+    if (tag) {
+      if (tag->isString()) {
+        std::string v(tag->asStringView());
         if (!v.empty()) {
           if (v.find(':') == std::string::npos)
             v.insert(0, "minecraft:");
           return v;
         }
-      } else if (it->second.isInteger()) {
-        switch (it->second.asNumber()) {
+      } else if (tag->isInteger()) {
+        switch (tag->asNumber()) {
         case 0:
           return std::string("minecraft:cold");
         case 1:
@@ -840,13 +838,12 @@ float Arrow::potionDurationScale() const noexcept {
   if (itemIsComponentRemoved(stack, "minecraft:potion_duration_scale"))
     return 1.0f;
   if (stack.components) {
-    const auto it = stack.components->extraComponents.find(
-        "minecraft:potion_duration_scale");
-    if (it != stack.components->extraComponents.end() &&
-        it->second.isNumeric()) {
-      const double v = it->second.isInteger()
-                           ? static_cast<double>(it->second.asNumber())
-                           : it->second.asReal();
+    const nbt::Tag *tag =
+        stack.components->getExtra(ComponentId::PotionDurationScale);
+    if (tag && tag->isNumeric()) {
+      const double v = tag->isInteger()
+                           ? static_cast<double>(tag->asNumber())
+                           : tag->asReal();
       if (std::isfinite(v) && v >= 0.0)
         return static_cast<float>(v);
     }
@@ -896,14 +893,14 @@ void Arrow::addEffect(MobEffectInstance effect) {
       updated.components ? *updated.components : ItemComponentData{};
   if (updated.empty() || updated.is(Items::ARROW)) {
     updated = itemStack(Items::TIPPED_ARROW, 1);
-    if (comp.extraComponents.find("minecraft:potion_duration_scale") ==
-        comp.extraComponents.end()) {
-      comp.extraComponents["minecraft:potion_duration_scale"] =
-          nbt::Tag::makeFloat(1.0f);
+    if (!comp.getExtra(ComponentId::PotionDurationScale)) {
+      comp.setExtra(ComponentId::PotionDurationScale,
+                    nbt::Tag::makeFloat(1.0f));
     }
   }
-  std::erase(comp.removedComponents, "minecraft:potion_contents");
-  comp.potionCustomEffects.push_back(std::move(effect));
+  comp.unmarkRemoved(ComponentId::PotionContents);
+  comp.getOrEmplace<ComponentId::PotionContents>().customEffects.push_back(
+      std::move(effect));
   updated = withItemComponents(std::move(updated), std::move(comp));
   AbstractArrow::setPickupItemStack(std::move(updated));
   refreshPotionStateFromPickupStack(false);
@@ -1011,7 +1008,9 @@ void ThrownTrident::refreshTridentEnchantState() {
   if (src && !src->empty()) {
     loyalty = static_cast<std::uint8_t>(
         std::clamp(src->enchantmentLevel("minecraft:loyalty"), 0, 127));
-    foil = src->components && !src->components->enchantments.empty();
+    const auto *ench =
+        src->components ? src->components->get<ComponentId::Enchantments>() : nullptr;
+    foil = ench && !ench->empty();
   } else {
     loyalty = 0;
     foil = false;
@@ -2485,8 +2484,8 @@ void FireworkRocketEntity::initFromStack(World &world, const ItemStack &stack) {
   item.count = 1;
   int flightCount = 1;
   if (!itemIsComponentRemoved(item, "minecraft:fireworks")) {
-    if (item.components && item.components->fireworks)
-      flightCount += item.components->fireworks->flightDuration;
+    if (const auto *fw = item.components ? item.components->get<ComponentId::Fireworks>() : nullptr)
+      flightCount += fw->flightDuration;
     else if (item.is(Items::FIREWORK_ROCKET))
       flightCount += FireworksData{}.flightDuration;
   }
@@ -2544,20 +2543,19 @@ void FireworkRocketEntity::onHitEntity(World &world, const EntityHitResult &hit)
 
 void FireworkRocketEntity::onHitBlock(World &world, const BlockHitResult &hit) {
   Projectile::onHitBlock(world, hit);
-  if (item.components && item.components->fireworks &&
-      !item.components->fireworks->explosions.empty()) {
+  if (const auto *fw = item.components ? item.components->get<ComponentId::Fireworks>() : nullptr;
+      fw && !fw->explosions.empty()) {
     explode(world);
   }
 }
 
 void FireworkRocketEntity::dealExplosionDamage(World &world) {
-  if (!item.components || !item.components->fireworks ||
-      item.components->fireworks->explosions.empty()) {
+  const auto *fw = item.components ? item.components->get<ComponentId::Fireworks>() : nullptr;
+  if (!fw || fw->explosions.empty()) {
     return;
   }
   const float damageAmount =
-      5.0f +
-      static_cast<float>(item.components->fireworks->explosions.size()) * 2.0f;
+      5.0f + static_cast<float>(fw->explosions.size()) * 2.0f;
   DamageSource src = DamageSource::fromKind(DamageKind::Explosion,
                                             getOwner(world), this, position);
   // Matches DamageTypeTagsProvider.java:81,95-99: DamageTypes.FIREWORKS is

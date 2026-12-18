@@ -305,8 +305,8 @@ bool Mooshroom::interact(World &world, ServerPlayer &player) {
                    1);
     if (suspicious) {
       ItemComponentData data;
-      data.extraComponents.emplace("minecraft:suspicious_stew_effects",
-                                   std::move(*stewEffects_));
+      data.setExtra(ComponentId::SuspiciousStewEffects,
+                    std::move(*stewEffects_));
       stew = withItemComponents(std::move(stew), std::move(data));
       stewEffects_.reset();
     }

@@ -690,9 +690,9 @@ void testUseCooldownOnUseOn(const ProtocolData &data) {
     const nbt::Tag tag = encodeItemStackNbt(axe, true);
     const auto nbtBack = decodeItemStackNbt(tag);
     require(nbtBack.has_value() && nbtBack->components &&
-                nbtBack->components->useCooldown.has_value() &&
-                nbtBack->components->useCooldown->seconds == 1.0f &&
-                nbtBack->components->useCooldown->cooldownGroup ==
+                nbtBack->components->get<ComponentId::UseCooldown>() != nullptr &&
+                nbtBack->components->get<ComponentId::UseCooldown>()->seconds == 1.0f &&
+                nbtBack->components->get<ComponentId::UseCooldown>()->cooldownGroup ==
                     std::optional<std::string>("minecraft:axe_cd"),
             "use_cooldown NBT codec round-trip");
 

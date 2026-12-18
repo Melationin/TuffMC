@@ -2595,15 +2595,30 @@ int main(int argc, char **argv) {
       (argc >= 3) ? std::filesystem::path(argv[2])
                   : std::filesystem::path("assets/loot26_1");
 
+  auto findFromParents = [](const std::filesystem::path &rel,
+                            const char *sentinel) -> std::filesystem::path {
+    std::error_code ec;
+    std::filesystem::path cur = std::filesystem::current_path(ec);
+    for (int i = 0; i < 6 && !cur.empty(); ++i) {
+      const auto cand = cur / rel;
+      if (std::filesystem::exists(cand / sentinel, ec))
+        return cand;
+      const auto parent = cur.parent_path();
+      if (parent == cur)
+        break;
+      cur = parent;
+    }
+    return {};
+  };
   if (!std::filesystem::exists(worldgenDir / "structure_nbt")) {
-    const std::filesystem::path fallback("/home/zhddsj/cpp/redstone-cpp/assets/worldgen26_1");
-    if (std::filesystem::exists(fallback / "structure_nbt"))
-      worldgenDir = fallback;
+    if (auto found = findFromParents("assets/worldgen26_1", "structure_nbt");
+        !found.empty())
+      worldgenDir = std::move(found);
   }
   if (!std::filesystem::exists(lootDir / "chests")) {
-    const std::filesystem::path fallback("/home/zhddsj/cpp/redstone-cpp/assets/loot26_1");
-    if (std::filesystem::exists(fallback / "chests"))
-      lootDir = fallback;
+    if (auto found = findFromParents("assets/loot26_1", "chests");
+        !found.empty())
+      lootDir = std::move(found);
   }
 
   if (!std::filesystem::exists(worldgenDir / "structure_nbt") ||

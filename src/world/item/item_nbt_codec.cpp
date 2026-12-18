@@ -110,21 +110,21 @@ nbt::Tag encodeEffectDetails(const MobEffectInstance &effect) {
 }
 
 /// 编码 `minecraft:potion_contents` 复合标签。
-nbt::Tag encodePotionContents(const ItemComponentData &c) {
+nbt::Tag encodePotionContents(const PotionContentsData &p) {
   nbt::Tag pot = nbt_util::compoundTag();
-  if (!c.potionId.empty())
-    nbt_util::putTag(pot, "potion", nbt_util::strTag(c.potionId));
-  if (c.potionCustomColor)
-    nbt_util::putTag(pot, "custom_color", nbt_util::int32Tag(*c.potionCustomColor));
-  if (!c.potionCustomEffects.empty()) {
+  if (!p.potionId.empty())
+    nbt_util::putTag(pot, "potion", nbt_util::strTag(p.potionId));
+  if (p.customColor)
+    nbt_util::putTag(pot, "custom_color", nbt_util::int32Tag(*p.customColor));
+  if (!p.customEffects.empty()) {
     nbt::Tag list = nbt::Tag::makeList(10);
     auto &elems = list.asList();
-    for (const MobEffectInstance &eff : c.potionCustomEffects)
+    for (const MobEffectInstance &eff : p.customEffects)
       elems.push_back(encodeEffectDetails(eff));
     nbt_util::putTag(pot, "custom_effects", std::move(list));
   }
-  if (c.potionCustomName)
-    nbt_util::putTag(pot, "custom_name", nbt_util::strTag(*c.potionCustomName));
+  if (p.customName)
+    nbt_util::putTag(pot, "custom_name", nbt_util::strTag(*p.customName));
   return pot;
 }
 
@@ -220,28 +220,32 @@ ComponentDecodeError decodeStackList(const nbt::Tag &listTag,
 /// 解码 `minecraft:potion_contents`，支持旧版直接以字符串表示药水 ID 的形式。
 void decodePotionContents(const nbt::Tag &val, ItemComponentData &data) {
   if (val.isString()) {
-    data.potionId = canonicalId(val.asStringView());
+    PotionContentsData p;
+    p.potionId = canonicalId(val.asStringView());
+    data.set<ComponentId::PotionContents>(std::move(p));
     return;
   }
   if (!val.isCompound())
     return;
+  PotionContentsData p;
   if (const nbt::Tag *pot = nbt_util::getField(val, "potion");
       pot && pot->isString()) {
-    data.potionId = canonicalId(pot->asStringView());
+    p.potionId = canonicalId(pot->asStringView());
   }
   if (auto color = nbt_util::getInt(val, "custom_color"))
-    data.potionCustomColor = static_cast<std::int32_t>(*color);
+    p.customColor = static_cast<std::int32_t>(*color);
   if (const nbt::Tag *effects = nbt_util::getField(val, "custom_effects");
       effects && effects->isList()) {
     for (const nbt::Tag &entry : effects->asList()) {
       if (auto inst = codec::NbtCodec<MobEffectInstance>::decode(entry))
-        data.potionCustomEffects.push_back(std::move(inst.value()));
+        p.customEffects.push_back(std::move(inst.value()));
     }
   }
   if (const nbt::Tag *name = nbt_util::getField(val, "custom_name");
       name && name->isString()) {
-    data.potionCustomName = name->asString();
+    p.customName = name->asString();
   }
+  data.set<ComponentId::PotionContents>(std::move(p));
 }
 
 ComponentDecodeError decodeContainerContents(const nbt::Tag &listTag,
@@ -315,117 +319,83 @@ bool acceptsStringOrCompoundTag(const nbt::Tag &val) {
 bool acceptsCompoundTag(const nbt::Tag &val) { return val.isCompound(); }
 
 void encodeMaxStackSizeNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (c.maxStackSize)
-    nbt_util::putTag(compOut, "minecraft:max_stack_size",
-                     nbt_util::int32Tag(*c.maxStackSize));
+  if (const auto *v = c.get<ComponentId::MaxStackSize>())
+    nbt_util::putTag(compOut, "minecraft:max_stack_size", nbt_util::int32Tag(*v));
 }
 void decodeMaxStackSizeNbt(const nbt::Tag &val, ItemComponentData &out) {
   if (isNumericTag(val))
-    out.maxStackSize = std::clamp(static_cast<int>(val.asNumber()), 1, 99);
+    out.set<ComponentId::MaxStackSize>(
+        std::clamp(static_cast<int>(val.asNumber()), 1, 99));
 }
 
 void encodeMaxDamageNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (c.maxDamage)
-    nbt_util::putTag(compOut, "minecraft:max_damage",
-                     nbt_util::int32Tag(*c.maxDamage));
+  if (const auto *v = c.get<ComponentId::MaxDamage>())
+    nbt_util::putTag(compOut, "minecraft:max_damage", nbt_util::int32Tag(*v));
 }
 void decodeMaxDamageNbt(const nbt::Tag &val, ItemComponentData &out) {
-  out.maxDamage = static_cast<int>(
-      std::clamp<std::int64_t>(val.asNumber(), 0, std::numeric_limits<int>::max()));
+  out.set<ComponentId::MaxDamage>(static_cast<int>(std::clamp<std::int64_t>(
+      val.asNumber(), 0, std::numeric_limits<int>::max())));
 }
 
 void encodeDamageNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (c.damage > 0 || c.hasExplicitDamage)
+  if (const auto *v = c.get<ComponentId::Damage>())
     nbt_util::putTag(compOut, "minecraft:damage",
-                     nbt_util::int32Tag(std::max(0, c.damage)));
+                     nbt_util::int32Tag(std::max(0, *v)));
 }
 void decodeDamageNbt(const nbt::Tag &val, ItemComponentData &out) {
-  out.damage = static_cast<int>(
-      std::clamp<std::int64_t>(val.asNumber(), 0, std::numeric_limits<int>::max()));
-  out.hasExplicitDamage = true;
+  out.set<ComponentId::Damage>(static_cast<int>(std::clamp<std::int64_t>(
+      val.asNumber(), 0, std::numeric_limits<int>::max())));
 }
 
 void encodeUnbreakableNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (c.unbreakable)
+  if (c.has(ComponentId::Unbreakable))
     nbt_util::putTag(compOut, "minecraft:unbreakable", nbt_util::compoundTag());
 }
 void decodeUnbreakableNbt(const nbt::Tag &, ItemComponentData &out) {
-  // 现状语义（迁移前即如此）：不校验 Tag 类型，任何取值都视为已设置。
-  out.unbreakable = true;
+  out.set<ComponentId::Unbreakable>(UnitComponent{});
 }
 
 bool acceptsTextComponentTag(const nbt::Tag &val) {
   return val.isString() || val.isCompound() || val.isList();
 }
 
-void appendPlainText(const nbt::Tag &tag, std::string &text, int depth = 0) {
-  if (depth >= 64)
-    return;
-  if (tag.isString()) {
-    text.append(tag.asStringView());
-  } else if (tag.isList()) {
-    for (const nbt::Tag &entry : tag.asList())
-      appendPlainText(unwrapListElement(entry), text, depth + 1);
-  } else if (tag.isCompound()) {
-    for (std::string_view key : {"text", "fallback", "translate", "selector",
-                                 "keybind", "nbt"}) {
-      if (auto value = nbt_util::getString(tag, key)) {
-        text.append(*value);
-        break;
-      }
-    }
-    if (const nbt::Tag *extra = tag.get("extra"); extra && extra->isList())
-      appendPlainText(*extra, text, depth + 1);
-  }
-}
-
 std::string plainText(const nbt::Tag &tag) {
-  std::string text;
-  appendPlainText(tag, text);
-  return text;
+  return ItemComponentData::extractPlainText(tag);
 }
 
 void encodeCustomNameNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (c.customNameTag)
-    nbt_util::putTag(compOut, "minecraft:custom_name", *c.customNameTag);
-  else if (c.customName)
-    nbt_util::putTag(compOut, "minecraft:custom_name",
-                     nbt_util::strTag(*c.customName));
+  if (const nbt::Tag *tag = c.get<ComponentId::CustomName>())
+    nbt_util::putTag(compOut, "minecraft:custom_name", *tag);
 }
 void decodeCustomNameNbt(const nbt::Tag &val, ItemComponentData &out) {
-  out.customName = plainText(val);
-  out.customNameTag = val.isString() ? std::nullopt : std::optional<nbt::Tag>{val};
+  out.set<ComponentId::CustomName>(val);
 }
 
 void encodeItemNameNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (c.itemNameTag)
-    nbt_util::putTag(compOut, "minecraft:item_name", *c.itemNameTag);
-  else if (c.itemName)
-    nbt_util::putTag(compOut, "minecraft:item_name", nbt_util::strTag(*c.itemName));
+  if (const nbt::Tag *tag = c.get<ComponentId::ItemName>())
+    nbt_util::putTag(compOut, "minecraft:item_name", *tag);
 }
 void decodeItemNameNbt(const nbt::Tag &val, ItemComponentData &out) {
-  out.itemName = plainText(val);
-  out.itemNameTag = val.isString() ? std::nullopt : std::optional<nbt::Tag>{val};
+  out.set<ComponentId::ItemName>(val);
 }
 
 void encodeRepairCostNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (c.repairCost)
-    nbt_util::putTag(compOut, "minecraft:repair_cost",
-                     nbt_util::int32Tag(*c.repairCost));
+  if (const auto *v = c.get<ComponentId::RepairCost>())
+    nbt_util::putTag(compOut, "minecraft:repair_cost", nbt_util::int32Tag(*v));
 }
 void decodeRepairCostNbt(const nbt::Tag &val, ItemComponentData &out) {
   if (isNumericTag(val))
-    out.repairCost = static_cast<int>(val.asNumber());
+    out.set<ComponentId::RepairCost>(static_cast<int>(val.asNumber()));
 }
 
 void encodeEnchantmentsNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (c.enchantments.empty() &&
-      !c.explicitEmptyComponents.contains("minecraft:enchantments"))
+  const auto *enchs = c.get<ComponentId::Enchantments>();
+  if (!enchs)
     return;
-  nbt::Tag enchs = nbt_util::compoundTag();
-  for (const auto &[eid, lvl] : c.enchantments)
-    nbt_util::putTag(enchs, eid, nbt_util::int32Tag(lvl));
-  nbt_util::putTag(compOut, "minecraft:enchantments", std::move(enchs));
+  nbt::Tag out = nbt_util::compoundTag();
+  for (const auto &[eid, lvl] : *enchs)
+    nbt_util::putTag(out, eid, nbt_util::int32Tag(lvl));
+  nbt_util::putTag(compOut, "minecraft:enchantments", std::move(out));
 }
 
 void decodeEnchantmentLevel(std::map<std::string, int> &levels,
@@ -437,145 +407,140 @@ void decodeEnchantmentLevel(std::map<std::string, int> &levels,
 void decodeEnchantmentsNbt(const nbt::Tag &val, ItemComponentData &out) {
   if (!val.isCompound())
     return;
+  EnchantmentMap enchs;
   for (const auto &[ek, ev] : val.asCompound()) {
-    // 历史存档兼容（迁移前 items.cpp:695-703 的同一分支，必须保留）：旧格式把等级表
-    // 嵌在 `levels` 复合标签里，26.1 已改为扁平的「附魔 ID -> 等级」映射。
     if (ek == "levels" && ev.isCompound()) {
       for (const auto &[lek, lev] : ev.asCompound())
-        decodeEnchantmentLevel(out.enchantments, lek, lev);
+        decodeEnchantmentLevel(enchs, lek, lev);
     } else {
-      decodeEnchantmentLevel(out.enchantments, ek, ev);
+      decodeEnchantmentLevel(enchs, ek, ev);
     }
   }
-  if (out.enchantments.empty())
-    out.explicitEmptyComponents.emplace("minecraft:enchantments");
+  out.set<ComponentId::Enchantments>(std::move(enchs));
 }
 
 void encodeStoredEnchantmentsNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (c.storedEnchantments.empty() &&
-      !c.explicitEmptyComponents.contains("minecraft:stored_enchantments"))
+  const auto *enchs = c.get<ComponentId::StoredEnchantments>();
+  if (!enchs)
     return;
-  nbt::Tag enchs = nbt_util::compoundTag();
-  for (const auto &[eid, lvl] : c.storedEnchantments)
-    nbt_util::putTag(enchs, eid, nbt_util::int32Tag(lvl));
-  nbt_util::putTag(compOut, "minecraft:stored_enchantments", std::move(enchs));
+  nbt::Tag out = nbt_util::compoundTag();
+  for (const auto &[eid, lvl] : *enchs)
+    nbt_util::putTag(out, eid, nbt_util::int32Tag(lvl));
+  nbt_util::putTag(compOut, "minecraft:stored_enchantments", std::move(out));
 }
 void decodeStoredEnchantmentsNbt(const nbt::Tag &val, ItemComponentData &out) {
   if (!val.isCompound())
     return;
+  EnchantmentMap enchs;
   for (const auto &[ek, ev] : val.asCompound())
-    decodeEnchantmentLevel(out.storedEnchantments, ek, ev);
-  if (out.storedEnchantments.empty())
-    out.explicitEmptyComponents.emplace("minecraft:stored_enchantments");
+    decodeEnchantmentLevel(enchs, ek, ev);
+  out.set<ComponentId::StoredEnchantments>(std::move(enchs));
 }
 
 void encodeBlockStateNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (c.blockState.empty() &&
-      !c.explicitEmptyComponents.contains("minecraft:block_state"))
+  const auto *bs = c.get<ComponentId::BlockState>();
+  if (!bs)
     return;
-  nbt::Tag bs = nbt_util::compoundTag();
-  for (const auto &[k, v] : c.blockState)
-    nbt_util::putTag(bs, k, nbt_util::strTag(v));
-  nbt_util::putTag(compOut, "minecraft:block_state", std::move(bs));
+  nbt::Tag out = nbt_util::compoundTag();
+  for (const auto &[k, v] : *bs)
+    nbt_util::putTag(out, k, nbt_util::strTag(v));
+  nbt_util::putTag(compOut, "minecraft:block_state", std::move(out));
 }
 void decodeBlockStateNbt(const nbt::Tag &val, ItemComponentData &out) {
   if (!val.isCompound())
     return;
+  BlockStateMap bs;
   for (const auto &[pk, pv] : val.asCompound()) {
     if (pv.isString())
-      out.blockState[pk] = pv.asString();
+      bs[pk] = pv.asString();
   }
-  if (out.blockState.empty())
-    out.explicitEmptyComponents.emplace("minecraft:block_state");
+  out.set<ComponentId::BlockState>(std::move(bs));
 }
 
 void encodePotionContentsNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (c.potionId.empty() && !c.potionCustomColor &&
-      c.potionCustomEffects.empty() && !c.potionCustomName &&
-      !c.explicitEmptyComponents.contains("minecraft:potion_contents"))
+  const auto *p = c.get<ComponentId::PotionContents>();
+  if (!p)
     return;
-  nbt_util::putTag(compOut, "minecraft:potion_contents", encodePotionContents(c));
+  nbt_util::putTag(compOut, "minecraft:potion_contents", encodePotionContents(*p));
 }
 void decodePotionContentsNbt(const nbt::Tag &val, ItemComponentData &out) {
   decodePotionContents(val, out);
-  if (val.isCompound() && out.potionId.empty() && !out.potionCustomColor &&
-      out.potionCustomEffects.empty() && !out.potionCustomName) {
-    out.explicitEmptyComponents.emplace("minecraft:potion_contents");
-  }
 }
 
 void encodeDyedColorNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (c.dyedColor)
+  if (const auto *v = c.get<ComponentId::DyedColor>())
     nbt_util::putTag(compOut, "minecraft:dyed_color",
-                     nbt_util::int32Tag(static_cast<std::int32_t>(*c.dyedColor)));
+                     nbt_util::int32Tag(static_cast<std::int32_t>(*v)));
 }
 void decodeDyedColorNbt(const nbt::Tag &val, ItemComponentData &out) {
   if (isNumericTag(val)) {
-    out.dyedColor = static_cast<std::uint32_t>(val.asNumber());
+    out.set<ComponentId::DyedColor>(static_cast<std::uint32_t>(val.asNumber()));
     return;
   }
-  // 26.1 同时存在 `{rgb:Int}` 复合写法（旧存档/Schema 两种形式都要能读）。
   if (val.isCompound()) {
     if (auto rgb = nbt_util::getInt(val, "rgb"))
-      out.dyedColor = static_cast<std::uint32_t>(*rgb);
+      out.set<ComponentId::DyedColor>(static_cast<std::uint32_t>(*rgb));
   }
 }
 
 void encodeContainerNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (c.containerItems.empty() &&
-      !c.explicitEmptyComponents.contains("minecraft:container"))
+  const auto *items = c.get<ComponentId::Container>();
+  if (!items)
     return;
   nbt::Tag list = nbt::Tag::makeList(10);
   auto &elems = list.asList();
-  for (int i = 0; i < static_cast<int>(c.containerItems.size()); ++i) {
-    if (c.containerItems[static_cast<std::size_t>(i)].empty())
+  for (int i = 0; i < static_cast<int>(items->size()); ++i) {
+    if ((*items)[static_cast<std::size_t>(i)].empty())
       continue;
     nbt::Tag entry = nbt_util::compoundTag();
     nbt_util::putTag(entry, "slot", nbt_util::int32Tag(i));
     nbt_util::putTag(entry, "item",
                      codec::NbtCodec<ItemStack>::encode(
-                         c.containerItems[static_cast<std::size_t>(i)]));
+                         (*items)[static_cast<std::size_t>(i)]));
     elems.push_back(std::move(entry));
   }
   nbt_util::putTag(compOut, "minecraft:container", std::move(list));
 }
 ComponentDecodeError decodeContainerNbt(const nbt::Tag &val,
                                         ItemComponentData &out) {
-  const auto error = decodeContainerContents(val, out.containerItems);
-  if (!error && out.containerItems.empty())
-    out.explicitEmptyComponents.emplace("minecraft:container");
+  ItemStackList items;
+  const auto error = decodeContainerContents(val, items);
+  if (!error)
+    out.set<ComponentId::Container>(std::move(items));
   return error;
 }
 
 void encodeBundleContentsNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (c.bundleContents.empty() &&
-      !c.explicitEmptyComponents.contains("minecraft:bundle_contents"))
+  const auto *items = c.get<ComponentId::BundleContents>();
+  if (!items)
     return;
   nbt::Tag list;
-  encodeStackList(list, c.bundleContents);
+  encodeStackList(list, *items);
   nbt_util::putTag(compOut, "minecraft:bundle_contents", std::move(list));
 }
 ComponentDecodeError decodeBundleContentsNbt(const nbt::Tag &val,
                                              ItemComponentData &out) {
-  const auto error = decodeStackList(val, out.bundleContents);
-  if (!error && out.bundleContents.empty())
-    out.explicitEmptyComponents.emplace("minecraft:bundle_contents");
+  ItemStackList items;
+  const auto error = decodeStackList(val, items);
+  if (!error)
+    out.set<ComponentId::BundleContents>(std::move(items));
   return error;
 }
 
 void encodeChargedProjectilesNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (c.chargedProjectiles.empty() &&
-      !c.explicitEmptyComponents.contains("minecraft:charged_projectiles"))
+  const auto *items = c.get<ComponentId::ChargedProjectiles>();
+  if (!items)
     return;
   nbt::Tag list;
-  encodeStackList(list, c.chargedProjectiles);
+  encodeStackList(list, *items);
   nbt_util::putTag(compOut, "minecraft:charged_projectiles", std::move(list));
 }
 ComponentDecodeError decodeChargedProjectilesNbt(const nbt::Tag &val,
                                                  ItemComponentData &out) {
-  const auto error = decodeStackList(val, out.chargedProjectiles);
-  if (!error && out.chargedProjectiles.empty())
-    out.explicitEmptyComponents.emplace("minecraft:charged_projectiles");
+  ItemStackList items;
+  const auto error = decodeStackList(val, items);
+  if (!error)
+    out.set<ComponentId::ChargedProjectiles>(std::move(items));
   return error;
 }
 
@@ -651,7 +616,6 @@ FilterableTags decodeFilterableTags(const nbt::Tag &tag) {
 std::optional<std::string> decodeBookString(const nbt::Tag &tag) {
   if (tag.isString())
     return tag.asString();
-  // Older saves also put literal text components in string fields.
   if (auto text = nbt_util::getString(tag, "text"))
     return std::string(*text);
   return std::nullopt;
@@ -704,31 +668,31 @@ void decodeFireworkExplosionTag(const nbt::Tag &val,
 }
 
 void encodeMapIdNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (c.mapId)
-    nbt_util::putTag(compOut, "minecraft:map_id", nbt_util::int32Tag(*c.mapId));
+  if (const auto *v = c.get<ComponentId::MapId>())
+    nbt_util::putTag(compOut, "minecraft:map_id", nbt_util::int32Tag(*v));
 }
 void decodeMapIdNbt(const nbt::Tag &val, ItemComponentData &out) {
   if (isNumericTag(val))
-    out.mapId = static_cast<int>(val.asNumber());
+    out.set<ComponentId::MapId>(static_cast<int>(val.asNumber()));
 }
 
 void encodeWritableBookNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  const std::size_t limit =
-      std::min<std::size_t>(100, std::max(c.writableBookPages.size(),
-                                         c.writableBookFilteredPages.size()));
-  if (limit == 0 &&
-      !c.explicitEmptyComponents.contains("minecraft:writable_book_content"))
+  const auto *wb = c.get<ComponentId::WritableBookContent>();
+  if (!wb)
     return;
+  const std::size_t limit =
+      std::min<std::size_t>(100, std::max(wb->pages.size(),
+                                          wb->filteredPages.size()));
   nbt::Tag book = nbt_util::compoundTag();
   nbt::Tag pages = nbt::Tag::makeList(10);
   auto &pageList = pages.asList();
   pageList.reserve(limit);
   for (std::size_t i = 0; i < limit; ++i) {
-    const std::string_view raw = i < c.writableBookPages.size()
-                                     ? std::string_view(c.writableBookPages[i])
+    const std::string_view raw = i < wb->pages.size()
+                                     ? std::string_view(wb->pages[i])
                                      : std::string_view{};
     pageList.push_back(encodeFilterableString(
-        raw, optionalPageAt(c.writableBookFilteredPages, i)));
+        raw, optionalPageAt(wb->filteredPages, i)));
   }
   nbt_util::putTag(book, "pages", std::move(pages));
   nbt_util::putTag(compOut, "minecraft:writable_book_content", std::move(book));
@@ -736,33 +700,33 @@ void encodeWritableBookNbt(const ItemComponentData &c, nbt::Tag &compOut) {
 void decodeWritableBookNbt(const nbt::Tag &val, ItemComponentData &out) {
   if (!val.isCompound())
     return;
+  WritableBookContent wb;
   if (const nbt::Tag *pages = nbt_util::getField(val, "pages");
       pages && pages->isList()) {
     for (const nbt::Tag &entry : pages->asList()) {
-      if (out.writableBookPages.size() >= 100)
+      if (wb.pages.size() >= 100)
         break;
       const auto [raw, filtered] = decodeFilterableTags(unwrapListElement(entry));
       if (auto text = decodeBookString(raw)) {
-        const std::size_t index = out.writableBookPages.size();
-        out.writableBookPages.push_back(std::move(*text));
+        const std::size_t index = wb.pages.size();
+        wb.pages.push_back(std::move(*text));
         if (filtered) {
           if (auto filteredText = decodeBookString(*filtered))
-            setOptionalPage(out.writableBookFilteredPages, index,
-                            std::move(*filteredText));
+            setOptionalPage(wb.filteredPages, index, std::move(*filteredText));
         }
       }
     }
   }
-  if (!out.writableBookFilteredPages.empty())
-    out.writableBookFilteredPages.resize(out.writableBookPages.size());
-  if (out.writableBookPages.empty())
-    out.explicitEmptyComponents.emplace("minecraft:writable_book_content");
+  if (!wb.filteredPages.empty())
+    wb.filteredPages.resize(wb.pages.size());
+  out.set<ComponentId::WritableBookContent>(std::move(wb));
 }
 
 void encodeWrittenBookNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (!c.writtenBookContent)
+  const auto *wbPtr = c.get<ComponentId::WrittenBookContent>();
+  if (!wbPtr)
     return;
-  const WrittenBookContent &wb = *c.writtenBookContent;
+  const WrittenBookContent &wb = *wbPtr;
   nbt::Tag tag = nbt_util::compoundTag();
   const std::string *filteredTitle = wb.filteredTitle ? &*wb.filteredTitle : nullptr;
   nbt_util::putTag(tag, "title", encodeFilterableString(wb.title, filteredTitle));
@@ -823,28 +787,29 @@ void decodeWrittenBookNbt(const nbt::Tag &val, ItemComponentData &out) {
   if (!wb.filteredPageTags.empty())
     wb.filteredPageTags.resize(wb.pages.size());
   wb.resolved = nbt_util::getBool(val, "resolved").value_or(false);
-  out.writtenBookContent = std::move(wb);
+  out.set<ComponentId::WrittenBookContent>(std::move(wb));
 }
 
 void encodeInstrumentNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  const auto direct = c.extraComponents.find("minecraft:instrument");
-  if (direct != c.extraComponents.end() && direct->second.isCompound())
-    nbt_util::putTag(compOut, "minecraft:instrument", direct->second);
-  else if (c.instrumentId && !c.instrumentId->empty())
-    nbt_util::putTag(compOut, "minecraft:instrument",
-                     nbt_util::strTag(*c.instrumentId));
+  if (const nbt::Tag *direct = c.getExtra(ComponentId::Instrument);
+      direct && direct->isCompound())
+    nbt_util::putTag(compOut, "minecraft:instrument", *direct);
+  else if (const std::string *inst = c.get<ComponentId::Instrument>();
+           inst && !inst->empty())
+    nbt_util::putTag(compOut, "minecraft:instrument", nbt_util::strTag(*inst));
 }
 void decodeInstrumentNbt(const nbt::Tag &val, ItemComponentData &out) {
   if (val.isCompound())
-    out.extraComponents.insert_or_assign("minecraft:instrument", val);
+    out.setExtra(ComponentId::Instrument, val);
   else if (!val.asStringView().empty())
-    out.instrumentId = canonicalId(val.asStringView());
+    out.set<ComponentId::Instrument>(canonicalId(val.asStringView()));
 }
 
 void encodeLodestoneTrackerNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (!c.lodestoneTracker)
+  const auto *ltPtr = c.get<ComponentId::LodestoneTracker>();
+  if (!ltPtr)
     return;
-  const LodestoneTracker &lt = *c.lodestoneTracker;
+  const LodestoneTracker &lt = *ltPtr;
   nbt::Tag tag = nbt_util::compoundTag();
   if (lt.target) {
     nbt::Tag target = nbt_util::compoundTag();
@@ -884,26 +849,27 @@ void decodeLodestoneTrackerNbt(const nbt::Tag &val, ItemComponentData &out) {
     lt.target = std::move(gp);
   }
   lt.tracked = nbt_util::getBool(val, "tracked").value_or(true);
-  out.lodestoneTracker = std::move(lt);
+  out.set<ComponentId::LodestoneTracker>(std::move(lt));
 }
 
 void encodeFireworkExplosionNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (c.fireworkExplosion)
+  if (const auto *exp = c.get<ComponentId::FireworkExplosion>())
     nbt_util::putTag(compOut, "minecraft:firework_explosion",
-                     encodeFireworkExplosionTag(*c.fireworkExplosion));
+                     encodeFireworkExplosionTag(*exp));
 }
 void decodeFireworkExplosionNbt(const nbt::Tag &val, ItemComponentData &out) {
   if (!val.isCompound())
     return;
   FireworkExplosionData exp;
   decodeFireworkExplosionTag(val, exp);
-  out.fireworkExplosion = std::move(exp);
+  out.set<ComponentId::FireworkExplosion>(std::move(exp));
 }
 
 void encodeFireworksNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (!c.fireworks)
+  const auto *fwPtr = c.get<ComponentId::Fireworks>();
+  if (!fwPtr)
     return;
-  const FireworksData &fw = *c.fireworks;
+  const FireworksData &fw = *fwPtr;
   nbt::Tag tag = nbt_util::compoundTag();
   nbt_util::putTag(tag, "flight_duration",
                    nbt_util::byteTag(static_cast<std::int8_t>(fw.flightDuration)));
@@ -941,18 +907,18 @@ void decodeFireworksNbt(const nbt::Tag &val, ItemComponentData &out) {
       fw.explosions.push_back(std::move(exp));
     }
   }
-  out.fireworks = std::move(fw);
+  out.set<ComponentId::Fireworks>(std::move(fw));
 }
 
 void encodeUseCooldownNbt(const ItemComponentData &c, nbt::Tag &compOut) {
-  if (!c.useCooldown || !std::isfinite(c.useCooldown->seconds) ||
-      c.useCooldown->seconds <= 0.0f)
+  const auto *cd = c.get<ComponentId::UseCooldown>();
+  if (!cd || !std::isfinite(cd->seconds) || cd->seconds <= 0.0f)
     return;
   nbt::Tag tag = nbt_util::compoundTag();
-  nbt_util::putTag(tag, "seconds", nbt::Tag::makeFloat(c.useCooldown->seconds));
-  if (c.useCooldown->cooldownGroup && !c.useCooldown->cooldownGroup->empty()) {
+  nbt_util::putTag(tag, "seconds", nbt::Tag::makeFloat(cd->seconds));
+  if (cd->cooldownGroup && !cd->cooldownGroup->empty()) {
     nbt_util::putTag(tag, "cooldown_group",
-                     nbt_util::strTag(*c.useCooldown->cooldownGroup));
+                     nbt_util::strTag(*cd->cooldownGroup));
   }
   nbt_util::putTag(compOut, "minecraft:use_cooldown", std::move(tag));
 }
@@ -971,7 +937,7 @@ void decodeUseCooldownNbt(const nbt::Tag &val, ItemComponentData &out) {
       group && !group->empty()) {
     cd.cooldownGroup = canonicalId(*group);
   }
-  out.useCooldown = std::move(cd);
+  out.set<ComponentId::UseCooldown>(std::move(cd));
 }
 
 /// 26.1 DataComponent -> NBT 键描述表（23 项）。顺序即写盘顺序，新组件一律追加到表尾。
@@ -1023,9 +989,6 @@ constexpr std::array<ComponentNbtCodecEntry, 23> kComponentNbtTable{{
      decodeComponentValue<decodeUseCooldownNbt>},
 }};
 
-/// 按 `components` 复合标签中的单个组件分发到描述表；`!minecraft:<id>` 进入
-/// `removedComponents`（对齐 26.1 `DataComponentPatch.PatchKey`），未建模组件原样
-/// 保留到 `extraComponents`，避免往返丢失 26.1 尚未建模的 DataComponent。
 ComponentDecodeError decodeComponentEntry(const std::string &rawKey,
                                           const nbt::Tag &val,
                                           ItemComponentData &data) {
@@ -1042,7 +1005,7 @@ ComponentDecodeError decodeComponentEntry(const std::string &rawKey,
     if (!compound)
       return codec::CodecError{CodecErrorCode::InvalidValue,
                                "custom data is not an SNBT compound"};
-    data.extraComponents.emplace(key, std::move(*compound));
+    data.setExtra(ComponentId::CustomData, std::move(*compound));
     return std::nullopt;
   }
   for (const ComponentNbtCodecEntry &entry : kComponentNbtTable) {
@@ -1052,8 +1015,7 @@ ComponentDecodeError decodeComponentEntry(const std::string &rawKey,
       return entry.decode(val, data);
     break;
   }
-  // 未命中表、或 Tag 类型不被该组件接受：原样保留，往返不丢失。
-  data.extraComponents.emplace(key, val);
+  data.setExtra(key, val);
   return std::nullopt;
 }
 
@@ -1072,30 +1034,24 @@ StackDecodeResult decodeStackComponents(ItemStack stack,
       withItemComponents(std::move(stack), std::move(data)));
 }
 
-/// 依次调用描述表的 encode 项，再补写未被已建模组件覆盖的 `extraComponents`，
-/// 最后写出可持久化的 `removedComponents` 为 `"!minecraft:<id>": {}`。
 nbt::Tag encodeComponents(const ItemComponentData &c) {
   nbt::Tag comp = nbt_util::compoundTag();
   for (const ComponentNbtCodecEntry &entry : kComponentNbtTable) {
     if (!c.isComponentRemoved(entry.nbtKey))
       entry.encode(c, comp);
   }
-  // 未建模组件只在没有同名已建模值且未被显式移除时回写，保证已建模组件优先且不产生重复键。
-  for (const auto &[k, v] : c.extraComponents) {
+  c.forEachExtra([&](std::string_view k, const nbt::Tag &v) {
     if (!comp.contains(k) && !c.isComponentRemoved(k))
-      nbt_util::putTag(comp, k, v);
-  }
-  for (const std::string &removedId : c.removedComponents) {
-    std::string_view sv = removedId;
-    if (!sv.empty() && sv.front() == '!')
-      sv.remove_prefix(1);
-    const std::string canon = canonicalId(sv);
-    if (canon.empty() || !isItemComponentPersistent(canon))
-      continue;
+      nbt_util::putTag(comp, std::string(k), v);
+  });
+  c.forEachRemoved([&](std::string_view removedId) {
+    if (removedId.empty() || !isItemComponentPersistent(removedId))
+      return;
+    const std::string canon = canonicalId(removedId);
     const std::string removedKey = "!" + canon;
     if (!comp.contains(canon) && !comp.contains(removedKey))
       nbt_util::putTag(comp, removedKey, nbt_util::compoundTag());
-  }
+  });
   return comp;
 }
 

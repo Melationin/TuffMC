@@ -1472,7 +1472,7 @@ void Entity::setLeashedTo(Entity &holder, bool sendPacket) {
   if (leashData_.has_value()) {
     oldHolder = leashData_->leashHolder.lock();
   } else {
-    leashData_.emplace();
+    leashData_ = LeashData{};
   }
   leashData_->leashHolder = holder.weak_from_this();
   leashData_->delayedLeashUuid.reset();

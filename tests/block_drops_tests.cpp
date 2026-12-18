@@ -194,7 +194,7 @@ void testExperienceSuppression() {
     ItemStack silk = itemStack("minecraft:diamond_pickaxe", 1);
     auto silkComponents =
         std::make_shared<ItemComponentData>();
-    silkComponents->enchantments["minecraft:silk_touch"] = 1;
+    silkComponents->getOrEmplace<ComponentId::Enchantments>()["minecraft:silk_touch"] = 1;
     silk.components = silkComponents;
     Blocks::DIAMOND_ORE.spawnAfterBreak(world, pos,
                                         Blocks::DIAMOND_ORE.defaultState(),
@@ -532,7 +532,7 @@ void testRemovedEnchantmentsComponentDoesNotSuppressXp() {
   const Pos pos{4, 64, 4};
   ItemStack pick = itemStack("minecraft:diamond_pickaxe", 1);
   auto comp = std::make_shared<ItemComponentData>();
-  comp->enchantments["minecraft:silk_touch"] = 1;
+  comp->getOrEmplace<ComponentId::Enchantments>()["minecraft:silk_touch"] = 1;
   comp->markComponentRemoved("minecraft:enchantments");
   pick.components = comp;
   world.random.setSeed(0x12345);
