@@ -1,4 +1,4 @@
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/water_animal.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"

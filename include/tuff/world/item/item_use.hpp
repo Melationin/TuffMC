@@ -1,7 +1,8 @@
 #pragma once
 // 物品交互分发接口：定义右键方块交互（useItemOnBlock）、手持右键使用（useItemInAir）、
 // 进食消耗（consumeFoodItem）及对齐原版 UseOnContext 的参数与结果类型。
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
+#include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 
 #include <functional>

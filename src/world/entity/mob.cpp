@@ -1,3 +1,5 @@
+#include "tuff/world/entity/decoration/armor_stand.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/bee.hpp"
 #include "tuff/world/entity/mob/pathfinder_mob.hpp"
@@ -22,6 +24,8 @@
 #include <string_view>
 
 namespace tuff {
+
+Mob::~Mob() = default;
 namespace {
 
 /// 对应 Mth.wrapDegrees：把角度差折叠回 (-180, 180]。

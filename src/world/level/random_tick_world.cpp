@@ -2,7 +2,7 @@
 #include "tuff/world/block/block_eyeblossom.hpp"
 
 #include "tuff/world/entity/living_entity.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/level/spawning/spawn_placement.hpp"
 #include "tuff/world/levelgen/feature.hpp"
 

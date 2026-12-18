@@ -1,4 +1,8 @@
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/decoration/armor_stand.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/item/experience_orb.hpp"
+#include "tuff/world/entity/projectiles.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/decoration/display_entities.hpp"
 #include "tuff/world/entity/mob/ender_dragon.hpp"
 #include "tuff/world/fluid/fluid.hpp"
@@ -15,6 +19,8 @@
 #include <numbers>
 
 namespace tuff {
+
+ServerPlayer::~ServerPlayer() = default;
 
 namespace EnchantmentHelper {
 void applyWindBurst(World &world, LivingEntity &attacker, const ItemStack &weapon);

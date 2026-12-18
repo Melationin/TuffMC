@@ -2,7 +2,7 @@
 #include "tuff/commands/command.hpp"
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"

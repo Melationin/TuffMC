@@ -1,7 +1,7 @@
 #include "tuff/world/entity/ai/pathfinder/swim_node_evaluator.hpp"
 
 #include "tuff/world/block/block.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/level/world.hpp"
 

@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/world/entity/mob/sniffer.hpp"
 // 完整 `World` 的 B5 行为适配特征特化：
 // 提供 `SculkWorldTraits<World>` 与 `MechanismWorldTraits<World>`，将幽匿与
 // 剩余机关/杂项核心模板中的音效、事件、方块实体、PortalShape、实体生成、
@@ -12,8 +13,8 @@
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/sculk_entities.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
-#include "tuff/world/entity/entity.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/entity_base.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/level_effects.hpp"

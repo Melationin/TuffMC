@@ -1,3 +1,4 @@
+#include "tuff/world/entity/item/primed_tnt.hpp"
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/simulation/simple_entity_kernels.hpp"

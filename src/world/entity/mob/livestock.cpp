@@ -1,4 +1,5 @@
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/mob/livestock.hpp"
 #include "tuff/world/entity/ai/goal/animal_goals.hpp"
 #include "tuff/world/entity/ai/goal/common_goals.hpp"
 #include "tuff/world/entity/player.hpp"

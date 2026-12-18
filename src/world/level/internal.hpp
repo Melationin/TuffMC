@@ -12,7 +12,7 @@
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/block/block_tags.hpp"
 #include "tuff/world/block/entity/containers.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
 #include "tuff/world/light/light.hpp"
 #include "tuff/world/block/entity/piston.hpp"

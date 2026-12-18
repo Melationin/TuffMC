@@ -1,4 +1,4 @@
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/pathfinder_mob.hpp"
 #include "tuff/world/entity/ai/goal/common_goals.hpp"
 
 #include <memory>

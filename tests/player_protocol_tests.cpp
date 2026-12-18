@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity.hpp"
 #include "tuff/network/outbox.hpp"
 #include "tuff/network/session.hpp"
 #include "tuff/world/block/entity/containers.hpp"

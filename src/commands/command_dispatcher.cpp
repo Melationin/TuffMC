@@ -1,5 +1,5 @@
 #include "tuff/commands/command.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/level/dimension.hpp"
 #include "tuff/world/level/world.hpp"

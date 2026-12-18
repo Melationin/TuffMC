@@ -4,7 +4,7 @@
 ///
 /// 源码对照：`net.minecraft.world.entity.AreaEffectCloud`。
 
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/item/item.hpp"
 
 #include <ankerl/unordered_dense.h>

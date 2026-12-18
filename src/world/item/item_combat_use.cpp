@@ -1,3 +1,4 @@
+#include "tuff/world/entity/projectiles.hpp"
 #include "tuff/world/item/item_combat_use.hpp"
 
 #include "tuff/world/fluid/fluid.hpp"

@@ -1,5 +1,5 @@
 #include "tuff/world/entity/ai/control/look_control.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 
 #include <cmath>
 #include <numbers>

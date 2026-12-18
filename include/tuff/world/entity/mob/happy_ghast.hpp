@@ -1,9 +1,10 @@
 #pragma once
+#include "tuff/world/entity/mob/ageable_mob.hpp"
 /// @file happy_ghast.hpp
 /// @brief 26.1 快乐恶魂实体（`minecraft:happy_ghast`），对应原版 `net.minecraft.world.entity.animal.happyghast.HappyGhast`。
 
 #include "tuff/world/entity/ai/brain/brain.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 
 #include <cstdint>
 #include <string_view>

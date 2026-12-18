@@ -5,7 +5,7 @@
 
 #include "tuff/world/block/block_eyeblossom.hpp"
 #include "tuff/simulation/blocks/leaves_and_eyeblossom_core.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "world/block/blocks/plant_world_traits.hpp"
 

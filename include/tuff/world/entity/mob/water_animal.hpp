@@ -1,4 +1,6 @@
 #pragma once
+#include "tuff/world/entity/mob/pathfinder_mob.hpp"
+#include "tuff/world/entity/mob/ageable_mob.hpp"
 /// @file water_animal.hpp
 /// @brief 定义水生生物体系（`WaterAnimal`、`AgeableWaterCreature`）。
 

@@ -1,6 +1,6 @@
 #include "tuff/world/level/world_chunk_manager.hpp"
 #include "tuff/world/chunk/atomic_journal.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/levelgen/chunk_generator.hpp"

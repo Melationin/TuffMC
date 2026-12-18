@@ -2,7 +2,7 @@
 
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/block_tags.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/mob/piglin_bartering.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/level/world.hpp"

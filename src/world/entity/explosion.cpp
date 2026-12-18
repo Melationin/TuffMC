@@ -1,3 +1,7 @@
+#include "tuff/world/entity/vehicles.hpp"
+#include "tuff/world/entity/projectile/fireballs.hpp"
+#include "tuff/world/entity/item/primed_tnt.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
 #include "world/entity/internal.hpp"
 #include "tuff/world/block/random_tick.hpp"
 #include "tuff/world/chunk/local_section_cache.hpp"

@@ -1,6 +1,6 @@
 #include "tuff/world/entity/ai/pathfinder/path.hpp"
 
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 
 namespace tuff {
 

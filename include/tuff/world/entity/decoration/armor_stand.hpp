@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/world/entity/living_entity.hpp"
 /// @file armor_stand.hpp
 /// @brief 定义盔甲架实体 `ArmorStand`（`minecraft:armor_stand`）。
 

@@ -4,7 +4,8 @@
 #include "parallel_hashmap/phmap.h"
 #include "tuff/commands/command.hpp"
 #include "tuff/world/block/entity/containers.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
+#include "tuff/world/entity/player.hpp"
 #include "tuff/network/crypto.hpp"
 #include "tuff/network/wire.hpp"
 #include <array>

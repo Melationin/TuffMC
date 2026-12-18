@@ -1,11 +1,12 @@
 #pragma once
+#include "tuff/world/entity/mob/monster.hpp"
 /// @file end_mobs.hpp
 /// @brief 26.1 末地波次 E-1 生物：`Shulker` 与 `Endermite`。
 ///
 /// 源码对照：`net.minecraft.world.entity.monster.Shulker` 与
 /// `net.minecraft.world.entity.monster.Endermite`。
 
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 
 #include <cstdint>
 #include <memory>

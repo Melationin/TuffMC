@@ -1,6 +1,6 @@
 #include "tuff/world/level/gameevent/vibration_system.hpp"
 
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_observers.hpp"

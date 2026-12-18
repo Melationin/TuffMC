@@ -1,11 +1,12 @@
 #pragma once
+#include "tuff/world/entity/mob/monster.hpp"
 /// @file illagers.hpp
 /// @brief 26.1 巡逻者/袭击者与灾厄村民体系：
 ///        `EvokerFangs`、`PatrollingMonster`、`Raider`、`AbstractIllager`、`SpellcasterIllager`、
 ///        `Pillager`、`Vindicator`、`Evoker`、`Vex`、`Illusioner`、`Ravager`。
 
 #include "tuff/world/entity/ai/goal/ranged_and_special_goals.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/item/item.hpp"
 
 #include <array>

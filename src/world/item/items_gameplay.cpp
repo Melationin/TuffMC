@@ -1,7 +1,7 @@
 #include "tuff/world/item/item.hpp"
 #include "world/gameplay_bindings.hpp"
 #include "tuff/world/block/block_tags.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/loot/loot_table.hpp"

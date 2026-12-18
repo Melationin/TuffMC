@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/world/entity/item/falling_block.hpp"
 // 完整 `World` 的 `BuildingWorldTraits<World>` 特化适配器：
 // 将 `tuff_simulation` B2 建筑/装饰/告示牌/铜家族模板内核的支撑面、音效、
 // 游戏事件、流体刻、下落方块实体生成、可替换判定与标签查询转发至 `World` 原生实现。
@@ -7,7 +8,7 @@
 #include "world/block/redstone/world_traits.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/simulation/blocks/common.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world.hpp"

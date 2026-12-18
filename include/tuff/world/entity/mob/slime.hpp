@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/world/entity/mob_base.hpp"
 /// @file slime.hpp
 /// @brief 定义史莱姆家族体系（`Slime`、`MagmaCube`）。
 

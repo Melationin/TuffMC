@@ -1,4 +1,6 @@
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/decoration/hanging.hpp"
+#include "tuff/world/entity/decoration/armor_stand.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/enchantment.hpp"

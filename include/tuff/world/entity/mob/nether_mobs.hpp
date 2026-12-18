@@ -1,4 +1,6 @@
 #pragma once
+#include "tuff/world/entity/mob/ageable_mob.hpp"
+#include "tuff/world/entity/mob/monster.hpp"
 /// @file nether_mobs.hpp
 /// @brief 26.1 下界波次 N-1 生物实体：`Blaze`、`Ghast`、`WitherSkeleton`、`ZombifiedPiglin`、`Hoglin`。
 ///
@@ -8,7 +10,7 @@
 /// `net.minecraft.world.entity.monster.hoglin.{Hoglin,HoglinBase}`。
 
 #include "tuff/world/entity/ai/brain/brain.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/entity/mob/neutral_mob.hpp"
 #include "tuff/world/entity/mob/overworld_monsters.hpp"
 

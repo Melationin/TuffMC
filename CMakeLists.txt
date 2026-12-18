@@ -5,6 +5,20 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(TUFF_USE_PCH "Use precompiled headers to accelerate compilation" ON)
+option(TUFF_FAST_TEST_COMPILE "Compile test driver TUs with -O0 (MSVC /Od) in non-Debug builds while keeping libraries optimized" ON)
+set(TUFF_RELEASE_OPT_LEVEL "O3" CACHE STRING "Optimization level for Release builds on GCC/Clang (O2 or O3)")
+set_property(CACHE TUFF_RELEASE_OPT_LEVEL PROPERTY STRINGS O2 O3)
+if(NOT MSVC)
+  if(TUFF_RELEASE_OPT_LEVEL STREQUAL "O2")
+    string(REGEX REPLACE "(^| )-O3( |$)" "\\1-O2\\2" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
+    string(REGEX REPLACE "(^| )-O3( |$)" "\\1-O2\\2" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
+  elseif(TUFF_RELEASE_OPT_LEVEL STREQUAL "O3")
+    string(REGEX REPLACE "(^| )-O2( |$)" "\\1-O3\\2" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
+    string(REGEX REPLACE "(^| )-O2( |$)" "\\1-O3\\2" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
+  else()
+    message(FATAL_ERROR "TUFF_RELEASE_OPT_LEVEL must be O2 or O3 (got: ${TUFF_RELEASE_OPT_LEVEL})")
+  endif()
+endif()
 option(TUFF_USE_FAST_LINKER "Use mold/lld/gold fast linker when available" ON)
 option(TUFF_USE_CCACHE "Use sccache or ccache compiler launcher when available" ON)
 set(TUFF_MAX_WORLD_HEIGHT 384 CACHE STRING "Compile-time maximum world height in blocks (multiple of 16, 16..1024)")
@@ -473,12 +487,20 @@ if(TUFF_USE_PCH)
     $<$<COMPILE_LANGUAGE:CXX>:<unordered_map>>
     $<$<COMPILE_LANGUAGE:CXX>:<utility>>
     $<$<COMPILE_LANGUAGE:CXX>:<vector>>
+    $<$<COMPILE_LANGUAGE:CXX>:<fstream>>
+    $<$<COMPILE_LANGUAGE:CXX>:<numbers>>
+    $<$<COMPILE_LANGUAGE:CXX>:<set>>
+    $<$<COMPILE_LANGUAGE:CXX>:<sstream>>
+    $<$<COMPILE_LANGUAGE:CXX>:<stdexcept>>
     $<$<COMPILE_LANGUAGE:CXX>:<parallel_hashmap/phmap.h>>
     $<$<COMPILE_LANGUAGE:CXX>:<tuff/core/nbt.hpp>>
     $<$<COMPILE_LANGUAGE:CXX>:<tuff/world/block/block.hpp>>
     $<$<COMPILE_LANGUAGE:CXX>:<tuff/world/level/engine_types.hpp>>
     $<$<COMPILE_LANGUAGE:CXX>:<tuff/world/item/item.hpp>>
-    $<$<COMPILE_LANGUAGE:CXX>:<tuff/world/entity/entity.hpp>>
+    $<$<COMPILE_LANGUAGE:CXX>:<tuff/world/entity/entity_base.hpp>>
+    $<$<COMPILE_LANGUAGE:CXX>:<tuff/world/entity/living_entity.hpp>>
+    $<$<COMPILE_LANGUAGE:CXX>:<tuff/world/entity/player.hpp>>
+    $<$<COMPILE_LANGUAGE:CXX>:<tuff/world/entity/mob_base.hpp>>
     $<$<COMPILE_LANGUAGE:CXX>:<tuff/world/level/world.hpp>>
   )
 endif()
@@ -817,12 +839,16 @@ if(TUFF_BUILD_VANILLA_SERVER)
       <algorithm> <array> <chrono> <cmath> <cstdint> <filesystem>
       <functional> <limits> <map> <memory> <optional> <span>
       <string> <string_view> <unordered_map> <utility> <vector>
+      <fstream> <numbers> <set> <sstream> <stdexcept>
       <parallel_hashmap/phmap.h>
       <tuff/core/nbt.hpp>
       <tuff/world/block/block.hpp>
       <tuff/world/level/engine_types.hpp>
       <tuff/world/item/item.hpp>
-      <tuff/world/entity/entity.hpp>
+      <tuff/world/entity/entity_base.hpp>
+      <tuff/world/entity/living_entity.hpp>
+      <tuff/world/entity/player.hpp>
+      <tuff/world/entity/mob_base.hpp>
       <tuff/world/level/world.hpp>
       <tuff/network/wire.hpp>
     )
@@ -1616,4 +1642,202 @@ if(BUILD_TESTING)
     target_link_libraries(entity_event_and_synched_data_stage1_tests PRIVATE tuff_protocol)
     target_compile_definitions(entity_event_and_synched_data_stage1_tests PRIVATE TUFF_HAVE_PROTOCOL=1)
   endif()
+
+  # Accelerate test suite compilation:
+  # 1) Optional -O0 (/Od) on test driver TUs in non-Debug builds (libraries stay optimized).
+  # 2) Shared PCH anchors reused across compatible test executables via REUSE_FROM.
+  set(_tuff_test_opt_flag "")
+  if(TUFF_FAST_TEST_COMPILE)
+    if(MSVC)
+      set(_tuff_test_opt_flag "$<$<NOT:$<CONFIG:Debug>>:/Od>")
+    else()
+      set(_tuff_test_opt_flag "$<$<NOT:$<CONFIG:Debug>>:-O0>")
+    endif()
+  endif()
+
+  set(_tuff_pch_anchor_src "${CMAKE_CURRENT_BINARY_DIR}/tuff_test_pch_anchor.cpp")
+  if(NOT EXISTS "${_tuff_pch_anchor_src}")
+    file(WRITE "${_tuff_pch_anchor_src}" "// Shared PCH anchor translation unit for test targets.\n")
+  endif()
+
+  if(TUFF_USE_PCH)
+    set(_tuff_test_stl_pch
+      <algorithm> <array> <cassert> <chrono> <cmath> <cstdint> <filesystem>
+      <fstream> <functional> <iostream> <limits> <map> <memory> <numbers>
+      <optional> <set> <span> <sstream> <stdexcept> <string> <string_view>
+      <unordered_map> <utility> <vector>
+    )
+
+    add_library(tuff_test_core_pch OBJECT "${_tuff_pch_anchor_src}")
+    target_link_libraries(tuff_test_core_pch PRIVATE tuff_core tuff_allocator)
+    if(MSVC)
+      target_compile_options(tuff_test_core_pch PRIVATE /UNDEBUG /W4 /utf-8 ${_tuff_test_opt_flag})
+    else()
+      target_compile_options(tuff_test_core_pch PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic ${_tuff_test_opt_flag})
+    endif()
+    target_precompile_headers(tuff_test_core_pch PRIVATE
+      ${_tuff_test_stl_pch}
+      <parallel_hashmap/phmap.h>
+      <tuff/core/nbt.hpp>
+      <tuff/world/block/block.hpp>
+      <tuff/world/level/engine_types.hpp>
+      <tuff/world/item/item.hpp>
+      <tuff/world/entity/entity_base.hpp>
+      <tuff/world/entity/living_entity.hpp>
+      <tuff/world/entity/player.hpp>
+      <tuff/world/entity/mob_base.hpp>
+      <tuff/world/level/world.hpp>
+      <tuff/world/level/world_observers.hpp>
+    )
+
+    add_library(tuff_test_sim_pch OBJECT "${_tuff_pch_anchor_src}")
+    target_link_libraries(tuff_test_sim_pch PRIVATE tuff_simulation tuff_allocator)
+    if(MSVC)
+      target_compile_options(tuff_test_sim_pch PRIVATE /UNDEBUG /W4 /utf-8 ${_tuff_test_opt_flag})
+    else()
+      target_compile_options(tuff_test_sim_pch PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic ${_tuff_test_opt_flag})
+    endif()
+    target_precompile_headers(tuff_test_sim_pch PRIVATE
+      ${_tuff_test_stl_pch}
+      <tuff/world/block/block.hpp>
+      <tuff/world/item/item.hpp>
+      <tuff/simulation/fixed_grid_world.hpp>
+      <tuff/simulation/standard_blocks_pack.hpp>
+    )
+
+    if(TARGET tuff_protocol)
+      add_library(tuff_test_protocol_pch OBJECT "${_tuff_pch_anchor_src}")
+      target_link_libraries(tuff_test_protocol_pch PRIVATE tuff_protocol tuff_allocator)
+      if(MSVC)
+        target_compile_options(tuff_test_protocol_pch PRIVATE /UNDEBUG /W4 /utf-8 ${_tuff_test_opt_flag})
+      else()
+        target_compile_options(tuff_test_protocol_pch PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic ${_tuff_test_opt_flag})
+      endif()
+      target_precompile_headers(tuff_test_protocol_pch PRIVATE
+        ${_tuff_test_stl_pch}
+        <parallel_hashmap/phmap.h>
+        <tuff/core/nbt.hpp>
+        <tuff/world/block/block.hpp>
+        <tuff/world/level/engine_types.hpp>
+        <tuff/world/item/item.hpp>
+        <tuff/world/entity/entity_base.hpp>
+      <tuff/world/entity/living_entity.hpp>
+      <tuff/world/entity/player.hpp>
+      <tuff/world/entity/mob_base.hpp>
+        <tuff/world/level/world.hpp>
+        <tuff/network/wire.hpp>
+      )
+
+      add_library(tuff_test_protocol_have_pch OBJECT "${_tuff_pch_anchor_src}")
+      target_link_libraries(tuff_test_protocol_have_pch PRIVATE tuff_core tuff_protocol tuff_allocator)
+      target_compile_definitions(tuff_test_protocol_have_pch PRIVATE TUFF_HAVE_PROTOCOL=1)
+      if(MSVC)
+        target_compile_options(tuff_test_protocol_have_pch PRIVATE /UNDEBUG /W4 /utf-8 ${_tuff_test_opt_flag})
+      else()
+        target_compile_options(tuff_test_protocol_have_pch PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic ${_tuff_test_opt_flag})
+      endif()
+      target_precompile_headers(tuff_test_protocol_have_pch PRIVATE
+        ${_tuff_test_stl_pch}
+        <parallel_hashmap/phmap.h>
+        <tuff/core/nbt.hpp>
+        <tuff/world/block/block.hpp>
+        <tuff/world/level/engine_types.hpp>
+        <tuff/world/item/item.hpp>
+        <tuff/world/entity/entity_base.hpp>
+      <tuff/world/entity/living_entity.hpp>
+      <tuff/world/entity/player.hpp>
+      <tuff/world/entity/mob_base.hpp>
+        <tuff/world/level/world.hpp>
+        <tuff/world/level/world_observers.hpp>
+        <tuff/network/wire.hpp>
+      )
+
+      add_library(tuff_test_protocol_nowarn_pch OBJECT "${_tuff_pch_anchor_src}")
+      target_link_libraries(tuff_test_protocol_nowarn_pch PRIVATE tuff_protocol tuff_allocator)
+      if(MSVC)
+        target_compile_options(tuff_test_protocol_nowarn_pch PRIVATE /UNDEBUG /utf-8 ${_tuff_test_opt_flag})
+      else()
+        target_compile_options(tuff_test_protocol_nowarn_pch PRIVATE -UNDEBUG ${_tuff_test_opt_flag})
+      endif()
+      target_precompile_headers(tuff_test_protocol_nowarn_pch PRIVATE
+        ${_tuff_test_stl_pch}
+        <parallel_hashmap/phmap.h>
+        <tuff/core/nbt.hpp>
+        <tuff/world/block/block.hpp>
+        <tuff/world/level/engine_types.hpp>
+        <tuff/world/item/item.hpp>
+        <tuff/world/entity/entity_base.hpp>
+      <tuff/world/entity/living_entity.hpp>
+      <tuff/world/entity/player.hpp>
+      <tuff/world/entity/mob_base.hpp>
+        <tuff/world/level/world.hpp>
+        <tuff/network/wire.hpp>
+      )
+    endif()
+  endif()
+
+  get_directory_property(_tuff_all_targets BUILDSYSTEM_TARGETS)
+  foreach(_t IN LISTS _tuff_all_targets)
+    get_target_property(_ttype "${_t}" TYPE)
+    if(NOT _ttype STREQUAL "EXECUTABLE")
+      continue()
+    endif()
+    get_target_property(_tsrcs "${_t}" SOURCES)
+    if(NOT _tsrcs MATCHES "(^|;)tests/")
+      continue()
+    endif()
+    if(_tuff_test_opt_flag)
+      target_compile_options("${_t}" PRIVATE ${_tuff_test_opt_flag})
+    endif()
+    if(NOT TUFF_USE_PCH)
+      continue()
+    endif()
+    get_target_property(_tlibs "${_t}" LINK_LIBRARIES)
+    get_target_property(_topts "${_t}" COMPILE_OPTIONS)
+    get_target_property(_tdefs "${_t}" COMPILE_DEFINITIONS)
+    get_target_property(_tincs "${_t}" INCLUDE_DIRECTORIES)
+    if(NOT _tlibs)
+      set(_tlibs "")
+    endif()
+    if(NOT _topts)
+      set(_topts "")
+    endif()
+    if(NOT _tdefs)
+      set(_tdefs "")
+    endif()
+    if(NOT _tincs)
+      set(_tincs "")
+    endif()
+    # Skip targets with custom include dirs (e.g. PRIVATE src) so PCH flags stay exact.
+    if(_tincs)
+      continue()
+    endif()
+    set(_has_strict_warn FALSE)
+    if(_topts MATCHES "(-Wall|/W4)")
+      set(_has_strict_warn TRUE)
+    endif()
+    set(_has_undebug FALSE)
+    if(_topts MATCHES "(-UNDEBUG|/UNDEBUG)")
+      set(_has_undebug TRUE)
+    endif()
+    if(NOT _has_undebug)
+      continue()
+    endif()
+
+    if(_tdefs STREQUAL "TUFF_HAVE_PROTOCOL=1" AND TARGET tuff_test_protocol_have_pch AND _has_strict_warn)
+      target_precompile_headers("${_t}" REUSE_FROM tuff_test_protocol_have_pch)
+    elseif(NOT _tdefs)
+      if(_tlibs MATCHES "(^|;)tuff_protocol(;|$)" AND TARGET tuff_test_protocol_pch)
+        if(_has_strict_warn)
+          target_precompile_headers("${_t}" REUSE_FROM tuff_test_protocol_pch)
+        else()
+          target_precompile_headers("${_t}" REUSE_FROM tuff_test_protocol_nowarn_pch)
+        endif()
+      elseif(_tlibs MATCHES "(^|;)tuff_core(;|$)" AND _has_strict_warn AND NOT _tlibs MATCHES "(^|;)tuff_simulation(;|$)")
+        target_precompile_headers("${_t}" REUSE_FROM tuff_test_core_pch)
+      elseif(_tlibs MATCHES "(^|;)tuff_simulation(;|$)" AND _has_strict_warn AND NOT _tlibs MATCHES "(^|;)tuff_core(;|$)")
+        target_precompile_headers("${_t}" REUSE_FROM tuff_test_sim_pch)
+      endif()
+    endif()
+  endforeach()
 endif()

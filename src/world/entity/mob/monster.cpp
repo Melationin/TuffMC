@@ -1,4 +1,6 @@
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/villager.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/entity/mob/monster.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/entity/ai/goal/combat_goals.hpp"
 #include "tuff/world/entity/ai/goal/common_goals.hpp"

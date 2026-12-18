@@ -1,6 +1,7 @@
+#include "tuff/world/entity/area_effect_cloud.hpp"
 #include "tuff/world/entity/projectile/thrown_potion.hpp"
 #include "tuff/world/block/block.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/potion.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
