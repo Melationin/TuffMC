@@ -44,10 +44,8 @@ SkyLightPropagator::SkyLightPropagator(
     : owner(light), working(workingChunks), removed(removedChunks),
       sourceHeights(sources), affected(affectedChunks),
       checks(scratchBuffers.checks), checkQueue(scratchBuffers.checkQueue),
-      decreaseQueue(scratchBuffers.decreaseQueue),
-      increaseQueue(scratchBuffers.increaseQueue),
-      currentDecreaseQueue(scratchBuffers.currentDecreaseQueue),
-      currentIncreaseQueue(scratchBuffers.currentIncreaseQueue),
+      decreaseBuckets(scratchBuffers.decreaseBuckets),
+      increaseBuckets(scratchBuffers.increaseBuckets),
       scratch_(scratchBuffers),
       layersByChunk(scratchBuffers.layersByChunk),
       dirtySectionMasks(scratchBuffers.dirtySectionMasks),
@@ -171,7 +169,7 @@ void SkyLightPropagator::seedIncoming(std::uint64_t key,
     return;
   const int minLightY = owner.minBlockSectionY - 1;
   const int maxLightY = owner.minBlockSectionY + owner.blockSectionCount;
-  const bool noPendingDecreases = checkQueue.empty() && decreaseQueue.empty();
+  const bool noPendingDecreases = checkQueue.empty() && decreaseBucketMask_ == 0;
   WorkingLayers *ownLayersPtr = nullptr;
   auto getOwnLayers = [&]() -> WorkingLayers & {
     if (!ownLayersPtr)
@@ -745,29 +743,106 @@ void SkyLightPropagator::applyColumnSource(std::uint64_t key, int localX,
     return;
   const int chunkX = chunk->chunkX;
   const int chunkZ = chunk->chunkZ;
+  const int bx = chunkX * 16 + localX;
+  const int bz = chunkZ * 16 + localZ;
   const int blockMinY = owner.minBlockSectionY * 16;
   const int lightBottom = (owner.minBlockSectionY - 1) * 16;
+  const bool borderZ0 = localZ == 0;
+  const bool borderZ15 = localZ == 15;
+  const bool borderX0 = localX == 0;
+  const bool borderX15 = localX == 15;
+  const bool isChunkBorder = borderZ0 || borderZ15 || borderX0 || borderX15;
+
+  const auto ineligibleBorderDirs = [&](int secY) -> std::uint8_t {
+    if (!isChunkBorder)
+      return 0;
+    std::uint8_t mask = 0;
+    if (borderZ0 && isSectionStoredEligible(chunkX, secY, chunkZ - 1))
+      mask |= static_cast<std::uint8_t>(1u << 2);
+    if (borderZ15 && isSectionStoredEligible(chunkX, secY, chunkZ + 1))
+      mask |= static_cast<std::uint8_t>(1u << 3);
+    if (borderX0 && isSectionStoredEligible(chunkX - 1, secY, chunkZ))
+      mask |= static_cast<std::uint8_t>(1u << 4);
+    if (borderX15 && isSectionStoredEligible(chunkX + 1, secY, chunkZ))
+      mask |= static_cast<std::uint8_t>(1u << 5);
+    return mask;
+  };
+
   if (newSource > oldSource) {
     const int oldFirst = oldSource == blockMinY - 1 ? lightBottom : oldSource;
-    for (int y = oldFirst; y < newSource; ++y) {
-      const LightPos position{chunkX * 16 + localX, y,
-                              chunkZ * 16 + localZ};
-      const int oldLevel = storedLevel(position);
-      if (oldLevel > 0) {
-        setStoredLevel(position, 0);
-        enqueueDecrease(position, static_cast<std::uint8_t>(oldLevel), 63);
+    const int minSecY = oldFirst >> 4;
+    const int maxSecY = (newSource - 1) >> 4;
+    for (int secY = minSecY; secY <= maxSecY; ++secY) {
+      const int yLo = std::max(oldFirst, secY * 16);
+      const int yHi = std::min(newSource, (secY + 1) * 16);
+      if (storageReady && !eligibleHere(chunkX, secY, chunkZ)) {
+        const std::uint8_t borderDirs = ineligibleBorderDirs(secY);
+        if (borderDirs == 0)
+          continue;
+        const int oldLevel = storedLevel({bx, yLo, bz});
+        if (oldLevel > 0) {
+          for (int y = yLo; y < yHi; ++y)
+            enqueueDecrease({bx, y, bz}, static_cast<std::uint8_t>(oldLevel),
+                            borderDirs);
+        }
+        continue;
+      }
+      const SectionCacheEntry *entry = &lookupSection({bx, yLo, bz});
+      if (!entry->snapshot)
+        continue;
+      for (int y = yLo; y < yHi; ++y) {
+        const LightPos position{bx, y, bz};
+        const int oldLevel = storedLevelInEntry(*entry, position);
+        if (oldLevel > 0) {
+          bool insertedSection = false;
+          setStoredLevelInEntry(*entry, position, 0, oldLevel, insertedSection);
+          if (insertedSection)
+            entry = &lookupSection(position);
+          std::uint8_t dirs = 0b111100u;
+          if (y == oldFirst)
+            dirs |= static_cast<std::uint8_t>(1u << 0);
+          if (y == newSource - 1)
+            dirs |= static_cast<std::uint8_t>(1u << 1);
+          enqueueDecrease(position, static_cast<std::uint8_t>(oldLevel), dirs);
+        }
       }
     }
   } else {
     const int newFirst = newSource == blockMinY - 1 ? lightBottom : newSource;
-    for (int y = newFirst; y < oldSource; ++y) {
-      const LightPos position{chunkX * 16 + localX, y,
-                              chunkZ * 16 + localZ};
-      setStoredLevel(position, 15);
-      enqueueIncrease(position, 15, 63, false, true);
+    const int minSecY = newFirst >> 4;
+    const int maxSecY = (oldSource - 1) >> 4;
+    for (int secY = minSecY; secY <= maxSecY; ++secY) {
+      const int yLo = std::max(newFirst, secY * 16);
+      const int yHi = std::min(oldSource, (secY + 1) * 16);
+      if (storageReady && !eligibleHere(chunkX, secY, chunkZ)) {
+        const std::uint8_t borderDirs = ineligibleBorderDirs(secY);
+        if (borderDirs == 0)
+          continue;
+        for (int y = yLo; y < yHi; ++y)
+          enqueueIncrease({bx, y, bz}, 15, borderDirs, false, true);
+        continue;
+      }
+      const SectionCacheEntry *entry = &lookupSection({bx, yLo, bz});
+      if (!entry->snapshot)
+        continue;
+      for (int y = yLo; y < yHi; ++y) {
+        const LightPos position{bx, y, bz};
+        const int oldLevel = storedLevelInEntry(*entry, position);
+        bool insertedSection = false;
+        setStoredLevelInEntry(*entry, position, 15, oldLevel, insertedSection);
+        if (insertedSection)
+          entry = &lookupSection(position);
+        std::uint8_t dirs = 0b111100u;
+        if (y == newFirst)
+          dirs |= static_cast<std::uint8_t>(1u << 0);
+        if (y == oldSource - 1)
+          dirs |= static_cast<std::uint8_t>(1u << 1);
+        enqueueIncrease(position, 15, dirs, false, true);
+      }
     }
   }
-  seedColumn(chunkX, chunkZ, localX, localZ, newSource);
+  if (newSource > oldSource)
+    seedColumn(chunkX, chunkZ, localX, localZ, newSource);
 }
 
 void SkyLightPropagator::run() {
@@ -775,19 +850,6 @@ void SkyLightPropagator::run() {
     const LightPos position = checkQueue.pop();
     checks.erase(position);
     checkNode(position);
-  }
-  while (!currentDecreaseQueue.empty() || !decreaseQueue.empty()) {
-    if (currentDecreaseQueue.empty()) {
-      const DecreaseTask first = decreaseQueue.pop();
-      currentDecreaseQueue.push(std::move(first));
-      activeDecreaseSection =
-          sectionOf(currentDecreaseQueue.front().position);
-    }
-    DecreaseTask task = currentDecreaseQueue.pop();
-    ++owner.lightQueueEntries;
-    propagateDecrease(task);
-    if (currentDecreaseQueue.empty())
-      activeDecreaseSection.reset();
   }
   static constexpr std::array<std::ptrdiff_t, 6> kCellDelta{
       {-256, 256, -16, 16, -1, 1}};
@@ -799,31 +861,136 @@ void SkyLightPropagator::run() {
        static_cast<std::uint8_t>(63u & ~(1u << 5)),
        static_cast<std::uint8_t>(63u & ~(1u << 4))}};
 
-  while (!currentIncreaseQueue.empty() || !increaseQueue.empty()) {
-    if (currentIncreaseQueue.empty()) {
-      const IncreaseTask first = increaseQueue.pop();
-      currentIncreaseQueue.push(first);
-      activeIncreaseSection = sectionOf(first.position);
-    }
-    const SectionPos3 sec = *activeIncreaseSection;
-    const std::uint64_t secChunkKey = chunkKey(sec.x, sec.z);
-    const bool isPadding =
-        sec.y == owner.minBlockSectionY - 1 ||
-        sec.y == owner.minBlockSectionY + owner.blockSectionCount;
-    const SectionCacheEntry *fromEntry =
-        &lookupSection(currentIncreaseQueue.front().position);
-    const auto *fromDirect =
-        isPadding ? nullptr
-                  : owner.lookupDirectSectionCache(secChunkKey, sec.y);
-    if (fromDirect && !fromDirect->fastPropsBuilt)
-      owner.buildFastProps(*fromDirect);
+  for (int level = 15; level >= 1; --level) {
+    const std::uint16_t levelBit = static_cast<std::uint16_t>(1u << level);
+    if ((decreaseBucketMask_ & levelBit) == 0)
+      continue;
+    auto &bucket = decreaseBuckets[static_cast<std::size_t>(level)];
+    bool hasCachedSec = false;
+    SectionPos3 cachedSec{};
+    const SectionCacheEntry *fromEntry = nullptr;
+    const SkyColumnSources *secSources = nullptr;
+    int secBaseY = 0;
     bool dirtiedSec = false;
 
-    while (!currentIncreaseQueue.empty()) {
-      const IncreaseTask task = currentIncreaseQueue.pop();
+    const int levelMinus1 = level - 1;
+    const std::size_t bucketSize = bucket.size();
+    const DecreaseTask *const tasks = bucket.data();
+    for (std::size_t ti = 0; ti < bucketSize; ++ti) {
+      const DecreaseTask &task = tasks[ti];
       ++owner.lightQueueEntries;
-      if (fromEntry->generation != sectionCacheGen_)
+      const SectionPos3 sec = sectionOf(task.position);
+      if (!hasCachedSec || !(sec == cachedSec)) {
+        cachedSec = sec;
+        hasCachedSec = true;
         fromEntry = &lookupSection(task.position);
+        secSources = chunkSourcesOrNull(sec.x, sec.z);
+        secBaseY = sec.y * 16;
+        dirtiedSec = false;
+      } else if (fromEntry->generation != sectionCacheGen_) {
+        fromEntry = &lookupSection(task.position);
+      }
+      const int lx = task.position.x & 15;
+      const int ly = task.position.y & 15;
+      const int lz = task.position.z & 15;
+      const bool isInterior =
+          (static_cast<unsigned>(lx - 1) < 14u) &
+          (static_cast<unsigned>(ly - 1) < 14u) &
+          (static_cast<unsigned>(lz - 1) < 14u);
+      if (isInterior && fromEntry->mixedBytes != nullptr &&
+          secSources != nullptr) [[likely]] {
+        std::atomic<std::uint8_t> *const bytes = fromEntry->mixedBytes;
+        const std::size_t fromCell =
+            lightIndex(task.position.x, task.position.y, task.position.z);
+        std::uint8_t dirs = task.directions;
+        while (dirs != 0) {
+          const int dir = std::countr_zero(dirs);
+          dirs &= static_cast<std::uint8_t>(dirs - 1);
+          const LightPos delta = kDirectionOffsets[static_cast<std::size_t>(dir)];
+          const int nx = lx + delta.x;
+          const int ny = ly + delta.y;
+          const int nz = lz + delta.z;
+          if (secBaseY + ny >= (*secSources)[HeightmapColumnKey(nx, nz)]) {
+            enqueueIncrease({task.position.x + delta.x,
+                             task.position.y + delta.y,
+                             task.position.z + delta.z},
+                            15, 63, false, true);
+            continue;
+          }
+          const std::size_t nCell = static_cast<std::size_t>(
+              static_cast<std::ptrdiff_t>(fromCell) + kCellDelta[dir]);
+          auto &slot = bytes[nCell >> 1];
+          const std::uint8_t packed = slot.load(std::memory_order_relaxed);
+          const unsigned shift = static_cast<unsigned>((nCell & 1) * 4);
+          const int toLevel = static_cast<int>((packed >> shift) & 15);
+          if (toLevel == 0)
+            continue;
+          const LightPos to{task.position.x + delta.x,
+                            task.position.y + delta.y,
+                            task.position.z + delta.z};
+          if (toLevel <= levelMinus1) {
+            const std::uint8_t mask = static_cast<std::uint8_t>(15u << shift);
+            slot.store(static_cast<std::uint8_t>(packed & ~mask),
+                       std::memory_order_relaxed);
+            if (!dirtiedSec) {
+              dirtiedSec = true;
+              markSectionDirty(sec);
+            }
+            if (toLevel > 1) {
+              decreaseBuckets[static_cast<std::size_t>(toLevel)].push_back(
+                  DecreaseTask{to, static_cast<std::uint8_t>(toLevel),
+                               kOutDirMask[dir]});
+              decreaseBucketMask_ |= static_cast<std::uint16_t>(1u << toLevel);
+            }
+          } else {
+            enqueueIncrease(to, static_cast<std::uint8_t>(toLevel),
+                            static_cast<std::uint8_t>(1u << (dir ^ 1)), false,
+                            false);
+          }
+        }
+      } else {
+        propagateDecrease(task);
+      }
+    }
+    bucket.clear();
+    decreaseBucketMask_ &= static_cast<std::uint16_t>(~levelBit);
+  }
+  for (int level = 15; level >= 1; --level) {
+    const std::uint16_t levelBit = static_cast<std::uint16_t>(1u << level);
+    if ((increaseBucketMask_ & levelBit) == 0)
+      continue;
+    auto &bucket = increaseBuckets[static_cast<std::size_t>(level)];
+    bool hasCachedSec = false;
+    SectionPos3 cachedSec{};
+    bool isPadding = false;
+    const SectionCacheEntry *fromEntry = nullptr;
+    const LightEngineHost::DirectSectionCacheEntry *fromDirect = nullptr;
+    bool dirtiedSec = false;
+
+    const int fromLevelMinus1 = level - 1;
+    const std::size_t bucketSize = bucket.size();
+    const IncreaseTask *const tasks = bucket.data();
+    for (std::size_t ti = 0; ti < bucketSize; ++ti) {
+      const IncreaseTask &task = tasks[ti];
+      ++owner.lightQueueEntries;
+      const SectionPos3 sec = sectionOf(task.position);
+      if (!hasCachedSec || !(sec == cachedSec)) {
+        cachedSec = sec;
+        hasCachedSec = true;
+        isPadding = sec.y == owner.minBlockSectionY - 1 ||
+                    sec.y == owner.minBlockSectionY + owner.blockSectionCount;
+        fromEntry = &lookupSection(task.position);
+        fromDirect =
+            isPadding
+                ? nullptr
+                : owner.lookupDirectSectionCache(chunkKey(sec.x, sec.z), sec.y);
+        if (fromDirect && !fromDirect->fastPropsBuilt)
+          owner.buildFastProps(*fromDirect);
+        dirtiedSec = false;
+      } else if (fromEntry->generation != sectionCacheGen_) {
+        fromEntry = &lookupSection(task.position);
+      }
+
       const std::size_t fromCell =
           lightIndex(task.position.x, task.position.y, task.position.z);
       int fromLevel;
@@ -834,26 +1001,59 @@ void SkyLightPropagator::run() {
       } else {
         fromLevel = storedLevelInEntry(*fromEntry, task.position);
       }
-      if (task.fromEmission && fromLevel < task.level) {
+      if (task.fromEmission && fromLevel < level) {
         bool insertedSection = false;
-        setStoredLevelInEntry(*fromEntry, task.position, task.level, fromLevel,
+        setStoredLevelInEntry(*fromEntry, task.position, level, fromLevel,
                               insertedSection);
         if (insertedSection)
           fromEntry = &lookupSection(task.position);
-        fromLevel = task.level;
+        fromLevel = level;
       }
-      if (fromLevel != task.level)
+      if (fromLevel != level)
         continue;
 
       const int lx = task.position.x & 15;
       const int ly = task.position.y & 15;
       const int lz = task.position.z & 15;
-      const bool isInterior =
-          (static_cast<unsigned>(lx - 1) < 14u) &
-          (static_cast<unsigned>(ly - 1) < 14u) &
-          (static_cast<unsigned>(lz - 1) < 14u);
-      if (isInterior && fromEntry->mixedBytes != nullptr &&
-          (isPadding || (fromDirect != nullptr && fromDirect->kind <= 2)))
+      std::uint8_t crossMask = 0;
+      if (ly == 0)
+        crossMask |= static_cast<std::uint8_t>(1u << 0);
+      else if (ly == 15)
+        crossMask |= static_cast<std::uint8_t>(1u << 1);
+      if (lz == 0)
+        crossMask |= static_cast<std::uint8_t>(1u << 2);
+      else if (lz == 15)
+        crossMask |= static_cast<std::uint8_t>(1u << 3);
+      if (lx == 0)
+        crossMask |= static_cast<std::uint8_t>(1u << 4);
+      else if (lx == 15)
+        crossMask |= static_cast<std::uint8_t>(1u << 5);
+
+      const std::uint8_t sameDirs =
+          static_cast<std::uint8_t>(task.directions & ~crossMask);
+      const std::uint8_t crossDirs =
+          static_cast<std::uint8_t>(task.directions & crossMask);
+
+      // Uniform 段内所有同段邻居亮度均等于 fromLevel >= fromLevel - 1，无需传播同段方向。
+      if (fromEntry->mixedBytes == nullptr) {
+        const bool isUniformSec =
+            (fromEntry->values != nullptr && fromEntry->values->isUniformFast()) ||
+            (fromEntry->values == nullptr && fromEntry->snapshot != nullptr &&
+             fromEntry->snapshot->layers[static_cast<std::size_t>(LightLayer::Sky)]
+                 .isUniform());
+        if (isUniformSec) {
+          if (crossDirs != 0)
+            propagateIncreaseBoundary(task, crossDirs, fromEntry, fromDirect,
+                                      isPadding);
+          continue;
+        }
+        propagateIncreaseBoundary(task, task.directions, fromEntry, fromDirect,
+                                  isPadding);
+        continue;
+      }
+
+      if (sameDirs != 0 &&
+          (isPadding || (fromDirect != nullptr && fromDirect->kind >= 1)))
           [[likely]] {
         std::atomic<std::uint8_t> *const bytes = fromEntry->mixedBytes;
         const std::uint8_t kind = isPadding ? 1 : fromDirect->kind;
@@ -861,9 +1061,9 @@ void SkyLightPropagator::run() {
             isPadding ? kEmptyCompact : fromDirect->singleOpt;
         const std::uint8_t *const byteCells =
             kind == 2 ? fromDirect->byteCells : nullptr;
-        const std::uint16_t palCount = kind == 2 ? fromDirect->palCount : 0;
+        const std::uint16_t palCount = kind >= 2 ? fromDirect->palCount : 0;
         const CompactOptical *const pal =
-            kind == 2 ? owner.fastPalData(*fromDirect) : nullptr;
+            kind >= 2 ? owner.fastPalData(*fromDirect) : nullptr;
 
         std::uint8_t fromShape = 0;
         if (!task.fromEmpty) {
@@ -871,9 +1071,12 @@ void SkyLightPropagator::run() {
           if (kind == 1) {
             fOpt = singleOpt;
           } else {
-            const std::uint16_t pIdx = static_cast<std::uint16_t>(
-                std::atomic_ref<const std::uint8_t>(byteCells[fromCell])
-                    .load(std::memory_order_relaxed));
+            const std::uint16_t pIdx =
+                kind == 2
+                    ? static_cast<std::uint16_t>(
+                          std::atomic_ref<const std::uint8_t>(byteCells[fromCell])
+                              .load(std::memory_order_relaxed))
+                    : fromDirect->view.atomicPaletteIndexAt(fromCell);
             fOpt = pIdx < palCount
                        ? pal[pIdx]
                        : makeCompactOptical(owner.propertiesForState(
@@ -884,10 +1087,9 @@ void SkyLightPropagator::run() {
           fromShape = static_cast<std::uint8_t>(fOpt.shape & 0x7Fu);
         }
 
-        const int fromLevelMinus1 = fromLevel - 1;
-        std::uint8_t dirs = task.directions;
+        std::uint8_t dirs = sameDirs;
         if (kind == 1) {
-          const int newLevel = fromLevel - static_cast<int>(singleOpt.opacity);
+          const int newLevel = level - static_cast<int>(singleOpt.opacity);
           if ((singleOpt.shape & 0x7Fu) == 0x7Fu) [[unlikely]]
             incomplete = true;
           if (newLevel > 0) {
@@ -918,10 +1120,11 @@ void SkyLightPropagator::run() {
                 markSectionDirty(sec);
               }
               if (newLevel > 1) {
-                currentIncreaseQueue.push(
+                increaseBuckets[static_cast<std::size_t>(newLevel)].push_back(
                     IncreaseTask{offset(task.position, dir),
                                  static_cast<std::uint8_t>(newLevel),
                                  kOutDirMask[dir], toEmpty, false});
+                increaseBucketMask_ |= static_cast<std::uint16_t>(1u << newLevel);
               }
             }
           }
@@ -937,9 +1140,12 @@ void SkyLightPropagator::run() {
             const int toLevel = static_cast<int>((packed >> shift) & 15);
             if (fromLevelMinus1 <= toLevel)
               continue;
-            const std::uint16_t pIdx = static_cast<std::uint16_t>(
-                std::atomic_ref<const std::uint8_t>(byteCells[nCell])
-                    .load(std::memory_order_relaxed));
+            const std::uint16_t pIdx =
+                kind == 2
+                    ? static_cast<std::uint16_t>(
+                          std::atomic_ref<const std::uint8_t>(byteCells[nCell])
+                              .load(std::memory_order_relaxed))
+                    : fromDirect->view.atomicPaletteIndexAt(nCell);
             const CompactOptical toOpt =
                 pIdx < palCount
                     ? pal[pIdx]
@@ -947,7 +1153,7 @@ void SkyLightPropagator::run() {
                           fromDirect->view.atomicStateAt(nCell)));
             if ((toOpt.shape & 0x7Fu) == 0x7Fu) [[unlikely]]
               incomplete = true;
-            const int newLevel = fromLevel - static_cast<int>(toOpt.opacity);
+            const int newLevel = level - static_cast<int>(toOpt.opacity);
             if (newLevel <= toLevel)
               continue;
             const std::uint8_t toShape =
@@ -965,19 +1171,25 @@ void SkyLightPropagator::run() {
               markSectionDirty(sec);
             }
             if (newLevel > 1) {
-              currentIncreaseQueue.push(
+              increaseBuckets[static_cast<std::size_t>(newLevel)].push_back(
                   IncreaseTask{offset(task.position, dir),
                                static_cast<std::uint8_t>(newLevel),
                                kOutDirMask[dir],
                                (toOpt.shape & 0x80u) != 0u, false});
+              increaseBucketMask_ |= static_cast<std::uint16_t>(1u << newLevel);
             }
           }
         }
+        if (crossDirs != 0)
+          propagateIncreaseBoundary(task, crossDirs, fromEntry, fromDirect,
+                                    isPadding);
       } else {
-        propagateIncreaseBoundary(task, fromEntry, fromDirect, isPadding);
+        propagateIncreaseBoundary(task, task.directions, fromEntry, fromDirect,
+                                  isPadding);
       }
     }
-    activeIncreaseSection.reset();
+    bucket.clear();
+    increaseBucketMask_ &= static_cast<std::uint16_t>(~levelBit);
   }
 }
 
@@ -1864,14 +2076,38 @@ void SkyLightPropagator::clearLines(WorkingChunk &chunk) {
 
 const SkyColumnSources *
 SkyLightPropagator::chunkSourcesOrNull(int chunkX, int chunkZ) {
+  const std::uint64_t epoch = sourceHeights.rehashEpoch();
+  if (sourceCacheEpoch_ != epoch) {
+    for (auto &e : sourceCache_)
+      e.valid = false;
+    sourceCacheEpoch_ = epoch;
+  }
   const std::uint64_t key = chunkKey(chunkX, chunkZ);
+  SourceCacheEntry &entry = sourceCache_[chunkL1Slot(chunkX, chunkZ)];
+  if (entry.valid && entry.key == key)
+    return entry.sources;
   auto found = sourceHeights.find(key);
   if (found == sourceHeights.end()) {
-    if (!owner.hasChunkGeometry(key))
+    if (!owner.hasChunkGeometry(key)) {
+      entry.key = key;
+      entry.sources = nullptr;
+      entry.valid = true;
       return nullptr;
+    }
     found = sourceHeights.emplace(key, computeSources(key)).first;
+    const std::uint64_t newEpoch = sourceHeights.rehashEpoch();
+    if (sourceCacheEpoch_ != newEpoch) {
+      for (auto &e : sourceCache_)
+        e.valid = false;
+      sourceCacheEpoch_ = newEpoch;
+    }
   }
-  return &found->second;
+  const SkyColumnSources *ptr = &found->second;
+  SourceCacheEntry &slot = sourceCache_[chunkL1Slot(chunkX, chunkZ)];
+  slot.key = key;
+  slot.sources = ptr;
+  slot.valid = true;
+  return ptr;
 }
 
 int SkyLightPropagator::sourceFor(int blockX, int blockZ) {
@@ -1985,8 +2221,12 @@ void SkyLightPropagator::checkNode(LightPos position) {
   if (!sectionAt(position))
     return;
   if (isSource(position)) {
-    enqueueDecrease(position, 15, 63u & ~(1u << 1));
-    enqueueIncrease(position, 15, 63u & ~(1u << 1), false, true);
+    const bool isEmpty = emptyShape(stateAt(position));
+    // 无遮挡直射天空光源（如空气/非面遮挡透明方块）亮度恒为 15 且六面不遮挡，
+    // 绝不会导致任何邻居天空光下降，无需发射 15 级全向暗波再重亮。
+    if (!isEmpty)
+      enqueueDecrease(position, 15, 63u & ~(1u << 1));
+    enqueueIncrease(position, 15, 63u & ~(1u << 1), isEmpty, true);
   } else {
     const int oldLevel = storedLevel(position);
     if (oldLevel > 0) {
@@ -1999,13 +2239,16 @@ void SkyLightPropagator::checkNode(LightPos position) {
 }
 
 void SkyLightPropagator::propagateIncreaseBoundary(
-    const IncreaseTask &task, const SectionCacheEntry *&fromEntry,
+    const IncreaseTask &task, std::uint8_t dirs,
+    const SectionCacheEntry *&fromEntry,
     const LightEngineHost::DirectSectionCacheEntry *fromDirect,
     bool isPadding) {
   const SectionPos3 fromSec = sectionOf(task.position);
   const int fromLevel = task.level;
   const int emptySectionsBelow =
-      countEmptySectionsBelowIfAtBorder(task.position);
+      ((task.position.y & 15) == 0 && (dirs & 0b111100u) != 0)
+          ? countEmptySectionsBelowIfAtBorder(task.position)
+          : 0;
   std::uint8_t fromShape = 0;
   if (!task.fromEmpty) {
     const std::size_t fromCell =
@@ -2018,7 +2261,6 @@ void SkyLightPropagator::propagateIncreaseBoundary(
     fromShape = static_cast<std::uint8_t>(fOpt.shape & 0x7Fu);
   }
   const int fromLevelMinus1 = fromLevel - 1;
-  std::uint8_t dirs = task.directions;
   while (dirs != 0) {
     const int direction = std::countr_zero(dirs);
     dirs &= static_cast<std::uint8_t>(dirs - 1);
@@ -2071,13 +2313,8 @@ void SkyLightPropagator::propagateIncreaseBoundary(
       const std::uint8_t outDirs =
           static_cast<std::uint8_t>(63u & ~(1u << (direction ^ 1)));
       const bool toEmpty = (toOpt.shape & 0x80u) != 0u;
-      if (sameSection) {
-        currentIncreaseQueue.push(IncreaseTask{
-            to, static_cast<std::uint8_t>(newLevel), outDirs, toEmpty, false});
-      } else {
-        enqueueIncrease(to, static_cast<std::uint8_t>(newLevel), outDirs,
-                        toEmpty, false);
-      }
+      enqueueIncrease(to, static_cast<std::uint8_t>(newLevel), outDirs,
+                      toEmpty, false);
     }
     if (emptySectionsBelow > 0)
       propagateFromEmptySections(to, direction, newLevel, true,
@@ -2114,8 +2351,7 @@ void SkyLightPropagator::propagateIncrease(const IncreaseTask &task) {
                                           task.position.y, task.position.z,
                                           incomplete)
                  : stateAt(task.position));
-  const bool activeMatchesFrom =
-      activeIncreaseSection && *activeIncreaseSection == fromSec;
+
   std::uint8_t dirs = task.directions;
   while (dirs != 0) {
     const int direction = std::countr_zero(dirs);
@@ -2151,13 +2387,8 @@ void SkyLightPropagator::propagateIncrease(const IncreaseTask &task) {
       const std::uint8_t outDirs =
           static_cast<std::uint8_t>(63u & ~(1u << (direction ^ 1)));
       const bool toEmpty = emptyShape(toState);
-      if (sameSection && activeMatchesFrom) {
-        currentIncreaseQueue.push(IncreaseTask{
-            to, static_cast<std::uint8_t>(newLevel), outDirs, toEmpty, false});
-      } else {
-        enqueueIncrease(to, static_cast<std::uint8_t>(newLevel), outDirs,
-                        toEmpty, false);
-      }
+      enqueueIncrease(to, static_cast<std::uint8_t>(newLevel), outDirs,
+                      toEmpty, false);
     }
     if (emptySectionsBelow > 0)
       propagateFromEmptySections(to, direction, newLevel, true,
@@ -2170,9 +2401,10 @@ void SkyLightPropagator::propagateDecrease(const DecreaseTask &task) {
       countEmptySectionsBelowIfAtBorder(task.position);
   const SectionPos3 fromSec = sectionOf(task.position);
   const SectionCacheEntry *fromEntry = &lookupSection(task.position);
-  for (int direction = 0; direction < 6; ++direction) {
-    if ((task.directions & (1u << direction)) == 0)
-      continue;
+  std::uint8_t dirs = task.directions;
+  while (dirs != 0) {
+    const int direction = std::countr_zero(dirs);
+    dirs &= static_cast<std::uint8_t>(dirs - 1);
     const LightPos to = offset(task.position, direction);
     const SectionCacheEntry &toEntry =
         lookupNeighborSection(*fromEntry, fromSec, to);
@@ -2292,22 +2524,20 @@ void SkyLightPropagator::propagateFromEmptySections(LightPos to, int direction,
 void SkyLightPropagator::enqueueIncrease(LightPos position, std::uint8_t level,
                                          std::uint8_t directions,
                                          bool fromEmpty, bool source) {
-  if (level == 0)
+  if (level == 0 || level > 15)
     return;
-  IncreaseTask task{position, level, directions, fromEmpty, source};
-  if (activeIncreaseSection && sectionOf(position) == *activeIncreaseSection)
-    currentIncreaseQueue.push(std::move(task));
-  else
-    increaseQueue.push(std::move(task));
+  increaseBuckets[static_cast<std::size_t>(level)].push_back(
+      IncreaseTask{position, level, directions, fromEmpty, source});
+  increaseBucketMask_ |= static_cast<std::uint16_t>(1u << level);
 }
 
 void SkyLightPropagator::enqueueDecrease(LightPos position, std::uint8_t level,
                                          std::uint8_t directions) {
-  DecreaseTask task{position, level, directions};
-  if (activeDecreaseSection && sectionOf(position) == *activeDecreaseSection)
-    currentDecreaseQueue.push(std::move(task));
-  else
-    decreaseQueue.push(std::move(task));
+  if (level == 0 || level > 15)
+    return;
+  decreaseBuckets[static_cast<std::size_t>(level)].push_back(
+      DecreaseTask{position, level, directions});
+  decreaseBucketMask_ |= static_cast<std::uint16_t>(1u << level);
 }
 
 } // namespace tuff::light_internal

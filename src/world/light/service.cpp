@@ -2195,6 +2195,10 @@ LayerOutcome LightService::Impl::executeSkyLayer(const PreparedBatch &prepared) 
     postSeed.push_back({key, localX, localZ, oldSource, newSource});
     begin = end;
   }
+  // 在列光源更新前同步 3x3x3 存储资格：避免 applyColumnSource 为无存储资格的空段
+  // 分配临时工作层并向空段大量入队（借鉴 ScalableLux 的空段跳过思路）。
+  if (!simpleLoadPhase && needEligibilitySync)
+    sky.syncStorageEligibility();
   for (const PendingColumn &column : postSeed)
     sky.applyColumnSource(column.key, column.x, column.z, column.oldSource,
                           column.newSource);
@@ -2206,11 +2210,6 @@ LayerOutcome LightService::Impl::executeSkyLayer(const PreparedBatch &prepared) 
       !expandedSkyNeighbors.empty() ||
       prepared.persistedLoaded.size() != prepared.loaded.size();
   if (needsSkyWork) {
-    // 只有几何/方块分布变化时才需要重扫 3x3x3 的存储资格。纯边界重算不重扫，
-    // 但仍保持 storageReady=false：此时资格判定回退到快照本身（非 Missing
-    // 即可存储），绝不能用一个空的 storedEligible 把写入全部拒掉。
-    if (!simpleLoadPhase && needEligibilitySync)
-      sky.syncStorageEligibility();
     sky.run();
     sky.commitLayers();
   }

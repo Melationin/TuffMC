@@ -38,10 +38,8 @@ struct SkyPropagatorScratch {
 
   FlatSet<LightPos, LightPosHash> checks;
   TaskQueue<LightPos> checkQueue;
-  TaskQueue<DecreaseTask> decreaseQueue;
-  TaskQueue<IncreaseTask> increaseQueue;
-  TaskQueue<DecreaseTask> currentDecreaseQueue;
-  TaskQueue<IncreaseTask> currentIncreaseQueue;
+  std::array<std::vector<DecreaseTask>, 16> decreaseBuckets;
+  std::array<std::vector<IncreaseTask>, 16> increaseBuckets;
   FlatMap<std::uint64_t, std::unique_ptr<WorkingLayers>, UInt64Hash>
       layersByChunk;
   FlatMap<std::uint64_t, std::uint64_t, UInt64Hash> dirtySectionMasks;
@@ -92,10 +90,10 @@ struct SkyPropagatorScratch {
   void clear() {
     checks.clear();
     checkQueue.clear();
-    decreaseQueue.clear();
-    increaseQueue.clear();
-    currentDecreaseQueue.clear();
-    currentIncreaseQueue.clear();
+    for (auto &b : decreaseBuckets)
+      b.clear();
+    for (auto &b : increaseBuckets)
+      b.clear();
     for (auto &[key, wl] : layersByChunk) {
       (void)key;
       releaseWorkingLayers(std::move(wl));
@@ -107,23 +105,41 @@ struct SkyPropagatorScratch {
     nonEmptyMasks.clear();
   }
   bool anyQueueNeedsCompact() const noexcept {
-    return checkQueue.needsCompact() || decreaseQueue.needsCompact() ||
-           increaseQueue.needsCompact() || currentDecreaseQueue.needsCompact() ||
-           currentIncreaseQueue.needsCompact();
+    for (const auto &b : decreaseBuckets) {
+      if (b.capacity() > 65536)
+        return true;
+    }
+    for (const auto &b : increaseBuckets) {
+      if (b.capacity() > 65536)
+        return true;
+    }
+    return checkQueue.needsCompact();
   }
   bool compactQueues() {
     bool shrunk = false;
     shrunk |= checkQueue.compact();
-    shrunk |= decreaseQueue.compact();
-    shrunk |= increaseQueue.compact();
-    shrunk |= currentDecreaseQueue.compact();
-    shrunk |= currentIncreaseQueue.compact();
+    for (auto &b : decreaseBuckets) {
+      if (b.capacity() > 65536) {
+        std::vector<DecreaseTask>().swap(b);
+        shrunk = true;
+      }
+    }
+    for (auto &b : increaseBuckets) {
+      if (b.capacity() > 65536) {
+        std::vector<IncreaseTask>().swap(b);
+        shrunk = true;
+      }
+    }
     return shrunk;
   }
   std::size_t totalQueueBytes() const noexcept {
-    return checkQueue.capacityBytes() + decreaseQueue.capacityBytes() +
-           increaseQueue.capacityBytes() + currentDecreaseQueue.capacityBytes() +
-           currentIncreaseQueue.capacityBytes();
+    std::size_t decBytes = 0;
+    for (const auto &b : decreaseBuckets)
+      decBytes += b.capacity() * sizeof(DecreaseTask);
+    std::size_t incBytes = 0;
+    for (const auto &b : increaseBuckets)
+      incBytes += b.capacity() * sizeof(IncreaseTask);
+    return checkQueue.capacityBytes() + decBytes + incBytes;
   }
 };
 
@@ -156,9 +172,8 @@ public:
       const FlatSet<std::uint64_t, UInt64Hash> &loadedChunks,
       const FlatSet<std::uint64_t, UInt64Hash> &alreadyScoped);
   bool hasPendingWork() const {
-    return !checkQueue.empty() || !increaseQueue.empty() ||
-           !decreaseQueue.empty() || !currentIncreaseQueue.empty() ||
-           !currentDecreaseQueue.empty();
+    return !checkQueue.empty() || increaseBucketMask_ != 0 ||
+           decreaseBucketMask_ != 0;
   }
   int columnSource(std::uint64_t key, int localX, int localZ);
   SkyColumnSources &sourcesForWorking(std::uint64_t key, WorkingChunk &chunk);
@@ -268,7 +283,8 @@ private:
   void checkNode(LightPos position);
   void propagateIncrease(const IncreaseTask &task);
   void propagateIncreaseBoundary(
-      const IncreaseTask &task, const SectionCacheEntry *&fromEntry,
+      const IncreaseTask &task, std::uint8_t dirs,
+      const SectionCacheEntry *&fromEntry,
       const LightEngineHost::DirectSectionCacheEntry *fromDirect,
       bool isPadding);
   void propagateDecrease(const DecreaseTask &task);
@@ -293,12 +309,10 @@ private:
   const FlatSet<std::uint64_t, UInt64Hash> &affected;
   FlatSet<LightPos, LightPosHash> &checks;
   TaskQueue<LightPos> &checkQueue;
-  TaskQueue<DecreaseTask> &decreaseQueue;
-  TaskQueue<IncreaseTask> &increaseQueue;
-  TaskQueue<DecreaseTask> &currentDecreaseQueue;
-  TaskQueue<IncreaseTask> &currentIncreaseQueue;
-  std::optional<SectionPos3> activeDecreaseSection;
-  std::optional<SectionPos3> activeIncreaseSection;
+  std::array<std::vector<DecreaseTask>, 16> &decreaseBuckets;
+  std::array<std::vector<IncreaseTask>, 16> &increaseBuckets;
+  std::uint16_t decreaseBucketMask_ = 0;
+  std::uint16_t increaseBucketMask_ = 0;
   SkyPropagatorScratch &scratch_;
   FlatMap<std::uint64_t, std::unique_ptr<WorkingLayers>, UInt64Hash>
       &layersByChunk;
@@ -309,8 +323,16 @@ private:
   std::uint64_t lastDirtyKey_ = 0;
   std::uint64_t lastDirtyEpoch_ = 0;
   std::uint64_t *lastDirtyMask_ = nullptr;
+  struct SourceCacheEntry {
+    std::uint64_t key = 0;
+    const SkyColumnSources *sources = nullptr;
+    bool valid = false;
+  };
+
   mutable std::array<ChunkCacheEntry, 64> chunkCache_{};
   mutable std::array<SectionCacheEntry, 64> sectionCache_{};
+  mutable std::array<SourceCacheEntry, 64> sourceCache_{};
+  mutable std::uint64_t sourceCacheEpoch_ = 0;
   mutable std::uint64_t sectionCacheGen_ = 1;
   mutable bool eligibleValid = false;
   mutable std::uint64_t eligibleChunkKey = 0;
