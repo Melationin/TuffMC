@@ -100,12 +100,7 @@ LightSectionSnapshot *WorkingChunk::sectionForEdit(int sectionY) {
   if (index >= snapshot->sections.size())
     return nullptr;
   mutableLayerSnapshot(snapshot);
-  auto &slot = snapshot->sections[index];
-  if (!slot)
-    return nullptr;
-  if (slot.use_count() > 1)
-    slot = std::make_shared<LightSectionSnapshot>(*slot);
-  return const_cast<LightSectionSnapshot *>(slot.get());
+  return &snapshot->sections[index];
 }
 
 LightValues::LightValues() = default;

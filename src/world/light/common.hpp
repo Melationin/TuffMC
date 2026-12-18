@@ -254,7 +254,7 @@ template <class T>
 std::size_t vectorIndex(const std::vector<T> &values, int sectionY) {
   if (values.empty())
     return values.size();
-  const int minY = values.front()->sectionY;
+  const int minY = values.front().sectionY;
   const int index = sectionY - minY;
   return index >= 0 && static_cast<std::size_t>(index) < values.size()
              ? static_cast<std::size_t>(index)

@@ -202,11 +202,9 @@ combinedForTesting(LightService &service, int x, int z) {
   auto merged = std::make_shared<LightChunkSnapshot>(*block);
   const std::size_t skyIndex = static_cast<std::size_t>(LightLayer::Sky);
   for (std::size_t i = 0; i < merged->sections.size(); ++i) {
-    if (i >= sky->sections.size() || !sky->sections[i])
+    if (i >= sky->sections.size())
       continue;
-    auto section = std::make_shared<LightSectionSnapshot>(*merged->sections[i]);
-    section->layers[skyIndex] = sky->sections[i]->layers[skyIndex];
-    merged->sections[i] = std::move(section);
+    merged->sections[i].layers[skyIndex] = sky->sections[i].layers[skyIndex];
   }
   return merged;
 }
@@ -323,11 +321,8 @@ void strictInitialDynamicClearAndReload(const ProtocolData &data) {
   auto stale = std::make_shared<LightChunkSnapshot>(*cleared);
   stale->revision = cleared->revision + 100;
   stale->deltaBaseRevision = cleared->revision;
-  auto changedSection = std::make_shared<LightSectionSnapshot>(
-      *stale->sections[1]);
-  changedSection->layers[static_cast<std::size_t>(LightLayer::Block)] =
+  stale->sections[1].layers[static_cast<std::size_t>(LightLayer::Block)] =
       LightLayerSnapshot::uniform(7);
-  stale->sections[1] = std::move(changedSection);
   stale->changedSections = {{0, false, true}};
   session.lightPublished(stale);
   moveTo(session, data, 500.5, 8.5);
@@ -755,13 +750,13 @@ denseSnapshot(const LightChunkSnapshot &base, std::uint64_t revision,
     values[static_cast<std::size_t>(index)] =
         static_cast<std::uint8_t>((index + seed) & 15);
   for (const auto &source : base.sections) {
-    auto section = std::make_shared<LightSectionSnapshot>(*source);
-    section->layers[static_cast<std::size_t>(LightLayer::Sky)] =
+    LightSectionSnapshot section = source;
+    section.layers[static_cast<std::size_t>(LightLayer::Sky)] =
         LightLayerSnapshot::mixed(values);
-    section->layers[static_cast<std::size_t>(LightLayer::Block)] =
+    section.layers[static_cast<std::size_t>(LightLayer::Block)] =
         LightLayerSnapshot::mixed(values);
     result->sections.push_back(std::move(section));
-    result->changedSections.push_back({source->sectionY, true, true});
+    result->changedSections.push_back({source.sectionY, true, true});
   }
   return result;
 }
@@ -811,12 +806,9 @@ void noSkyUsesExplicitZero() {
   // Java's disabled empty DataLayer is a stored uniform zero, distinct from a
   // missing layer even though both query as brightness zero.
   auto zero = std::make_shared<LightChunkSnapshot>(*missing);
-  zero->sections.clear();
-  for (const auto &section : missing->sections) {
-    auto copy = std::make_shared<LightSectionSnapshot>(*section);
-    copy->layers[static_cast<std::size_t>(LightLayer::Sky)] =
+  for (auto &section : zero->sections) {
+    section.layers[static_cast<std::size_t>(LightLayer::Sky)] =
         LightLayerSnapshot::uniform(0);
-    zero->sections.push_back(std::move(copy));
   }
   auto zeroPlan = prepareLightUpdate(zero);
   require(zeroPlan.sky.dataSections.empty() &&
@@ -835,18 +827,14 @@ void noSkyUsesExplicitZero() {
 
   auto withSky = std::make_shared<LightChunkSnapshot>(*zero);
   withSky->revision = zero->revision + 1;
-  auto skySection = std::make_shared<LightSectionSnapshot>(*withSky->sections[1]);
-  skySection->layers[static_cast<std::size_t>(LightLayer::Sky)] =
+  withSky->sections[1].layers[static_cast<std::size_t>(LightLayer::Sky)] =
       LightLayerSnapshot::mixedPacked(std::array<std::uint8_t, kLightLayerBytes>{});
-  withSky->sections[1] = skySection;
-  withSky->changedSections = {{skySection->sectionY, true, false}};
+  withSky->changedSections = {{withSky->sections[1].sectionY, true, false}};
   auto withoutSky = std::make_shared<LightChunkSnapshot>(*withSky);
   withoutSky->revision = withSky->revision + 1;
-  auto missingSection = std::make_shared<LightSectionSnapshot>(*skySection);
-  missingSection->layers[static_cast<std::size_t>(LightLayer::Sky)] =
+  withoutSky->sections[1].layers[static_cast<std::size_t>(LightLayer::Sky)] =
       LightLayerSnapshot::missing();
-  withoutSky->sections[1] = missingSection;
-  withoutSky->changedSections = {{missingSection->sectionY, true, false}};
+  withoutSky->changedSections = {{withoutSky->sections[1].sectionY, true, false}};
   withoutSky->deltaBaseRevision = withSky->revision;
   auto missingDelta = prepareLightUpdate(withoutSky, withSky);
   require(missingDelta.sky.dataSections.empty() &&
@@ -958,8 +946,7 @@ void independentLayerDeltaUsesWriteMetadata() {
     view->blockLightComplete = true;
     view->protocolReady = true;
     for (int sectionY = -1; sectionY <= 1; ++sectionY)
-      view->sections.push_back(
-          std::make_shared<LightSectionSnapshot>(sectionY, true));
+      view->sections.emplace_back(sectionY, true);
     return view;
   };
   auto first = makeView(1);
@@ -967,10 +954,8 @@ void independentLayerDeltaUsesWriteMetadata() {
   values[lightIndex(3, 4, 5)] = 9;
   values[lightIndex(6, 7, 8)] = 1;
   auto mixed = LightLayerSnapshot::mixed(values);
-  auto firstSection =
-      std::make_shared<LightSectionSnapshot>(*first->sections[1]);
-  firstSection->layers[static_cast<std::size_t>(LightLayer::Block)] = mixed;
-  first->sections[1] = firstSection;
+  first->sections[1].layers[static_cast<std::size_t>(LightLayer::Block)] =
+      mixed;
 
   auto initial = prepareLayerLightUpdate(first, LightLayer::Block);
   require(initial.block.dataSections == std::vector<int>{0} &&

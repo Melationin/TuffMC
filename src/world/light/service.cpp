@@ -358,9 +358,9 @@ std::shared_ptr<LightChunkSnapshot> LightService::Impl::makeRawLayerShell(
        sectionY <= minBlockSectionY + blockSectionCount; ++sectionY) {
     const SectionMetaSummary summary =
         cachedSectionMetaSummary(key, sectionY);
-    snapshot->sections.push_back(std::make_shared<LightSectionSnapshot>(
+    snapshot->sections.emplace_back(
         sectionY, summary.empty, std::array<LightLayerRef, kLightLayerCount>{},
-        summary.unknown));
+        summary.unknown);
   }
   return snapshot;
 }
@@ -435,11 +435,8 @@ void LightService::Impl::applyPersistedChunkLight(
     const int sectionY = minLightY + static_cast<int>(i);
     const PersistedLightSection *psec = byIndex[i];
     if (psec && psec->blockLight) {
-      auto &slot = blockShell->sections[i];
-      if (slot.use_count() > 1)
-        slot = std::make_shared<LightSectionSnapshot>(*slot);
-      auto *mutableSec = const_cast<LightSectionSnapshot *>(slot.get());
-      mutableSec->layers[static_cast<std::size_t>(LightLayer::Block)] =
+      blockShell->sections[i]
+          .layers[static_cast<std::size_t>(LightLayer::Block)] =
           layerRefFromCompact(psec->blockLight);
     }
     if (options.hasSkyLight && skyShell) {
@@ -454,11 +451,8 @@ void LightService::Impl::applyPersistedChunkLight(
         skyRef = LightLayerRef(LightLayerSnapshot::uniform(0));
       }
       if (skyRef) {
-        auto &slot = skyShell->sections[i];
-        if (slot.use_count() > 1)
-          slot = std::make_shared<LightSectionSnapshot>(*slot);
-        auto *mutableSec = const_cast<LightSectionSnapshot *>(slot.get());
-        mutableSec->layers[static_cast<std::size_t>(LightLayer::Sky)] = *skyRef;
+        skyShell->sections[i]
+            .layers[static_cast<std::size_t>(LightLayer::Sky)] = *skyRef;
       }
     }
   }
@@ -469,27 +463,22 @@ void LightService::Impl::syncRawLayerGeometry(
   if (!snapshot)
     return;
   for (std::size_t i = 0; i < snapshot->sections.size(); ++i) {
-    const auto &cur = snapshot->sections[i];
-    if (!cur)
-      continue;
+    const LightSectionSnapshot &cur = snapshot->sections[i];
     const bool inBlockRange =
-        cur->sectionY >= snapshot->minBlockSectionY &&
-        cur->sectionY <
+        cur.sectionY >= snapshot->minBlockSectionY &&
+        cur.sectionY <
             snapshot->minBlockSectionY + snapshot->blockSectionCount;
     const SectionMetaSummary summary =
-        inBlockRange ? cachedSectionMetaSummary(key, cur->sectionY)
+        inBlockRange ? cachedSectionMetaSummary(key, cur.sectionY)
                      : SectionMetaSummary{};
     const bool targetEmpty = summary.empty;
     const std::uint16_t targetUnknown = summary.unknown;
-    if (cur->empty == targetEmpty && cur->unsupportedCells == targetUnknown)
+    if (cur.empty == targetEmpty && cur.unsupportedCells == targetUnknown)
       continue;
     light_internal::mutableLayerSnapshot(snapshot);
-    auto &slot = snapshot->sections[i];
-    if (slot.use_count() > 1)
-      slot = std::make_shared<LightSectionSnapshot>(*slot);
-    auto *mutableSec = const_cast<LightSectionSnapshot *>(slot.get());
-    mutableSec->empty = targetEmpty;
-    mutableSec->unsupportedCells = targetUnknown;
+    LightSectionSnapshot &mutableSec = snapshot->sections[i];
+    mutableSec.empty = targetEmpty;
+    mutableSec.unsupportedCells = targetUnknown;
   }
 }
 
@@ -961,18 +950,14 @@ LightService::Impl::memoryBreakdownForTesting() const {
     ++out.uniqueSnapshots;
     out.snapshotShellBytes +=
         sizeof(LightChunkSnapshot) + 32 +
-        snap->sections.capacity() *
-            sizeof(std::shared_ptr<const LightSectionSnapshot>) +
+        snap->sections.capacity() * sizeof(LightSectionSnapshot) +
         snap->changedSections.capacity() *
             sizeof(LightChunkSnapshot::LayerChange);
     for (const auto &sec : snap->sections) {
-      if (!sec)
-        continue;
-      if (!seenSections.insert(sec.get()).second)
+      if (!seenSections.insert(&sec).second)
         continue;
       ++out.uniqueSections;
-      out.snapshotShellBytes += sizeof(LightSectionSnapshot) + 32;
-      const auto &bLayer = sec->layers[static_cast<std::size_t>(LightLayer::Block)];
+      const auto &bLayer = sec.layers[static_cast<std::size_t>(LightLayer::Block)];
       if (bLayer.isMixed()) {
         if (const auto page = bLayer.shared()) {
           if (seenBlockPages.insert(page.get()).second) {
@@ -981,7 +966,7 @@ LightService::Impl::memoryBreakdownForTesting() const {
           }
         }
       }
-      const auto &sLayer = sec->layers[static_cast<std::size_t>(LightLayer::Sky)];
+      const auto &sLayer = sec.layers[static_cast<std::size_t>(LightLayer::Sky)];
       if (sLayer.isMixed()) {
         if (const auto page = sLayer.shared()) {
           if (seenSkyPages.insert(page.get()).second) {
@@ -2392,8 +2377,7 @@ void LightService::Impl::publishIndependentLayer(const PreparedBatch &prepared,
     if (const auto wIt = workerChunks.find(key);
         wIt != workerChunks.end() && wIt->second.hasDirect) {
       for (const auto &sec : chunk.snapshot->sections)
-        if (sec)
-          unsupported += sec->unsupportedCells;
+        unsupported += sec.unsupportedCells;
     }
     const bool blockComplete =
         layer == LightLayer::Block ? outcome.complete : false;

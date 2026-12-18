@@ -2049,17 +2049,16 @@ SkyLightPropagator::computeSources(std::uint64_t key) const {
 void SkyLightPropagator::clearLines(WorkingChunk &chunk) {
   const std::size_t sectionCount = chunk.snapshot->sections.size();
   for (std::size_t i = 0; i < sectionCount; ++i) {
-    const auto &section = chunk.snapshot->sections[i];
-    if (!section)
-      continue;
-    if (!section->layers[static_cast<std::size_t>(LightLayer::Sky)]
+    const int secY = chunk.snapshot->sections[i].sectionY;
+    if (!chunk.snapshot->sections[i]
+             .layers[static_cast<std::size_t>(LightLayer::Sky)]
              .isMissing()) {
-      if (auto *editable = chunk.sectionForEdit(section->sectionY))
+      if (auto *editable = chunk.sectionForEdit(secY))
         editable->layers[static_cast<std::size_t>(LightLayer::Sky)] =
             LightLayerSnapshot::missing();
     }
     if (chunk.inPlace)
-      chunk.dirtySections.push_back(section->sectionY);
+      chunk.dirtySections.push_back(secY);
   }
   const std::uint64_t key = chunkKey(chunk.chunkX, chunk.chunkZ);
   if (WorkingLayers *wl = findWorkingLayers(key); wl && wl->hasEligibleMask) {
