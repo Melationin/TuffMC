@@ -118,9 +118,8 @@ int enchantableValue(const ItemStack &stack) {
   if (stack.empty() || itemIsComponentRemoved(stack, "minecraft:enchantable"))
     return 0;
   if (stack.components) {
-    const auto &extra = stack.components->extraComponents;
-    if (const auto it = extra.find("minecraft:enchantable"); it != extra.end()) {
-      const auto value = nbt_util::getInt(it->second, "value").value_or(0);
+    if (const nbt::Tag *enchTag = stack.components->getExtra(ComponentId::Enchantable)) {
+      const auto value = nbt_util::getInt(*enchTag, "value").value_or(0);
       return value > 0 && value <= std::numeric_limits<int>::max()
                  ? static_cast<int>(value)
                  : 0;
@@ -270,10 +269,12 @@ bool enchantmentCompatibleWithExisting(const ItemStack &stack,
     return false;
   if (!stack.components)
     return true;
-  const auto &map = stack.is(Items::ENCHANTED_BOOK)
-                        ? stack.components->storedEnchantments
-                        : stack.components->enchantments;
-  for (const auto &[existingId, lvl] : map) {
+  const auto *map = stack.is(Items::ENCHANTED_BOOK)
+                        ? stack.components->get<ComponentId::StoredEnchantments>()
+                        : stack.components->get<ComponentId::Enchantments>();
+  if (!map)
+    return true;
+  for (const auto &[existingId, lvl] : *map) {
     if (lvl <= 0)
       continue;
     const EnchantmentSpec *existing = findEnchantmentSpec(existingId);
@@ -310,7 +311,10 @@ float getDamageProtection(const LivingEntity &victim,
     const ItemStack &piece = victim.getItemBySlot(slot);
     if (!itemHasComponent(piece, kEnchantments) || !piece.components)
       continue;
-    for (const auto &[id, lvl] : piece.components->enchantments) {
+    const auto *ench = piece.components->get<ComponentId::Enchantments>();
+    if (!ench)
+      continue;
+    for (const auto &[id, lvl] : *ench) {
       if (lvl <= 0)
         continue;
       if (id == "minecraft:protection") {
@@ -531,8 +535,11 @@ int processDurabilityChange(const ItemStack &stack, int amount,
 }
 
 bool isEnchantable(const ItemStack &stack) {
+  const auto *ench = stack.components
+                         ? stack.components->get<ComponentId::Enchantments>()
+                         : nullptr;
   return enchantableValue(stack) > 0 && itemHasComponent(stack, kEnchantments) &&
-         (!stack.components || stack.components->enchantments.empty());
+         (!ench || ench->empty());
 }
 
 bool canStoreEnchantments(const ItemStack &stack) {
@@ -668,7 +675,8 @@ ItemStack enchantItemImpl(
   ItemComponentData data =
       stack.components ? *stack.components : ItemComponentData{};
   auto &targetMap = stack.is(Items::ENCHANTED_BOOK)
-                        ? data.storedEnchantments : data.enchantments;
+                        ? data.getOrEmplace<ComponentId::StoredEnchantments>()
+                        : data.getOrEmplace<ComponentId::Enchantments>();
   for (const auto &inst : enchants) {
     auto &level = targetMap[std::string(inst.spec->id)];
     level = std::max(level, inst.level);
@@ -773,10 +781,12 @@ bool hasAnyEnchantments(const ItemStack &stack) {
   if (stack.empty() || !stack.components)
     return false;
   const auto hasLevel = [](const auto &entry) { return entry.second > 0; };
-  return (itemHasComponent(stack, kEnchantments) &&
-          std::ranges::any_of(stack.components->enchantments, hasLevel)) ||
-         (itemHasComponent(stack, kStoredEnchantments) &&
-          std::ranges::any_of(stack.components->storedEnchantments, hasLevel));
+  const auto *ench = stack.components->get<ComponentId::Enchantments>();
+  const auto *stored = stack.components->get<ComponentId::StoredEnchantments>();
+  return (itemHasComponent(stack, kEnchantments) && ench &&
+          std::ranges::any_of(*ench, hasLevel)) ||
+         (itemHasComponent(stack, kStoredEnchantments) && stored &&
+          std::ranges::any_of(*stored, hasLevel));
 }
 
 void updateEquipmentEnchantmentAttributes(LivingEntity &entity) {

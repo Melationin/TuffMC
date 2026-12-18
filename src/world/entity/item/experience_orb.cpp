@@ -239,7 +239,7 @@ int repairPlayerItems(World &world, ServerPlayer &player, int amount) {
   const int repair = std::min(toRepairFromXp, piece.damageValue());
   ItemComponentData data =
       piece.components ? *piece.components : ItemComponentData{};
-  data.damage = std::max(0, piece.damageValue() - repair);
+  data.set<ComponentId::Damage>(std::max(0, piece.damageValue() - repair));
   piece = withItemComponents(std::move(piece), std::move(data));
   player.setItemSlot(pickedSlot, std::move(piece));
   if (repair > 0) {

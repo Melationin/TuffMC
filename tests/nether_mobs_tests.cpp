@@ -877,7 +877,9 @@ void testCreeperCloudAndSlimeSplit() {
   }
   N1_CHECK(cloud && cloud->radius() == 2.5f && cloud->waitTime() == 10);
   N1_CHECK(cloud->duration() == 300 && cloud->potionDurationScale() == 0.25f);
-  const auto &effects = cloud->potionContentsData().potionCustomEffects;
+  const auto *pc = cloud->potionContentsData().get<ComponentId::PotionContents>();
+  N1_CHECK(pc != nullptr);
+  const auto &effects = pc->customEffects;
   N1_CHECK(effects.size() == 1 && effects.front().effect == MobEffectId::Speed);
 
   auto live = std::make_shared<Slime>();
@@ -1120,7 +1122,7 @@ void testPillagerChargedProjectiles() {
 
   ItemStack crossbow(Items::CROSSBOW, 1);
   ItemComponentData components;
-  components.enchantments.emplace("minecraft:multishot", 1);
+  components.getOrEmplace<ComponentId::Enchantments>().emplace("minecraft:multishot", 1);
   crossbow = withItemComponents(std::move(crossbow), std::move(components));
   ItemUseParams load{};
   load.findOrConsumeProjectile = [](bool) {
@@ -1138,11 +1140,11 @@ void testPillagerChargedProjectiles() {
   N1_CHECK(fan.size() == 3);
   N1_CHECK((fan[1] - fan[0]) * (fan[2] - fan[0]) < 0.0);
   const auto &spent = pillager->getItemBySlot(EquipmentSlot::OffHand);
-  N1_CHECK(spent.components && spent.components->chargedProjectiles.empty());
+  N1_CHECK(!spent.components || !spent.components->get<ComponentId::ChargedProjectiles>() || spent.components->get<ComponentId::ChargedProjectiles>()->empty());
 
   ItemComponentData piercing;
-  piercing.enchantments.emplace("minecraft:piercing", 1);
-  piercing.chargedProjectiles.emplace_back(Items::ARROW, 1);
+  piercing.getOrEmplace<ComponentId::Enchantments>().emplace("minecraft:piercing", 1);
+  piercing.getOrEmplace<ComponentId::ChargedProjectiles>().emplace_back(Items::ARROW, 1);
   pillager->setItemSlot(EquipmentSlot::MainHand,
                         withItemComponents(ItemStack(Items::CROSSBOW, 1),
                                            std::move(piercing)));

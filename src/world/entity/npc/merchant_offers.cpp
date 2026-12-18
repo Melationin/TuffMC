@@ -311,7 +311,8 @@ std::optional<MerchantOffer> materializeTrade(const TradeEntryDef &def,
     offer.baseCostA.count = std::clamp(additionalCost, 1, 64);
 
     ItemComponentData data;
-    data.storedEnchantments.emplace(std::string(ench.id), level);
+    data.getOrEmplace<ComponentId::StoredEnchantments>().emplace(
+        std::string(ench.id), level);
     offer.result = withItemComponents(std::move(offer.result), std::move(data));
     break;
   }
@@ -323,7 +324,7 @@ std::optional<MerchantOffer> materializeTrade(const TradeEntryDef &def,
 
   case TradeKind::DyedLeather: {
     ItemComponentData data;
-    data.dyedColor = rollDyedLeatherColor(random);
+    data.set<ComponentId::DyedColor>(rollDyedLeatherColor(random));
     offer.result = withItemComponents(std::move(offer.result), std::move(data));
     break;
   }
@@ -331,7 +332,9 @@ std::optional<MerchantOffer> materializeTrade(const TradeEntryDef &def,
   case TradeKind::TippedArrow: {
     constexpr int count = static_cast<int>(std::size(kTradeablePotions));
     ItemComponentData data;
-    data.potionId = std::string(kTradeablePotions[random.nextInt(count)]);
+    PotionContentsData pc;
+    pc.potionId = std::string(kTradeablePotions[random.nextInt(count)]);
+    data.set<ComponentId::PotionContents>(std::move(pc));
     offer.result = withItemComponents(std::move(offer.result), std::move(data));
     break;
   }
@@ -355,8 +358,7 @@ std::optional<MerchantOffer> materializeTrade(const TradeEntryDef &def,
     stewList.asList().push_back(std::move(entry));
 
     ItemComponentData data;
-    data.extraComponents.emplace("minecraft:suspicious_stew_effects",
-                                 std::move(stewList));
+    data.setExtra(ComponentId::SuspiciousStewEffects, std::move(stewList));
     offer.result = withItemComponents(std::move(offer.result), std::move(data));
     break;
   }
@@ -893,7 +895,9 @@ bool enchantTradeEquipment(MerchantOffer &offer, Random &random) {
       random, offer.result, level, [](const EnchantmentSpec &spec) {
         return enchantmentInTag(spec, "#minecraft:on_traded_equipment");
       });
-  if (!enchanted.components || enchanted.components->enchantments.empty())
+  const auto *ench =
+      enchanted.components ? enchanted.components->get<ComponentId::Enchantments>() : nullptr;
+  if (!ench || ench->empty())
     return false;
   offer.result = std::move(enchanted);
   offer.baseCostA.count = std::clamp(offer.baseCostA.count + level, 1, 64);

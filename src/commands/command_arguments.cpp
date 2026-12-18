@@ -3014,60 +3014,62 @@ std::optional<ItemInput> parseItemInput(StringReader &reader,
           return std::nullopt;
         }
         if (*cname == "minecraft:damage" && val->isInteger()) {
-          compData.damage = static_cast<int>(val->asNumber());
+          compData.set<ComponentId::Damage>(static_cast<int>(val->asNumber()));
         } else if (*cname == "minecraft:max_damage" && val->isInteger()) {
-          compData.maxDamage = static_cast<int>(val->asNumber());
+          compData.set<ComponentId::MaxDamage>(static_cast<int>(val->asNumber()));
         } else if (*cname == "minecraft:max_stack_size" && val->isInteger()) {
-          compData.maxStackSize = static_cast<int>(val->asNumber());
+          compData.set<ComponentId::MaxStackSize>(static_cast<int>(val->asNumber()));
         } else if (*cname == "minecraft:repair_cost" && val->isInteger()) {
-          compData.repairCost = static_cast<int>(val->asNumber());
+          compData.set<ComponentId::RepairCost>(static_cast<int>(val->asNumber()));
         } else if (*cname == "minecraft:unbreakable") {
-          compData.unbreakable = true;
+          compData.setUnbreakable(true);
         } else if (*cname == "minecraft:custom_name" && val->isString()) {
-          compData.customName = val->asString();
+          compData.setCustomName(val->asString());
         } else if (*cname == "minecraft:item_name" && val->isString()) {
-          compData.itemName = val->asString();
+          compData.setItemName(val->asString());
         } else if (*cname == "minecraft:dyed_color" && val->isInteger()) {
-          compData.dyedColor = static_cast<std::uint32_t>(val->asNumber());
+          compData.set<ComponentId::DyedColor>(
+              static_cast<std::uint32_t>(val->asNumber()));
         } else if (*cname == "minecraft:enchantments" && val->isCompound()) {
+          auto &ench = compData.getOrEmplace<ComponentId::Enchantments>();
           for (const auto &[ek, ev] : val->asCompound()) {
             if (ev.isInteger()) {
               auto norm = normalizeCommandIdentifier(ek);
-              compData.enchantments[norm.value_or(ek)] =
-                  static_cast<int>(ev.asNumber());
+              ench[norm.value_or(ek)] = static_cast<int>(ev.asNumber());
             }
           }
         } else if (*cname == "minecraft:stored_enchantments" &&
                    val->isCompound()) {
+          auto &ench = compData.getOrEmplace<ComponentId::StoredEnchantments>();
           for (const auto &[ek, ev] : val->asCompound()) {
             if (ev.isInteger()) {
               auto norm = normalizeCommandIdentifier(ek);
-              compData.storedEnchantments[norm.value_or(ek)] =
-                  static_cast<int>(ev.asNumber());
+              ench[norm.value_or(ek)] = static_cast<int>(ev.asNumber());
             }
           }
         } else if (*cname == "minecraft:block_state" && val->isCompound()) {
+          auto &bs = compData.getOrEmplace<ComponentId::BlockState>();
           for (const auto &[pk, pv] : val->asCompound()) {
             if (pv.isString())
-              compData.blockState[pk] = pv.asString();
+              bs[pk] = pv.asString();
           }
         } else if (*cname == "minecraft:potion_contents") {
+          auto &pc = compData.getOrEmplace<ComponentId::PotionContents>();
           if (val->isString()) {
             const std::string s = val->asString();
-            compData.potionId = normalizeCommandIdentifier(s).value_or(s);
+            pc.potionId = normalizeCommandIdentifier(s).value_or(s);
           } else if (val->isCompound()) {
             if (const auto *pid = val->get("potion"); pid && pid->isString()) {
               const std::string s = pid->asString();
-              compData.potionId = normalizeCommandIdentifier(s).value_or(s);
+              pc.potionId = normalizeCommandIdentifier(s).value_or(s);
             }
             if (const auto *cc = val->get("custom_color");
                 cc && cc->isInteger()) {
-              compData.potionCustomColor =
-                  static_cast<std::int32_t>(cc->asNumber());
+              pc.customColor = static_cast<std::int32_t>(cc->asNumber());
             }
           }
         } else {
-          compData.extraComponents[*cname] = std::move(*val);
+          compData.setExtra(*cname, std::move(*val));
         }
         reader.skipWhitespace();
       }

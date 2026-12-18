@@ -266,7 +266,9 @@ void testItemUseOnAndInAir() {
   auto bottleRes = useItemInAir(world, bottle, up);
   assert(bottleRes.outcome == InteractionOutcome::Success);
   assert(bottle.is(Items::POTION));
-  assert(bottle.components && bottle.components->potionId == "minecraft:water");
+  assert(bottle.components &&
+         bottle.components->get<ComponentId::PotionContents>() &&
+         bottle.components->get<ComponentId::PotionContents>()->potionId == "minecraft:water");
 
   // Cooldown expiry tick (ender_pearl had 20 ticks = 1.0s cooldown)
   for (int t = 0; t < 20; ++t)
@@ -636,7 +638,7 @@ void testEffectiveMiningTool() {
   tool.put("can_destroy_blocks_in_creative", nbt_util::byteTag(0));
 
   ItemComponentData data;
-  data.extraComponents.emplace("minecraft:tool", std::move(tool));
+  data.setExtra(ComponentId::Tool, std::move(tool));
   const auto custom = withItemComponents(pick, std::move(data));
   assert(custom.destroySpeed(stone) == 12.5f);
   assert(!custom.isCorrectToolForDrops(stone));
@@ -676,7 +678,7 @@ void testEffectiveMeleeWear() {
     ItemComponentData data;
     auto weapon = nbt::Tag::makeCompound();
     weapon.put("item_damage_per_attack", nbt::Tag::makeInt(wear));
-    data.extraComponents.emplace("minecraft:weapon", std::move(weapon));
+    data.setExtra(ComponentId::Weapon, std::move(weapon));
     const auto stack = withItemComponents(itemStack(Items::MACE), std::move(data));
     attackWith(stack, true, wear);
     attackWith(stack, false, 0);
@@ -686,7 +688,7 @@ void testEffectiveMeleeWear() {
 void testBundleExactWeightsAndClicks() {
   const auto sizedStack = [](int count, int limit) {
     ItemComponentData data;
-    data.maxStackSize = limit;
+    data.set<ComponentId::MaxStackSize>(limit);
     return withItemComponents(itemStack(Items::COBBLESTONE, count), std::move(data));
   };
   auto bundle = itemStack(Items::BUNDLE);
@@ -735,9 +737,9 @@ void testBundleExactWeightsAndClicks() {
 void testDamageLimitsAndPresence() {
   constexpr int maxDamage = std::numeric_limits<int>::max();
   ItemComponentData data;
-  data.maxDamage = maxDamage;
+  data.set<ComponentId::MaxDamage>(maxDamage);
   for (int damage : {maxDamage - 1, maxDamage}) {
-    data.damage = damage;
+    data.set<ComponentId::Damage>(damage);
     ItemStack pick =
         withItemComponents(itemStack(Items::DIAMOND_PICKAXE, 1), data);
     assert(pick.damageValue() == damage);
@@ -745,18 +747,18 @@ void testDamageLimitsAndPresence() {
     assert(broke && pick.empty());
   }
 
-  data.maxDamage = 10;
-  data.damage = maxDamage;
+  data.set<ComponentId::MaxDamage>(10);
+  data.set<ComponentId::Damage>(maxDamage);
   const ItemStack overDamaged =
       withItemComponents(itemStack(Items::DIAMOND_PICKAXE, 1), data);
   assert(overDamaged.damageValue() == 10);
   auto repaired = withItemDamage(overDamaged, maxDamage);
-  assert(repaired.components->damage == 10);
+  assert(repaired.components->damageOrZero() == 10);
   assert(!repaired.hurtAndBreak(-3) && repaired.damageValue() == 7);
   assert(!repaired.hurtAndBreak(std::numeric_limits<int>::min()));
   assert(repaired.damageValue() == 0);
   assert(withItemDamage(overDamaged, -1).damageValue() == 0);
-  data.damage = -1;
+  data.set<ComponentId::Damage>(-1);
   assert(withItemComponents(itemStack(Items::DIAMOND_PICKAXE, 1), data)
              .damageValue() == 0);
 
@@ -770,7 +772,7 @@ void testDamageLimitsAndPresence() {
   auto withDamage =
       decodeItemStackNbt(stackTagWithComponents("minecraft:stick", components));
   assert(withDamage && withDamage->isDamageableItem());
-  assert(withDamage->components->hasExplicitDamage && !withDamage->isDamaged());
+  assert(withDamage->components->has(ComponentId::Damage) && !withDamage->isDamaged());
   assert(itemHasComponent(*withDamage, "minecraft:damage"));
   assert(!withDamage->isSameItemSameComponents(*withoutDamage));
   const nbt::Tag encoded = encodeItemStackNbt(*withDamage);
@@ -818,15 +820,15 @@ void testCustomDataSnbtNormalization() {
   assert(saved && nbt_util::tagsEqual(*saved, custom));
 
   ItemComponentData patch;
-  patch.extraComponents.emplace("minecraft:custom_data",
-                                nbt::Tag::makeString(snbt));
+  patch.setExtra(ComponentId::CustomData, nbt::Tag::makeString(snbt));
   ItemStack inserted =
       withItemComponents(itemStack(Items::STICK), std::move(patch));
   ItemStack bundle =
       withItemBundleContents(itemStack(Items::BUNDLE), {*structured});
   assert(bundleTryInsert(bundle, inserted) == 1);
-  assert(bundle.components->bundleContents.size() == 1);
-  assert(bundle.components->bundleContents.front().count == 2);
+  const auto *bc = bundle.components->get<ComponentId::BundleContents>();
+  assert(bc && bc->size() == 1);
+  assert(bc->front().count == 2);
 
   components.put("minecraft:custom_data", nbt::Tag::makeString("{} trailing"));
   assert(!decodeItemStackNbt(stackTagWithComponents("minecraft:stick", components)));
@@ -867,14 +869,16 @@ void testNestedItemTemplates() {
     const auto valid = decode(list);
     assert(valid && valid.value().components);
     const auto &data = *valid.value().components;
-    const auto &items = isContainer
-                            ? data.containerItems
-                            : (std::string_view(key) == "minecraft:bundle_contents"
-                                   ? data.bundleContents
-                                   : data.chargedProjectiles);
+    const ItemStackList *itemsPtr =
+        isContainer ? data.get<ComponentId::Container>()
+                    : (std::string_view(key) == "minecraft:bundle_contents"
+                           ? data.get<ComponentId::BundleContents>()
+                           : data.get<ComponentId::ChargedProjectiles>());
+    assert(itemsPtr);
+    const auto &items = *itemsPtr;
     assert(items.size() == 2 && items[0] == itemStack(Items::DIAMOND, 1));
     assert(items[1].is(Items::STICK) && items[1].count == 99 &&
-           items[1].maxStackSize() == 99 && items[1].components->customName == "Wand");
+           items[1].maxStackSize() == 99 && items[1].components->customNamePlain() == "Wand");
     if (!isContainer) {
       nbt::Tag strings = nbt::Tag::makeList(8);
       strings.asList().push_back(diamond);
@@ -914,9 +918,13 @@ void testNestedItemTemplates() {
       const auto materialized = replaceLast(std::move(sword));
       assert(materialized && materialized.value().components);
       const auto &c = *materialized.value().components;
-      const auto &entries = isContainer ? c.containerItems
-          : std::string_view(key) == "minecraft:bundle_contents"
-                  ? c.bundleContents : c.chargedProjectiles;
+      const ItemStackList *entriesPtr =
+          isContainer ? c.get<ComponentId::Container>()
+                      : (std::string_view(key) == "minecraft:bundle_contents"
+                             ? c.get<ComponentId::BundleContents>()
+                             : c.get<ComponentId::ChargedProjectiles>());
+      assert(entriesPtr);
+      const auto &entries = *entriesPtr;
       assert(entries.front() == itemStack(Items::DIAMOND));
       assert(isContainer ? entries.size() == 2 && entries[1].empty()
                          : entries.size() == 1);
@@ -969,13 +977,15 @@ void testRichNamesAndFilterableBooks() {
       stackTagWithComponents("minecraft:written_book", std::move(components)));
   assert(decoded && decoded->components);
   const auto &data = *decoded->components;
-  assert(data.customName == "Gold" && data.customNameTag == styled);
-  assert(data.itemName == "Gold@p" && data.itemNameTag == richList);
-  assert((data.writableBookPages == std::vector<std::string>{"First", "Raw"}));
-  assert(data.writableBookFilteredPages.size() == 2);
-  assert(!data.writableBookFilteredPages[0] && data.writableBookFilteredPages[1] == "");
-  assert(data.writtenBookContent);
-  const auto &book = *data.writtenBookContent;
+  assert(data.customNamePlain() == "Gold" && data.customNameTag() && *data.customNameTag() == styled);
+  assert(data.itemNamePlain() == "Gold@p" && data.itemNameTag() && *data.itemNameTag() == richList);
+  const auto *wb = data.get<ComponentId::WritableBookContent>();
+  assert(wb && (wb->pages == std::vector<std::string>{"First", "Raw"}));
+  assert(wb->filteredPages.size() == 2);
+  assert(!wb->filteredPages[0] && wb->filteredPages[1] == "");
+  const auto *bookPtr = data.get<ComponentId::WrittenBookContent>();
+  assert(bookPtr);
+  const auto &book = *bookPtr;
   assert(book.title == "Raw title" && book.filteredTitle == "Filtered title");
   assert(book.pages.size() == 2 && book.pages[0] == "book.example");
   assert(book.rawPageTags.size() == 2 && book.filteredPageTags.size() == 2);
@@ -1012,10 +1022,13 @@ void testNumericComponentNbtBounds() {
   const auto stack = decodeItemStackNbt(
       stackTagWithComponents("minecraft:crossbow", std::move(components)));
   assert(stack && stack->components);
-  const auto &enchantments = stack->components->enchantments;
+  const auto *enchPtr = stack->components->get<ComponentId::Enchantments>();
+  const auto *storedPtr = stack->components->get<ComponentId::StoredEnchantments>();
+  assert(enchPtr && storedPtr);
+  const auto &enchantments = *enchPtr;
   assert(enchantments.size() == 2 && enchantments.at("minecraft:unbreaking") == 1);
   assert(enchantments.at("minecraft:quick_charge") == 255);
-  assert(stack->components->storedEnchantments == enchantments);
+  assert(*storedPtr == enchantments);
 
   for (double seconds : {0.0, -1.0, std::numeric_limits<double>::infinity(),
                          std::numeric_limits<double>::quiet_NaN(),
@@ -1033,15 +1046,21 @@ void testNumericComponentNbtBounds() {
 void testStage1ComponentsNbtAndWorldMaps() {
   // 1. All 8 new components NBT round-trip + withItem* helpers
   {
+    static_assert(sizeof(ItemComponentData) == 48);
+    static_assert(sizeof(PatchEntry) == 40);
+
     ItemStack filledMap = withItemMapId(itemStack(Items::FILLED_MAP, 1), 17);
     auto mapBack = decodeItemStackNbt(encodeItemStackNbt(filledMap, true));
-    assert(mapBack && mapBack->components && mapBack->components->mapId == 17);
+    assert(mapBack && mapBack->components &&
+           mapBack->components->get<ComponentId::MapId>() &&
+           *mapBack->components->get<ComponentId::MapId>() == 17);
 
     ItemStack writable = withItemWritableBook(
         itemStack(Items::WRITABLE_BOOK, 1), {"Hello", "World"});
     auto writableBack = decodeItemStackNbt(encodeItemStackNbt(writable, true));
-    assert(writableBack && writableBack->components);
-    assert((writableBack->components->writableBookPages ==
+    assert(writableBack && writableBack->components &&
+           writableBack->components->get<ComponentId::WritableBookContent>());
+    assert((writableBack->components->get<ComponentId::WritableBookContent>()->pages ==
             std::vector<std::string>{"Hello", "World"}));
 
     WrittenBookContent wbContent{"Title", "Author", 2, {"P1", "P2"}, true};
@@ -1049,13 +1068,15 @@ void testStage1ComponentsNbtAndWorldMaps() {
         withItemWrittenBook(itemStack(Items::WRITTEN_BOOK, 1), wbContent);
     auto writtenBack = decodeItemStackNbt(encodeItemStackNbt(written, true));
     assert(writtenBack && writtenBack->components &&
-           writtenBack->components->writtenBookContent == wbContent);
+           writtenBack->components->get<ComponentId::WrittenBookContent>() &&
+           *writtenBack->components->get<ComponentId::WrittenBookContent>() == wbContent);
 
     ItemStack horn =
         withItemInstrument(itemStack(Items::GOAT_HORN, 1), "seek_goat_horn");
     auto hornBack = decodeItemStackNbt(encodeItemStackNbt(horn, true));
     assert(hornBack && hornBack->components &&
-           hornBack->components->instrumentId == "minecraft:seek_goat_horn");
+           hornBack->components->get<ComponentId::Instrument>() &&
+           *hornBack->components->get<ComponentId::Instrument>() == "minecraft:seek_goat_horn");
 
     LodestoneTracker tracker{
         LodestoneTracker::GlobalPos{"minecraft:overworld", Pos{10, 70, -20}},
@@ -1064,23 +1085,26 @@ void testStage1ComponentsNbtAndWorldMaps() {
         withItemLodestoneTracker(itemStack(Items::COMPASS, 1), tracker);
     auto compassBack = decodeItemStackNbt(encodeItemStackNbt(compass, true));
     assert(compassBack && compassBack->components &&
-           compassBack->components->lodestoneTracker == tracker);
+           compassBack->components->get<ComponentId::LodestoneTracker>() &&
+           *compassBack->components->get<ComponentId::LodestoneTracker>() == tracker);
 
     FireworkExplosionData starExp{3, {16711680, 65280}, {255}, true, false};
     ItemComponentData starComp;
-    starComp.fireworkExplosion = starExp;
+    starComp.set<ComponentId::FireworkExplosion>(starExp);
     ItemStack star =
         withItemComponents(itemStack(Items::FIREWORK_STAR, 1), starComp);
     auto starBack = decodeItemStackNbt(encodeItemStackNbt(star, true));
     assert(starBack && starBack->components &&
-           starBack->components->fireworkExplosion == starExp);
+           starBack->components->get<ComponentId::FireworkExplosion>() &&
+           *starBack->components->get<ComponentId::FireworkExplosion>() == starExp);
 
     FireworksData fwData{2, {starExp}};
     ItemStack rocket =
         withItemFireworks(itemStack(Items::FIREWORK_ROCKET, 3), fwData);
     auto rocketBack = decodeItemStackNbt(encodeItemStackNbt(rocket, true));
     assert(rocketBack && rocketBack->count == 3 && rocketBack->components &&
-           rocketBack->components->fireworks == fwData);
+           rocketBack->components->get<ComponentId::Fireworks>() &&
+           *rocketBack->components->get<ComponentId::Fireworks>() == fwData);
 
     ItemStack bundle = withItemBundleContents(
         itemStack(Items::BUNDLE, 1),
@@ -1088,9 +1112,10 @@ void testStage1ComponentsNbtAndWorldMaps() {
          withItemCustomName(itemStack(Items::STICK, 2), "Wand")});
     auto bundleBack = decodeItemStackNbt(encodeItemStackNbt(bundle, true));
     assert(bundleBack && bundleBack->components &&
-           bundleBack->components->bundleContents.size() == 2);
-    assert(bundleBack->components->bundleContents[1].components->customName ==
-           "Wand");
+           bundleBack->components->get<ComponentId::BundleContents>() &&
+           bundleBack->components->get<ComponentId::BundleContents>()->size() == 2);
+    assert((*bundleBack->components->get<ComponentId::BundleContents>())[1]
+               .components->customNamePlain() == "Wand");
   }
 
   // 2. ItemUseParams targetBlock fields + onUseTickItem / finishUsingItem

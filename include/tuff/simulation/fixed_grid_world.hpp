@@ -2613,10 +2613,11 @@ struct ContainerWorldTraits<FixedGridWorld<SizeX, SizeZ>>
                                     const ItemStack &stack) {
     if (!stack.components)
       return;
-    if (!stack.components->blockState.empty()) {
+    if (const auto *bs = stack.components->get<ComponentId::BlockState>();
+        bs && !bs->empty()) {
       BlockState modified = world.getBlock(target);
       if (modified.sameBlock(placed)) {
-        for (const auto &[k, v] : stack.components->blockState) {
+        for (const auto &[k, v] : *bs) {
           if (modified.hasProperty(k))
             modified = modified.with(k, v);
         }
@@ -2624,14 +2625,14 @@ struct ContainerWorldTraits<FixedGridWorld<SizeX, SizeZ>>
           world.setBlock(target, modified, 2);
       }
     }
-    if (!stack.components->containerItems.empty()) {
+    if (const auto *ci = stack.components->get<ComponentId::Container>();
+        ci && !ci->empty()) {
       if (auto *be = world.containerAt(target)) {
         const int limit = std::min(
             be->inv.size(),
-            static_cast<int>(stack.components->containerItems.size()));
+            static_cast<int>(ci->size()));
         for (int i = 0; i < limit; ++i) {
-          be->inv.setItem(
-              i, stack.components->containerItems[static_cast<std::size_t>(i)]);
+          be->inv.setItem(i, (*ci)[static_cast<std::size_t>(i)]);
         }
         world.setContainerChanged(target);
       }

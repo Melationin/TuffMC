@@ -106,7 +106,7 @@ void roundTripWireAndNbt(const Registry &registry, const ItemStack &original,
 void roundTripExtra(const Registry &registry, std::string_view itemName,
                     std::string_view key, nbt::Tag val, int compId) {
   ItemComponentData comp;
-  comp.extraComponents.emplace(std::string(key), std::move(val));
+  comp.setExtra(key, std::move(val));
   roundTripWireAndNbt(registry, withItemComponents(itemStack(itemName, 1), comp),
                       compId);
 }
@@ -307,7 +307,7 @@ void testModifiedUtf8(const Registry &registry) {
   assert(tooLong);
 
   ItemComponentData patch;
-  patch.customName = text;
+  patch.setCustomName(text);
   std::vector<std::pair<int, Writer>> entries;
   encodeItemComponents(registry, patch, entries);
   assert(entries.size() == 1 && entries[0].first == 6);
@@ -329,15 +329,15 @@ void testRichTextAndBooks(const Registry &registry) {
   styled.put("color", Tag::makeString("red"));
   styled.put("bold", Tag::makeByte(1));
   ItemComponentData names;
-  names.customName = "Colored";
-  names.customNameTag = styled;
-  names.itemName = "Colored";
-  names.itemNameTag = styled;
+  names.setCustomNameTag(styled);
+  names.setItemNameTag(styled);
   roundTripWireAndNbt(registry, withItemComponents(itemStack(Items::STONE, 1), names), 9);
 
   ItemComponentData draft;
-  draft.writableBookPages = {"plain", "raw", "last"};
-  draft.writableBookFilteredPages = {std::nullopt, "", std::nullopt};
+  WritableBookContent wb;
+  wb.pages = {"plain", "raw", "last"};
+  wb.filteredPages = {std::nullopt, "", std::nullopt};
+  draft.set<ComponentId::WritableBookContent>(std::move(wb));
   roundTripWireAndNbt(registry, withItemComponents(itemStack(Items::WRITABLE_BOOK, 1), draft), 54);
 
   WrittenBookContent book;
@@ -355,7 +355,7 @@ void testCanonicalComponentHashes(const Registry &registry) {
   ItemComponentData patch;
   nbt::Tag tooltip = nbt::Tag::makeCompound();
   tooltip.put("hide_tooltip", nbt::Tag::makeByte(1));
-  patch.extraComponents.emplace("minecraft:tooltip_display", tooltip);
+  patch.setExtra(ComponentId::TooltipDisplay, tooltip);
   const auto item = withItemComponents(itemStack(Items::STONE, 1), patch);
   const auto hashed = hashItemStack(registry, item);
   assert(hashed.components.addedComponents.at(18) == 0x00d5e0d2);
@@ -367,20 +367,20 @@ void testCanonicalComponentHashes(const Registry &registry) {
 
   tooltip.put("hide_tooltip", nbt::Tag::makeInt(1));
   tooltip.put("hidden_components", nbt::Tag::makeList(8));
-  patch.extraComponents["minecraft:tooltip_display"] = std::move(tooltip);
+  patch.setExtra(ComponentId::TooltipDisplay, std::move(tooltip));
   assert(hashItemComponents(registry, patch).addedComponents.at(18) == 0x00d5e0d2);
-  patch.extraComponents["minecraft:enchantment_glint_override"] = nbt::Tag::makeByte(1);
+  patch.setExtra(ComponentId::EnchantmentGlintOverride, nbt::Tag::makeByte(1));
   assert(hashItemComponents(registry, patch).addedComponents.at(21) ==
          hash_ops::boolean(true));
 
   // Java hashes a component array as its first component with siblings.
-  patch.customNameTag = nbt::Tag::makeList(
-      8, {nbt::Tag::makeString("one"), nbt::Tag::makeString("two")});
+  patch.setCustomNameTag(nbt::Tag::makeList(
+      8, {nbt::Tag::makeString("one"), nbt::Tag::makeString("two")}));
   const auto arrayHash = hashItemComponents(registry, patch).addedComponents.at(6);
   auto expanded = nbt::Tag::makeCompound();
   expanded.put("text", nbt::Tag::makeString("one"));
   expanded.put("extra", nbt::Tag::makeList(8, {nbt::Tag::makeString("two")}));
-  patch.customNameTag = std::move(expanded);
+  patch.setCustomNameTag(std::move(expanded));
   assert(hashItemComponents(registry, patch).addedComponents.at(6) == arrayHash);
 }
 
@@ -399,7 +399,7 @@ void testWirePatchNormalization(const Registry &registry) {
   };
 
   ItemComponentData emptyPotion;
-  emptyPotion.extraComponents.emplace("minecraft:potion_contents", nbt::Tag::makeCompound());
+  emptyPotion.set<ComponentId::PotionContents>(PotionContentsData{});
   const auto stone = itemStack(Items::STONE, 1);
   const auto decoded = roundTrip(withItemComponents(stone, emptyPotion));
   assert(itemHasComponent(decoded, "minecraft:potion_contents"));
@@ -420,7 +420,7 @@ void testWirePatchNormalization(const Registry &registry) {
     rawStack.put("components", std::move(rawComponents));
     const auto stack = decodeItemStackNbt(rawStack);
     assert(stack && stack->components);
-    assert(stack->components->explicitEmptyComponents.contains(name));
+    assert(stack->components->has(static_cast<ComponentId>(id)));
     const auto hashed = hashItemStack(registry, *stack);
     assert(hashed.components.addedComponents.at(id) ==
            (id == 49 ? hash_ops::list({}) : hash_ops::map({})));
@@ -1184,34 +1184,39 @@ void testCollectionBounds(const Registry &registry) {
   };
 
   ItemComponentData unbounded;
-  unbounded.potionCustomEffects.assign(257, MobEffectInstance{MobEffectId::Speed, 20, 0});
-  unbounded.chargedProjectiles.assign(257, itemStack(Items::ARROW));
-  unbounded.bundleContents.assign(257, itemStack(Items::STONE));
-  unbounded.writtenBookContent.emplace().pages.assign(1025, "page");
-  unbounded.fireworkExplosion.emplace().colors.assign(257, 0xff00ff);
-  unbounded.fireworkExplosion->fadeColors.assign(257, 0xabcdef);
+  unbounded.getOrEmplace<ComponentId::PotionContents>().customEffects.assign(
+      257, MobEffectInstance{MobEffectId::Speed, 20, 0});
+  unbounded.getOrEmplace<ComponentId::ChargedProjectiles>().assign(
+      257, itemStack(Items::ARROW));
+  unbounded.getOrEmplace<ComponentId::BundleContents>().assign(
+      257, itemStack(Items::STONE));
+  unbounded.getOrEmplace<ComponentId::WrittenBookContent>().pages.assign(
+      1025, "page");
+  auto &fe = unbounded.getOrEmplace<ComponentId::FireworkExplosion>();
+  fe.colors.assign(257, 0xff00ff);
+  fe.fadeColors.assign(257, 0xabcdef);
   roundTrip(unbounded);
 
   const auto lore = [](std::size_t count) {
     return nbt::Tag::makeList(8, std::vector<nbt::Tag>(count, nbt::Tag::makeString("line")));
   };
   ItemComponentData bounded;
-  bounded.extraComponents["minecraft:lore"] = lore(256);
-  bounded.fireworks.emplace().explosions.resize(256);
-  bounded.containerItems.resize(256);
-  bounded.writableBookPages.resize(100);
+  bounded.setExtra(ComponentId::Lore, lore(256));
+  bounded.getOrEmplace<ComponentId::Fireworks>().explosions.resize(256);
+  bounded.getOrEmplace<ComponentId::Container>().resize(256);
+  bounded.getOrEmplace<ComponentId::WritableBookContent>().pages.resize(100);
   roundTrip(bounded);
 
   for (const auto mutate : {
-           +[](ItemComponentData &c) { c.fireworks->explosions.emplace_back(); },
-           +[](ItemComponentData &c) { c.containerItems.emplace_back(); },
-           +[](ItemComponentData &c) { c.writableBookPages.emplace_back(); },
+           +[](ItemComponentData &c) { c.getOrEmplace<ComponentId::Fireworks>().explosions.emplace_back(); },
+           +[](ItemComponentData &c) { c.getOrEmplace<ComponentId::Container>().emplace_back(); },
+           +[](ItemComponentData &c) { c.getOrEmplace<ComponentId::WritableBookContent>().pages.emplace_back(); },
        }) {
     auto copy = bounded;
     mutate(copy);
     rejectWrite(copy);
   }
-  bounded.extraComponents["minecraft:lore"] = lore(257);
+  bounded.setExtra(ComponentId::Lore, lore(257));
   rejectWrite(bounded);
 }
 
@@ -1234,7 +1239,7 @@ void testDirectHolders(const Registry &registry) {
                    instrument, 61);
 
     ItemComponentData components;
-    components.extraComponents.emplace("minecraft:instrument", instrument);
+    components.setExtra(ComponentId::Instrument, instrument);
     std::vector<std::pair<int, Writer>> encoded;
     encodeItemComponents(registry, components, encoded);
     assert(encoded.size() == 1 && encoded.front().first == 61);
@@ -1273,7 +1278,7 @@ void testDirectHolders(const Registry &registry) {
 
     std::vector<std::pair<int, Writer>> encoded;
     ItemComponentData components;
-    components.extraComponents["minecraft:trim"] = std::move(trim);
+    components.setExtra(ComponentId::Trim, std::move(trim));
     encodeItemComponents(registry, components, encoded);
     assert(encoded.size() == 1 && encoded.front().first == 56);
     assert(hashItemStack(registry, withItemComponents(itemStack(Items::STONE), components))
@@ -1311,12 +1316,12 @@ void testNestedDepthBudget(const Registry &registry) {
       ItemComponentData components;
       switch (ids[(first + static_cast<std::size_t>(i)) % ids.size()]) {
       case 25:
-        components.extraComponents["minecraft:use_remainder"] =
-            encodeItemStackNbt(stack, /*modernLowercase=*/true);
+        components.setExtra(ComponentId::UseRemainder,
+                            encodeItemStackNbt(stack, /*modernLowercase=*/true));
         break;
-      case 49: components.chargedProjectiles.push_back(stack); break;
-      case 50: components.bundleContents.push_back(stack); break;
-      case 75: components.containerItems.push_back(stack); break;
+      case 49: components.getOrEmplace<ComponentId::ChargedProjectiles>().push_back(stack); break;
+      case 50: components.getOrEmplace<ComponentId::BundleContents>().push_back(stack); break;
+      case 75: components.getOrEmplace<ComponentId::Container>().push_back(stack); break;
       }
       stack = withItemComponents(itemStack(Items::STONE), std::move(components));
     }
@@ -1366,7 +1371,7 @@ void testComponentRemovalPatchSemantics(const Registry &registry) {
                                    const std::vector<int> &expectedRemovedIds) {
     assert(!original.empty());
     assert(original.components != nullptr);
-    assert(!original.components->removedComponents.empty());
+    assert(original.components->hasAnyRemoved());
 
     // 1. Undelimited protocol 775 ItemStack wire round-trip
     Writer w1;
@@ -1429,20 +1434,16 @@ void testComponentRemovalPatchSemantics(const Registry &registry) {
       const nbt::Tag nbtTag = encodeItemStackNbt(original, /*modernLowercase=*/true);
       const nbt::Tag *compTag = nbtTag.get("components");
       assert(compTag != nullptr && compTag->isCompound());
-      for (const std::string &remId : original.components->removedComponents) {
-        const std::string bangKey = "!" + remId;
+      original.components->forEachRemoved([&](std::string_view remId) {
+        const std::string bangKey = "!" + std::string(remId);
         const nbt::Tag *remVal = compTag->get(bangKey);
         assert(remVal != nullptr && remVal->isCompound() &&
                remVal->asCompound().empty());
         assert(compTag->get(remId) == nullptr);
-      }
+      });
       const auto nbtDecoded = decodeItemStackNbt(nbtTag);
       assert(nbtDecoded.has_value());
       assert(nbtDecoded->components != nullptr);
-      assert(nbtDecoded->components->extraComponents ==
-             original.components->extraComponents);
-      assert(nbtDecoded->components->removedComponents ==
-             original.components->removedComponents);
       assert(*nbtDecoded->components == *original.components);
       Writer w3;
       writeItemStack(w3, registry, *nbtDecoded);
@@ -1551,11 +1552,12 @@ void testComponentRemovalPatchSemantics(const Registry &registry) {
     const ItemStack bundleBack = readItemStack(br, registry);
     assert(br.empty());
     assert(bundleBack == bundle);
-    assert(bundleBack.components &&
-           bundleBack.components->bundleContents.size() == 1);
-    assert(bundleBack.components->bundleContents[0].maxDamage() == 0);
-    assert(itemIsComponentRemoved(bundleBack.components->bundleContents[0],
-                                  "minecraft:tool"));
+    const auto *bc = bundleBack.components
+                         ? bundleBack.components->get<ComponentId::BundleContents>()
+                         : nullptr;
+    assert(bc && bc->size() == 1);
+    assert((*bc)[0].maxDamage() == 0);
+    assert(itemIsComponentRemoved((*bc)[0], "minecraft:tool"));
   }
 
   // E. Decode NBT with raw `"!max_damage": {}` (un-namespaced) normalizes to
@@ -1571,9 +1573,9 @@ void testComponentRemovalPatchSemantics(const Registry &registry) {
     const auto decoded = decodeItemStackNbt(raw);
     assert(decoded.has_value());
     assert(decoded->components != nullptr);
-    assert(decoded->components->extraComponents.empty());
-    assert(decoded->components->removedComponents ==
-           std::vector<std::string>{"minecraft:max_damage"});
+    assert(!decoded->components->hasAnyExtra());
+    assert(decoded->components->isRemoved(ComponentId::MaxDamage));
+    assert(decoded->components->entries.size() == 1);
     assert(decoded->maxDamage() == 0 && !decoded->isDamageableItem());
   }
 
@@ -1614,7 +1616,7 @@ void testComponentRemovalPatchSemantics(const Registry &registry) {
     //    compares equal, merges identically, and produces identical wire/hashes.
     ItemStack rawStone = plainStone;
     auto rawComp = std::make_shared<ItemComponentData>();
-    rawComp->removedComponents.push_back("minecraft:food");
+    rawComp->markRemoved(ComponentId::Food);
     rawStone.components = rawComp;
     assert(rawStone == plainStone);
     assert(rawStone.isSameItemSameComponents(plainStone));
@@ -1663,15 +1665,15 @@ void testComponentRemovalPatchSemantics(const Registry &registry) {
     assert(decodeComponentPatch(pr, registry, /*delimited=*/false, decodedPatch,
                                 hasUnsup));
     assert(!hasUnsup && pr.empty());
-    assert(decodedPatch.removedComponents ==
-           std::vector<std::string>{"minecraft:creative_slot_lock"});
+    assert(decodedPatch.isRemoved(ComponentId::CreativeSlotLock));
+    assert(decodedPatch.entries.size() == 1);
 
     // 2. NBT encode strips non-persistent `!minecraft:creative_slot_lock` while
     //    preserving persistent `!minecraft:max_damage`.
     ItemStack pick = itemStack(Items::DIAMOND_PICKAXE, 1);
     auto mixed = std::make_shared<ItemComponentData>();
-    mixed->removedComponents = {"minecraft:creative_slot_lock",
-                                "minecraft:max_damage"};
+    mixed->markRemoved(ComponentId::CreativeSlotLock);
+    mixed->markRemoved(ComponentId::MaxDamage);
     pick.components = mixed;
     const nbt::Tag encoded = encodeItemStackNbt(pick, true);
     const nbt::Tag *compTag = encoded.get("components");
@@ -1692,9 +1694,9 @@ void testComponentRemovalPatchSemantics(const Registry &registry) {
     rawNbt.put("components", std::move(rawComps));
     const auto decodedNbt = decodeItemStackNbt(rawNbt);
     assert(decodedNbt.has_value() && decodedNbt->components != nullptr);
-    assert(decodedNbt->components->extraComponents.empty());
-    assert(decodedNbt->components->removedComponents ==
-           std::vector<std::string>{"minecraft:max_damage"});
+    assert(!decodedNbt->components->hasAnyExtra());
+    assert(decodedNbt->components->isRemoved(ComponentId::MaxDamage));
+    assert(decodedNbt->components->entries.size() == 1);
   }
 }
 
@@ -1807,7 +1809,7 @@ void testCraftingTableAndAnvilResults(const ProtocolData &data) {
   click(2);
   const auto &result = session.carriedItem();
   assert(result.is(Items::IRON_PICKAXE) && result.damageValue() == 20);
-  assert(result.components && result.components->customName == "Workshop Pickaxe");
+  assert(result.components && result.components->customNamePlain() == "Workshop Pickaxe");
   assert(player.experienceLevel == 9);
 }
 

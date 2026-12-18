@@ -755,8 +755,11 @@ bool matchesItemPredicate(const AdvItemPredicate &pred, const ItemStack &stack,
   if (!idMatched)
     return false;
   if (pred.potion) {
+    const auto *pc = stack.components
+                         ? stack.components->get<ComponentId::PotionContents>()
+                         : nullptr;
     const std::string stackPotion =
-        stack.components ? normalizeId(stack.components->potionId) : std::string{};
+        pc ? normalizeId(pc->potionId) : std::string{};
     if (stackPotion != *pred.potion)
       return false;
   }

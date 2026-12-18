@@ -1652,15 +1652,17 @@ void Session::containerClick(Reader &in) {
     for (int b = 0; b < 3; ++b) {
       const ItemStack &before =
           brewingBottlesBefore[static_cast<std::size_t>(b)];
-      if (before.empty() || !before.components ||
-          before.components->potionId.empty()) {
+      const auto *beforePc = before.components
+                                 ? before.components->get<ComponentId::PotionContents>()
+                                 : nullptr;
+      if (before.empty() || !beforePc || beforePc->potionId.empty()) {
         continue;
       }
       const ItemStack after = getMenuSlot(ctx, b);
       if (after.empty() || !before.isSameItemSameComponents(after) ||
           after.count < before.count) {
         TriggerContext trigCtx;
-        trigCtx.potionId = before.components->potionId;
+        trigCtx.potionId = beforePc->potionId;
         CriteriaTriggerEngine::onBrewedPotion(
             *progression_->advancementRegistry(), progression_->advancements(),
             trigCtx, world_ ? &world_->tagBundle() : nullptr);

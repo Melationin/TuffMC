@@ -722,8 +722,8 @@ bool AbstractFish::interact(World &world, ServerPlayer &player) {
 
     ItemComponentData components;
     if (const auto *salmon = dynamic_cast<const Salmon *>(this)) {
-      components.extraComponents.emplace(
-          "minecraft:salmon/size",
+      components.setExtra(
+          ComponentId::SalmonSize,
           entity_nbt::strTag(salmonNameForVariant(salmon->variantId())));
     } else if (const auto *tropical =
                    dynamic_cast<const TropicalFish *>(this)) {
@@ -738,14 +738,14 @@ bool AbstractFish::interact(World &world, ServerPlayer &player) {
       const auto packed =
           static_cast<std::uint32_t>(tropical->getPackedVariant());
       const auto patternIndex = std::min((packed >> 8) & 0xffU, 5U);
-      components.extraComponents.emplace(
-          "minecraft:tropical_fish/pattern",
+      components.setExtra(
+          ComponentId::TropicalFishPattern,
           entity_nbt::strTag(patterns[(packed & 1U) * 6U + patternIndex]));
-      components.extraComponents.emplace(
-          "minecraft:tropical_fish/base_color",
+      components.setExtra(
+          ComponentId::TropicalFishBaseColor,
           entity_nbt::strTag(colors[(packed >> 16) & 0x0fU]));
-      components.extraComponents.emplace(
-          "minecraft:tropical_fish/pattern_color",
+      components.setExtra(
+          ComponentId::TropicalFishPatternColor,
           entity_nbt::strTag(colors[(packed >> 24) & 0x0fU]));
     }
     auto bucket =
@@ -1655,8 +1655,8 @@ bool Axolotl::interact(World &world, ServerPlayer &player) {
     const int variantId = std::clamp(static_cast<int>(variant()), 0, 4);
     entity_nbt::addTag(data, "Variant", entity_nbt::intTag(3, variantId));
     ItemComponentData components;
-    components.extraComponents.emplace(
-        "minecraft:axolotl/variant",
+    components.setExtra(
+        ComponentId::AxolotlVariant,
         entity_nbt::strTag(variants[static_cast<std::size_t>(variantId)]));
     auto bucket = withItemComponents(ItemStack(Items::AXOLOTL_BUCKET, 1),
                                      std::move(components));

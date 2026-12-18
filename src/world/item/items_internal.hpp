@@ -21,13 +21,11 @@ inline std::string canonicalId(std::string_view name) {
 }
 
 inline const nbt::Tag *extraComponentCompound(const ItemStack &stack,
-                                              const std::string &key) {
+                                              std::string_view key) {
   if (!stack.components)
     return nullptr;
-  const auto it = stack.components->extraComponents.find(key);
-  return it != stack.components->extraComponents.end() && it->second.isCompound()
-             ? &it->second
-             : nullptr;
+  const nbt::Tag *tag = stack.components->getExtra(key);
+  return tag && tag->isCompound() ? tag : nullptr;
 }
 
 inline float toolDefaultSpeed(const nbt::Tag &tool) {

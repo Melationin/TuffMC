@@ -39,11 +39,18 @@ void require(bool condition, const std::string &msg) {
 std::filesystem::path resolveProtocolDir(const char *arg) {
   std::filesystem::path p = arg ? std::filesystem::path(arg)
                                 : std::filesystem::path("assets/protocol775");
-  if (!std::filesystem::exists(p / "packet_ids.tsv")) {
-    const std::filesystem::path fallback(
-        "/home/zhddsj/cpp/redstone-cpp/assets/protocol775");
-    if (std::filesystem::exists(fallback / "packet_ids.tsv"))
-      return fallback;
+  std::error_code ec;
+  if (std::filesystem::exists(p / "packet_ids.tsv", ec))
+    return p;
+  std::filesystem::path cur = std::filesystem::current_path(ec);
+  for (int i = 0; i < 6 && !cur.empty(); ++i) {
+    const auto cand = cur / "assets/protocol775";
+    if (std::filesystem::exists(cand / "packet_ids.tsv", ec))
+      return cand;
+    const auto parent = cur.parent_path();
+    if (parent == cur)
+      break;
+    cur = parent;
   }
   return p;
 }
@@ -1056,8 +1063,8 @@ void testBatch3ProgressionFixes(const ProtocolData &protocol) {
 
     // Give 1 valid knowledge book with minecraft:recipes = ["minecraft:oak_planks"].
     auto validComp = std::make_shared<ItemComponentData>();
-    validComp->extraComponents["minecraft:recipes"] =
-        nbt::Tag::makeList(8, {nbt::Tag::makeString("minecraft:oak_planks")});
+    validComp->setExtra("minecraft:recipes",
+        nbt::Tag::makeList(8, {nbt::Tag::makeString("minecraft:oak_planks")}));
     ItemStack validBook(Items::KNOWLEDGE_BOOK, 1, validComp);
     session.playerEntity()->setInventoryItem(0, validBook);
     (void)session.takeOutput();
@@ -1093,8 +1100,8 @@ void testBatch3ProgressionFixes(const ProtocolData &protocol) {
     // Invalid knowledge book in Survival: still consumes 1 book, unlocks nothing,
     // does not increment Used stat.
     auto badComp = std::make_shared<ItemComponentData>();
-    badComp->extraComponents["minecraft:recipes"] =
-        nbt::Tag::makeList(8, {nbt::Tag::makeString("minecraft:no_such_recipe")});
+    badComp->setExtra("minecraft:recipes",
+        nbt::Tag::makeList(8, {nbt::Tag::makeString("minecraft:no_such_recipe")}));
     ItemStack badBook(Items::KNOWLEDGE_BOOK, 1, badComp);
     session.playerEntity()->setInventoryItem(0, badBook);
     (void)session.takeOutput();

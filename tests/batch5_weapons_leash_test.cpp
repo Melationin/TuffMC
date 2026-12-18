@@ -561,8 +561,8 @@ void testP1ItemsAndSwimmingPose() {
     eff1.put("id", nbt::Tag::makeString("minecraft:night_vision"));
     eff1.put("duration", nbt::Tag::makeInt(200));
     effectsList.push_back(std::move(eff1));
-    stewComp.extraComponents["minecraft:suspicious_stew_effects"] =
-        nbt::Tag::makeList(10, std::move(effectsList));
+    stewComp.setExtra("minecraft:suspicious_stew_effects",
+        nbt::Tag::makeList(10, std::move(effectsList)));
     ItemStack stew =
         withItemComponents(itemStack(Items::SUSPICIOUS_STEW, 1), stewComp);
 
@@ -578,8 +578,8 @@ void testP1ItemsAndSwimmingPose() {
 
     // OminousBottle: 32-tick drink duration before applying BadOmen, preserves other effects
     ItemComponentData bottleComp;
-    bottleComp.extraComponents["minecraft:ominous_bottle_amplifier"] =
-        nbt::Tag::makeInt(3);
+    bottleComp.setExtra("minecraft:ominous_bottle_amplifier",
+        nbt::Tag::makeInt(3));
     ItemStack bottle =
         withItemComponents(itemStack(Items::OMINOUS_BOTTLE, 1), bottleComp);
     player->setItemSlot(EquipmentSlot::MainHand, bottle);

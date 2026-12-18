@@ -138,10 +138,8 @@ ArmorStand::getEquipmentSlotForItem(const ItemStack &stack) const {
     constexpr std::string_view component = "minecraft:equippable";
     if (stack.components->isComponentRemoved(component))
       return EquipmentSlot::MainHand;
-    if (const auto it =
-            stack.components->extraComponents.find("minecraft:equippable");
-        it != stack.components->extraComponents.end()) {
-      const auto *slotTag = entity_nbt::field(it->second, "slot");
+    if (const nbt::Tag *eq = stack.components->getExtra(ComponentId::Equippable)) {
+      const auto *slotTag = entity_nbt::field(*eq, "slot");
       if (slotTag && slotTag->isString()) {
         for (const auto &[slot, name] : entity_nbt::kEquipmentSlotNames) {
           if (slotTag->asStringView() == name && slot != EquipmentSlot::Body &&
@@ -304,7 +302,7 @@ void ArmorStand::brokenByPlayer(World &world) {
     ItemStack drop = itemStack("minecraft:armor_stand", 1);
     if (customName()) {
       auto components = std::make_shared<ItemComponentData>();
-      components->customName = customName();
+      components->setCustomName(*customName());
       drop.components = std::move(components);
     }
     world.spawnItem(blockPosition(), drop);

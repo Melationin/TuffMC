@@ -218,10 +218,11 @@ buildDeathMessage(const DamageSource &source, const ServerPlayer &victim,
     const std::string attackerName = entityDisplayNameForDeath(*attacker);
     if (const auto *living = dynamic_cast<const LivingEntity *>(source.causingEntity)) {
       const ItemStack &held = living->getItemBySlot(EquipmentSlot::MainHand);
-      if (!held.empty() && held.components && held.components->customName &&
-          !held.components->customName->empty()) {
-        return {base + ".item",
-                {victimName, attackerName, *held.components->customName}};
+      if (!held.empty() && held.components) {
+        if (const auto cn = held.components->customNamePlain();
+            cn && !cn->empty()) {
+          return {base + ".item", {victimName, attackerName, *cn}};
+        }
       }
     }
     return {base, {victimName, attackerName}};
@@ -2644,10 +2645,11 @@ void Session::play(int id, Reader &in) {
       return;
     const ItemStack targetSlot = activeMenuSlotItem(slotId);
     const auto selected = bundleSelectedItems_.find(slotId);
-    if (selectedItemIndex < 0 || !isBundleItem(targetSlot) ||
-        !targetSlot.components ||
-        static_cast<std::size_t>(selectedItemIndex) >=
-            targetSlot.components->bundleContents.size() ||
+    const auto *bc = targetSlot.components
+                         ? targetSlot.components->get<ComponentId::BundleContents>()
+                         : nullptr;
+    if (selectedItemIndex < 0 || !isBundleItem(targetSlot) || !bc ||
+        static_cast<std::size_t>(selectedItemIndex) >= bc->size() ||
         (selected != bundleSelectedItems_.end() &&
          selected->second == selectedItemIndex)) {
       bundleSelectedItems_.erase(slotId);
@@ -4787,10 +4789,11 @@ void Session::tick() {
         ItemStack mapStack = inventory_[handSlot];
         if (mapStack.is(Items::FILLED_MAP) &&
             updateHeldMap(*world_, *playerEntity_, mapStack) &&
-            mapStack.components && mapStack.components->mapId) {
-          if (const MapItemSavedData *mapData =
-                  world_->getMapData(*mapStack.components->mapId)) {
-            sendMapItemData(*mapStack.components->mapId, *mapData);
+            mapStack.components) {
+          if (const auto *mid = mapStack.components->get<ComponentId::MapId>()) {
+            if (const MapItemSavedData *mapData = world_->getMapData(*mid)) {
+              sendMapItemData(*mid, *mapData);
+            }
           }
         }
       }

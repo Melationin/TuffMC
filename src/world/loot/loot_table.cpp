@@ -78,8 +78,8 @@ ItemStack applyEnchantmentToStack(ItemStack stack, std::string_view enchId,
       stack.components ? *stack.components : ItemComponentData{};
   const std::string canonical = canonicalName(std::string(enchId));
   auto &targetMap = stack.is(Items::ENCHANTED_BOOK)
-                        ? data.storedEnchantments
-                        : data.enchantments;
+                        ? data.getOrEmplace<ComponentId::StoredEnchantments>()
+                        : data.getOrEmplace<ComponentId::Enchantments>();
   if (level <= 0)
     targetMap.erase(canonical);
   else
@@ -371,18 +371,24 @@ bool matchItemPredicate(const ItemStack &stack, const ItemPredicateIR &pred,
     return false;
 
   if (!pred.enchantments.empty()) {
-    if (!stack.components)
+    const auto *ench = stack.components
+                           ? stack.components->get<ComponentId::Enchantments>()
+                           : nullptr;
+    if (!ench)
       return false;
     for (const auto &ep : pred.enchantments) {
-      if (!matchEnchantmentList(stack.components->enchantments, ep))
+      if (!matchEnchantmentList(*ench, ep))
         return false;
     }
   }
   if (!pred.storedEnchantments.empty()) {
-    if (!stack.components)
+    const auto *stored = stack.components
+                             ? stack.components->get<ComponentId::StoredEnchantments>()
+                             : nullptr;
+    if (!stored)
       return false;
     for (const auto &ep : pred.storedEnchantments) {
-      if (!matchEnchantmentList(stack.components->storedEnchantments, ep))
+      if (!matchEnchantmentList(*stored, ep))
         return false;
     }
   }
@@ -396,14 +402,17 @@ bool matchItemPredicate(const ItemStack &stack, const ItemPredicateIR &pred,
       return false;
   }
   if (pred.exactCustomName.has_value()) {
-    if (!stack.components || !stack.components->customName.has_value() ||
-        *stack.components->customName != *pred.exactCustomName) {
+    const auto cn = stack.components ? stack.components->customNamePlain()
+                                     : std::optional<std::string>{};
+    if (!cn.has_value() || *cn != *pred.exactCustomName) {
       return false;
     }
   }
   if (pred.exactPotionId.has_value()) {
-    if (!stack.components ||
-        stack.components->potionId != *pred.exactPotionId) {
+    const auto *pc = stack.components
+                         ? stack.components->get<ComponentId::PotionContents>()
+                         : nullptr;
+    if (!pc || pc->potionId != *pred.exactPotionId) {
       return false;
     }
   }
@@ -1287,10 +1296,8 @@ const nbt::Tag *blockEntityCustomName(const nbt::Tag &saved) {
 }
 
 void copyCustomName(ItemComponentData &data, const nbt::Tag &name) {
-  if (auto text = DataFixer::textComponentTagToString(name)) {
-    data.unmarkComponentRemoved("minecraft:custom_name");
-    data.customName = std::move(*text);
-    data.customNameTag = name.isString() ? std::nullopt : std::optional{name};
+  if (DataFixer::textComponentTagToString(name)) {
+    data.setCustomNameTag(name);
   }
 }
 
@@ -1309,7 +1316,7 @@ ItemStack copyComponentsFromBlockEntity(const LootFunctionNode &fn,
     if (!src && beComps && beComps->isCompound())
       src = beComps->get(compId);
     if (src)
-      data.extraComponents[std::string(compId)] = *src;
+      data.setExtra(compId, *src);
   };
 
   if (shouldCopyComponent(fn, "minecraft:custom_name")) {
@@ -1321,7 +1328,7 @@ ItemStack copyComponentsFromBlockEntity(const LootFunctionNode &fn,
       beComps->isCompound()) {
     if (const nbt::Tag *inComp = beComps->get("minecraft:item_name");
         inComp && inComp->isString()) {
-      data.itemName = inComp->asString();
+      data.setItemName(inComp->asString());
     }
   }
 
@@ -1335,7 +1342,7 @@ ItemStack copyComponentsFromBlockEntity(const LootFunctionNode &fn,
         }
       }
       if (anyNonEmpty)
-        data.containerItems = container->items;
+        data.set<ComponentId::Container>(container->items);
     } else if (const nbt::Tag *itemsTag = nbt.get("Items");
                itemsTag && itemsTag->isList()) {
       std::vector<ItemStack> decoded;
@@ -1355,7 +1362,7 @@ ItemStack copyComponentsFromBlockEntity(const LootFunctionNode &fn,
         }
       }
       if (!decoded.empty())
-        data.containerItems = std::move(decoded);
+        data.set<ComponentId::Container>(std::move(decoded));
     } else if (beComps && beComps->isCompound()) {
       if (const nbt::Tag *cTag = beComps->get("minecraft:container");
           cTag && cTag->isList()) {
@@ -1370,10 +1377,10 @@ ItemStack copyComponentsFromBlockEntity(const LootFunctionNode &fn,
           if (slot < 0 || slot > 255)
             continue;
           if (auto item = decodeItemStackNbt(*it)) {
-            if (static_cast<std::size_t>(slot) >= data.containerItems.size())
-              data.containerItems.resize(static_cast<std::size_t>(slot) + 1);
-            data.containerItems[static_cast<std::size_t>(slot)] =
-                std::move(*item);
+            auto &ci = data.getOrEmplace<ComponentId::Container>();
+            if (static_cast<std::size_t>(slot) >= ci.size())
+              ci.resize(static_cast<std::size_t>(slot) + 1);
+            ci[static_cast<std::size_t>(slot)] = std::move(*item);
           }
         }
       }
@@ -1397,10 +1404,10 @@ ItemStack copyComponentsFromBlockEntity(const LootFunctionNode &fn,
           seedTag && seedTag->isInteger()) {
         lootComp.put("seed", *seedTag);
       }
-      data.extraComponents["minecraft:container_loot"] = std::move(lootComp);
+      data.setExtra(ComponentId::ContainerLoot, std::move(lootComp));
     } else if (beComps && beComps->isCompound()) {
       if (const nbt::Tag *cl = beComps->get("minecraft:container_loot"))
-        data.extraComponents["minecraft:container_loot"] = *cl;
+        data.setExtra(ComponentId::ContainerLoot, *cl);
     }
   }
 
@@ -1416,7 +1423,7 @@ ItemStack copyComponentsFromBlockEntity(const LootFunctionNode &fn,
         continue;
       }
       if (shouldCopyComponent(fn, key))
-        data.extraComponents[key] = val;
+        data.setExtra(key, val);
     }
   }
 
@@ -2320,9 +2327,8 @@ std::vector<EnchantmentInstance> selectLootEnchantments(
     return {};
   int enchantability = stack.item()->enchantableValue();
   if (stack.components) {
-    const auto &extra = stack.components->extraComponents;
-    if (auto it = extra.find("minecraft:enchantable"); it != extra.end()) {
-      const nbt::Tag *value = it->second.get("value");
+    if (const nbt::Tag *enchTag = stack.components->getExtra(ComponentId::Enchantable)) {
+      const nbt::Tag *value = enchTag->get("value");
       if (value && value->isInteger() && value->asNumber() > 0 &&
           value->asNumber() <= std::numeric_limits<int>::max())
         enchantability = static_cast<int>(value->asNumber());
@@ -2394,18 +2400,16 @@ ItemStack addLootEnchantments(ItemStack stack,
       stack.components ? *stack.components : ItemComponentData{};
   if (!selected.empty()) {
     const bool stored = stack.is(Items::ENCHANTED_BOOK);
-    data.unmarkComponentRemoved(stored ? "minecraft:stored_enchantments"
-                                       : "minecraft:enchantments");
-    auto &enchantments = stored ? data.storedEnchantments : data.enchantments;
+    auto &enchantments = stored ? data.getOrEmplace<ComponentId::StoredEnchantments>()
+                                : data.getOrEmplace<ComponentId::Enchantments>();
     for (const auto &chosen : selected) {
       auto &level = enchantments[std::string(chosen.spec->id)];
       level = std::max(level, chosen.level);
     }
   }
   if (additionalCost) {
-    data.unmarkComponentRemoved("minecraft:additional_trade_cost");
-    data.extraComponents["minecraft:additional_trade_cost"] =
-        nbt::Tag::makeInt(*additionalCost);
+    data.setExtra(ComponentId::AdditionalTradeCost,
+                  nbt::Tag::makeInt(*additionalCost));
   }
   return withItemComponents(std::move(stack), std::move(data));
 }
@@ -2450,8 +2454,11 @@ ItemStack applyLootComponentPatch(const LootFunctionNode &fn, ItemStack stack) {
   nbt::Tag patch = encoded.get("components") ? *encoded.get("components")
                                              : nbt::Tag::makeCompound();
   std::vector<std::string> removals;
-  if (stack.components)
-    removals = stack.components->removedComponents;
+  if (stack.components) {
+    stack.components->forEachRemoved([&](std::string_view name) {
+      removals.emplace_back(name);
+    });
+  }
   for (const auto &id : fn.componentsToRemove) {
     patch.erase(id);
     removals.push_back(id);
@@ -2482,8 +2489,10 @@ ItemStack applyLootComponentPatch(const LootFunctionNode &fn, ItemStack stack) {
     const auto oversized = [](const ItemStack &item) {
       return !item.empty() && item.count > item.maxStackSize();
     };
-    if (std::ranges::any_of(updated->components->containerItems, oversized) ||
-        std::ranges::any_of(updated->components->bundleContents, oversized))
+    const auto *ci = updated->components->get<ComponentId::Container>();
+    const auto *bc = updated->components->get<ComponentId::BundleContents>();
+    if ((ci && std::ranges::any_of(*ci, oversized)) ||
+        (bc && std::ranges::any_of(*bc, oversized)))
       return stack;
   }
   return std::move(*updated);
@@ -2508,7 +2517,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
       return stack;
     ItemComponentData data =
         stack.components ? *stack.components : ItemComponentData{};
-    data.potionId = canonicalName(fn.id);
+    data.getOrEmplace<ComponentId::PotionContents>().potionId = canonicalName(fn.id);
     return withItemComponents(std::move(stack), std::move(data));
   }
   case LootFunctionNode::Kind::EnchantRandomly: {
@@ -2547,11 +2556,13 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
       const std::string canonical = canonicalName(enchId);
       int current = 0;
       if (stack.components) {
-        const auto &mapRef = stack.is(Items::ENCHANTED_BOOK)
-                                 ? stack.components->storedEnchantments
-                                 : stack.components->enchantments;
-        if (auto it = mapRef.find(canonical); it != mapRef.end())
-          current = it->second;
+        const auto *mapPtr = stack.is(Items::ENCHANTED_BOOK)
+                                 ? stack.components->get<ComponentId::StoredEnchantments>()
+                                 : stack.components->get<ComponentId::Enchantments>();
+        if (mapPtr) {
+          if (auto it = mapPtr->find(canonical); it != mapPtr->end())
+            current = it->second;
+        }
       }
       int nextLevel = provider.getInt(context);
       if (fn.add)
@@ -2698,8 +2709,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
           (expected == actual || (expected->kind() == actual->kind() &&
                                   std::ranges::is_permutation(expected->values(),
                                                               actual->values())))) {
-        data.unmarkComponentRemoved("minecraft:block_state");
-        data.blockState[name] = state.get(name);
+        data.getOrEmplace<ComponentId::BlockState>()[name] = state.get(name);
       }
     }
     return withItemComponents(std::move(stack), std::move(data));
@@ -2724,16 +2734,16 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     ItemComponentData data =
         stack.components ? *stack.components : ItemComponentData{};
     nbt::Tag listTag = nbt::Tag::makeList(10);
-    if (auto it = data.extraComponents.find("minecraft:suspicious_stew_effects");
-        it != data.extraComponents.end() && it->second.isList()) {
-      listTag = std::move(it->second);
+    if (const nbt::Tag *existingStew =
+            data.getExtra(ComponentId::SuspiciousStewEffects);
+        existingStew && existingStew->isList()) {
+      listTag = *existingStew;
     }
     nbt::Tag effEntry = nbt::Tag::makeCompound();
     effEntry.put("id", nbt::Tag::makeString(chosen.effectId));
     effEntry.put("duration", nbt::Tag::makeInt(duration));
     listTag.asList().push_back(std::move(effEntry));
-    data.extraComponents["minecraft:suspicious_stew_effects"] =
-        std::move(listTag);
+    data.setExtra(ComponentId::SuspiciousStewEffects, std::move(listTag));
     return withItemComponents(std::move(stack), std::move(data));
   }
   case LootFunctionNode::Kind::ExplorationMap: {
@@ -2756,7 +2766,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     // Standalone loot evaluation keeps its synthetic map result for fixtures.
     ItemComponentData data;
     ItemStack result = itemStack(Items::FILLED_MAP, 1);
-    data.mapId = 0;
+    data.set<ComponentId::MapId>(0);
 
     nbt::Tag decEntry = nbt::Tag::makeCompound();
     decEntry.put("type", nbt::Tag::makeString(fn.mapDecoration));
@@ -2766,7 +2776,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
 
     nbt::Tag decMap = nbt::Tag::makeCompound();
     decMap.put("+", std::move(decEntry));
-    data.extraComponents["minecraft:map_decorations"] = std::move(decMap);
+    data.setExtra(ComponentId::MapDecorations, std::move(decMap));
     return withItemComponents(std::move(result), std::move(data));
   }
   case LootFunctionNode::Kind::SetName: {
@@ -2789,8 +2799,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     const int amp = std::clamp(fn.numberValue.getInt(context), 0, 4);
     ItemComponentData data =
         stack.components ? *stack.components : ItemComponentData{};
-    data.extraComponents["minecraft:ominous_bottle_amplifier"] =
-        nbt::Tag::makeInt(amp);
+    data.setExtra(ComponentId::OminousBottleAmplifier, nbt::Tag::makeInt(amp));
     return withItemComponents(std::move(stack), std::move(data));
   }
   case LootFunctionNode::Kind::SetInstrument: {
@@ -2846,10 +2855,8 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     ItemComponentData data =
         stack.components ? *stack.components : ItemComponentData{};
     std::vector<nbt::Tag> current;
-    const nbt::Tag *existing = nullptr;
-    if (const auto it = data.extraComponents.find("minecraft:lore");
-        it != data.extraComponents.end()) {
-      existing = &it->second;
+    const nbt::Tag *existing = data.getExtra(ComponentId::Lore);
+    if (existing) {
     } else if (!data.isComponentRemoved("minecraft:lore")) {
       const auto &prototype = detail::itemPrototypeData();
       if (const auto *item = prototype.get("items")->get(stack.id()))
@@ -2874,9 +2881,9 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
       for (auto &line : lines)
         resolveLootText(line, *entity, context.world());
     }
-    data.unmarkComponentRemoved("minecraft:lore");
-    data.extraComponents["minecraft:lore"] =
-        loot_detail::makeNbtList(applyListOperation(current, lines, fn.loreOp));
+    data.setExtra(
+        ComponentId::Lore,
+        loot_detail::makeNbtList(applyListOperation(current, lines, fn.loreOp)));
     return withItemComponents(std::move(stack), std::move(data));
   }
   case LootFunctionNode::Kind::SetAttributes: {
@@ -2886,9 +2893,9 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
         stack.components ? *stack.components : ItemComponentData{};
     std::vector<nbt::Tag> entries;
     if (!fn.replaceAttributes) {
-      if (auto it = data.extraComponents.find("minecraft:attribute_modifiers");
-          it != data.extraComponents.end() && it->second.isList()) {
-        entries = it->second.asList();
+      if (const nbt::Tag *am = data.getExtra(ComponentId::AttributeModifiers);
+          am && am->isList()) {
+        entries = am->asList();
       }
     }
     for (const auto &mod : fn.attributeModifiers) {
@@ -2911,8 +2918,8 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
       entry.put("slot", nbt::Tag::makeString(chosenSlot));
       entries.push_back(std::move(entry));
     }
-    data.extraComponents["minecraft:attribute_modifiers"] =
-        nbt::Tag::makeList(10, std::move(entries));
+    data.setExtra(ComponentId::AttributeModifiers,
+                  nbt::Tag::makeList(10, std::move(entries)));
     return withItemComponents(std::move(stack), std::move(data));
   }
   case LootFunctionNode::Kind::SetContents: {
@@ -2937,9 +2944,9 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     ItemComponentData data =
         stack.components ? *stack.components : ItemComponentData{};
     if (fn.contentsComponent == "minecraft:charged_projectiles") {
-      data.chargedProjectiles = std::move(generated);
+      data.set<ComponentId::ChargedProjectiles>(std::move(generated));
     } else {
-      data.containerItems = std::move(generated);
+      data.set<ComponentId::Container>(std::move(generated));
     }
     return withItemComponents(std::move(stack), std::move(data));
   }
@@ -2952,7 +2959,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
     comp.put("loot_table", nbt::Tag::makeString(fn.id));
     if (fn.lootTableSeed != 0)
       comp.put("seed", nbt::Tag::makeLong(fn.lootTableSeed));
-    data.extraComponents["minecraft:container_loot"] = std::move(comp);
+    data.setExtra(ComponentId::ContainerLoot, std::move(comp));
     return withItemComponents(std::move(stack), std::move(data));
   }
   case LootFunctionNode::Kind::SetFireworks: {
@@ -2960,7 +2967,8 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
       return stack;
     ItemComponentData data =
         stack.components ? *stack.components : ItemComponentData{};
-    FireworksData fw = data.fireworks.value_or(FireworksData{0, {}});
+    const auto *existingFw = data.get<ComponentId::Fireworks>();
+    FireworksData fw = existingFw ? *existingFw : FireworksData{0, {}};
     if (fn.flightDuration.has_value()) {
       fw.flightDuration =
           static_cast<std::uint8_t>(std::clamp(*fn.flightDuration, 0, 255));
@@ -2969,7 +2977,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
       fw.explosions = applyListOperation(
           fw.explosions, fn.fireworkExplosions, fn.fireworksOp, 256);
     }
-    data.fireworks = std::move(fw);
+    data.set<ComponentId::Fireworks>(std::move(fw));
     return withItemComponents(std::move(stack), std::move(data));
   }
   case LootFunctionNode::Kind::FillPlayerHead: {
@@ -3000,8 +3008,7 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
       }
       profile.put("properties", nbt::Tag::makeList(10, std::move(properties)));
     }
-    data.unmarkComponentRemoved("minecraft:profile");
-    data.extraComponents["minecraft:profile"] = std::move(profile);
+    data.setExtra(ComponentId::Profile, std::move(profile));
     return withItemComponents(std::move(stack), std::move(data));
   }
   case LootFunctionNode::Kind::SetCustomData: {
@@ -3009,8 +3016,11 @@ ItemStack applyLootFunction(const LootFunctionNode &fn, ItemStack stack,
       return stack;
     ItemComponentData data =
         stack.components ? *stack.components : ItemComponentData{};
-    mergeNbtCompounds(data.extraComponents["minecraft:custom_data"],
-                      fn.customDataTag);
+    nbt::Tag merged = data.getExtra(ComponentId::CustomData)
+                          ? *data.getExtra(ComponentId::CustomData)
+                          : nbt::Tag::makeCompound();
+    mergeNbtCompounds(merged, fn.customDataTag);
+    data.setExtra(ComponentId::CustomData, std::move(merged));
     return withItemComponents(std::move(stack), std::move(data));
   }
   case LootFunctionNode::Kind::Unknown:
@@ -3655,7 +3665,7 @@ ItemStack createExplorationMapItem(World &world, ItemStack, Pos targetPos,
 
   ItemComponentData data;
   ItemStack result = itemStack(Items::FILLED_MAP, 1);
-  data.mapId = mapId;
+  data.set<ComponentId::MapId>(mapId);
 
   nbt::Tag decEntry = nbt::Tag::makeCompound();
   decEntry.put("type", nbt::Tag::makeString(dec.id));
@@ -3665,9 +3675,9 @@ ItemStack createExplorationMapItem(World &world, ItemStack, Pos targetPos,
 
   nbt::Tag decMap = nbt::Tag::makeCompound();
   decMap.put("+", std::move(decEntry));
-  data.extraComponents["minecraft:map_decorations"] = std::move(decMap);
+  data.setExtra(ComponentId::MapDecorations, std::move(decMap));
   if (dec.mapColor >= 0) {
-    data.extraComponents["minecraft:map_color"] = nbt::Tag::makeInt(dec.mapColor);
+    data.setExtra(ComponentId::MapColor, nbt::Tag::makeInt(dec.mapColor));
   }
   return withItemComponents(std::move(result), std::move(data));
 }

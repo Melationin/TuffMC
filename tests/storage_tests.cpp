@@ -924,8 +924,7 @@ int main() try {
   entityStorageFixtures(p / "entity_world");
   entityNumericImport();
   {
-    const auto exportDir = std::filesystem::path{
-        "/home/zhddsj/.local/state/redstone-cpp/wsl-w3c1-export/cpp"};
+    const auto exportDir = p / "wsl-w3c1-export" / "cpp";
     std::filesystem::remove_all(exportDir);
     std::filesystem::create_directories(exportDir);
     auto exportedMetadata = root();

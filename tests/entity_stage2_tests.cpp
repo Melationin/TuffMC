@@ -745,9 +745,9 @@ void testBatch1PhysicsAndContainerP0Regressions() {
     // different components (e.g. different custom names).
     auto cart2 = std::make_shared<MinecartHopper>(world, Vec3{6.5, 64.0625, 2.5});
     ItemComponentData nameA;
-    nameA.customName = "Alpha";
+    nameA.setCustomName("Alpha");
     ItemComponentData nameB;
-    nameB.customName = "Beta";
+    nameB.setCustomName("Beta");
     ItemStack stackA = withItemComponents(itemStack(Items::DIRT, 1), std::move(nameA));
     ItemStack stackB = withItemComponents(itemStack(Items::DIRT, 1), std::move(nameB));
     cart2->setContainerItem(0, stackA);
@@ -755,10 +755,10 @@ void testBatch1PhysicsAndContainerP0Regressions() {
     assert(rem.empty());
     assert(cart2->getContainerItem(0).count == 1 &&
            cart2->getContainerItem(0).components &&
-           cart2->getContainerItem(0).components->customName == "Alpha");
+           cart2->getContainerItem(0).components->customNamePlain() == "Alpha");
     assert(cart2->getContainerItem(1).count == 1 &&
            cart2->getContainerItem(1).components &&
-           cart2->getContainerItem(1).components->customName == "Beta");
+           cart2->getContainerItem(1).components->customNamePlain() == "Beta");
   }
 
   // P0-5: Bow-fired arrow pickup must return an arrow, NEVER a copy of the bow.
@@ -779,7 +779,7 @@ void testBatch1PhysicsAndContainerP0Regressions() {
     world.addEntity(shooter);
 
     ItemComponentData bowComp;
-    bowComp.customName = "SuperBow";
+    bowComp.setCustomName("SuperBow");
     ItemStack bow = withItemComponents(itemStack(Items::BOW, 1), std::move(bowComp));
     ItemUseParams params;
     params.player = shooter.get();
@@ -817,8 +817,8 @@ void testBatch1PhysicsAndContainerP0Regressions() {
     auto fb = std::make_shared<FallingBlockEntity>(world, Vec3{4.5, 64.5, 4.5},
                                                    defaultState("chest"));
     ItemComponentData relicComp;
-    relicComp.customName = "Relic";
-    relicComp.enchantments["minecraft:sharpness"] = 5;
+    relicComp.setCustomName("Relic");
+relicComp.getOrEmplace<ComponentId::Enchantments>()["minecraft:sharpness"] = 5;
     ItemStack relic =
         withItemComponents(itemStack(Items::DIAMOND_SWORD, 1), std::move(relicComp));
     nbt::Tag entry = encodeItemStackNbt(relic);
@@ -836,7 +836,7 @@ void testBatch1PhysicsAndContainerP0Regressions() {
     assert(landedChest != nullptr);
     const ItemStack &slot3 = landedChest->getItem(3);
     assert(slot3.is(Items::DIAMOND_SWORD) && slot3.count == 1 &&
-           slot3.components && slot3.components->customName == "Relic" &&
+           slot3.components && slot3.components->customNamePlain() == "Relic" &&
            slot3.enchantmentLevel("minecraft:sharpness") == 5);
   }
 
@@ -1649,10 +1649,10 @@ void testBatch1Worker4TrackBReauditParity() {
     world.addEntity(target);
 
     ItemComponentData splashComp;
-    splashComp.potionCustomEffects.push_back(
-        MobEffectInstance{MobEffectId::Speed, 1200, 0});
-    splashComp.extraComponents["minecraft:potion_duration_scale"] =
-        nbt::Tag::makeFloat(2000000.0f);
+    splashComp.getOrEmplace<ComponentId::PotionContents>().customEffects.push_back(
+MobEffectInstance{MobEffectId::Speed, 1200, 0});
+splashComp.setExtra("minecraft:potion_duration_scale",
+nbt::Tag::makeFloat(2000000.0f));
     ItemStack splashStack = withItemComponents(
         itemStack(Items::SPLASH_POTION, 1), std::move(splashComp));
     auto splash = std::make_shared<ThrownPotion>(std::move(splashStack));
@@ -1927,7 +1927,7 @@ void testBatch1Worker4TrackBReauditParity() {
     ItemComponentData cactusResComp;
     nbt::Tag dr = nbt::Tag::makeCompound();
     dr.put("types", nbt::Tag::makeString("minecraft:cactus"));
-    cactusResComp.extraComponents["minecraft:damage_resistant"] = std::move(dr);
+    cactusResComp.setExtra("minecraft:damage_resistant", std::move(dr));
     ItemStack cactusResStack = withItemComponents(
         itemStack(Items::PAPER, 1), std::move(cactusResComp));
     auto itemEnt = std::make_shared<ItemEntity>(
@@ -1942,8 +1942,8 @@ void testBatch1Worker4TrackBReauditParity() {
     ItemComponentData fireResComp;
     nbt::Tag drFire = nbt::Tag::makeCompound();
     drFire.put("types", nbt::Tag::makeString("#minecraft:is_fire"));
-    fireResComp.extraComponents["minecraft:damage_resistant"] =
-        std::move(drFire);
+    fireResComp.setExtra("minecraft:damage_resistant",
+std::move(drFire));
     auto fireItem = std::make_shared<ItemEntity>(
         world, Vec3{5.5, 64.0, 4.5},
         withItemComponents(itemStack(Items::PAPER, 1), std::move(fireResComp)),
@@ -2133,8 +2133,9 @@ void testBatch1Worker4TrackBReauditParity() {
       }
     };
     ItemComponentData customInstantComp;
-    customInstantComp.potionId = "minecraft:swiftness";
-    customInstantComp.potionCustomEffects.push_back(
+    auto &cipc = customInstantComp.getOrEmplace<ComponentId::PotionContents>();
+cipc.potionId = "minecraft:swiftness";
+cipc.customEffects.push_back(
         MobEffectInstance{MobEffectId::InstantDamage, 1, 0});
     auto customInstantPot = std::make_shared<ThrownPotion>(withItemComponents(
         itemStack(Items::SPLASH_POTION, 1), std::move(customInstantComp)));
@@ -2232,9 +2233,9 @@ void testBatch2Worker1ProjectileReauditParity() {
 
     // FireworkRocketEntity flying +X but exploding at +X of victim pushes victim -X (radial).
     ItemComponentData fwComp;
-    fwComp.fireworks.emplace();
-    fwComp.fireworks->flightDuration = 1;
-    fwComp.fireworks->explosions.emplace_back();
+    auto &fwData = fwComp.getOrEmplace<ComponentId::Fireworks>();
+    fwData.flightDuration = 1;
+    fwData.explosions.emplace_back();
     ItemStack fwStack =
         withItemComponents(itemStack(Items::FIREWORK_ROCKET, 1), std::move(fwComp));
     auto fw = std::make_shared<FireworkRocketEntity>(
@@ -2432,8 +2433,8 @@ void testBatch2Worker1ProjectileReauditParity() {
     testEggVariant(itemStack("minecraft:brown_egg", 1), "minecraft:warm");
     testEggVariant(itemStack("minecraft:blue_egg", 1), "minecraft:cold");
     ItemComponentData explicitComp;
-    explicitComp.extraComponents["minecraft:chicken/variant"] =
-        nbt::Tag::makeString("minecraft:cold");
+    explicitComp.setExtra("minecraft:chicken/variant",
+nbt::Tag::makeString("minecraft:cold"));
     testEggVariant(
         withItemComponents(itemStack("minecraft:egg", 1), std::move(explicitComp)),
         "minecraft:cold");
@@ -2579,8 +2580,8 @@ void testBatch2Worker1ProjectileReauditParity() {
     ItemStack basePoison =
         makePotionStack("minecraft:tipped_arrow", "poison", 1);
     ItemComponentData scaledComp = *basePoison.components;
-    scaledComp.extraComponents["minecraft:potion_duration_scale"] =
-        nbt::Tag::makeFloat(0.5f);
+    scaledComp.setExtra("minecraft:potion_duration_scale",
+nbt::Tag::makeFloat(0.5f));
     ItemStack halfPoison =
         withItemComponents(itemStack(Items::TIPPED_ARROW, 1), std::move(scaledComp));
 

@@ -159,8 +159,8 @@ void testItemEntityContainerAndBundleSpill() {
 
   // 1. Shulker box item entity destroyed by damage spills containerItems.
   ItemComponentData shulkerComp;
-  shulkerComp.containerItems.push_back(itemStack(Items::DIAMOND, 3));
-  shulkerComp.containerItems.push_back(itemStack(Items::EMERALD, 2));
+  shulkerComp.getOrEmplace<ComponentId::Container>().push_back(itemStack(Items::DIAMOND, 3));
+  shulkerComp.getOrEmplace<ComponentId::Container>().push_back(itemStack(Items::EMERALD, 2));
   ItemStack shulkerStack =
       withItemComponents(itemStack("minecraft:shulker_box", 1), shulkerComp);
   auto shulkerEnt = std::make_shared<ItemEntity>(world, Vec3{5.5, 64.5, 5.5},
@@ -208,7 +208,7 @@ void testCrossbowFireworkRocket() {
   auto player = makePlayer(world, {4.5, 64.0, 4.5}, false);
 
   ItemComponentData comp;
-  comp.chargedProjectiles.push_back(
+  comp.getOrEmplace<ComponentId::ChargedProjectiles>().push_back(
       withItemFireworks(itemStack(Items::FIREWORK_ROCKET, 1), FireworksData{2, {}}));
   ItemStack crossbow = withItemComponents(itemStack(Items::CROSSBOW, 1), comp);
 
@@ -227,7 +227,7 @@ void testCrossbowFireworkRocket() {
 
   const ItemUseResult res = useItemInAir(world, crossbow, up);
   CHECK(res.outcome == InteractionOutcome::Consume);
-  CHECK(crossbow.components && crossbow.components->chargedProjectiles.empty());
+  CHECK(!crossbow.components || !crossbow.components->get<ComponentId::ChargedProjectiles>() || crossbow.components->get<ComponentId::ChargedProjectiles>()->empty());
   CHECK(crossbow.damageValue() == 3);
 
   auto *rocket = dynamic_cast<FireworkRocketEntity *>(world.entities.back().get());
@@ -287,23 +287,23 @@ void testMobBucketUseAllSixAquaticMobs() {
     ItemStack bucket = itemStack(cases[idx].bucketId, 1);
     if (cases[idx].mobId == "minecraft:salmon") {
       ItemComponentData data;
-      data.extraComponents["minecraft:salmon/size"] = nbt::Tag::makeString("large");
+      data.setExtra("minecraft:salmon/size", nbt::Tag::makeString("large"));
       bucket = withItemComponents(std::move(bucket), std::move(data));
     } else if (cases[idx].mobId == "minecraft:tropical_fish") {
       ItemComponentData data;
-      data.extraComponents["minecraft:tropical_fish/pattern"] =
-          nbt::Tag::makeString("minecraft:glitter");
-      data.extraComponents["minecraft:tropical_fish/base_color"] =
-          nbt::Tag::makeString("cyan");
-      data.extraComponents["minecraft:tropical_fish/pattern_color"] =
-          nbt::Tag::makeString("yellow");
+      data.setExtra("minecraft:tropical_fish/pattern",
+          nbt::Tag::makeString("minecraft:glitter"));
+      data.setExtra("minecraft:tropical_fish/base_color",
+          nbt::Tag::makeString("cyan"));
+      data.setExtra("minecraft:tropical_fish/pattern_color",
+          nbt::Tag::makeString("yellow"));
       bucket = withItemComponents(std::move(bucket), std::move(data));
     } else if (cases[idx].mobId == "minecraft:tadpole") {
       ItemComponentData data;
       nbt::Tag bdata = nbt::Tag::makeCompound();
       bdata.put("Age", nbt::Tag::makeInt(5000));
       bdata.put("AgeLocked", nbt::Tag::makeByte(1));
-      data.extraComponents["minecraft:bucket_entity_data"] = std::move(bdata);
+      data.setExtra("minecraft:bucket_entity_data", std::move(bdata));
       bucket = withItemComponents(std::move(bucket), std::move(data));
     }
 
@@ -931,15 +931,15 @@ void testExplorationMapFunctionAndCartographer() {
     for (const auto &st : tbl->getRandomItems(ctx)) {
       if (st.id() == "minecraft:filled_map") {
         sawFilledMap = true;
-        CHECK(st.components && st.components->mapId.has_value());
-        const MapItemSavedData *md = world.getMapData(*st.components->mapId);
+        CHECK(st.components && st.components->has(ComponentId::MapId));
+        const MapItemSavedData *md = world.getMapData(*st.components->get<ComponentId::MapId>());
         CHECK(md != nullptr);
         CHECK(!md->decorations.empty());
         CHECK(md->decorations.front().type == 26); // red_x
-        auto decIt =
-            st.components->extraComponents.find("minecraft:map_decorations");
-        CHECK(decIt != st.components->extraComponents.end());
-        const nbt::Tag *plus = decIt->second.get("+");
+        const auto *decTag =
+            st.components->getExtra("minecraft:map_decorations");
+        CHECK(decTag != nullptr);
+        const nbt::Tag *plus = decTag->get("+");
         CHECK(plus != nullptr);
         CHECK(plus->get("x") && static_cast<int>(plus->get("x")->asReal()) == 32);
         CHECK(plus->get("z") && static_cast<int>(plus->get("z")->asReal()) == 16);
@@ -956,9 +956,9 @@ void testExplorationMapFunctionAndCartographer() {
   bool sawPlainsVillageMap = false;
   for (const auto &offer : offers.offers) {
     if (offer.result.id() == "minecraft:filled_map" &&
-        offer.result.components && offer.result.components->mapId.has_value()) {
+        offer.result.components && offer.result.components->has(ComponentId::MapId)) {
       const MapItemSavedData *md =
-          world.getMapData(*offer.result.components->mapId);
+          world.getMapData(*offer.result.components->get<ComponentId::MapId>());
       CHECK(md != nullptr && !md->decorations.empty());
       if (md->decorations.front().type == 28) // village_plains
         sawPlainsVillageMap = true;

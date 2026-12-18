@@ -62,24 +62,23 @@ void AreaEffectCloud::setPotionContents(const ItemStack &stack) {
   if (!stack.components) {
     potionContents_ = ItemComponentData{};
   } else {
-    potionContents_.potionId = stack.components->potionId;
-    potionContents_.potionCustomColor = stack.components->potionCustomColor;
-    potionContents_.potionCustomEffects = stack.components->potionCustomEffects;
-    potionContents_.potionCustomName = stack.components->potionCustomName;
+    potionContents_ = ItemComponentData{};
+    if (const auto *pc = stack.components->get<ComponentId::PotionContents>())
+      potionContents_.set<ComponentId::PotionContents>(*pc);
   }
   updateParticle();
 }
 
 void AreaEffectCloud::setPotionContentsData(ItemComponentData data) {
-  potionContents_.potionId = std::move(data.potionId);
-  potionContents_.potionCustomColor = data.potionCustomColor;
-  potionContents_.potionCustomEffects = std::move(data.potionCustomEffects);
-  potionContents_.potionCustomName = std::move(data.potionCustomName);
+  potionContents_ = ItemComponentData{};
+  if (const auto *pc = data.get<ComponentId::PotionContents>())
+    potionContents_.set<ComponentId::PotionContents>(*pc);
   updateParticle();
 }
 
 void AreaEffectCloud::addEffect(MobEffectInstance effect) {
-  potionContents_.potionCustomEffects.push_back(std::move(effect));
+  potionContents_.getOrEmplace<ComponentId::PotionContents>()
+      .customEffects.push_back(std::move(effect));
   updateParticle();
 }
 

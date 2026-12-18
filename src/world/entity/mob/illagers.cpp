@@ -64,7 +64,7 @@ void addIllagerStandardTargets(Mob &mob) {
 ItemStack makeEnchantedItem(const Item &item, std::string_view enchId,
                             int level) {
   ItemComponentData comp;
-  comp.enchantments[std::string(enchId)] = level;
+  comp.getOrEmplace<ComponentId::Enchantments>()[std::string(enchId)] = level;
   return withItemComponents(ItemStack(item, 1), std::move(comp));
 }
 
@@ -506,8 +506,10 @@ EquipmentSlot pillagerCrossbowHand(const Pillager &pillager) {
 }
 
 bool isLoadedCrossbow(const ItemStack &stack) {
-  return stack.is(Items::CROSSBOW) && stack.components &&
-         !stack.components->chargedProjectiles.empty();
+  if (!stack.is(Items::CROSSBOW) || !stack.components)
+    return false;
+  const auto *cp = stack.components->get<ComponentId::ChargedProjectiles>();
+  return cp && !cp->empty();
 }
 
 class PillagerCrossbowAttackGoal final : public Goal {
@@ -1503,8 +1505,8 @@ void Raider::dropCustomDeathLoot(World &world, const DamageSource &source,
   if (isCaptain() && !hasRaid() && killedByPlayer &&
       typeName() != "minecraft:pillager") {
     ItemComponentData comp;
-    comp.extraComponents["minecraft:ominous_bottle_amplifier"] =
-        nbt::Tag::makeInt(world.random.nextInt(5));
+    comp.setExtra(ComponentId::OminousBottleAmplifier,
+                  nbt::Tag::makeInt(world.random.nextInt(5)));
     auto bottle = std::make_shared<ItemEntity>(
         world, position,
         withItemComponents(ItemStack(Items::OMINOUS_BOTTLE, 1),
@@ -1679,8 +1681,11 @@ void Pillager::performRangedAttack(World &world, LivingEntity &target,
     return;
 
   ItemComponentData components = *crossbow.components;
-  auto projectiles = std::move(components.chargedProjectiles);
-  components.chargedProjectiles.clear();
+  ItemStackList projectiles;
+  if (auto *cp = components.getMut<ComponentId::ChargedProjectiles>()) {
+    projectiles = std::move(*cp);
+    components.clear(ComponentId::ChargedProjectiles);
+  }
   crossbow = withItemComponents(std::move(crossbow), std::move(components));
   const std::size_t count = projectiles.size();
   const float spread = crossbow.enchantmentLevel("minecraft:multishot") > 0

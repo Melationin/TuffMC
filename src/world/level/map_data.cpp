@@ -473,36 +473,34 @@ MapItemSavedData MapItemSavedData::lockedCopy() const {
 void applyMapPostProcessing(World &world, ItemStack &stack) {
   if (stack.empty() || !stack.components)
     return;
-  auto ppIt =
-      stack.components->extraComponents.find("minecraft:map_post_processing");
-  if (ppIt == stack.components->extraComponents.end())
+  const nbt::Tag *ppTag =
+      stack.components->getExtra(ComponentId::MapPostProcessing);
+  if (!ppTag)
     return;
   int op = -1;
-  if (ppIt->second.isInteger()) {
-    op = static_cast<int>(ppIt->second.asNumber());
-  } else if (ppIt->second.isString()) {
-    if (ppIt->second.asStringView() == "lock")
+  if (ppTag->isInteger()) {
+    op = static_cast<int>(ppTag->asNumber());
+  } else if (ppTag->isString()) {
+    if (ppTag->asStringView() == "lock")
       op = 0;
-    else if (ppIt->second.asStringView() == "scale")
+    else if (ppTag->asStringView() == "scale")
       op = 1;
   }
   ItemComponentData comp = *stack.components;
-  comp.extraComponents.erase("minecraft:map_post_processing");
-  std::optional<int> mapId = comp.mapId;
-  if (!mapId) {
-    if (auto idIt = comp.extraComponents.find("minecraft:map_id");
-        idIt != comp.extraComponents.end() && idIt->second.isInteger()) {
-      mapId = static_cast<int>(idIt->second.asNumber());
-    }
+  comp.clear(ComponentId::MapPostProcessing);
+  std::optional<int> mapId;
+  if (const auto *mid = comp.get<ComponentId::MapId>()) {
+    mapId = *mid;
+  } else if (const nbt::Tag *idTag = comp.getExtra(ComponentId::MapId);
+             idTag && idTag->isInteger()) {
+    mapId = static_cast<int>(idTag->asNumber());
   }
   if (mapId) {
     if (const MapItemSavedData *orig = world.getMapData(*mapId)) {
       if (op == 0) {
-        comp.mapId = world.allocateMapId(orig->lockedCopy());
-        comp.extraComponents.erase("minecraft:map_id");
+        comp.set<ComponentId::MapId>(world.allocateMapId(orig->lockedCopy()));
       } else if (op == 1) {
-        comp.mapId = world.allocateMapId(orig->scaled());
-        comp.extraComponents.erase("minecraft:map_id");
+        comp.set<ComponentId::MapId>(world.allocateMapId(orig->scaled()));
       }
     }
   }

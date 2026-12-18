@@ -340,8 +340,8 @@ void testLootArithmeticAndLocationBoundaries() {
   assert(applyLootFunction(fn, stone, ctx).empty());
 
   ItemComponentData toolData;
-  toolData.enchantments["minecraft:fortune"] = 1;
-  toolData.maxDamage = kIntMax;
+  toolData.getOrEmplace<ComponentId::Enchantments>()["minecraft:fortune"] = 1;
+toolData.set<ComponentId::MaxDamage>(kIntMax);
   const ItemStack tool = withItemComponents(
       itemStack("minecraft:diamond_pickaxe", 1), std::move(toolData));
   params.tool = &tool;
@@ -388,7 +388,7 @@ void testLootArithmeticAndLocationBoundaries() {
   fn.stewEffects.push_back({"minecraft:night_vision", maxNumber});
   const ItemStack stew =
       applyLootFunction(fn, itemStack("minecraft:suspicious_stew", 1), ctx);
-  const auto &effects = stew.components->extraComponents.at(
+  const auto &effects = *stew.components->getExtra(
       "minecraft:suspicious_stew_effects");
   assert(effects.asList().front().get("duration")->asNumber() == -20);
 
@@ -436,7 +436,7 @@ void testLootArithmeticAndLocationBoundaries() {
       applyLootFunction(fn, itemStack("minecraft:map", 1), mapCtx);
   assert(map.is(Items::FILLED_MAP));
   const auto &decorations =
-      map.components->extraComponents.at("minecraft:map_decorations");
+      *map.components->getExtra("minecraft:map_decorations");
   assert(decorations.get("+")->get("x")->asReal() == kIntMax);
   assert(decorations.get("+")->get("z")->asReal() == kIntMin);
 }
@@ -701,8 +701,8 @@ void testLt1FunctionsAndTodoMarkers() {
   assert(drops.size() == 4);
   assert(drops[0].id() == "minecraft:enchanted_book");
   assert(drops[0].components != nullptr);
-  assert(!drops[0].components->storedEnchantments.empty());
-  assert(drops[0].components->storedEnchantments.at("minecraft:sharpness") >= 2);
+  assert(drops[0].components->get<ComponentId::StoredEnchantments>() && !drops[0].components->get<ComponentId::StoredEnchantments>()->empty());
+assert(drops[0].components->get<ComponentId::StoredEnchantments>()->at("minecraft:sharpness") >= 2);
 
   // iron_pickaxe: maxDamage=250; after 0.25 then +0.25 => remaining=0.5 => damage=floor(0.5*250)=125 (approx due to float floor on intermediate)
   assert(drops[1].id() == "minecraft:iron_pickaxe");
@@ -710,12 +710,12 @@ void testLt1FunctionsAndTodoMarkers() {
 
   assert(drops[2].id() == "minecraft:potion");
   assert(drops[2].components != nullptr &&
-         drops[2].components->potionId == "minecraft:fire_resistance");
+         drops[2].components->get<ComponentId::PotionContents>() && drops[2].components->get<ComponentId::PotionContents>()->potionId == "minecraft:fire_resistance");
 
   // set_name is now implemented (LT-5) -> sets itemName without recording unsupported
   assert(drops[3].id() == "minecraft:cobblestone");
   assert(drops[3].components != nullptr &&
-         drops[3].components->itemName == "Custom");
+         drops[3].components->itemNamePlain() == "Custom");
   assert(ctx.unsupportedFunctionCount() == 0);
 
   LootTableRegistry unknownReg;
@@ -1188,7 +1188,7 @@ void testLt2CopyStateCopyComponentsLocationAndEnchantLevels() {
     const auto drops = beehiveTable->getRandomItems(ctx);
     assert(drops.size() == 1 && drops[0].id() == "minecraft:beehive");
     assert(drops[0].components != nullptr);
-    assert(drops[0].components->blockState.at("honey_level") == "5");
+    assert(drops[0].components->get<ComponentId::BlockState>() && drops[0].components->get<ComponentId::BlockState>()->at("honey_level") == "5");
   }
 
   // 2. copy_components on shulker_box (custom_name + container + lock) & decorated_pot (pot_decorations)
@@ -1208,10 +1208,10 @@ void testLt2CopyStateCopyComponentsLocationAndEnchantLevels() {
     const auto drops = shulkerTable->getRandomItems(ctx);
     assert(drops.size() == 1 && drops[0].id() == "minecraft:black_shulker_box");
     assert(drops[0].components != nullptr);
-    assert(drops[0].components->customName == "Stash");
-    assert(!drops[0].components->containerItems.empty());
-    assert(drops[0].components->containerItems[0].id() == "minecraft:diamond");
-    assert(drops[0].components->containerItems[0].count == 5);
+    assert(drops[0].components->customNamePlain() == "Stash");
+assert(drops[0].components->get<ComponentId::Container>() && !drops[0].components->get<ComponentId::Container>()->empty());
+assert((*drops[0].components->get<ComponentId::Container>())[0].id() == "minecraft:diamond");
+assert((*drops[0].components->get<ComponentId::Container>())[0].count == 5);
   }
 
   const LootTable *potTable = reg.find("minecraft:blocks/decorated_pot");
@@ -1234,7 +1234,7 @@ void testLt2CopyStateCopyComponentsLocationAndEnchantLevels() {
     const auto drops = potTable->getRandomItems(ctx);
     assert(drops.size() == 1 && drops[0].id() == "minecraft:decorated_pot");
     assert(drops[0].components != nullptr);
-    assert(drops[0].components->extraComponents.contains(
+    assert(drops[0].components->hasExtra(
         "minecraft:pot_decorations"));
   }
 
@@ -1306,7 +1306,7 @@ void testLt2CopyStateCopyComponentsLocationAndEnchantLevels() {
     const auto drops = custom.find("test:lt2_misc")->getRandomItems(ctx);
     assert(drops.size() == 1 && drops[0].id() == "minecraft:diamond_sword");
     assert(drops[0].components != nullptr &&
-           !drops[0].components->enchantments.empty());
+           drops[0].components->get<ComponentId::Enchantments>() && !drops[0].components->get<ComponentId::Enchantments>()->empty());
   }
 }
 
@@ -1626,9 +1626,10 @@ void testLt3BlockDropsIntegration() {
         dynamic_cast<const ItemEntity *>(world.entities.back().get());
     assert(ie && ie->item.id() == "minecraft:shulker_box" &&
            ie->item.components &&
-           !ie->item.components->containerItems.empty() &&
-           ie->item.components->containerItems[0].id() == "minecraft:diamond" &&
-           ie->item.components->containerItems[0].count == 5);
+           ie->item.components->get<ComponentId::Container>() &&
+!ie->item.components->get<ComponentId::Container>()->empty() &&
+(*ie->item.components->get<ComponentId::Container>())[0].id() == "minecraft:diamond" &&
+(*ie->item.components->get<ComponentId::Container>())[0].count == 5);
   }
   {
     const Pos potPos{9, 64, 8};
@@ -1983,10 +1984,9 @@ void testLt5TailFunctionsAndContainerFill() {
       for (const auto &st : tbl->getRandomItems(ctx)) {
         assert(ctx.unsupportedFunctionCount() == 0);
         if (st.components) {
-          if (auto it = st.components->extraComponents.find("minecraft:trim");
-              it != st.components->extraComponents.end()) {
-            const nbt::Tag *mat = it->second.get("material");
-            const nbt::Tag *pat = it->second.get("pattern");
+          if (const auto *trimTag = st.components->getExtra("minecraft:trim")) {
+const nbt::Tag *mat = trimTag->get("material");
+const nbt::Tag *pat = trimTag->get("pattern");
             assert(mat && mat->asStringView() == "minecraft:copper");
             assert(pat && (pat->asStringView() == "minecraft:bolt" ||
                            pat->asStringView() == "minecraft:flow"));
@@ -2011,11 +2011,11 @@ void testLt5TailFunctionsAndContainerFill() {
         assert(ctx.unsupportedFunctionCount() == 0);
         if (st.id() == "minecraft:suspicious_stew") {
           assert(st.components != nullptr);
-          auto it = st.components->extraComponents.find(
-              "minecraft:suspicious_stew_effects");
-          assert(it != st.components->extraComponents.end() &&
-                 it->second.type() == 9 && it->second.asList().size() == 1);
-          const nbt::Tag &eff = it->second.asList()[0];
+          const auto *stewTag = st.components->getExtra(
+"minecraft:suspicious_stew_effects");
+assert(stewTag != nullptr &&
+stewTag->type() == 9 && stewTag->asList().size() == 1);
+const nbt::Tag &eff = stewTag->asList()[0];
           const nbt::Tag *idTag = eff.get("id");
           const nbt::Tag *durTag = eff.get("duration");
           assert(idTag &&
@@ -2043,11 +2043,11 @@ void testLt5TailFunctionsAndContainerFill() {
         assert(ctx.unsupportedFunctionCount() == 0);
         if (st.id() == "minecraft:filled_map") {
           assert(st.components != nullptr);
-          assert(st.components->itemName == "filled_map.buried_treasure");
-          auto decIt = st.components->extraComponents.find(
-              "minecraft:map_decorations");
-          assert(decIt != st.components->extraComponents.end());
-          const nbt::Tag *plus = decIt->second.get("+");
+          assert(st.components->itemNamePlain() == "filled_map.buried_treasure");
+const auto *decTag = st.components->getExtra(
+"minecraft:map_decorations");
+assert(decTag != nullptr);
+const nbt::Tag *plus = decTag->get("+");
           assert(plus && plus->get("type") &&
                  plus->get("type")->asStringView() == "minecraft:red_x");
           sawMap = true;
@@ -2071,10 +2071,10 @@ void testLt5TailFunctionsAndContainerFill() {
         assert(ctx.unsupportedFunctionCount() == 0);
         if (st.id() == "minecraft:ominous_bottle") {
           assert(st.components != nullptr);
-          auto it = st.components->extraComponents.find(
-              "minecraft:ominous_bottle_amplifier");
-          assert(it != st.components->extraComponents.end());
-          assert(it->second.asNumber() >= 2 && it->second.asNumber() <= 4);
+          const auto *ampTag = st.components->getExtra(
+"minecraft:ominous_bottle_amplifier");
+assert(ampTag != nullptr);
+assert(ampTag->asNumber() >= 2 && ampTag->asNumber() <= 4);
           sawBottle = true;
         }
       }
@@ -2096,14 +2096,12 @@ void testLt5TailFunctionsAndContainerFill() {
         if (st.id() == "minecraft:goat_horn") {
           std::string_view inst = "minecraft:ponder_goat_horn";
           if (st.components) {
-            if (st.components->instrumentId) {
-              inst = *st.components->instrumentId;
-            } else if (auto it = st.components->extraComponents.find(
-                           "minecraft:instrument");
-                       it != st.components->extraComponents.end() &&
-                       it->second.type() == 8) {
-              inst = it->second.asStringView();
-            }
+            if (const auto *instId = st.components->get<ComponentId::Instrument>()) {
+inst = *instId;
+} else if (const auto *instTag = st.components->getExtra(ComponentId::Instrument);
+instTag != nullptr && instTag->type() == 8) {
+inst = instTag->asStringView();
+}
           }
           assert(inst == "minecraft:ponder_goat_horn" ||
                  inst == "minecraft:sing_goat_horn" ||
@@ -2185,7 +2183,7 @@ void testActiveBlockLootAndRecipes() {
   const auto drops = world.getBlockDrops(pos, stone, options);
   assert(drops.size() == 1 && drops.front().id() == "minecraft:blaze_powder");
   assert(drops.front().count == 6 &&
-         drops.front().components->customName == "Recipe result");
+         drops.front().components->customNamePlain() == "Recipe result");
 
   const auto key = std::string_view("test:stone");
   auto expected = RandomSequence::createSequence(world.randomSequenceSeed(), key);
@@ -2275,8 +2273,7 @@ void testLootModifierRegressions() {
     "function":"minecraft:set_components","components":{"minecraft:container_loot":{
       "loot_table":"test:seeded","seed":9007199254740993}}})");
   assert(seededChest.components);
-  const auto *seed = seededChest.components->extraComponents
-                         .at("minecraft:container_loot").get("seed");
+  const auto *seed = seededChest.components->getExtra("minecraft:container_loot")->get("seed");
   assert(seed && seed->isLong() && seed->asNumber() == 9007199254740993LL);
   std::vector<LootFunctionNode> invalidPatch;
   assert(!parseLootItemModifierJson(R"({"function":"minecraft:set_components",
@@ -2294,7 +2291,7 @@ void testLootModifierRegressions() {
   const auto stew = apply(itemStack(Items::SUSPICIOUS_STEW, 1), R"({
     "function":"minecraft:set_stew_effect",
     "effects":[{"type":"minecraft:saturation","duration":7}]})");
-  const auto &effects = stew.components->extraComponents.at("minecraft:suspicious_stew_effects");
+  const auto &effects = *stew.components->getExtra("minecraft:suspicious_stew_effects");
   assert(effects.asList().front().get("duration")->asNumber() == 7);
 
   const auto book = withItemCustomName(itemStack(Items::BOOK, 4), "Unenchanted");
@@ -2302,8 +2299,8 @@ void testLootModifierRegressions() {
   const auto enchanted = apply(book, R"({"function":"minecraft:enchant_with_levels",
     "levels":12,"options":[],"include_additional_cost_component":true})");
   assert(enchanted.is(Items::ENCHANTED_BOOK) && enchanted.count == 1);
-  assert(!enchanted.components->customName && enchanted.components->storedEnchantments.empty());
-  assert(enchanted.components->extraComponents.at("minecraft:additional_trade_cost")
+  assert(!enchanted.components->has(ComponentId::CustomName) && (!enchanted.components->get<ComponentId::StoredEnchantments>() || enchanted.components->get<ComponentId::StoredEnchantments>()->empty()));
+assert(enchanted.components->getExtra("minecraft:additional_trade_cost") && (*enchanted.components->getExtra("minecraft:additional_trade_cost"))
              .asNumber() == 12);
 
   random.setSeed(0);
@@ -2315,7 +2312,7 @@ void testLootModifierRegressions() {
       {"type":"minecraft:item","name":"minecraft:diamond",
        "conditions":[{"condition":"minecraft:random_chance","chance":0.8}]}
     ]})");
-  const auto &contents = chest.components->containerItems;
+  const auto &contents = *chest.components->get<ComponentId::Container>();
   assert(contents.size() == 1 && contents.front().is(Items::STONE) &&
          contents.front().count == 3);
 
@@ -2329,7 +2326,7 @@ void testLootModifierRegressions() {
       {"type":"minecraft:item","name":"minecraft:stone","functions":[
         {"function":"minecraft:set_count","count":64}]},
       {"type":"minecraft:item","name":"minecraft:apple"}]})");
-  const auto &bundled = bundle.components->bundleContents;
+  const auto &bundled = *bundle.components->get<ComponentId::BundleContents>();
   assert(bundled.size() == 2 && bundled[0].is(Items::STONE) &&
          bundled[0].count == 63 && bundled[1].id() == "minecraft:cookie");
 }
@@ -2447,7 +2444,7 @@ void testLootDamageTagsAndSkullName() {
     std::vector<LootFunctionNode> functions;
     assert(parseLootItemModifierJson(json, functions, error));
     const auto head = applyLootFunctions(functions, itemStack(Items::PLAYER_HEAD, 1), ctx);
-    assert(head.components->customNameTag == name);
+    assert(head.components->customNameTag() && *head.components->customNameTag() == name);
   }
 }
 
@@ -2467,7 +2464,7 @@ void testExplorationMapClaimsAndStorageComponents() {
                   LootRng(&world.random));
   const auto filled = applyLootFunction(fn, base, ctx);
   assert(filled.is(Items::FILLED_MAP) && filled.count == 1);
-  assert(!filled.components->customName && start.references == 1);
+  assert(!filled.components->has(ComponentId::CustomName) && start.references == 1);
   assert(applyLootFunction(fn, base, ctx) == base);
 
   std::string error;
@@ -2524,7 +2521,7 @@ void testLootBatch3SelectionAndTransmutation() {
   assert(drops.size() == 21);
   for (const auto &drop : drops) {
     assert(drop.is(Items::IRON_SWORD) && drop.count == 1);
-    assert(drop.components && drop.components->customName == "Kept");
+    assert(drop.components && drop.components->customNamePlain() == "Kept");
   }
 }
 
@@ -2566,7 +2563,7 @@ void testLootBatch3ModifiersAndTargets() {
     const std::string fn = R"({"function":"minecraft:copy_name","source":")" +
                            std::string(source) + R"("})";
     const auto copied = modify(fn, named);
-    assert(copied.components && copied.components->customName == "Donor");
+    assert(copied.components && copied.components->customNamePlain() == "Donor");
   }
   player.setCustomName(std::nullopt);
   for (const std::string_view target : {"target_entity", "interacting_entity"}) {
@@ -2581,7 +2578,7 @@ void testLootBatch3ModifiersAndTargets() {
   const auto head = modify(R"({"function":"minecraft:fill_player_head",
     "entity":"target_entity"})", itemStack(Items::PLAYER_HEAD));
   assert(head.components);
-  const auto &profile = head.components->extraComponents.at("minecraft:profile");
+  const auto &profile = *head.components->getExtra("minecraft:profile");
   assert(profile.get("name")->asStringView() == player.username);
   assert(profile.get("id")->asInts() ==
          std::vector<std::int32_t>(player.uuid.begin(), player.uuid.end()));
@@ -2601,10 +2598,10 @@ void testLootBatch3ModifiersAndTargets() {
     {"function":"minecraft:set_lore","mode":"append","entity":"interacting_entity",
      "lore":[{"selector":"@s","italic":false}]}
   ])", stick);
-  assert(text.components && text.components->customName == "Keeper");
-  assert(text.components->customNameTag->get("color")->asStringView() == "gold");
-  assert(text.components->itemNameTag->isList());
-  const auto &loreTag = text.components->extraComponents.at("minecraft:lore");
+  assert(text.components && text.components->customNamePlain() == "Keeper");
+assert(text.components->customNameTag()->get("color")->asStringView() == "gold");
+assert(text.components->itemNameTag()->isList());
+const auto &loreTag = *text.components->getExtra("minecraft:lore");
   const auto &lore = loreTag.asList();
   assert(lore.size() == 3 && lore[0].isString() &&
          lore[0].asStringView() == "B");
@@ -2628,7 +2625,7 @@ void testLootBatch3ModifiersAndTargets() {
     if (block == &Blocks::BEETROOTS)
       assert(!itemHasComponent(copied, "minecraft:block_state"));
     else
-      assert(copied.components && copied.components->blockState.at("age") == "2");
+      assert(copied.components && copied.components->get<ComponentId::BlockState>() && copied.components->get<ComponentId::BlockState>()->at("age") == "2");
   }
 }
 
@@ -2663,7 +2660,7 @@ void testLootBatch3DynamicDropsXpAndInstrumentTags() {
                            "minecraft:sing_goat_horn"};
   for (int i = 0; i < 8; ++i) {
     const auto horn = applyLootFunctions(*functions, itemStack(Items::GOAT_HORN), ctx);
-    assert(horn.components->instrumentId == options[expected.nextInt(3)]);
+    assert(horn.components->get<ComponentId::Instrument>() && *horn.components->get<ComponentId::Instrument>() == options[expected.nextInt(3)]);
   }
 
   const Pos pos{2, 64, 2};
@@ -2875,11 +2872,10 @@ void testS5DP0MobLootRegistrySeedAndLegacyRandomSequences() {
     LootContext ctx(params, LootRng(&rng), &reg);
     const auto drops = tbl->getRandomItems(ctx);
     assert(drops.size() == 1 && drops[0].components);
-    const auto cdIt =
-        drops[0].components->extraComponents.find("minecraft:custom_data");
-    assert(cdIt != drops[0].components->extraComponents.end() &&
-           cdIt->second.isCompound());
-    const nbt::Tag &cd = cdIt->second;
+    const auto *cdPtr =
+drops[0].components->getExtra("minecraft:custom_data");
+assert(cdPtr != nullptr && cdPtr->isCompound());
+const nbt::Tag &cd = *cdPtr;
     assert(cd.get("flag") && cd.get("flag")->isByte() &&
            cd.get("flag")->asNumber() == 1);
     assert(cd.get("zero") && cd.get("zero")->isByte() &&

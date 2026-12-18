@@ -158,11 +158,9 @@ const nbt::Tag *findBlocksAttacksTag(const ItemStack &stack) noexcept {
       itemIsComponentRemoved(stack, "minecraft:blocks_attacks")) {
     return nullptr;
   }
-  for (const auto &[key, val] : stack.components->extraComponents) {
-    if ((key == "minecraft:blocks_attacks" || key == "blocks_attacks") &&
-        val.isCompound()) {
-      return &val;
-    }
+  if (const nbt::Tag *ba = stack.components->getExtra(ComponentId::BlocksAttacks);
+      ba && ba->isCompound()) {
+    return ba;
   }
   return nullptr;
 }
@@ -182,9 +180,8 @@ float weaponDisableBlockingSeconds(const ItemStack &stack) {
   if (stack.empty() || itemIsComponentRemoved(stack, component))
     return 0.0f;
   if (stack.components) {
-    const auto &patch = stack.components->extraComponents;
-    if (const auto it = patch.find(std::string(component)); it != patch.end())
-      return readTagFloat(it->second, field).value_or(0.0f);
+    if (const nbt::Tag *tag = stack.components->getExtra(component))
+      return readTagFloat(*tag, field).value_or(0.0f);
   }
   const auto &prototypes = detail::itemPrototypeData();
   const auto *itemPatch = prototypes.get("items")->get(stack.id());

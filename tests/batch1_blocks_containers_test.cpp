@@ -597,7 +597,7 @@ void testHoppersDroppersShulkerNestingAndStorageAdapters() {
     world.setBlock(standPos, Blocks::BREWING_STAND.defaultState(), 3);
     auto stand = brewingStandEntityAt(world, standPos);
     ItemComponentData waterComp;
-    waterComp.potionId = "minecraft:water";
+    waterComp.getOrEmplace<ComponentId::PotionContents>().potionId = "minecraft:water";
     stand->setItem(0, withItemComponents(itemStack(Items::POTION, 1), waterComp));
     stand->setItem(3, itemStack(Items::NETHER_WART, 1));
     stand->fuel = 20;

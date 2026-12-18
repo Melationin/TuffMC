@@ -530,13 +530,15 @@ void testItemStackNbtCodec() {
 
   // --- 药水内容（含递归 hidden_effect）往返 ---
   ItemComponentData potionComp;
-  potionComp.potionId = "minecraft:healing";
-  potionComp.potionCustomColor = 0x123456;
-  potionComp.potionCustomName = "custom_elixir";
+  PotionContentsData pc;
+  pc.potionId = "minecraft:healing";
+  pc.customColor = 0x123456;
+  pc.customName = "custom_elixir";
   MobEffectInstance hidden(MobEffectId::Speed, 200, 0, true, false, false);
   MobEffectInstance top(MobEffectId::Speed, 100, 1, false, true, true);
   top.hiddenEffect = std::make_unique<MobEffectInstance>(hidden);
-  potionComp.potionCustomEffects.push_back(std::move(top));
+  pc.customEffects.push_back(std::move(top));
+  potionComp.set<ComponentId::PotionContents>(std::move(pc));
   ItemStack potion =
       withItemComponents(itemStack("minecraft:potion", 1), potionComp);
   const nbt::Tag potionTag = codec::encodeNbt(potion);
@@ -555,8 +557,10 @@ void testItemStackNbtCodec() {
   const auto potionDecoded = codec::decodeNbt<ItemStack>(potionTag);
   assert(potionDecoded.hasValue());
   assert(potionDecoded.value() == potion);
-  const auto &decodedEffects =
-      potionDecoded.value().components->potionCustomEffects;
+  const auto *decodedPc =
+      potionDecoded.value().components->get<ComponentId::PotionContents>();
+  assert(decodedPc != nullptr);
+  const auto &decodedEffects = decodedPc->customEffects;
   assert(decodedEffects.size() == 1);
   assert(decodedEffects[0].hiddenEffect != nullptr);
   assert(decodedEffects[0].hiddenEffect->duration == 200);
@@ -566,9 +570,10 @@ void testItemStackNbtCodec() {
 
   // --- 潜影盒容器（含嵌套物品与其自身组件）往返 ---
   ItemComponentData boxComp;
-  boxComp.containerItems.resize(3);
-  boxComp.containerItems[0] = itemStack("minecraft:diamond", 12);
-  boxComp.containerItems[2] = withItemCustomName(
+  auto &boxSlots = boxComp.getOrEmplace<ComponentId::Container>();
+  boxSlots.resize(3);
+  boxSlots[0] = itemStack("minecraft:diamond", 12);
+  boxSlots[2] = withItemCustomName(
       withItemDamage(itemStack("minecraft:iron_sword", 1), 7), "Blade");
   ItemStack shulker =
       withItemComponents(itemStack("minecraft:shulker_box", 1), boxComp);
@@ -585,23 +590,26 @@ void testItemStackNbtCodec() {
   const auto shulkerDecoded = codec::decodeNbt<ItemStack>(shulkerTag);
   assert(shulkerDecoded.hasValue());
   assert(shulkerDecoded.value() == shulker);
-  const auto &slots = shulkerDecoded.value().components->containerItems;
+  const auto *slotsPtr =
+      shulkerDecoded.value().components->get<ComponentId::Container>();
+  assert(slotsPtr != nullptr);
+  const auto &slots = *slotsPtr;
   assert(slots.size() == 3);
   assert(slots[0].is("minecraft:diamond") && slots[0].count == 12);
   assert(slots[1].empty());
-  assert(slots[2].components->customName == "Blade");
-  assert(slots[2].components->damage == 7);
+  assert(slots[2].components->customNamePlain() == "Blade");
+  assert(slots[2].components->damageOrZero() == 7);
 
   // --- 未知组件原样保留并回写（不丢失 26.1 未来组件） ---
   ItemComponentData extra;
   nbt::Tag future = nbt_util::compoundTag();
   nbt_util::putTag(future, "level", nbt_util::int32Tag(9));
-  extra.extraComponents.emplace("minecraft:future_component", future);
+  extra.setExtra("minecraft:future_component", future);
   ItemStack withExtra =
       withItemComponents(itemStack("minecraft:stone", 4), extra);
   const auto extraDecoded = codec::decodeNbt<ItemStack>(codec::encodeNbt(withExtra));
   assert(extraDecoded.hasValue());
-  assert(extraDecoded.value().components->extraComponents.size() == 1);
+  assert(extraDecoded.value().components->extraCount() == 1);
   const nbt::Tag reencoded = codec::encodeNbt(extraDecoded.value());
   const nbt::Tag *rewritten =
       reencoded.get("components")->get("minecraft:future_component");
@@ -716,9 +724,10 @@ void testItemStackNbtCodec() {
   const auto lenientPotion = codec::decodeNbt<ItemStack>(stackTag);
   assert(lenientPotion.hasValue());
   assert(lenientPotion.value().components != nullptr);
-  assert(lenientPotion.value().components->potionCustomEffects.size() == 1);
-  assert(lenientPotion.value().components->potionCustomEffects[0].hiddenEffect ==
-         nullptr);
+  const auto *lpc =
+      lenientPotion.value().components->get<ComponentId::PotionContents>();
+  assert(lpc != nullptr && lpc->customEffects.size() == 1);
+  assert(lpc->customEffects[0].hiddenEffect == nullptr);
 }
 
 void testModernItemStackEnvelope() {
@@ -773,8 +782,8 @@ void testItemPrototypePatches() {
   // handle patches attached without passing through the normalizing setter.
   auto raw = cobble;
   auto rawData = std::make_shared<ItemComponentData>();
-  rawData->maxStackSize = 64;
-  rawData->extraComponents.emplace("minecraft:rarity", nbt_util::strTag("common"));
+  rawData->set<ComponentId::MaxStackSize>(64);
+  rawData->setExtra(ComponentId::Rarity, nbt_util::strTag("common"));
   raw.components = std::move(rawData);
   assert(raw.isSameItemSameComponents(cobble));
   assert(!codec::encodeNbt(raw).contains("components"));
@@ -858,11 +867,15 @@ void testItemPrototypePatches() {
   const auto *encodedInstrument = components->get("minecraft:instrument");
   assert(encodedInstrument && nbt_util::tagsEqual(*encodedInstrument, instrument));
   assert(codec::decodeNbt<ItemStack>(reencoded).value() == inlineHorn);
-  ItemComponentData mixedHorn = *inlineHorn.components;
-  mixedHorn.instrumentId = "minecraft:seek_goat_horn";
+  // Single-slot sparse patch: setting typed Instrument replaces the prior inline NBT compound.
+  ItemComponentData replacedHorn = *inlineHorn.components;
+  replacedHorn.set<ComponentId::Instrument>("minecraft:seek_goat_horn");
   const auto normalizedHorn =
-      withItemComponents(itemStack(Items::GOAT_HORN), std::move(mixedHorn));
-  assert(normalizedHorn == inlineHorn);
+      withItemComponents(itemStack(Items::GOAT_HORN), std::move(replacedHorn));
+  assert(normalizedHorn.components &&
+         normalizedHorn.components->get<ComponentId::Instrument>() &&
+         *normalizedHorn.components->get<ComponentId::Instrument>() == "minecraft:seek_goat_horn" &&
+         !normalizedHorn.components->getExtra(ComponentId::Instrument));
 
   const auto rocket = itemStack(Items::FIREWORK_ROCKET);
   assert(withItemFireworks(rocket, FireworksData{1, {}}) == rocket);
@@ -882,40 +895,55 @@ void testAllComponentsNbtRoundTrip() {
   top.hiddenEffect = std::make_unique<MobEffectInstance>(hidden);
 
   ItemComponentData comp;
-  comp.maxStackSize = 16;                                        // 1
-  comp.maxDamage = 250;                                          // 2
-  comp.damage = 7;                                               // 3
-  comp.unbreakable = true;                                       // 4
-  comp.customName = "All Components";                            // 6
-  comp.itemName = "All Components Item Name";                    // 9
-  comp.enchantments = {{"minecraft:efficiency", 5},
-                       {"minecraft:unbreaking", 3}};             // 13
-  comp.repairCost = 12;                                          // 19
-  comp.storedEnchantments = {{"minecraft:sharpness", 4},
-                             {"minecraft:mending", 1}};          // 42
-  comp.dyedColor = 0x12345678u;                                  // 44
-  comp.chargedProjectiles.push_back(itemStack("minecraft:arrow", 64));
-  comp.chargedProjectiles.push_back(
-      itemStack("minecraft:spectral_arrow", 1));                 // 49
-  comp.potionId = "minecraft:healing";                           // 51
-  comp.potionCustomColor = 0x0A0B0C;
-  comp.potionCustomName = "all_components_brew";
-  comp.potionCustomEffects.push_back(top);
-  comp.potionCustomEffects.push_back(
-      MobEffectInstance(MobEffectId::Regeneration, 600, 2, true, true, false));
+  comp.set<ComponentId::MaxStackSize>(16);                       // 1
+  comp.set<ComponentId::MaxDamage>(250);                         // 2
+  comp.set<ComponentId::Damage>(7);                              // 3
+  comp.setUnbreakable(true);                                     // 4
+  comp.setCustomName("All Components");                          // 6
+  comp.setItemName("All Components Item Name");                  // 9
+  comp.set<ComponentId::Enchantments>(
+      EnchantmentMap{{"minecraft:efficiency", 5},
+                     {"minecraft:unbreaking", 3}});              // 13
+  comp.set<ComponentId::RepairCost>(12);                         // 19
+  comp.set<ComponentId::StoredEnchantments>(
+      EnchantmentMap{{"minecraft:sharpness", 4},
+                     {"minecraft:mending", 1}});                 // 42
+  comp.set<ComponentId::DyedColor>(0x12345678u);                 // 44
+  {
+    auto &cp = comp.getOrEmplace<ComponentId::ChargedProjectiles>();
+    cp.push_back(itemStack("minecraft:arrow", 64));
+    cp.push_back(itemStack("minecraft:spectral_arrow", 1));      // 49
+  }
+  {
+    PotionContentsData pc;
+    pc.potionId = "minecraft:healing";                           // 51
+    pc.customColor = 0x0A0B0C;
+    pc.customName = "all_components_brew";
+    pc.customEffects.push_back(top);
+    pc.customEffects.push_back(
+        MobEffectInstance(MobEffectId::Regeneration, 600, 2, true, true, false));
+    comp.set<ComponentId::PotionContents>(std::move(pc));
+  }
   // 空槽位不写盘，因此槽位列表以最后一个非空槽位结尾（中间空槽位照常保留）。
-  comp.containerItems.resize(3);                                 // 75
-  comp.containerItems[0] = itemStack("minecraft:diamond", 12);
-  comp.containerItems[2] = withItemCustomName(
-      withItemDamage(itemStack("minecraft:iron_sword", 1), 7), "Blade");
-  comp.bundleContents.push_back(itemStack("minecraft:stone", 3));   // // TODO Wire
-  comp.bundleContents.push_back(itemStack("minecraft:dirt", 1));
-  comp.blockState = {{"facing", "north"},
-                     {"waterlogged", "true"}};                   // 76
+  {
+    auto &ci = comp.getOrEmplace<ComponentId::Container>();
+    ci.resize(3);                                                // 75
+    ci[0] = itemStack("minecraft:diamond", 12);
+    ci[2] = withItemCustomName(
+        withItemDamage(itemStack("minecraft:iron_sword", 1), 7), "Blade");
+  }
+  {
+    auto &bc = comp.getOrEmplace<ComponentId::BundleContents>();
+    bc.push_back(itemStack("minecraft:stone", 3));
+    bc.push_back(itemStack("minecraft:dirt", 1));
+  }
+  comp.set<ComponentId::BlockState>(
+      BlockStateMap{{"facing", "north"},
+                    {"waterlogged", "true"}});                   // 76
   nbt::Tag future = nbt_util::compoundTag();
   nbt_util::putTag(future, "level", nbt_util::int32Tag(9));
   nbt_util::putTag(future, "tags", nbt_util::strTag("abc"));
-  comp.extraComponents.emplace("custom:foo", future);
+  comp.setExtra("custom:foo", future);
 
   const ItemStack original =
       withItemComponents(itemStack("minecraft:diamond_pickaxe", 1), comp);
@@ -957,37 +985,39 @@ void testAllComponentsNbtRoundTrip() {
   assert(back == original);
   assert(back.components);
   const ItemComponentData &d = *back.components;
-  assert(d.maxStackSize == 16);
-  assert(d.maxDamage == 250);
-  assert(d.damage == 7);
-  assert(d.unbreakable);
-  assert(d.customName == "All Components");
-  assert(d.itemName == "All Components Item Name");
-  assert(d.enchantments == comp.enchantments);
-  assert(d.repairCost == 12);
-  assert(d.storedEnchantments == comp.storedEnchantments);
-  assert(d.dyedColor == 0x12345678u);
-  assert(d.chargedProjectiles.size() == 2);
-  assert(d.chargedProjectiles[0].is("minecraft:arrow") &&
-         d.chargedProjectiles[0].count == 64);
-  assert(d.chargedProjectiles[1].is("minecraft:spectral_arrow"));
-  assert(d.potionId == "minecraft:healing");
-  assert(d.potionCustomColor == 0x0A0B0C);
-  assert(d.potionCustomName == "all_components_brew");
-  assert(d.potionCustomEffects.size() == 2);
-  assert(d.potionCustomEffects[0].hiddenEffect != nullptr);
-  assert(d.potionCustomEffects[0].hiddenEffect->duration == 200);
-  assert(d.containerItems.size() == 3);
-  assert(d.containerItems[0].is("minecraft:diamond"));
-  assert(d.containerItems[1].empty());
-  assert(d.containerItems[2].components->customName == "Blade");
-  assert(d.containerItems[2].components->damage == 7);
-  assert(d.bundleContents.size() == 2);
-  assert(d.bundleContents[0].is("minecraft:stone") &&
-         d.bundleContents[0].count == 3);
-  assert(d.blockState == comp.blockState);
-  assert(d.extraComponents.size() == 1);
-  assert(d.extraComponents.at("custom:foo").get("level")->asNumber() == 9);
+  assert(d.get<ComponentId::MaxStackSize>() && *d.get<ComponentId::MaxStackSize>() == 16);
+  assert(d.get<ComponentId::MaxDamage>() && *d.get<ComponentId::MaxDamage>() == 250);
+  assert(d.damageOrZero() == 7);
+  assert(d.isUnbreakable());
+  assert(d.customNamePlain() == "All Components");
+  assert(d.itemNamePlain() == "All Components Item Name");
+  assert(*d.get<ComponentId::Enchantments>() == *comp.get<ComponentId::Enchantments>());
+  assert(d.get<ComponentId::RepairCost>() && *d.get<ComponentId::RepairCost>() == 12);
+  assert(*d.get<ComponentId::StoredEnchantments>() == *comp.get<ComponentId::StoredEnchantments>());
+  assert(d.get<ComponentId::DyedColor>() && *d.get<ComponentId::DyedColor>() == 0x12345678u);
+  const auto &cp = *d.get<ComponentId::ChargedProjectiles>();
+  assert(cp.size() == 2);
+  assert(cp[0].is("minecraft:arrow") && cp[0].count == 64);
+  assert(cp[1].is("minecraft:spectral_arrow"));
+  const auto &dpc = *d.get<ComponentId::PotionContents>();
+  assert(dpc.potionId == "minecraft:healing");
+  assert(dpc.customColor == 0x0A0B0C);
+  assert(dpc.customName == "all_components_brew");
+  assert(dpc.customEffects.size() == 2);
+  assert(dpc.customEffects[0].hiddenEffect != nullptr);
+  assert(dpc.customEffects[0].hiddenEffect->duration == 200);
+  const auto &ci = *d.get<ComponentId::Container>();
+  assert(ci.size() == 3);
+  assert(ci[0].is("minecraft:diamond"));
+  assert(ci[1].empty());
+  assert(ci[2].components->customNamePlain() == "Blade");
+  assert(ci[2].components->damageOrZero() == 7);
+  const auto &bc = *d.get<ComponentId::BundleContents>();
+  assert(bc.size() == 2);
+  assert(bc[0].is("minecraft:stone") && bc[0].count == 3);
+  assert(*d.get<ComponentId::BlockState>() == *comp.get<ComponentId::BlockState>());
+  assert(d.extraCount() == 1);
+  assert(d.getExtra("custom:foo")->get("level")->asNumber() == 9);
 
   // 二进制写盘再解析，仍然逐字节一致（键序与 Tag 类型都被保留）。
   const nbt::RootTag root{std::string{"stack"}, encoded};
@@ -1011,11 +1041,12 @@ void testComponentNbtTypeMismatchFallsBackToExtra() {
   const auto decoded = codec::decodeNbt<ItemStack>(stackTag);
   assert(decoded.hasValue());
   const ItemComponentData &d = *decoded.value().components;
-  assert(!d.customName.has_value());
-  assert(d.enchantments.empty());
-  assert(d.extraComponents.size() == 2);
-  assert(d.extraComponents.at("minecraft:custom_name").type() == 3);
-  assert(d.extraComponents.at("minecraft:enchantments").type() == 8);
+  assert(!d.customNamePlain().has_value());
+  assert(!d.get<ComponentId::Enchantments>());
+  assert(d.getExtra("minecraft:custom_name") &&
+         d.getExtra("minecraft:custom_name")->type() == 3);
+  assert(d.getExtra("minecraft:enchantments") &&
+         d.getExtra("minecraft:enchantments")->type() == 8);
 
   // unbreakable 在迁移前不校验类型，任何 Tag 都置位（保持现状，不引入行为变化）。
   nbt::Tag comps2 = nbt_util::compoundTag();
@@ -1026,8 +1057,8 @@ void testComponentNbtTypeMismatchFallsBackToExtra() {
   nbt_util::putTag(stackTag2, "components", std::move(comps2));
   const auto decoded2 = codec::decodeNbt<ItemStack>(stackTag2);
   assert(decoded2.hasValue());
-  assert(decoded2.value().components->unbreakable);
-  assert(decoded2.value().components->extraComponents.empty());
+  assert(decoded2.value().components->isUnbreakable());
+  assert(!decoded2.value().components->hasAnyExtra());
 }
 
 // 旧存档的 `enchantments:{levels:{...}}` 嵌套写法必须继续被识别。
@@ -1048,10 +1079,11 @@ void testLegacyNestedEnchantmentLevels() {
   const auto decoded = codec::decodeNbt<ItemStack>(stackTag);
   assert(decoded.hasValue());
   const ItemComponentData &d = *decoded.value().components;
-  assert(d.enchantments.size() == 2);
-  assert(d.enchantments.at("minecraft:efficiency") == 4);
-  assert(d.enchantments.at("minecraft:unbreaking") == 2);
-  assert(d.extraComponents.empty());
+  const auto *enchMap = d.get<ComponentId::Enchantments>();
+  assert(enchMap && enchMap->size() == 2);
+  assert(enchMap->at("minecraft:efficiency") == 4);
+  assert(enchMap->at("minecraft:unbreaking") == 2);
+  assert(!d.hasAnyExtra());
 }
 
 // 各解码宽容分支：clamp、max(0,..)、`{rgb}` 复合色、纯字符串药水、
@@ -1069,15 +1101,17 @@ void testComponentNbtLenientDecode() {
     nbt::Tag c = nbt_util::compoundTag();
     nbt_util::putTag(c, "minecraft:max_stack_size", nbt_util::int32Tag(500));
     const auto r = decodeWith(std::move(c));
-    assert(r.hasValue() && r.value().components->maxStackSize == 99);
+    assert(r.hasValue() && r.value().components->get<ComponentId::MaxStackSize>() &&
+           *r.value().components->get<ComponentId::MaxStackSize>() == 99);
   }
   { // max_damage / damage 取非负
     nbt::Tag c = nbt_util::compoundTag();
     nbt_util::putTag(c, "minecraft:max_damage", nbt_util::int32Tag(-9));
     nbt_util::putTag(c, "minecraft:damage", nbt_util::int32Tag(-3));
     const auto r = decodeWith(std::move(c));
-    assert(r.hasValue() && r.value().components->maxDamage == 0);
-    assert(r.value().components->damage == 0);
+    assert(r.hasValue() && r.value().components->get<ComponentId::MaxDamage>() &&
+           *r.value().components->get<ComponentId::MaxDamage>() == 0);
+    assert(r.value().components->damageOrZero() == 0);
   }
   { // dyed_color 复合 {rgb:Int}
     nbt::Tag rgb = nbt_util::compoundTag();
@@ -1085,13 +1119,15 @@ void testComponentNbtLenientDecode() {
     nbt::Tag c = nbt_util::compoundTag();
     nbt_util::putTag(c, "minecraft:dyed_color", std::move(rgb));
     const auto r = decodeWith(std::move(c));
-    assert(r.hasValue() && r.value().components->dyedColor == 0x00FF00u);
+    assert(r.hasValue() && r.value().components->get<ComponentId::DyedColor>() &&
+           *r.value().components->get<ComponentId::DyedColor>() == 0x00FF00u);
   }
   { // dyed_color 整数
     nbt::Tag c = nbt_util::compoundTag();
     nbt_util::putTag(c, "minecraft:dyed_color", nbt_util::int32Tag(0x0000FF));
     const auto r = decodeWith(std::move(c));
-    assert(r.hasValue() && r.value().components->dyedColor == 0x0000FFu);
+    assert(r.hasValue() && r.value().components->get<ComponentId::DyedColor>() &&
+           *r.value().components->get<ComponentId::DyedColor>() == 0x0000FFu);
   }
   { // potion_contents 纯字符串老格式
     nbt::Tag c = nbt_util::compoundTag();
@@ -1099,7 +1135,8 @@ void testComponentNbtLenientDecode() {
                      nbt_util::strTag("minecraft:healing"));
     const auto r = decodeWith(std::move(c));
     assert(r.hasValue());
-    assert(r.value().components->potionId == "minecraft:healing");
+    assert(r.value().components->get<ComponentId::PotionContents>() &&
+           r.value().components->get<ComponentId::PotionContents>()->potionId == "minecraft:healing");
   }
   { // custom_effects 中坏条目跳过，好条目保留
     nbt::Tag good = nbt_util::compoundTag();
@@ -1116,8 +1153,9 @@ void testComponentNbtLenientDecode() {
     nbt_util::putTag(c, "minecraft:potion_contents", std::move(pot));
     const auto r = decodeWith(std::move(c));
     assert(r.hasValue());
-    assert(r.value().components->potionCustomEffects.size() == 1);
-    assert(r.value().components->potionCustomEffects[0].duration == 50);
+    const auto *pc = r.value().components->get<ComponentId::PotionContents>();
+    assert(pc && pc->customEffects.size() == 1);
+    assert(pc->customEffects[0].duration == 50);
   }
   { // container 越界槽位（>255 / <0）与坏物品条目都要跳过
     nbt::Tag list = nbt::Tag::makeList(10);
@@ -1134,7 +1172,7 @@ void testComponentNbtLenientDecode() {
     nbt_util::putTag(c, "minecraft:container", std::move(list));
     const auto r = decodeWith(std::move(c));
     assert(r.hasValue());
-    const auto &slots = r.value().components->containerItems;
+    const auto &slots = *r.value().components->get<ComponentId::Container>();
     assert(slots.size() == 3);
     assert(slots[0].is("minecraft:apple"));
     assert(slots[1].empty());
@@ -1168,10 +1206,10 @@ void testComponentNbtLenientDecode() {
     nbt_util::putTag(c, "minecraft:charged_projectiles", std::move(validList));
     const auto r = decodeWith(std::move(c));
     assert(r.hasValue());
-    const auto &bundle = r.value().components->bundleContents;
+    const auto &bundle = *r.value().components->get<ComponentId::BundleContents>();
     assert(bundle.size() == 1);
     assert(bundle[0].is("minecraft:apple") && bundle[0].count == 2);
-    const auto &proj = r.value().components->chargedProjectiles;
+    const auto &proj = *r.value().components->get<ComponentId::ChargedProjectiles>();
     assert(proj.size() == 1);
     assert(proj[0].is("minecraft:apple") && proj[0].count == 2);
   }

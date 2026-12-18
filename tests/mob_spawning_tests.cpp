@@ -1620,11 +1620,11 @@ void testMobBucketRestoration() {
       tag.put("Age", nbt::Tag::makeInt(age));
       tag.put("AgeLocked", nbt::Tag::makeByte(1));
       ItemComponentData data;
-      data.extraComponents.emplace("minecraft:bucket_entity_data",
-                                   std::move(tag));
+      data.setExtra("minecraft:bucket_entity_data",
+                    std::move(tag));
       if (&item == &Items::AXOLOTL_BUCKET) {
-        data.extraComponents.emplace("minecraft:axolotl/variant",
-                                     nbt::Tag::makeString("blue"));
+        data.setExtra("minecraft:axolotl/variant",
+                      nbt::Tag::makeString("blue"));
       }
       return withItemComponents(itemStack(item, 1), std::move(data));
     };

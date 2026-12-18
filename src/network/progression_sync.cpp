@@ -63,7 +63,8 @@ void writeItemStackTemplate(Writer &out, const Registry &registry,
     out.varInt(0);
   } else {
     ItemComponentData compData;
-    compData.extraComponents = components;
+    for (const auto &[k, v] : components)
+      compData.setExtra(k, v);
     writeComponentPatch(out, registry, compData);
   }
 }

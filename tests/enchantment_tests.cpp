@@ -149,7 +149,8 @@ void testBookshelfCountingAndEnchantItem() {
       });
   assert(enchantedBook.id() == "minecraft:enchanted_book");
   assert(enchantedBook.components &&
-         !enchantedBook.components->storedEnchantments.empty());
+         enchantedBook.components->get<ComponentId::StoredEnchantments>() &&
+         !enchantedBook.components->get<ComponentId::StoredEnchantments>()->empty());
 
   const ItemStack diaSword = itemStack("minecraft:diamond_sword", 1);
   int maxCost30 = 0;
@@ -171,7 +172,9 @@ void testLootEnchantItemAtMaximumLevel() {
 
   // The bonus wraps the cost below zero, so selection uses level one.
   assert(enchanted.is(Items::ENCHANTED_BOOK) && enchanted.components);
-  const auto &enchantments = enchanted.components->storedEnchantments;
+  const auto *enchPtr = enchanted.components->get<ComponentId::StoredEnchantments>();
+  assert(enchPtr);
+  const auto &enchantments = *enchPtr;
   assert(enchantments.size() == 1 && enchantments.at("minecraft:sharpness") == 1);
 }
 
@@ -201,7 +204,7 @@ void testEffectiveEnchantingComponents() {
   ItemComponentData custom;
   auto enchantable = nbt_util::compoundTag();
   enchantable.put("value", nbt_util::int32Tag(cost));
-  custom.extraComponents["minecraft:enchantable"] = std::move(enchantable);
+  custom.setExtra(ComponentId::Enchantable, std::move(enchantable));
   const auto stick = withItemComponents(itemStack(Items::STICK), custom);
   assert(isEnchantable(stick) && getEnchantmentCost(random, 2, 15, stick) > 0);
   const auto book = itemStack(Items::BOOK);
@@ -272,7 +275,8 @@ void testOrderedCandidatesAndFreshBook() {
                                   std::span<const EnchantmentSpec *const>(&sharpness, 1));
   assert(result.is(Items::ENCHANTED_BOOK) && result.count == 1 &&
          !itemHasComponent(result, "custom_name"));
-  assert(result.components->storedEnchantments.at("minecraft:sharpness") == 1);
+  assert(result.components->get<ComponentId::StoredEnchantments>() &&
+         result.components->get<ComponentId::StoredEnchantments>()->at("minecraft:sharpness") == 1);
   const auto empty = enchantItem(lootRandom, book, cost,
                                  std::span<const EnchantmentSpec *const>{});
   assert(empty.is(Items::ENCHANTED_BOOK) && empty.count == 1 &&
@@ -519,14 +523,13 @@ void testEffectiveWeaponDisablesShield() {
     auto weapon = nbt::Tag::makeCompound();
     weapon.put("disable_blocking_for_seconds", nbt::Tag::makeFloat(seconds));
     ItemComponentData components;
-    components.extraComponents.emplace("minecraft:weapon", std::move(weapon));
+    components.setExtra(ComponentId::Weapon, std::move(weapon));
     return withItemComponents(stack, std::move(components));
   };
   auto blocking = nbt::Tag::makeCompound();
   blocking.put("block_delay_seconds", nbt::Tag::makeFloat(0.0f));
   ItemComponentData components;
-  components.extraComponents.emplace("minecraft:blocks_attacks",
-                                      std::move(blocking));
+  components.setExtra(ComponentId::BlocksAttacks, std::move(blocking));
   const auto shield = withItemComponents(itemStack(Items::SHIELD), components);
   struct Case {
     ItemStack weapon;
@@ -770,7 +773,9 @@ void testBowCrossbowTridentEnchantments() {
     assert(releaseUsingItem(world, xbow, xParams, 10).outcome ==
            InteractionOutcome::Success);
     assert(consumeCalls == 1);
-    assert(xbow.components && xbow.components->chargedProjectiles.size() == 3);
+    assert(xbow.components &&
+           xbow.components->get<ComponentId::ChargedProjectiles>() &&
+           xbow.components->get<ComponentId::ChargedProjectiles>()->size() == 3);
     assert(useItemInAir(world, xbow, xParams).outcome ==
            InteractionOutcome::Consume);
     assert(world.entities.size() == 3);

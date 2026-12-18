@@ -873,7 +873,7 @@ void testWitchAndThrownPotion() {
 
     const float emHp0 = enderman->health();
     ItemComponentData waterComp;
-    waterComp.potionId = "minecraft:water";
+    waterComp.getOrEmplace<ComponentId::PotionContents>().potionId = "minecraft:water";
     auto waterPotion = std::make_shared<ThrownPotion>(withItemComponents(
         itemStack("minecraft:splash_potion", 1), waterComp));
     waterPotion->setPos({-4.5, 64.5, 0.5});
@@ -902,7 +902,8 @@ void testWitchAndThrownPotion() {
     O2_CHECK(restored != nullptr);
     O2_CHECK(restored->isWater());
     O2_CHECK(restored->item.components != nullptr &&
-             restored->item.components->potionId == "minecraft:water");
+             restored->item.components->get<ComponentId::PotionContents>() &&
+             restored->item.components->get<ComponentId::PotionContents>()->potionId == "minecraft:water");
   }
 }
 
@@ -1019,13 +1020,13 @@ void testVillagerSensorMemoriesAndTradeCost() {
            secondNote);
 
   ItemComponentData water;
-  water.potionId = "minecraft:water";
+  water.getOrEmplace<ComponentId::PotionContents>().potionId = "minecraft:water";
   const ItemStack cost =
       withItemComponents(itemStack("minecraft:potion"), water);
-  water.customName = "Named bottle";
+  water.setCustomName("Named bottle");
   O2_CHECK(itemMatchesCost(
       cost, withItemComponents(itemStack("minecraft:potion"), water)));
-  water.potionId = "minecraft:awkward";
+  water.getOrEmplace<ComponentId::PotionContents>().potionId = "minecraft:awkward";
   O2_CHECK(!itemMatchesCost(
       cost, withItemComponents(itemStack("minecraft:potion"), water)));
 }
@@ -1058,7 +1059,7 @@ void testFoodArmorAndAquaticBuckets() {
   O2_CHECK(restored.interact(world, player));
   const auto &stew = player.getItemBySlot(hand);
   O2_CHECK(stew.is(Items::SUSPICIOUS_STEW) && stew.components &&
-           stew.components->extraComponents.contains(
+           stew.components->hasExtra(
                "minecraft:suspicious_stew_effects"));
   player.setItemSlot(hand, ItemStack(Items::BOWL, 1));
   O2_CHECK(restored.interact(world, player));
@@ -1083,7 +1084,7 @@ void testFoodArmorAndAquaticBuckets() {
   ItemStack bucket = player.getItemBySlot(hand);
   O2_CHECK(
       bucket.is(Items::SALMON_BUCKET) && bucket.components &&
-      bucket.components->extraComponents.contains("minecraft:salmon/size"));
+      bucket.components->hasExtra("minecraft:salmon/size"));
   ItemUseParams params;
   params.eyePos = {0.5, 66.0, 0.5};
   params.pitch = 90.0f;

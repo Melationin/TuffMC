@@ -183,18 +183,12 @@ bool adventurePredicateAllows(const World &world, Pos pos,
                               std::string_view componentKey) {
   if (stack.empty() || !stack.components)
     return false;
-  const auto &extra = stack.components->extraComponents;
-  auto it = extra.find(std::string(componentKey));
-  if (it == extra.end()) {
-    constexpr std::string_view kPrefix = "minecraft:";
-    if (componentKey.starts_with(kPrefix))
-      it = extra.find(std::string(componentKey.substr(kPrefix.size())));
-  }
-  if (it == extra.end())
+  const nbt::Tag *rootPtr = stack.components->getExtra(componentKey);
+  if (!rootPtr)
     return false;
 
   const BlockState state = world.getBlock(pos);
-  const nbt::Tag &root = it->second;
+  const nbt::Tag &root = *rootPtr;
   if (root.isList()) {
     for (const nbt::Tag &el : root.asList()) {
       if (matchAdventureBlockPredicate(world, pos, state, el))
@@ -221,9 +215,12 @@ bool adventurePredicateAllows(const World &world, Pos pos,
 namespace {
 
 bool stackHasEnchantmentTag(const ItemStack &stack, std::string_view tag) {
-  if (!stack.components)
+  const auto *ench = stack.components
+                         ? stack.components->get<ComponentId::Enchantments>()
+                         : nullptr;
+  if (!ench)
     return false;
-  for (const auto &[id, level] : stack.components->enchantments) {
+  for (const auto &[id, level] : *ench) {
     if (level <= 0)
       continue;
     if (const auto *spec = findEnchantmentSpec(id);
@@ -261,7 +258,7 @@ void dropCreativeShulkerBox(World &world, Pos pos, const BlockState &state,
   encoded.put("components", std::move(patch));
   item = decodeItemStackNbt(encoded).value_or(std::move(item));
   ItemComponentData data = item.components ? *item.components : ItemComponentData{};
-  data.containerItems = box.items;
+  data.set<ComponentId::Container>(box.items);
   item = withItemComponents(std::move(item), std::move(data));
   world.spawnItemAt({pos.x + 0.5, pos.y + 0.5, pos.z + 0.5}, item);
 }
@@ -1365,13 +1362,12 @@ void Session::useItemOn(Reader &in) {
                 }
               }
               if (installed.is(Blocks::DECORATED_POT) && held.components) {
-                if (auto it = held.components->extraComponents.find(
-                        "minecraft:pot_decorations");
-                    it != held.components->extraComponents.end() &&
-                    it->second.isList()) {
+                if (const nbt::Tag *pd =
+                        held.components->getExtra(ComponentId::PotDecorations);
+                    pd && pd->isList()) {
                   world_->ensureBlockEntity(placeTarget, installed);
                   if (auto pot = decoratedPotEntityAt(*world_, placeTarget)) {
-                    const auto &list = it->second.asList();
+                    const auto &list = pd->asList();
                     for (std::size_t idx = 0;
                          idx < DecoratedPotBlockEntity::kSides; ++idx) {
                       if (idx < list.size() && list[idx].isString() &&
@@ -1476,17 +1472,17 @@ void Session::useItem(Reader &in) {
     std::set<int> mapIdsBefore;
     if (heldDef == &Items::MAP) {
       for (const ItemStack &slotItem : inventory_) {
-        if (slotItem.is(Items::FILLED_MAP) && slotItem.components &&
-            slotItem.components->mapId) {
-          mapIdsBefore.insert(*slotItem.components->mapId);
+        if (slotItem.is(Items::FILLED_MAP) && slotItem.components) {
+          if (const auto *mid = slotItem.components->get<ComponentId::MapId>())
+            mapIdsBefore.insert(*mid);
         }
       }
     }
     std::optional<int> createdMapId;
     params.creativeGiveItem = [&](const ItemStack &filled) {
-      if (filled.is(Items::FILLED_MAP) && filled.components &&
-          filled.components->mapId) {
-        createdMapId = filled.components->mapId;
+      if (filled.is(Items::FILLED_MAP) && filled.components) {
+        if (const auto *mid = filled.components->get<ComponentId::MapId>())
+          createdMapId = *mid;
       }
       bool present = inventory_[40].isSameItemSameComponents(filled);
       for (int i = 0; i <= 35 && !present; ++i)
@@ -1506,14 +1502,7 @@ void Session::useItem(Reader &in) {
     std::vector<std::string> knowledgeBookRecipes;
     if (heldDef == &Items::KNOWLEDGE_BOOK && held.components &&
         !itemIsComponentRemoved(held, "minecraft:recipes")) {
-      const nbt::Tag *recipesTag = nullptr;
-      if (const auto it = held.components->extraComponents.find("minecraft:recipes");
-          it != held.components->extraComponents.end()) {
-        recipesTag = &it->second;
-      } else if (const auto it2 = held.components->extraComponents.find("recipes");
-                 it2 != held.components->extraComponents.end()) {
-        recipesTag = &it2->second;
-      }
+      const nbt::Tag *recipesTag = held.components->getExtra(ComponentId::Recipes);
       if (recipesTag && recipesTag->isList()) {
         knowledgeBookRecipes.reserve(recipesTag->asList().size());
         for (const auto &entry : recipesTag->asList()) {
@@ -1559,14 +1548,16 @@ void Session::useItem(Reader &in) {
       if (heldDef == &Items::MAP) {
         if (inventory_[handSlot].is(Items::FILLED_MAP) &&
             inventory_[handSlot].components &&
-            inventory_[handSlot].components->mapId) {
-          createdMapId = inventory_[handSlot].components->mapId;
+            inventory_[handSlot].components->get<ComponentId::MapId>()) {
+          createdMapId = *inventory_[handSlot].components->get<ComponentId::MapId>();
         } else if (!createdMapId) {
           for (int i = 0; i <= 40; ++i) {
             const ItemStack &s = inventory_[i];
-            if (s.is(Items::FILLED_MAP) && s.components && s.components->mapId &&
-                !mapIdsBefore.contains(*s.components->mapId)) {
-              createdMapId = s.components->mapId;
+            const auto *mid = s.components
+                                  ? s.components->get<ComponentId::MapId>()
+                                  : nullptr;
+            if (s.is(Items::FILLED_MAP) && mid && !mapIdsBefore.contains(*mid)) {
+              createdMapId = *mid;
               break;
             }
           }

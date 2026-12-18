@@ -218,26 +218,30 @@ ItemStack makePotionStack(std::string_view itemId, std::string_view potionId,
   if (stack.empty())
     return stack;
   ItemComponentData comp;
+  PotionContentsData pc;
   if (const PotionDef *def = potionByName(potionId)) {
-    comp.potionId = std::string(def->name);
+    pc.potionId = std::string(def->name);
   } else {
-    comp.potionId = canonicalPotionId(potionId);
+    pc.potionId = canonicalPotionId(potionId);
   }
+  comp.set<ComponentId::PotionContents>(std::move(pc));
   return withItemComponents(std::move(stack), std::move(comp));
 }
 
 std::vector<MobEffectInstance> collectPotionEffects(const ItemStack &stack) {
   std::vector<MobEffectInstance> out;
-  if (!stack.components || itemIsComponentRemoved(stack, "minecraft:potion_contents"))
+  const auto *pc = stack.components
+                       ? stack.components->get<ComponentId::PotionContents>()
+                       : nullptr;
+  if (!pc || itemIsComponentRemoved(stack, "minecraft:potion_contents"))
     return out;
-  if (!stack.components->potionId.empty()) {
-    if (const PotionDef *def = potionByName(stack.components->potionId)) {
+  if (!pc->potionId.empty()) {
+    if (const PotionDef *def = potionByName(pc->potionId)) {
       out.insert(out.end(), def->effects.begin(), def->effects.end());
     }
   }
-  if (!stack.components->potionCustomEffects.empty()) {
-    out.insert(out.end(), stack.components->potionCustomEffects.begin(),
-               stack.components->potionCustomEffects.end());
+  if (!pc->customEffects.empty()) {
+    out.insert(out.end(), pc->customEffects.begin(), pc->customEffects.end());
   }
   return out;
 }
@@ -271,32 +275,37 @@ potionContentsColorOptional(std::span<const MobEffectInstance> effects) {
 
 std::int32_t potionContentsColor(const ItemStack &stack) {
   constexpr std::int32_t kDefaultPotionColor = -13083194; // 0xFF385DC6
-  if (!stack.components || itemIsComponentRemoved(stack, "minecraft:potion_contents"))
+  const auto *pc = stack.components
+                       ? stack.components->get<ComponentId::PotionContents>()
+                       : nullptr;
+  if (!pc || itemIsComponentRemoved(stack, "minecraft:potion_contents"))
     return kDefaultPotionColor;
-  if (stack.components->potionCustomColor)
-    return *stack.components->potionCustomColor;
+  if (pc->customColor)
+    return *pc->customColor;
   const auto effects = collectPotionEffects(stack);
   return potionContentsColorOptional(effects).value_or(kDefaultPotionColor);
 }
 
 bool potionIsWaterOnly(const ItemStack &stack) {
-  if (!stack.components || itemIsComponentRemoved(stack, "minecraft:potion_contents"))
+  const auto *pc = stack.components
+                       ? stack.components->get<ComponentId::PotionContents>()
+                       : nullptr;
+  if (!pc || itemIsComponentRemoved(stack, "minecraft:potion_contents"))
     return false;
-  if (!stack.components->potionCustomEffects.empty())
+  if (!pc->customEffects.empty())
     return false;
-  return stack.components->potionId == "minecraft:water" ||
-         stack.components->potionId == "water";
+  return pc->potionId == "minecraft:water" || pc->potionId == "water";
 }
 
 float potionDurationScale(const ItemStack &stack, float defaultScale) {
   if (itemIsComponentRemoved(stack, "minecraft:potion_duration_scale"))
     return 1.0f;
   if (stack.components) {
-    const auto it =
-        stack.components->extraComponents.find("minecraft:potion_duration_scale");
-    if (it != stack.components->extraComponents.end() && it->second.isNumeric()) {
+    if (const nbt::Tag *scaleTag =
+            stack.components->getExtra(ComponentId::PotionDurationScale);
+        scaleTag && scaleTag->isNumeric()) {
       const float value = static_cast<float>(
-          it->second.isInteger() ? it->second.asNumber() : it->second.asReal());
+          scaleTag->isInteger() ? scaleTag->asNumber() : scaleTag->asReal());
       if (std::isfinite(value) && value >= 0.0f)
         return value;
     }

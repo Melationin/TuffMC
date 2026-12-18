@@ -684,22 +684,22 @@ void testApplyItemComponentsAndStripImplicitKeys() {
   {
     ShulkerBoxBlockEntity box(Pos{2, 64, 2});
     ItemComponentData comp;
-    comp.containerItems.resize(27);
-    comp.containerItems[0] = itemStack(Items::DIAMOND, 4);
+    auto &citems = comp.getOrEmplace<ComponentId::Container>();
+citems.resize(27);
+citems[0] = itemStack(Items::DIAMOND, 4);
     nbt::Tag richName = nbt::Tag::makeCompound();
     richName.put("text", nbt::Tag::makeString("VaultBox"));
     richName.put("color", nbt::Tag::makeString("gold"));
-    comp.customName = "VaultBox";
-    comp.customNameTag = richName;
-    comp.extraComponents["minecraft:lock"] = nbt::Tag::makeString("KeyA");
+    comp.setCustomNameTag(richName);
+comp.setExtra("minecraft:lock", nbt::Tag::makeString("KeyA"));
     nbt::Tag lootComp = nbt::Tag::makeCompound();
     lootComp.put("loot_table", nbt::Tag::makeString("minecraft:chests/simple_dungeon"));
     lootComp.put("seed", nbt::Tag::makeLong(42));
-    comp.extraComponents["minecraft:container_loot"] = lootComp;
+    comp.setExtra("minecraft:container_loot", lootComp);
     nbt::Tag customData = nbt::Tag::makeCompound();
     customData.put("tag_flag", nbt::Tag::makeInt(7));
-    comp.extraComponents["minecraft:custom_data"] = customData;
-    comp.extraComponents["minecraft:block_entity_data"] = nbt::Tag::makeCompound();
+    comp.setExtra("minecraft:custom_data", customData);
+comp.setExtra("minecraft:block_entity_data", nbt::Tag::makeCompound());
     ItemStack stack =
         withItemComponents(itemStack(Items::SHULKER_BOX, 1), std::move(comp));
 
@@ -741,7 +741,7 @@ void testApplyItemComponentsAndStripImplicitKeys() {
     occ.put("min_ticks_in_hive", nbt::Tag::makeInt(600));
     nbt::Tag beesList = nbt::Tag::makeList(10);
     beesList.asList().push_back(std::move(occ));
-    comp.extraComponents["minecraft:bees"] = std::move(beesList);
+    comp.setExtra("minecraft:bees", std::move(beesList));
     ItemStack stack =
         withItemComponents(itemStack(Items::BEEHIVE, 1), std::move(comp));
     applyItemComponentsToBlockEntity(hive, stack);
@@ -752,12 +752,12 @@ void testApplyItemComponentsAndStripImplicitKeys() {
   {
     SkullBlockEntity skull(Pos{4, 64, 2});
     ItemComponentData comp;
-    comp.customName = "NotchHead";
+    comp.setCustomName("NotchHead");
     nbt::Tag profile = nbt::Tag::makeCompound();
     profile.put("name", nbt::Tag::makeString("Notch"));
-    comp.extraComponents["minecraft:profile"] = profile;
-    comp.extraComponents["minecraft:note_block_sound"] =
-        nbt::Tag::makeString("minecraft:entity.creeper.primed");
+    comp.setExtra("minecraft:profile", profile);
+comp.setExtra("minecraft:note_block_sound",
+nbt::Tag::makeString("minecraft:entity.creeper.primed"));
     ItemStack stack =
         withItemComponents(itemStack(Items::PLAYER_HEAD, 1), std::move(comp));
     applyItemComponentsToBlockEntity(skull, stack);
@@ -775,12 +775,12 @@ void testApplyItemComponentsAndStripImplicitKeys() {
     nbt::Tag dec = nbt::Tag::makeList(8);
     dec.asList().push_back(nbt::Tag::makeString("minecraft:archer_pottery_sherd"));
     dec.asList().push_back(nbt::Tag::makeString("minecraft:brick"));
-    comp.extraComponents["minecraft:pot_decorations"] = std::move(dec);
-    comp.containerItems = {itemStack(Items::EMERALD, 5)};
+    comp.setExtra("minecraft:pot_decorations", std::move(dec));
+comp.set<ComponentId::Container>(ItemStackList{itemStack(Items::EMERALD, 5)});
     nbt::Tag lootComp = nbt::Tag::makeCompound();
     lootComp.put("loot_table", nbt::Tag::makeString("minecraft:pots/trial"));
     lootComp.put("seed", nbt::Tag::makeLong(99));
-    comp.extraComponents["minecraft:container_loot"] = std::move(lootComp);
+    comp.setExtra("minecraft:container_loot", std::move(lootComp));
     ItemStack stack =
         withItemComponents(itemStack(Items::DECORATED_POT, 1), std::move(comp));
     applyItemComponentsToBlockEntity(pot, stack);
@@ -794,7 +794,7 @@ void testApplyItemComponentsAndStripImplicitKeys() {
   {
     CopperGolemStatueBlockEntity statue(Pos{6, 64, 2});
     ItemComponentData comp;
-    comp.customName = "CopperBuddy";
+    comp.setCustomName("CopperBuddy");
     ItemStack stack = withItemComponents(
         itemStack(Items::COPPER_GOLEM_STATUE, 1), std::move(comp));
     applyItemComponentsToBlockEntity(statue, stack);
@@ -821,8 +821,7 @@ void testContainerLockEffectiveComponents() {
   assert(!canUnlockContainer(styledLock, plainKey));
 
   ItemComponentData styledComp;
-  styledComp.customName = "VaultKey";
-  styledComp.customNameTag = styledName;
+  styledComp.setCustomNameTag(styledName);
   ItemStack styledKey =
       withItemComponents(itemStack(Items::TRIPWIRE_HOOK, 1), std::move(styledComp));
   assert(canUnlockContainer(styledLock, styledKey));
@@ -878,11 +877,11 @@ void testS3CReauditBlockEntityFixes() {
   {
     auto makeLootItem = [](const Item &item, const Item &contained) {
       ItemComponentData comp;
-      comp.containerItems = {itemStack(contained, 4)};
+      comp.set<ComponentId::Container>(ItemStackList{itemStack(contained, 4)});
       nbt::Tag lootComp = nbt::Tag::makeCompound();
       lootComp.put("loot_table", nbt::Tag::makeString("minecraft:chests/simple_dungeon"));
       lootComp.put("seed", nbt::Tag::makeLong(77));
-      comp.extraComponents["minecraft:container_loot"] = std::move(lootComp);
+      comp.setExtra("minecraft:container_loot", std::move(lootComp));
       return withItemComponents(itemStack(item, 1), std::move(comp));
     };
 
@@ -938,8 +937,9 @@ void testS3CReauditBlockEntityFixes() {
   // S3C-P1-36: Shared block_state + typed block_entity_data placement helpers.
   {
     ItemComponentData stateComp;
-    stateComp.blockState["facing"] = "north";
-    stateComp.blockState["nonexistent"] = "foo";
+    auto &bs = stateComp.getOrEmplace<ComponentId::BlockState>();
+bs["facing"] = "north";
+bs["nonexistent"] = "foo";
     ItemStack shulkerWithState =
         withItemComponents(itemStack(Items::SHULKER_BOX, 1), std::move(stateComp));
     const BlockState base =
@@ -956,8 +956,8 @@ void testS3CReauditBlockEntityFixes() {
     beData.put("id", nbt::Tag::makeString("minecraft:crafter"));
     beData.put("disabled_slots", nbt::Tag::makeIntArray({0, 4}));
     beData.put("triggered", nbt::Tag::makeInt(1));
-    crafterComp.extraComponents["minecraft:block_entity_data"] =
-        std::move(beData);
+    crafterComp.setExtra("minecraft:block_entity_data",
+std::move(beData));
     ItemStack crafterItem =
         withItemComponents(itemStack(Items::CRAFTER, 1), std::move(crafterComp));
     assert(applyTypedBlockEntityData(world, crafterPos,
@@ -973,8 +973,8 @@ void testS3CReauditBlockEntityFixes() {
     nbt::Tag wrongData = nbt::Tag::makeCompound();
     wrongData.put("id", nbt::Tag::makeString("minecraft:chest"));
     wrongData.put("disabled_slots", nbt::Tag::makeIntArray({2}));
-    mismatchComp.extraComponents["minecraft:block_entity_data"] =
-        std::move(wrongData);
+    mismatchComp.setExtra("minecraft:block_entity_data",
+std::move(wrongData));
     assert(!applyTypedBlockEntityData(
         world, crafterPos, world.getBlock(crafterPos),
         withItemComponents(itemStack(Items::CRAFTER, 1), std::move(mismatchComp)),
@@ -988,7 +988,7 @@ void testS3CReauditBlockEntityFixes() {
     nbt::Tag cmdData = nbt::Tag::makeCompound();
     cmdData.put("id", nbt::Tag::makeString("minecraft:command_block"));
     cmdData.put("Command", nbt::Tag::makeString("say hi"));
-    cmdComp.extraComponents["minecraft:block_entity_data"] = std::move(cmdData);
+    cmdComp.setExtra("minecraft:block_entity_data", std::move(cmdData));
     ItemStack cmdItem = withItemComponents(itemStack(Items::COMMAND_BLOCK, 1),
                                            std::move(cmdComp));
     assert(!applyTypedBlockEntityData(world, cmdPos, world.getBlock(cmdPos),

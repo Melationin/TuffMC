@@ -2148,10 +2148,8 @@ const nbt::Tag *effectiveItemComponentTag(const ItemStack &stack,
   if (stack.empty() || itemIsComponentRemoved(stack, key))
     return nullptr;
   if (stack.components) {
-    if (auto it = stack.components->extraComponents.find(std::string(key));
-        it != stack.components->extraComponents.end()) {
-      return &it->second;
-    }
+    if (const nbt::Tag *extra = stack.components->getExtra(key))
+      return extra;
   }
   const nbt::Tag &prototype = detail::itemPrototypeData();
   if (const nbt::Tag *items = prototype.get("items")) {
@@ -2216,8 +2214,10 @@ std::shared_ptr<Entity> configureDispenserSpawnedEntity(
     World &world, std::shared_ptr<Entity> entity, const ItemStack &stack) {
   if (!entity)
     return entity;
-  if (stack.components && stack.components->customName)
-    entity->setCustomName(stack.components->customName);
+  if (stack.components) {
+    if (const auto cn = stack.components->customNamePlain())
+      entity->setCustomName(cn);
+  }
   const nbt::Tag *data =
       effectiveItemComponentTag(stack, "minecraft:entity_data");
   if (!data || !data->isCompound())
@@ -2928,7 +2928,9 @@ ItemStack dispenseGlassBottle(const DispenseSource &source, const Item &item,
     const FluidState fs = fluidStateOf(targetState);
     if (!fs.isEmpty() && Fluids::water().isSame(fs.getType())) {
       ItemComponentData comp;
-      comp.potionId = "minecraft:water";
+      PotionContentsData pc;
+      pc.potionId = "minecraft:water";
+      comp.set<ComponentId::PotionContents>(std::move(pc));
       ItemStack waterBottle =
           withItemComponents(itemStack(Items::POTION, 1), std::move(comp));
       source.world.gameEvent(GameEventId::FluidPickup, source.pos,
@@ -3125,7 +3127,10 @@ ItemStack dispenseWitherSkull(const DispenseSource &source, const Item &item,
 
 ItemStack dispenseWaterPotion(const DispenseSource &source, const Item &item,
                               ItemStack stack) {
-  if (!stack.components || stack.components->potionId != "minecraft:water")
+  const auto *pc = stack.components
+                       ? stack.components->get<ComponentId::PotionContents>()
+                       : nullptr;
+  if (!pc || pc->potionId != "minecraft:water")
     return defaultDispenseItemBehavior(source, item, std::move(stack));
   const Pos target = source.pos.relative(source.facing);
   if (!source.world.isLoaded(target) ||

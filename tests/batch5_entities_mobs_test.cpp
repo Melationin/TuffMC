@@ -714,7 +714,8 @@ void testUpgraded6MobAis() {
           ie && ie->item.is(Items::GOAT_HORN)) {
         ++regularHorns;
         B5_CHECK(ie->item.components &&
-                 ie->item.components->instrumentId ==
+                 ie->item.components->get<ComponentId::Instrument>() &&
+                 *ie->item.components->get<ComponentId::Instrument>() ==
                      "minecraft:seek_goat_horn");
       }
     }
@@ -731,7 +732,8 @@ void testUpgraded6MobAis() {
           ie && ie->item.is(Items::GOAT_HORN)) {
         ++screamingHorns;
         B5_CHECK(ie->item.components &&
-                 ie->item.components->instrumentId ==
+                 ie->item.components->get<ComponentId::Instrument>() &&
+                 *ie->item.components->get<ComponentId::Instrument>() ==
                      "minecraft:yearn_goat_horn");
       }
     }

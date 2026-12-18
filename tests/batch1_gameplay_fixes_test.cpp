@@ -145,7 +145,7 @@ void testSpecialRecipesTypedComponents(const ProtocolData &data) {
     require(editBookItem(book, {"Page one", "Page two"}, "Tuff Guide", "Alex"),
             "editBookItem signs writable book");
     require(book.is(Items::WRITTEN_BOOK) && book.components &&
-                book.components->writtenBookContent.has_value(),
+                book.components->has(ComponentId::WrittenBookContent),
             "signed book carries typed writtenBookContent");
 
     std::array<ItemStack, 4> grid{
@@ -161,10 +161,10 @@ void testSpecialRecipesTypedComponents(const ProtocolData &data) {
     require(match->result.is(Items::WRITTEN_BOOK) && match->result.count == 2,
             "cloned book output count matches blank book count");
     require(match->result.components &&
-                match->result.components->writtenBookContent.has_value(),
+                match->result.components->has(ComponentId::WrittenBookContent),
             "cloned book preserves typed writtenBookContent");
     const WrittenBookContent &wb =
-        *match->result.components->writtenBookContent;
+        *match->result.components->get<ComponentId::WrittenBookContent>();
     require(wb.title == "Tuff Guide" && wb.author == "Alex" &&
                 wb.generation == 1 && wb.pages.size() == 2 &&
                 wb.pages[0] == "Page one" && wb.pages[1] == "Page two",
@@ -179,7 +179,7 @@ void testSpecialRecipesTypedComponents(const ProtocolData &data) {
 
     const auto nbtBack = decodeItemStackNbt(encodeItemStackNbt(match->result, true));
     require(nbtBack.has_value() && nbtBack->components &&
-                nbtBack->components->writtenBookContent == wb,
+                nbtBack->components->get<ComponentId::WrittenBookContent>() && *nbtBack->components->get<ComponentId::WrittenBookContent>() == wb,
             "cloned written book survives NBT round-trip");
   }
 
@@ -201,11 +201,13 @@ void testSpecialRecipesTypedComponents(const ProtocolData &data) {
     require(match.has_value() &&
                 match->kind == RecipeKind::CraftingSpecialMapExtending,
             "fresh filled map with typed mapId matches map extending");
-    require(match->result.components && match->result.components->mapId == mapId,
+    require(match->result.components && match->result.components->get<ComponentId::MapId>() && *match->result.components->get<ComponentId::MapId>() == mapId,
             "extended map preserves typed mapId");
-    require(match->result.components->extraComponents.at(
+    require(match->result.components->getExtra(
+                "minecraft:map_post_processing") &&
+            match->result.components->getExtra(
                 "minecraft:map_post_processing")
-                    .asNumber() == 1,
+                    ->asNumber() == 1,
             "extended map sets map_post_processing=scale");
 
     Writer wireW;
@@ -213,7 +215,7 @@ void testSpecialRecipesTypedComponents(const ProtocolData &data) {
     Reader wireR(wireW.data);
     const ItemStack wireBack = readItemStack(wireR, data.registry);
     require(wireR.empty() && wireBack.components &&
-                wireBack.components->mapId == mapId,
+                wireBack.components->get<ComponentId::MapId>() && *wireBack.components->get<ComponentId::MapId>() == mapId,
             "extended map preserves typed mapId across wire codec");
   }
 
@@ -229,10 +231,10 @@ void testSpecialRecipesTypedComponents(const ProtocolData &data) {
                 starMatch->kind == RecipeKind::CraftingSpecialFireworkStar,
             "firework star crafting matches");
     require(starMatch->result.components &&
-                starMatch->result.components->fireworkExplosion.has_value(),
+                starMatch->result.components->has(ComponentId::FireworkExplosion),
             "crafted firework star carries typed fireworkExplosion");
     const FireworkExplosionData &starExp =
-        *starMatch->result.components->fireworkExplosion;
+        *starMatch->result.components->get<ComponentId::FireworkExplosion>();
     require(starExp.shape == 1 && starExp.colors.size() == 1 &&
                 starExp.colors[0] == 11743532 && starExp.hasTrail &&
                 starExp.hasTwinkle,
@@ -249,10 +251,10 @@ void testSpecialRecipesTypedComponents(const ProtocolData &data) {
                 fadeMatch->kind == RecipeKind::CraftingSpecialFireworkStarFade,
             "firework star fade matches");
     require(fadeMatch->result.components &&
-                fadeMatch->result.components->fireworkExplosion.has_value(),
+                fadeMatch->result.components->has(ComponentId::FireworkExplosion),
             "faded firework star keeps typed fireworkExplosion");
     const FireworkExplosionData &fadedExp =
-        *fadeMatch->result.components->fireworkExplosion;
+        *fadeMatch->result.components->get<ComponentId::FireworkExplosion>();
     require(fadedExp.shape == 1 && fadedExp.colors == starExp.colors &&
                 fadedExp.fadeColors == std::vector<std::int32_t>{4312372} &&
                 fadedExp.hasTrail && fadedExp.hasTwinkle,
@@ -269,9 +271,9 @@ void testSpecialRecipesTypedComponents(const ProtocolData &data) {
                 rocketMatch->kind == RecipeKind::CraftingSpecialFireworkRocket,
             "firework rocket crafting matches");
     require(rocketMatch->result.components &&
-                rocketMatch->result.components->fireworks.has_value(),
+                rocketMatch->result.components->has(ComponentId::Fireworks),
             "crafted firework rocket carries typed fireworks");
-    const FireworksData &fw = *rocketMatch->result.components->fireworks;
+    const FireworksData &fw = *rocketMatch->result.components->get<ComponentId::Fireworks>();
     require(fw.flightDuration == 2 && fw.explosions.size() == 1 &&
                 fw.explosions[0] == fadedExp,
             "crafted firework rocket preserves flightDuration=2 and star");

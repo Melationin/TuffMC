@@ -38,9 +38,11 @@ ItemStack makeAquaticMobBucket(const Mob &mob, ItemStack bucket,
     addTag(data, "Invulnerable", intTag(1, 1));
   ItemComponentData components =
       bucket.components ? *bucket.components : ItemComponentData{};
-  components.customName = mob.customName();
-  components.extraComponents.emplace("minecraft:bucket_entity_data",
-                                     std::move(data));
+  if (const auto &name = mob.customName())
+    components.setCustomName(*name);
+  else
+    components.clear(ComponentId::CustomName);
+  components.setExtra(ComponentId::BucketEntityData, std::move(data));
   return withItemComponents(std::move(bucket), std::move(components));
 }
 

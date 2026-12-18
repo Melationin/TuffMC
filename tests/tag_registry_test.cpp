@@ -681,7 +681,7 @@ void testWave2bItemAndEntityTags() {
 
   // 3) Enchantment Smite & Potion InvertedHealingAndHarm on 26.1 undead additions
   ItemComponentData smiteComp;
-  smiteComp.enchantments["minecraft:smite"] = 2;
+  smiteComp.getOrEmplace<ComponentId::Enchantments>()["minecraft:smite"] = 2;
   ItemStack smiteSword =
       withItemComponents(itemStack(Items::IRON_SWORD, 1), std::move(smiteComp));
   const DamageSource melee = DamageSource::fromKind(DamageKind::PlayerAttack);

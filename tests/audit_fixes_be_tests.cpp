@@ -74,9 +74,9 @@ ItemStack makeRichShulkerBox() {
                                              "Excalibur"),
                           "minecraft:sharpness", 5);
   ItemComponentData comp;
-  comp.customName = "Vault Box";
-  comp.enchantments.emplace("minecraft:unbreaking", 2);
-  comp.containerItems.push_back(innerSword);
+  comp.setCustomName("Vault Box");
+  comp.getOrEmplace<ComponentId::Enchantments>().emplace("minecraft:unbreaking", 2);
+  comp.getOrEmplace<ComponentId::Container>().push_back(innerSword);
   return withItemComponents(itemStack(Items::SHULKER_BOX, 1), std::move(comp));
 }
 
@@ -84,23 +84,20 @@ void assertRichShulkerIntact(const ItemStack &s) {
   assert(s.is(Items::SHULKER_BOX));
   assert(s.count == 1);
   assert(s.components != nullptr);
-  assert(s.components->customName.has_value() &&
-         *s.components->customName == "Vault Box");
+  assert(s.components->customNamePlain() == "Vault Box");
   assert(s.enchantmentLevel("minecraft:unbreaking") == 2);
-  assert(s.components->containerItems.size() == 1);
-  const ItemStack &inner = s.components->containerItems[0];
+  assert(s.components->get<ComponentId::Container>() && s.components->get<ComponentId::Container>()->size() == 1);
+  const ItemStack &inner = (*s.components->get<ComponentId::Container>())[0];
   assert(inner.is(Items::DIAMOND_SWORD));
   assert(inner.components != nullptr);
-  assert(inner.components->customName.has_value() &&
-         *inner.components->customName == "Excalibur");
+  assert(inner.components->customNamePlain() == "Excalibur");
   assert(inner.enchantmentLevel("minecraft:sharpness") == 5);
 }
 
 void assertEnchantedAppleIntact(const ItemStack &s, const std::string &name) {
   assert(s.is(Items::APPLE));
   assert(s.components != nullptr);
-  assert(s.components->customName.has_value() &&
-         *s.components->customName == name);
+  assert(s.components->customNamePlain() == name);
   assert(s.enchantmentLevel("minecraft:unbreaking") == 3);
 }
 
@@ -232,7 +229,7 @@ void testAudit8ContainerComponents() {
     const ItemStack &filled = disp->getItem(0);
     assert(filled.is(Items::POTION));
     assert(filled.components != nullptr &&
-           filled.components->potionId == "minecraft:water");
+           filled.components->get<ComponentId::PotionContents>() && filled.components->get<ComponentId::PotionContents>()->potionId == "minecraft:water");
 
     // insertItem preserves components and never stacks mismatched components.
     const Pos disp2Pos{15, 64, 20};
@@ -320,8 +317,7 @@ void testAudit8ContainerComponents() {
         assert(sb->item.is(Items::SNOWBALL));
         assert(sb->item.count == 1);
         assert(sb->item.components != nullptr);
-        assert(sb->item.components->customName.has_value() &&
-               *sb->item.components->customName == "Frostball");
+        assert(sb->item.components->customNamePlain() == "Frostball");
         foundProj = true;
       }
     }

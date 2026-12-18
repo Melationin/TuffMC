@@ -146,14 +146,7 @@ ServerRecipeBook::applyKnowledgeBook(const ItemStack &stack,
     return result;
   }
 
-  const nbt::Tag *recipesTag = nullptr;
-  if (auto it = stack.components->extraComponents.find("minecraft:recipes");
-      it != stack.components->extraComponents.end()) {
-    recipesTag = &it->second;
-  } else if (auto it2 = stack.components->extraComponents.find("recipes");
-             it2 != stack.components->extraComponents.end()) {
-    recipesTag = &it2->second;
-  }
+  const nbt::Tag *recipesTag = stack.components->getExtra(ComponentId::Recipes);
   if (!recipesTag || !recipesTag->isList())
     return result;
 

@@ -1165,10 +1165,10 @@ void testStage3AAdvancedItemProtocol(const ProtocolData &data) {
   sendInvClick(36, 0);
   assert(session.carriedItem().empty());
   assert(session.inventory()[0].components &&
-         session.inventory()[0].components->bundleContents.size() == 2);
-  assert(session.inventory()[0].components->bundleContents[0].id() ==
+         session.inventory()[0].components->get<ComponentId::BundleContents>() && session.inventory()[0].components->get<ComponentId::BundleContents>()->size() == 2);
+  assert((*session.inventory()[0].components->get<ComponentId::BundleContents>())[0].id() ==
          "minecraft:emerald");
-  assert(session.inventory()[0].components->bundleContents[1].id() ==
+  assert((*session.inventory()[0].components->get<ComponentId::BundleContents>())[1].id() ==
          "minecraft:diamond");
 
   // Select index 1 (diamond) via bundle_item_selected, then right-click extract.
@@ -1177,8 +1177,8 @@ void testStage3AAdvancedItemProtocol(const ProtocolData &data) {
   assert(session.carriedItem().id() == "minecraft:diamond" &&
          session.carriedItem().count == 3);
   assert(session.inventory()[0].components &&
-         session.inventory()[0].components->bundleContents.size() == 1);
-  assert(session.inventory()[0].components->bundleContents[0].id() ==
+         session.inventory()[0].components->get<ComponentId::BundleContents>() && session.inventory()[0].components->get<ComponentId::BundleContents>()->size() == 1);
+  assert((*session.inventory()[0].components->get<ComponentId::BundleContents>())[0].id() ==
          "minecraft:emerald");
   // Place diamonds in slot 37.
   sendInvClick(37, 0);
@@ -1192,7 +1192,7 @@ void testStage3AAdvancedItemProtocol(const ProtocolData &data) {
   sendInvClick(37, 0);
   assert(session.inventory()[1].empty());
   assert(session.carriedItem().components &&
-         session.carriedItem().components->bundleContents.size() == 2);
+         session.carriedItem().components->get<ComponentId::BundleContents>() && session.carriedItem().components->get<ComponentId::BundleContents>()->size() == 2);
   sendBundleSelect(39, -1); // reset selection should be accepted cleanly
   sendInvClick(39, 1);      // right-click empty slot extracts top item (diamond)
   assert(session.inventory()[3].id() == "minecraft:diamond" &&
@@ -1232,8 +1232,8 @@ void testStage3AAdvancedItemProtocol(const ProtocolData &data) {
   }
   assert(session.inventory()[0].id() == "minecraft:writable_book");
   assert(session.inventory()[0].components &&
-         session.inventory()[0].components->writableBookPages.size() == 2);
-  assert(session.inventory()[0].components->writableBookPages[0] ==
+         session.inventory()[0].components->get<ComponentId::WritableBookContent>() && session.inventory()[0].components->get<ComponentId::WritableBookContent>()->pages.size() == 2);
+  assert(session.inventory()[0].components->get<ComponentId::WritableBookContent>()->pages[0] ==
          "Draft Page 1");
 
   // Sign book via edit_book (with title).
@@ -1250,13 +1250,13 @@ void testStage3AAdvancedItemProtocol(const ProtocolData &data) {
   }
   assert(session.inventory()[0].id() == "minecraft:written_book");
   assert(session.inventory()[0].components &&
-         session.inventory()[0].components->writtenBookContent.has_value());
-  assert(session.inventory()[0].components->writtenBookContent->title ==
+         session.inventory()[0].components->has(ComponentId::WrittenBookContent));
+  assert(session.inventory()[0].components->get<ComponentId::WrittenBookContent>()->title ==
          "Tuff Book");
-  assert(session.inventory()[0].components->writtenBookContent->author ==
+  assert(session.inventory()[0].components->get<ComponentId::WrittenBookContent>()->author ==
          "Stage3Player");
-  assert(session.inventory()[0].components->writtenBookContent->generation == 0);
-  assert(session.inventory()[0].components->writtenBookContent->pages.size() ==
+  assert(session.inventory()[0].components->get<ComponentId::WrittenBookContent>()->generation == 0);
+  assert(session.inventory()[0].components->get<ComponentId::WrittenBookContent>()->pages.size() ==
          2);
 
   // Use signed written_book -> receives open_book and resolves content.
@@ -1272,7 +1272,7 @@ void testStage3AAdvancedItemProtocol(const ProtocolData &data) {
     }
   }
   assert(sawSignedOpenBook);
-  assert(session.inventory()[0].components->writtenBookContent->resolved);
+  assert(session.inventory()[0].components->get<ComponentId::WrittenBookContent>()->resolved);
 
   // 3. Map: use_item on minecraft:map -> filled_map + valid map_item_data packet.
   session.setGameMode(1);
@@ -1283,8 +1283,8 @@ void testStage3AAdvancedItemProtocol(const ProtocolData &data) {
   sendUseItemAir(session, data, 0, 3);
   assert(session.inventory()[0].id() == "minecraft:filled_map");
   assert(session.inventory()[0].components &&
-         session.inventory()[0].components->mapId.has_value());
-  const int createdMapId = *session.inventory()[0].components->mapId;
+         session.inventory()[0].components->has(ComponentId::MapId));
+  const int createdMapId = *session.inventory()[0].components->get<ComponentId::MapId>();
 
   auto assertValidMapPacket = [&](const std::vector<CapturedPacket> &pkts) {
     bool sawMapData = false;
@@ -1455,8 +1455,8 @@ void testStage3AAdvancedItemProtocol(const ProtocolData &data) {
   }
   assert(session.inventory()[40].id() == "minecraft:written_book");
   assert(session.inventory()[40].components &&
-         session.inventory()[40].components->writtenBookContent &&
-         session.inventory()[40].components->writtenBookContent->title ==
+         session.inventory()[40].components->get<ComponentId::WrittenBookContent>() &&
+         session.inventory()[40].components->get<ComponentId::WrittenBookContent>()->title ==
              "Offhand Title");
 
   session.setGameMode(1);
@@ -1481,14 +1481,14 @@ void testStage3AAdvancedItemProtocol(const ProtocolData &data) {
   session.setGameMode(0);
   sendUseItemOn(session, data, lodePos, Direction::Up, 0, 9);
   assert(session.inventory()[0].components &&
-         session.inventory()[0].components->lodestoneTracker &&
-         session.inventory()[0].components->lodestoneTracker->target.has_value());
+         session.inventory()[0].components->get<ComponentId::LodestoneTracker>() &&
+         session.inventory()[0].components->get<ComponentId::LodestoneTracker>()->target.has_value());
   world.removeBlock(lodePos);
   (void)drainPackets(session);
   session.tick();
   assert(session.inventory()[0].components &&
-         session.inventory()[0].components->lodestoneTracker &&
-         !session.inventory()[0].components->lodestoneTracker->target.has_value());
+         session.inventory()[0].components->get<ComponentId::LodestoneTracker>() &&
+         !session.inventory()[0].components->get<ComponentId::LodestoneTracker>()->target.has_value());
 }
 
 } // namespace

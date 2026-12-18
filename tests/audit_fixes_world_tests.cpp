@@ -490,34 +490,34 @@ void testAudit7MinecartsAndItemComponentsPersistence(
   ItemStack sword = itemStack("minecraft:diamond_sword", 1);
   {
     auto comp = std::make_shared<ItemComponentData>();
-    comp->enchantments["minecraft:sharpness"] = 5;
-    comp->customName = "Excalibur";
-    comp->damage = 12;
-    comp->unbreakable = true;
-    comp->extraComponents["minecraft:custom_model_data"] = nbt::Tag::makeInt(7);
+    comp->getOrEmplace<ComponentId::Enchantments>()["minecraft:sharpness"] = 5;
+comp->setCustomName("Excalibur");
+comp->set<ComponentId::Damage>(12);
+comp->setUnbreakable(true);
+comp->setExtra("minecraft:custom_model_data", nbt::Tag::makeInt(7));
     sword.components = std::move(comp);
   }
 
   ItemStack shulker = itemStack("minecraft:shulker_box", 1);
   {
     auto comp = std::make_shared<ItemComponentData>();
-    comp->customName = "LootBox";
-    comp->containerItems.push_back(itemStack("minecraft:emerald", 3));
+    comp->setCustomName("LootBox");
+comp->getOrEmplace<ComponentId::Container>().push_back(itemStack("minecraft:emerald", 3));
     shulker.components = std::move(comp);
   }
 
   ItemStack potion = itemStack("minecraft:potion", 1);
   {
     auto comp = std::make_shared<ItemComponentData>();
-    comp->potionId = "minecraft:strong_healing";
+    comp->getOrEmplace<ComponentId::PotionContents>().potionId = "minecraft:strong_healing";
     potion.components = std::move(comp);
   }
 
   ItemStack book = itemStack("minecraft:written_book", 1);
   {
     auto comp = std::make_shared<ItemComponentData>();
-    comp->writtenBookContent = WrittenBookContent{
-        "Audit Book", "Tuff", 1, {"Page one text"}, true};
+    comp->set<ComponentId::WrittenBookContent>(WrittenBookContent{
+"Audit Book", "Tuff", 1, {"Page one text"}, true});
     book.components = std::move(comp);
   }
 
@@ -635,12 +635,13 @@ void testAudit7MinecartsAndItemComponentsPersistence(
     require(chest->getContainerItem(0).is("minecraft:diamond_sword") &&
                 chest->getContainerItem(0).enchantmentLevel("minecraft:sharpness") == 5 &&
                 chest->getContainerItem(0).components &&
-                chest->getContainerItem(0).components->customName == "Excalibur",
+                chest->getContainerItem(0).components->customNamePlain() == "Excalibur",
             "MinecartChest preserved enchanted/named sword");
     require(chest->getContainerItem(5).is("minecraft:shulker_box") &&
                 chest->getContainerItem(5).components &&
-                chest->getContainerItem(5).components->containerItems.size() == 1 &&
-                chest->getContainerItem(5).components->containerItems[0].count == 3,
+                chest->getContainerItem(5).components->get<ComponentId::Container>() &&
+chest->getContainerItem(5).components->get<ComponentId::Container>()->size() == 1 &&
+(*chest->getContainerItem(5).components->get<ComponentId::Container>())[0].count == 3,
             "MinecartChest preserved nested shulker contents");
 
     require(hopper != nullptr, "MinecartHopper preserved its exact subclass");
@@ -661,22 +662,23 @@ void testAudit7MinecartsAndItemComponentsPersistence(
 
     require(gotSword && gotSword->item.components &&
                 gotSword->item.enchantmentLevel("minecraft:sharpness") == 5 &&
-                gotSword->item.components->customName == "Excalibur" &&
-                gotSword->item.components->damage == 12 &&
-                gotSword->item.components->unbreakable,
+                gotSword->item.components->customNamePlain() == "Excalibur" &&
+gotSword->item.components->damageOrZero() == 12 &&
+gotSword->item.components->isUnbreakable(),
             "ItemEntity preserved sword enchantments/custom_name/damage/unbreakable");
     require(gotShulker && gotShulker->item.components &&
-                gotShulker->item.components->containerItems.size() == 1 &&
-                gotShulker->item.components->containerItems[0].is("minecraft:emerald") &&
-                gotShulker->item.components->containerItems[0].count == 3,
+                gotShulker->item.components->get<ComponentId::Container>() &&
+gotShulker->item.components->get<ComponentId::Container>()->size() == 1 &&
+(*gotShulker->item.components->get<ComponentId::Container>())[0].is("minecraft:emerald") &&
+(*gotShulker->item.components->get<ComponentId::Container>())[0].count == 3,
             "ItemEntity preserved shulker containerItems");
     require(gotPotion && gotPotion->item.components &&
-                gotPotion->item.components->potionId == "minecraft:strong_healing",
+                gotPotion->item.components->get<ComponentId::PotionContents>() && gotPotion->item.components->get<ComponentId::PotionContents>()->potionId == "minecraft:strong_healing",
             "ItemEntity preserved potionId");
     require(gotBook && gotBook->item.components &&
-                gotBook->item.components->writtenBookContent &&
-                gotBook->item.components->writtenBookContent->title == "Audit Book" &&
-                gotBook->item.components->writtenBookContent->pages.size() == 1,
+                gotBook->item.components->get<ComponentId::WrittenBookContent>() &&
+gotBook->item.components->get<ComponentId::WrittenBookContent>()->title == "Audit Book" &&
+gotBook->item.components->get<ComponentId::WrittenBookContent>()->pages.size() == 1,
             "ItemEntity preserved written_book_content");
 
     require(manager.close().complete, "reloaded manager closes cleanly");
@@ -706,7 +708,7 @@ void testAudit7MinecartsAndItemComponentsPersistence(
       else if (const auto *it = dynamic_cast<const ItemEntity *>(e.get())) {
         if (it->item.is("minecraft:diamond_sword"))
           sawSword = it->item.components &&
-                     it->item.components->customName == "Excalibur" &&
+                     it->item.components->customNamePlain() == "Excalibur" &&
                      it->item.enchantmentLevel("minecraft:sharpness") == 5;
       }
     }
@@ -1358,8 +1360,8 @@ void testAuditP2MaceSmashDamageKind() {
   // 4) Explicit minecraft:damage_type component overrides MaceSmash (26.1 ItemStack.java:1119).
   {
     ItemComponentData comp;
-    comp.extraComponents["minecraft:damage_type"] =
-        nbt::Tag::makeString("minecraft:magic");
+    comp.setExtra("minecraft:damage_type",
+nbt::Tag::makeString("minecraft:magic"));
     ItemStack magicMace =
         withItemComponents(itemStack(Items::MACE, 1), std::move(comp));
     player->setItemSlot(EquipmentSlot::MainHand, std::move(magicMace));

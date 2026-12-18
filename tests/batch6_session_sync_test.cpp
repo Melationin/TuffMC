@@ -1445,9 +1445,26 @@ void testBatch3SessionSyncFixes(const ProtocolData &data) {
 } // namespace
 
 int main(int argc, char **argv) {
-  const std::filesystem::path assetsDir =
+  std::filesystem::path assetsDir =
       (argc >= 2) ? std::filesystem::path(argv[1])
-                  : std::filesystem::path("/home/zhddsj/cpp/redstone-cpp/assets/protocol775");
+                  : std::filesystem::path("assets/protocol775");
+  {
+    std::error_code ec;
+    if (!std::filesystem::exists(assetsDir / "packet_ids.tsv", ec)) {
+      std::filesystem::path cur = std::filesystem::current_path(ec);
+      for (int i = 0; i < 6 && !cur.empty(); ++i) {
+        const auto cand = cur / "assets/protocol775";
+        if (std::filesystem::exists(cand / "packet_ids.tsv", ec)) {
+          assetsDir = cand;
+          break;
+        }
+        const auto parent = cur.parent_path();
+        if (parent == cur)
+          break;
+        cur = parent;
+      }
+    }
+  }
   const std::filesystem::path scratchDir =
       (argc >= 3)
           ? std::filesystem::path(argv[2])

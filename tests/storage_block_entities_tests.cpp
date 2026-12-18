@@ -47,8 +47,8 @@ ItemStack makeDisc(std::string_view itemId, std::string_view songId) {
   auto components = disc.components
                         ? std::make_shared<ItemComponentData>(*disc.components)
                         : std::make_shared<ItemComponentData>();
-  components->extraComponents["minecraft:jukebox_playable"] =
-      nbt::Tag::makeString(songId);
+  components->setExtra("minecraft:jukebox_playable",
+      nbt::Tag::makeString(songId));
   disc.components = components;
   return disc;
 }
@@ -65,7 +65,7 @@ ItemStack makeBook(std::string_view itemId, std::string_view contentComponent,
     pagesTag.asList().push_back(nbt::Tag::makeString("page " + std::to_string(i)));
   }
   content.put("pages", std::move(pagesTag));
-  components->extraComponents[std::string(contentComponent)] = std::move(content);
+  components->setExtra(contentComponent, std::move(content));
   book.components = components;
   return book;
 }
@@ -3313,8 +3313,8 @@ void testTrack3DParityFixes() {
                                      world.getBlock(lecternPos), ctx));
     auto lectern = lecternEntityAt(world, lecternPos);
     assert(lectern != nullptr && lectern->book.components &&
-           lectern->book.components->writtenBookContent);
-    const auto &resolved = *lectern->book.components->writtenBookContent;
+           lectern->book.components->get<ComponentId::WrittenBookContent>());
+    const auto &resolved = *lectern->book.components->get<ComponentId::WrittenBookContent>();
     assert(resolved.resolved);
     assert(resolved.pages.size() == 2);
     assert(resolved.pages[0] == "Scholar");

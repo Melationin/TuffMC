@@ -79,9 +79,10 @@ bool isDropExperienceBlock(const Block &block) {
 // (`minecraft:block_experience`) 数据包效果评估；数据包加载落地后应替换此处的原版分派。
 int processBlockExperience(const ItemStack &tool, int amount) {
   float modifiedAmount = static_cast<float>(amount);
-  if (tool.components &&
-      !tool.components->isComponentRemoved("minecraft:enchantments")) {
-    for (const auto &[id, level] : tool.components->enchantments) {
+  if (const auto *ench = (tool.components &&
+      !tool.components->isRemoved(ComponentId::Enchantments))
+      ? tool.components->get<ComponentId::Enchantments>() : nullptr) {
+    for (const auto &[id, level] : *ench) {
       if (level <= 0)
         continue;
       const auto *spec = findEnchantmentSpec(id);
@@ -158,9 +159,10 @@ void infestedSpawnAfterBreak(World &world, Pos pos, const BlockState &,
   (void)dropExperience;
   if (!world.rules.blockDrops)
     return;
-  if (tool.components &&
-      !tool.components->isComponentRemoved("minecraft:enchantments")) {
-    for (const auto &[id, level] : tool.components->enchantments) {
+  if (const auto *ench = (tool.components &&
+      !tool.components->isRemoved(ComponentId::Enchantments))
+      ? tool.components->get<ComponentId::Enchantments>() : nullptr) {
+    for (const auto &[id, level] : *ench) {
       const auto *spec = findEnchantmentSpec(id);
       if (level > 0 && spec && enchantmentInTag(*spec, "minecraft:prevents_infested_spawns"))
         return;

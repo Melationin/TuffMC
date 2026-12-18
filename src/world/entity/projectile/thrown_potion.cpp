@@ -250,12 +250,14 @@ void ThrownLingeringPotion::onHitPotion(World &world, Entity *, Vec3) {
     cloud->setPotionContents(item);
   } else {
     ItemComponentData data;
-    if (item.components) {
-      data.potionId = item.components->potionId;
-      data.potionCustomColor = item.components->potionCustomColor;
-      data.potionCustomName = item.components->potionCustomName;
+    PotionContentsData pc;
+    if (const auto *srcPc = item.components ? item.components->get<ComponentId::PotionContents>() : nullptr) {
+      pc.potionId = srcPc->potionId;
+      pc.customColor = srcPc->customColor;
+      pc.customName = srcPc->customName;
     }
-    data.potionCustomEffects = effects_;
+    pc.customEffects = effects_;
+    data.set<ComponentId::PotionContents>(std::move(pc));
     cloud->setPotionContentsData(std::move(data));
   }
   cloud->syncDataFields();
@@ -272,8 +274,9 @@ void ThrownPotion::finishPotionImpact(World &world, Entity *directHit,
   // Matches AbstractThrownPotion.java:84-85: 2007 vs 2002 is selected solely
   // from the registered base potion's instant-effect flag, not custom effects.
   bool hasInstant = false;
-  if (item.components && !item.components->potionId.empty()) {
-    if (const PotionDef *basePotion = potionByName(item.components->potionId)) {
+  if (const auto *pc = item.components ? item.components->get<ComponentId::PotionContents>() : nullptr;
+      pc && !pc->potionId.empty()) {
+    if (const PotionDef *basePotion = potionByName(pc->potionId)) {
       for (const MobEffectInstance &eff : basePotion->effects) {
         if (mobEffectDef(eff.effect).instantaneous) {
           hasInstant = true;

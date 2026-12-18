@@ -1400,7 +1400,7 @@ void testBatch1Worker2AuditParityFixes() {
     idf.put("base", nbt::Tag::makeFloat(2.0f));
     idf.put("factor", nbt::Tag::makeFloat(0.5f));
     ba.put("item_damage", std::move(idf));
-    comps->extraComponents.emplace("minecraft:blocks_attacks", std::move(ba));
+    comps->setExtra("minecraft:blocks_attacks", std::move(ba));
     customShield.components = std::move(comps);
 
     auto customDef = std::make_shared<ServerPlayer>(
@@ -1906,8 +1906,8 @@ void testBlocksAttacksSaturationAndWear() {
     nbt::Tag blocking = nbt::Tag::makeCompound();
     blocking.put("block_delay_seconds", nbt::Tag::makeFloat(delay));
     blocking.put("disable_cooldown_scale", nbt::Tag::makeFloat(cooldownScale));
-    components->extraComponents.emplace("minecraft:blocks_attacks",
-                                        std::move(blocking));
+    components->setExtra("minecraft:blocks_attacks",
+                         std::move(blocking));
     shield.components = std::move(components);
     return shield;
   };

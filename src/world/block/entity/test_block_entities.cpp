@@ -551,9 +551,10 @@ std::optional<BlockState>
 testBlockGetStateForPlacement(World &, const Block &block,
                               const BlockPlaceContext &ctx) {
   BlockState toPlace = block.defaultState();
-  if (ctx.heldItem && ctx.heldItem->components) {
-    if (auto it = ctx.heldItem->components->blockState.find("mode");
-        it != ctx.heldItem->components->blockState.end()) {
+  if (const auto *bs = (ctx.heldItem && ctx.heldItem->components)
+                           ? ctx.heldItem->components->get<ComponentId::BlockState>()
+                           : nullptr) {
+    if (auto it = bs->find("mode"); it != bs->end()) {
       std::uint32_t variant = 0;
       if (block.stateDefinition().with(toPlace.variant(), "mode", it->second,
                                        variant)) {
