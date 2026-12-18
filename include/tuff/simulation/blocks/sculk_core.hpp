@@ -212,7 +212,7 @@ inline bool sculkVeinHasFace(const BlockState &state, Direction dir) noexcept {
 
 inline bool sculkVeinHasAnyFace(const BlockState &state) noexcept {
   for (Direction dir : kAllDirections) {
-    if (sculkVeinHasFace(state, dir))
+    if (sculk_sim::sculkVeinHasFace(state, dir))
       return true;
   }
   return false;
@@ -220,7 +220,7 @@ inline bool sculkVeinHasAnyFace(const BlockState &state) noexcept {
 
 inline bool sculkVeinHasAnyVacantFace(const BlockState &state) noexcept {
   for (Direction dir : kAllDirections) {
-    if (!sculkVeinHasFace(state, dir))
+    if (!sculk_sim::sculkVeinHasFace(state, dir))
       return true;
   }
   return false;
@@ -244,7 +244,7 @@ template <class W>
 inline bool sculkVeinCanSurviveT(W &world, Pos pos, const BlockState &state) {
   bool hasFace = false;
   for (Direction dir : kAllDirections) {
-    if (sculkVeinHasFace(state, dir)) {
+    if (sculk_sim::sculkVeinHasFace(state, dir)) {
       if (!sculkVeinCanAttachToT(world, pos, dir))
         return false;
       hasFace = true;
@@ -262,7 +262,7 @@ inline BlockState sculkVeinUpdateShapeT(W &world, Pos pos,
     SculkWorldTraits<W>::scheduleWaterTick(world, pos);
   if (!sculkVeinHasAnyFace(state))
     return Blocks::AIR.defaultState();
-  if (sculkVeinHasFace(state, dirToNeighbour) &&
+  if (sculk_sim::sculkVeinHasFace(state, dirToNeighbour) &&
       !sculkVeinCanAttachToT(world, pos, dirToNeighbour)) {
     const BlockState removed =
         state.with(sculkVeinFaceProp(dirToNeighbour), "false");

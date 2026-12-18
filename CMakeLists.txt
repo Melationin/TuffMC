@@ -6,6 +6,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(TUFF_USE_PCH "Use precompiled headers to accelerate compilation" ON)
 option(TUFF_FAST_TEST_COMPILE "Compile test driver TUs with -O0 (MSVC /Od) in non-Debug builds while keeping libraries optimized" ON)
+option(TUFF_UNITY_BUILD "Enable CMake Unity Build for core libraries to speed up cold/CI builds" OFF)
+set(TUFF_UNITY_BATCH_SIZE 8 CACHE STRING "Number of source files per Unity Build batch")
 set(TUFF_RELEASE_OPT_LEVEL "O3" CACHE STRING "Optimization level for Release builds on GCC/Clang (O2 or O3)")
 set_property(CACHE TUFF_RELEASE_OPT_LEVEL PROPERTY STRINGS O2 O3)
 if(NOT MSVC)
@@ -173,6 +175,7 @@ add_library(tuff_simulation STATIC
   src/simulation/entity_tick_pass.cpp
   src/simulation/fire_core.cpp
   src/simulation/fixed_grid_world.cpp
+  src/simulation/fixed_grid_world_64.cpp
   src/simulation/fluid_flow_core.cpp
   src/simulation/neighbor_updater.cpp
   src/simulation/rail_core.cpp
@@ -359,6 +362,9 @@ add_library(tuff_core
   src/world/block/entity/piston.cpp
   src/world/block/entity/containers.cpp
   src/world/block/entity/storage_entities.cpp
+  src/world/block/entity/storage_entities_ticks_trial_vault.cpp
+  src/world/block/entity/storage_entities_interactions.cpp
+  src/world/block/entity/storage_entities_structure_jigsaw.cpp
   src/world/block/entity/sculk_entities.cpp
   src/world/block/entity/test_block_entities.cpp
   src/world/block/redstone/signal.cpp
@@ -425,12 +431,15 @@ add_library(tuff_core
   src/world/scores/scoreboard.cpp
   src/commands/string_reader.cpp
   src/commands/command_arguments.cpp
+  src/commands/command_arguments_nbt_and_types.cpp
   src/commands/command_dispatcher.cpp
   src/commands/command.cpp
   src/commands/builtin/world_commands.cpp
   src/commands/builtin/entity_and_execute_commands.cpp
   src/commands/builtin/world_border_and_pack_commands.cpp
   src/commands/builtin/scoreboard_and_data_commands.cpp
+  src/commands/builtin/scoreboard_and_team_commands.cpp
+  src/commands/builtin/attribute_bossbar_misc_commands.cpp
   vendor/lz4/lz4.c
   vendor/lz4/xxhash.c
   vendor/yyjson/yyjson.c)
@@ -799,9 +808,12 @@ option(TUFF_BUILD_VANILLA_SERVER "Build the protocol 775 native server (tuff_ser
 if(TUFF_BUILD_VANILLA_SERVER)
   add_library(tuff_protocol
     src/world/item/item_wire_codec.cpp
+    src/world/item/item_wire_codec_tables.cpp
+    src/world/item/item_wire_codec_hash.cpp
     src/network/crypto.cpp
     src/network/wire.cpp
     src/network/session.cpp
+    src/network/session_gameplay_and_peers.cpp
     src/network/session_world_interaction.cpp
     src/network/container_menu/container_menu.cpp
     src/network/container_menu/crafting_menu.cpp
@@ -853,6 +865,83 @@ if(TUFF_BUILD_VANILLA_SERVER)
       <tuff/network/wire.hpp>
     )
   endif()
+
+if(TUFF_UNITY_BUILD)
+  set_source_files_properties(
+    vendor/lz4/lz4.c
+    vendor/lz4/xxhash.c
+    vendor/yyjson/yyjson.c
+    src/simulation/fixed_grid_world.cpp
+    src/simulation/fixed_grid_world_64.cpp
+    src/world/levelgen/noise_router.cpp
+    src/commands/builtin/entity_and_execute_commands.cpp
+    src/commands/builtin/world_border_and_pack_commands.cpp
+    src/commands/builtin/world_commands.cpp
+    src/network/player_list_store.cpp
+    src/network/progression_sync.cpp
+    src/network/server_properties.cpp
+    src/network/session_progression.cpp
+    src/world/biome/biome_registry.cpp
+    src/world/block/interaction_behaviours.cpp
+    src/world/block/entity/sculk_entities.cpp
+    src/world/entity/ai/pathfinder/swim_node_evaluator.cpp
+    src/world/entity/mob/breeze.cpp
+    src/world/entity/mob/ender_dragon.cpp
+    src/world/entity/mob/equine.cpp
+    src/world/entity/mob/illagers.cpp
+    src/world/entity/mob/sniffer.cpp
+    src/world/entity/mob/villager.cpp
+    src/world/item/item_combat_use.cpp
+    src/world/item/item_nbt_codec.cpp
+    src/world/level/end_dragon_fight.cpp
+    src/world/level/gameevent/vibration_system.cpp
+    src/world/level/raid.cpp
+    src/world/level/recipe_book.cpp
+    src/world/level/spawning/custom_spawners.cpp
+    src/world/levelgen/feature_extra.cpp
+    src/world/levelgen/jigsaw.cpp
+    src/world/levelgen/proto_chunk.cpp
+    src/world/levelgen/structure.cpp
+    src/world/levelgen/structures/mansion_endcity_structures.cpp
+    src/world/levelgen/structures/monument_structure.cpp
+    src/world/levelgen/structures/surface_structures.cpp
+    src/world/levelgen/surface_rules.cpp
+    src/world/levelgen/tree_feature.cpp
+    src/world/light/sky_light_engine.cpp
+    src/commands/builtin/attribute_bossbar_misc_commands.cpp
+    src/commands/builtin/scoreboard_and_data_commands.cpp
+    src/world/block/entity/storage_entities_interactions.cpp
+    src/world/entity/ai/gossip/gossip_container.cpp
+    src/world/entity/mob/bee.cpp
+    src/world/entity/mob/creaking.cpp
+    src/world/entity/mob/monster.cpp
+    src/world/entity/mob/tadpole_and_nautilus.cpp
+    src/world/item/item_use.cpp
+    src/world/levelgen/carver.cpp
+    src/world/levelgen/structures/dungeon_structures.cpp
+    src/world/storage/world_upgrader.cpp
+    src/world/block/entity/storage_entities.cpp
+    src/world/entity/explosion.cpp
+    src/world/entity/mob/nether_mobs.cpp
+    src/world/entity/mob/neutral_mob.cpp
+    src/world/entity/mob/warden.cpp
+    src/world/levelgen/feature.cpp
+    src/world/levelgen/noise_chunk_generator.cpp
+    src/world/block/redstone/signal.cpp
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
+  )
+  set_target_properties(tuff_simulation tuff_core PROPERTIES
+    UNITY_BUILD ON
+    UNITY_BUILD_BATCH_SIZE ${TUFF_UNITY_BATCH_SIZE}
+  )
+  if(TARGET tuff_protocol)
+    set_target_properties(tuff_protocol PROPERTIES
+      UNITY_BUILD ON
+      UNITY_BUILD_BATCH_SIZE ${TUFF_UNITY_BATCH_SIZE}
+    )
+  endif()
+endif()
+
   add_executable(tuff_server src/network/server_main.cpp)
   target_link_libraries(tuff_server PRIVATE tuff_protocol tuff_allocator)
   target_compile_definitions(tuff_server PRIVATE TUFF_PROTOCOL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775" TUFF_ALLOCATOR_NAME="${TUFF_ALLOCATOR}")
