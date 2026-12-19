@@ -264,6 +264,11 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
       chunk.persistedLight = std::move(persisted);
       chunk.refreshPersistedLightIndex(minSecY, count);
     }
+    if (protoLock.owns_lock())
+      protoLock.unlock();
+    for (int i = 0; i < count && i < protoCount; ++i) {
+      chunk.sections[static_cast<std::size_t>(i)].compact();
+    }
   } else {
     chunk.inhabitedTime = loaded.inhabitedTime;
     if (loaded.structuresTag.has_value()) {
@@ -293,6 +298,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
         const std::size_t index = static_cast<std::size_t>(sectionIndex);
         World::Section &section = chunk.sections[index];
         section = std::move((*loaded.prebuiltSections)[static_cast<std::size_t>(i)]);
+        section.compact();
         // 光照的权威数据在 LightService 里，World 区段不保留原型携带的层。
         section.blockLight.reset();
         section.skyLight.reset();

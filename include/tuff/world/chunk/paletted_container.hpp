@@ -576,11 +576,22 @@ public:
       std::array<std::uint64_t, 4> usedMask{};
       const std::uint16_t oldPalSize = data_->paletteSize;
       visitStorage(data_.get(), [&](const auto *blk) {
-        if constexpr (!std::remove_pointer_t<decltype(blk)>::kIsDirect) {
-          for (std::size_t i = 0; i < kVolume; ++i) {
-            const std::uint16_t idx = blk->indexAt(i);
-            if (idx < 256u)
+        using SrcT = std::remove_pointer_t<decltype(blk)>;
+        if constexpr (!SrcT::kIsDirect) {
+          if constexpr (SrcT::kBits == 8 &&
+                        std::endian::native == std::endian::little) {
+            const auto *bytes =
+                reinterpret_cast<const std::uint8_t *>(blk->words.data());
+            for (std::size_t i = 0; i < kVolume; ++i) {
+              const std::uint8_t idx = bytes[i];
               usedMask[idx >> 6u] |= (std::uint64_t{1} << (idx & 63u));
+            }
+          } else {
+            for (std::size_t i = 0; i < kVolume; ++i) {
+              const std::uint16_t idx = blk->indexAt(i);
+              if (idx < 256u)
+                usedMask[idx >> 6u] |= (std::uint64_t{1} << (idx & 63u));
+            }
           }
         }
       });
@@ -632,9 +643,24 @@ public:
                                       liveValues[p]);
           }
           visitStorage(data_.get(), [&](const auto *src) {
-            if constexpr (!std::remove_pointer_t<decltype(src)>::kIsDirect) {
-              for (std::size_t i = 0; i < kVolume; ++i)
-                dst->setIndexAt(i, remap[src->indexAt(i)]);
+            using SrcT = std::remove_pointer_t<decltype(src)>;
+            if constexpr (!SrcT::kIsDirect) {
+              if constexpr (SrcT::kBits == 8 && DstT::kBits == 4 &&
+                            std::endian::native == std::endian::little) {
+                const auto *bytes =
+                    reinterpret_cast<const std::uint8_t *>(src->words.data());
+                for (std::size_t w = 0; w < DstT::kWords; ++w) {
+                  const std::uint8_t *p = bytes + (w << 4u);
+                  std::uint64_t packed = 0;
+                  for (std::size_t k = 0; k < 16u; ++k) {
+                    packed |= static_cast<std::uint64_t>(remap[p[k]]) << (k << 2u);
+                  }
+                  dst->words[w] = packed;
+                }
+              } else {
+                for (std::size_t i = 0; i < kVolume; ++i)
+                  dst->setIndexAt(i, remap[src->indexAt(i)]);
+              }
             }
           });
         }
