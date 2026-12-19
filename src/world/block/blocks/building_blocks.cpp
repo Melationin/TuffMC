@@ -7,7 +7,7 @@
 #include "tuff/simulation/blocks/building_core.hpp"
 #include "tuff/world/block/copper_family.hpp"
 #include "tuff/world/block/redstone.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item_stack.hpp"

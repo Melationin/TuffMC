@@ -411,7 +411,7 @@ struct LightChunkSnapshot {
   // 仅当所有已加载区块拥有完整光学元数据且该层传播完全收敛时置为 true；协议编码阶段绝不会向客户端暴露尚未收敛的结果。
   bool protocolReady = false;
   std::uint32_t unsupportedCells = 0;
-  std::vector<std::shared_ptr<const LightSectionSnapshot>> sections;
+  std::vector<LightSectionSnapshot> sections;
   // `changedSections` 表示两次 `protocolReady` 快照之间的增量脏段集合。`deltaBaseRevision` 指明该增量所基于的上一个 `protocolReady` 快照版本号；尚未收敛的中间排空版本不会推进该基准。
   std::uint64_t deltaBaseRevision = 0;
   std::vector<LayerChange> changedSections;
@@ -422,17 +422,19 @@ struct LightChunkSnapshot {
   const LightSectionSnapshot *section(int sectionY) const {
     const int index = sectionY - (minBlockSectionY - 1);
     if (index >= 0 && static_cast<std::size_t>(index) < sections.size()) {
-      const auto &entry = sections[static_cast<std::size_t>(index)];
-      if (entry && entry->sectionY == sectionY)
-        return entry.get();
+      const LightSectionSnapshot &entry =
+          sections[static_cast<std::size_t>(index)];
+      if (entry.sectionY == sectionY)
+        return &entry;
     }
-    if (sections.empty() || !sections.front())
+    if (sections.empty())
       return nullptr;
-    const int fallback = sectionY - sections.front()->sectionY;
+    const int fallback = sectionY - sections.front().sectionY;
     if (fallback < 0 || static_cast<std::size_t>(fallback) >= sections.size())
       return nullptr;
-    const auto &entry = sections[static_cast<std::size_t>(fallback)];
-    return (entry && entry->sectionY == sectionY) ? entry.get() : nullptr;
+    const LightSectionSnapshot &entry =
+        sections[static_cast<std::size_t>(fallback)];
+    return entry.sectionY == sectionY ? &entry : nullptr;
   }
   // 按原版 `SkyLightSectionStorage` 语义查询指定世界坐标的光照值：若天空光所在段为 `Missing`，则向上寻找最近一个非缺失已存储段并取其底面（`y = 0`）的值（若上方全缺失则返回 15）。通过 `section()` 仍可直接读取原始层状态，因此“缺失天空光段（向下继承）”与“显式存储全 0 层”语义严格区分。
   int lightValue(LightLayer layer, int x, int y, int z) const;

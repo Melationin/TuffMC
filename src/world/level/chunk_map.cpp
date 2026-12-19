@@ -280,6 +280,7 @@ std::shared_ptr<WorldChunk> ChunkHolder::promoteProtoToWorld(
       worldChunk->sections[idx] = protoBase.sections[idx].share();
       worldChunk->biomeSections[idx] = protoBase.biomeSections[idx];
     }
+    worldChunk->sections[idx].compact();
     worldChunk->sections[idx].setSectionY(
         static_cast<std::int8_t>((minY >> 4) + i));
     // 光照权威数据在 LightService 中，运行态 WorldChunk 区段不保留生成期光照层。

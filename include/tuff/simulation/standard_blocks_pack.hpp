@@ -15,7 +15,7 @@
 namespace tuff {
 
 template <class W>
-inline void registerStandardBlocksPack(BlockBehaviourTable<W> &table) {
+void registerStandardBlocksPack(BlockBehaviourTable<W> &table) {
   world_eater_pack::registerWorldEaterPack(table);
   redstone_sim::registerRedstoneFullPack(
       table, BehaviourRegistrationMode::AllowOverride);
@@ -29,5 +29,15 @@ inline void registerStandardBlocksPack(BlockBehaviourTable<W> &table) {
       table, BehaviourRegistrationMode::AllowOverride);
   sim::registerContainerPack(table, BehaviourRegistrationMode::AllowOverride);
 }
+
+
+template <std::size_t SizeX, std::size_t SizeZ> class FixedGridWorld;
+
+extern template void
+registerStandardBlocksPack<FixedGridWorld<32, 32>>(
+    BlockBehaviourTable<FixedGridWorld<32, 32>> &);
+extern template void
+registerStandardBlocksPack<FixedGridWorld<64, 64>>(
+    BlockBehaviourTable<FixedGridWorld<64, 64>> &);
 
 } // namespace tuff

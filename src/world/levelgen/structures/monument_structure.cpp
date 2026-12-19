@@ -1,9 +1,9 @@
 #include "tuff/world/levelgen/structures/monument_structure.hpp"
 
 #include "tuff/world/block/block.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/levelgen/biome_source.hpp"
 #include "tuff/world/levelgen/chunk_generator.hpp"
 #include "tuff/world/levelgen/noise_chunk_generator.hpp"

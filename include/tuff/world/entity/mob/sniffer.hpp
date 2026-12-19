@@ -1,9 +1,10 @@
 #pragma once
+#include "tuff/world/entity/mob/ageable_mob.hpp"
 /// @file sniffer.hpp
 /// @brief 26.1 嗅探兽实体（`minecraft:sniffer`），对应原版 `net.minecraft.world.entity.animal.sniffer.Sniffer` 及 `SnifferAi`。
 
 #include "tuff/world/entity/ai/brain/brain.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 
 #include <cstdint>
 #include <optional>

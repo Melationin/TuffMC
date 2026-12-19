@@ -1,4 +1,4 @@
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/npc.hpp"
 #include "tuff/world/entity/ai/goal/goal.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
 #include "tuff/world/entity/player.hpp"

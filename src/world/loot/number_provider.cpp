@@ -2,7 +2,7 @@
 
 #include "tuff/commands/command_arguments.hpp"
 #include "tuff/commands/string_reader.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/loot/loot_context.hpp"
 #include "tuff/world/loot/loot_table.hpp"

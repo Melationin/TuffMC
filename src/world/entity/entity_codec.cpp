@@ -1,7 +1,7 @@
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/chunk/data_fixer.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include <algorithm>
 
 #include <cmath>

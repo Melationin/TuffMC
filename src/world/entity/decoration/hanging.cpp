@@ -2,7 +2,7 @@
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/world/entity/decorative_entities.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/item/item.hpp"

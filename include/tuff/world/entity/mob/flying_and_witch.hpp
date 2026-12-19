@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/world/entity/mob/illagers.hpp"
 /// @file flying_and_witch.hpp
 /// @brief 26.1 主世界波次 O-2 飞行/环境与魔法生物：`Bat`、`Phantom`、`Witch`。
 ///

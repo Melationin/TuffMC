@@ -4,9 +4,9 @@
 // `EntityCollisionContext.java`（26.1）。
 #include "tuff/world/level/collision_context.hpp"
 
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/living_entity.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"

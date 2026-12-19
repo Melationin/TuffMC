@@ -1,4 +1,8 @@
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/mob/monster.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
+#include "tuff/world/entity/item/experience_orb.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/mob/slime.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/world/level/world_observers.hpp"
@@ -20,6 +24,8 @@
 #include <numbers>
 
 namespace tuff {
+
+LivingEntity::~LivingEntity() = default;
 namespace detail {
 const nbt::Tag &itemPrototypeData();
 }

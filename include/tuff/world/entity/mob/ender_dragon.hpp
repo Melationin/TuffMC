@@ -5,8 +5,8 @@
 /// 源码对照：`net.minecraft.world.entity.boss.enderdragon.{EnderDragon,EnderDragonPart,DragonFlightHistory}`
 /// 及 `net.minecraft.world.entity.boss.enderdragon.phases.*`。
 
-#include "tuff/world/entity/entity.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/entity_base.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 
 #include <array>
 #include <cstdint>

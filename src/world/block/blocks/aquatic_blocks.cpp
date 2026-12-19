@@ -6,7 +6,7 @@
 #include "world/block/blocks/fluid_env_world_traits.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/simulation/blocks/aquatic_core.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/entity/mob/monster.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
 #include "tuff/world/item/item_stack.hpp"

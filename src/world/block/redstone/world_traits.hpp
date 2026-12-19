@@ -1,11 +1,13 @@
 #pragma once
+#include "tuff/world/entity/decoration/hanging.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
 // 完整 `World` 的 `RedstoneWorldTraits<World>` 特化适配器：
 // 将 `tuff_simulation` 红石模板内核的音效、游戏事件、掉落物、流体刻、方块实体、
 // 支撑面判定与实体查询转发至 `World` 原生实现。
 #include "tuff/core/shapes.hpp"
 #include "tuff/simulation/redstone/common.hpp"
 #include "tuff/world/block/redstone.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/level_effects.hpp"

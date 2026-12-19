@@ -1,3 +1,4 @@
+#include "tuff/world/entity/mob/piglin.hpp"
 #include "network/container_menu/menu_internal.hpp"
 #include "tuff/network/beacon_menu.hpp"
 #include "tuff/network/session_progression.hpp"

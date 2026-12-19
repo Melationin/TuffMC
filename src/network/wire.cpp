@@ -1537,15 +1537,13 @@ void writeBitSet(Writer &out, const std::vector<std::uint64_t> &bits) {
 std::size_t lightSnapshotBytes(const LightChunkSnapshot &snapshot) noexcept {
   std::size_t bytes = sizeof(snapshot) +
                       snapshot.sections.capacity() *
-                          sizeof(std::shared_ptr<const LightSectionSnapshot>) +
+                          sizeof(LightSectionSnapshot) +
                       snapshot.changedSections.capacity() *
                           sizeof(LightChunkSnapshot::LayerChange);
-  for (const auto &section : snapshot.sections)
-    if (section) {
-      bytes += sizeof(*section);
-      for (const auto &layer : section->layers)
-        bytes += layer.packedByteCount();
-    }
+  for (const auto &section : snapshot.sections) {
+    for (const auto &layer : section.layers)
+      bytes += layer.packedByteCount();
+  }
   return bytes;
 }
 

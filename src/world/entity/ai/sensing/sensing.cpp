@@ -1,5 +1,5 @@
 #include "tuff/world/entity/ai/sensing/sensing.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/level/world.hpp"
 
 namespace tuff {

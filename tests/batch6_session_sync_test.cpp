@@ -1,3 +1,4 @@
+#include "tuff/world/entity/mob/tamable_and_pets.hpp"
 #include "tuff/network/protocol_sync.hpp"
 #include "tuff/network/session.hpp"
 #include "tuff/network/wire.hpp"

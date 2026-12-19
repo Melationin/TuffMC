@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/world/entity/vehicle/vehicle.hpp"
 /// @file entity_nbt_helpers.hpp
 /// @brief 实体子类 `addAdditionalSaveData` / `readAdditionalSaveData` 共用的内部 NBT 读写辅助函数。
 ///
@@ -11,7 +12,7 @@
 #include "tuff/core/codec.hpp"
 #include "tuff/core/nbt.hpp"
 #include "tuff/world/block/block_nbt_codec.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/item/item.hpp"
 
 #include <cstdint>

@@ -8,7 +8,7 @@
 #include "tuff/core/shapes.hpp"
 #include "tuff/simulation/blocks/aquatic_core.hpp"
 #include "tuff/simulation/blocks/growing_plant_core.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"

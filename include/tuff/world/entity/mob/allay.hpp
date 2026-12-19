@@ -1,9 +1,10 @@
 #pragma once
+#include "tuff/world/entity/mob/pathfinder_mob.hpp"
 /// @file allay.hpp
 /// @brief 26.1 悦灵实体（`minecraft:allay`），对应原版 `net.minecraft.world.entity.animal.allay.Allay` 及 `AllayAi`。
 
 #include "tuff/world/entity/ai/brain/brain.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/gameevent/vibration_system.hpp"
 

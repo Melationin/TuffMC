@@ -2,7 +2,7 @@
 
 #include "tuff/world/block/random_tick.hpp"
 #include "tuff/world/entity/ai/pathfinder/swim_node_evaluator.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/level/world.hpp"
 
 namespace tuff {

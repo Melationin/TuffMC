@@ -1,5 +1,5 @@
 #include "tuff/world/entity/ai/brain/brain.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <algorithm>
@@ -205,6 +205,17 @@ bool Behavior::hasRequiredMemories(const Brain &brain) const {
 Brain::Brain() {
   coreActivities_.insert(Activity::Core);
   useDefaultActivity();
+}
+
+Brain::~Brain() = default;
+Brain::Brain(Brain &&) noexcept = default;
+Brain &Brain::operator=(Brain &&) noexcept = default;
+
+const MemoryValue *Brain::findMemoryValue(MemoryModuleType type) const noexcept {
+  const auto it = memories_.find(type);
+  if (it == memories_.end() || !it->second.hasValue())
+    return nullptr;
+  return &it->second.value;
 }
 
 void Brain::registerMemory(MemoryModuleType type) {

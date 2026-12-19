@@ -1,7 +1,8 @@
+#include "tuff/world/entity/vehicle/minecart.hpp"
 #include "tuff/world/block/rail.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/redstone.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 
 namespace tuff {
 

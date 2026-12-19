@@ -8,7 +8,7 @@
 #include "tuff/simulation/containers/storage_blocks_core.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/redstone.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/mob/tamable_and_pets.hpp"

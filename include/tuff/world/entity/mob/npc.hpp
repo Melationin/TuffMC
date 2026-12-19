@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/world/entity/mob/villager.hpp"
 /// @file npc.hpp
 /// @brief 定义 NPC 生物体系（`WanderingTrader`）。
 

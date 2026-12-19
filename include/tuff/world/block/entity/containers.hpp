@@ -3,7 +3,7 @@
 // 缓存摘要机制、休眠漏斗观察者唤醒、世界生命周期集成以及方块行为回调接口。
 
 #include "tuff/world/block/entity/block_entity.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include <array>
 #include <cstdint>
 #include <memory>

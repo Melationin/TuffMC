@@ -1,4 +1,4 @@
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/breeze.hpp"
 #include "tuff/world/entity/ai/util/random_pos.hpp"
 #include "tuff/world/entity/ai/pathfinder/node_evaluator.hpp"
 #include "tuff/world/entity/player.hpp"

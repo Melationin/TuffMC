@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/world/entity/mob/ageable_mob.hpp"
 /// @file livestock.hpp
 /// @brief 26.1 家畜生物子类：`Pig`、`Cow`（含 `minecraft:mooshroom`）、`Sheep`。
 ///

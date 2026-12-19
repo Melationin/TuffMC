@@ -1,4 +1,4 @@
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"

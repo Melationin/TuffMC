@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/world/entity/mob_base.hpp"
 /// @file pathfinder_mob.hpp
 /// @brief 定义可寻路生物基类 `PathfinderMob`（对应原版 26.1 `PathfinderMob`）。
 

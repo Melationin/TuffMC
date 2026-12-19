@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity.hpp"
 #include "tuff/world/level/portal.hpp"
 
 #include "tuff/core/nbt.hpp"

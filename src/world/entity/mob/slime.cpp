@@ -1,4 +1,6 @@
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/monster.hpp"
+#include "tuff/world/entity/mob/golems.hpp"
+#include "tuff/world/entity/mob/slime.hpp"
 #include "tuff/world/entity/ai/goal/target_goals.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 

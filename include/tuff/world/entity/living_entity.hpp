@@ -5,6 +5,7 @@
 /// 在 `Entity` 之上扩展生命值、属性系统、药水效果、装备栏、受伤无敌帧、
 /// 攀爬与流体/空中运动等原版 26.1 生物共有语义。
 
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/attributes.hpp"
 #include "tuff/world/entity/entity_event.hpp"
 #include "tuff/world/entity/mob_effects.hpp"
@@ -77,6 +78,8 @@ struct CombatRules {
 /// 生物实体基类，对齐原版 26.1 `net.minecraft.world.entity.LivingEntity`。
 class LivingEntity : public Entity {
 public:
+  ~LivingEntity() override;
+
   static constexpr std::uint8_t kDataLivingFlagsId = 8;
   static constexpr std::uint8_t kDataHealthId = 9;
   static constexpr std::uint8_t kDataEffectParticlesId = 10;

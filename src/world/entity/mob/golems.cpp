@@ -1,4 +1,6 @@
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/monster.hpp"
+#include "tuff/world/entity/mob/overworld_monsters.hpp"
+#include "tuff/world/entity/mob/golems.hpp"
 #include "tuff/world/entity/mob/golems.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/block.hpp"

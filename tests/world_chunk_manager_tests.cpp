@@ -5250,12 +5250,12 @@ void testManagedLightPlaceBreakAnvilRoundTripAndCleanReload() {
     auto skySnap =
         world.lightService()->latestLayerChunk(LightLayer::Sky, 0, 0);
     const auto findSec1 = [](const std::shared_ptr<const LightChunkSnapshot> &snap)
-        -> std::shared_ptr<const LightSectionSnapshot> {
+        -> const LightSectionSnapshot * {
       if (!snap)
         return nullptr;
       for (const auto &sec : snap->sections)
-        if (sec && sec->sectionY == 1)
-          return sec;
+        if (sec.sectionY == 1)
+          return &sec;
       return nullptr;
     };
     const auto bSec1 = findSec1(blockSnap);

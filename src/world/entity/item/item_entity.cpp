@@ -1,3 +1,4 @@
+#include "tuff/world/entity/item/item_entity.hpp"
 #include "world/entity/internal.hpp"
 #include "tuff/simulation/simple_entity_kernels.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"

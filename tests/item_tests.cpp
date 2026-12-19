@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/bundle.hpp"

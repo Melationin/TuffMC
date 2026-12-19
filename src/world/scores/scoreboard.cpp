@@ -1,7 +1,7 @@
 #include "tuff/world/scores/scoreboard.hpp"
 
 #include "tuff/world/chunk/data_fixer.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/level/world_observers.hpp"
 

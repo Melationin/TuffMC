@@ -1,10 +1,11 @@
+#include "tuff/world/entity/mob/wither.hpp"
 #include "tuff/world/entity/projectile/fireballs.hpp"
 
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/random_tick.hpp"
 #include "tuff/world/entity/area_effect_cloud.hpp"
 #include "tuff/world/entity/living_entity.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 

@@ -6,6 +6,11 @@
 
 namespace tuff {
 
+GoalSelector::GoalSelector() = default;
+GoalSelector::~GoalSelector() = default;
+GoalSelector::GoalSelector(GoalSelector &&) noexcept = default;
+GoalSelector &GoalSelector::operator=(GoalSelector &&) noexcept = default;
+
 void GoalSelector::addGoal(int priority, std::unique_ptr<Goal> goal) {
   if (!goal)
     return;

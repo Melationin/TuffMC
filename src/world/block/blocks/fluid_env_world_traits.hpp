@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/world/entity/item/falling_block.hpp"
 // 完整 `World` 的 B3 行为适配特征特化：
 // 提供 `FireWorldTraits<World>`、`AquaticWorldTraits<World>` 与
 // `DripstoneWorldTraits<World>`，将火焰、水生/冰雪、滴水石锥与紫水晶核心
@@ -11,8 +12,8 @@
 #include "tuff/simulation/blocks/dripstone_core.hpp"
 #include "tuff/simulation/blocks/fire_core.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
-#include "tuff/world/entity/entity.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/entity_base.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/level_effects.hpp"

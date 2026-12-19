@@ -9,7 +9,7 @@
 #include "tuff/simulation/blocks/sign_and_copper_core.hpp"
 #include "tuff/world/block/copper_family.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"

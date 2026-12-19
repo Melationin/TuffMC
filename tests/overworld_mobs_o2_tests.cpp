@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/chunk/paletted_container.hpp"
 #include "tuff/world/entity/ai/goal/combat_goals.hpp"

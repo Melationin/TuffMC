@@ -640,12 +640,19 @@ void testGenerationTimeLightSubmission() {
   require(status.lifecycleEpoch == world.chunkLightEpochForTest(0, 0),
           "World chunk light epoch matches LightService lifecycle epoch");
 
+  // 等待视距内邻区全部安装并完成边界光照收敛，避免 tickUntil 落盘瞬间恰好有邻区安装把 (0,0) 标为 pending。
   require(pumpUntil(
               manager,
               [&] {
+                for (int dz = -2; dz <= 2; ++dz) {
+                  for (int dx = -2; dx <= 2; ++dx) {
+                    if (!world.isChunkLoaded(dx, dz))
+                      return false;
+                  }
+                }
                 const LightService::ChunkStatus st =
                     world.lightService()->chunkStatus(0, 0);
-                return st.complete && !st.pending;
+                return st.complete && !st.pending && !st.needsUpdate;
               },
               20000),
           "generated chunk light converges cleanly");

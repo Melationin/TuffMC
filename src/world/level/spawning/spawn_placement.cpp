@@ -4,7 +4,7 @@
 #include "tuff/world/chunk/local_section_cache.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_border.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/core/shapes.hpp"

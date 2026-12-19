@@ -1,3 +1,4 @@
+#include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/loot/loot_table.hpp"
 
 #include "tuff/commands/command.hpp"
@@ -10,9 +11,9 @@
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/entity/decoration/hanging.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/living_entity.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/entity/mob/aquatic_mobs.hpp"
 #include "tuff/world/entity/mob/end_mobs.hpp"
 #include "tuff/world/entity/mob/equine.hpp"

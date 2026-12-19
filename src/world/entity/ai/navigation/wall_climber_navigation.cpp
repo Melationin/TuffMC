@@ -1,5 +1,5 @@
 #include "tuff/world/entity/ai/navigation/wall_climber_navigation.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <cmath>

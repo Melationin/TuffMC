@@ -1,4 +1,5 @@
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/nether_mobs.hpp"
+#include "tuff/world/entity/mob/piglin.hpp"
 #include "tuff/world/entity/ai/util/random_pos.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/player.hpp"

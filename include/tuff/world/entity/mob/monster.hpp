@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/world/entity/mob/pathfinder_mob.hpp"
 /// @file monster.hpp
 /// @brief 定义敌对怪物体系（`Monster`、`Zombie`、`Spider`）。
 

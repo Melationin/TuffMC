@@ -1,5 +1,5 @@
 #include "tuff/world/entity/mob/neutral_mob.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/neutral_mob.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/level/world.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"

@@ -1,9 +1,10 @@
 #pragma once
+#include "tuff/world/entity/mob/livestock.hpp"
 /// @file equine.hpp
 /// @brief 26.1 马科与骆驼坐骑实体：`AbstractHorse`、`AbstractChestedHorse`、`Mule`、`SkeletonHorse`、`CamelHusk`。
 
 #include "tuff/world/entity/ai/goal/ranged_and_special_goals.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 
 #include <array>
 #include <cstdint>

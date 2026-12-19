@@ -1,5 +1,7 @@
+#include "tuff/world/entity/mob/pathfinder_mob.hpp"
+#include "tuff/world/entity/mob/tamable_and_pets.hpp"
 #include "tuff/world/entity/ai/goal/target_goals.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/level/world.hpp"
 

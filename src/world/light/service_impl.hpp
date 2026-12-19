@@ -148,13 +148,31 @@ private:
                     std::uint64_t lifecycleEpoch);
   std::optional<LightSectionView> readDirectSection(std::uint64_t key,
                                                     int sectionY) const;
-  struct SectionMetaSummary {
-    bool empty = true;
-    std::uint16_t unknown = 0;
+  using SectionMetaSummary = light_internal::SectionMetaSummary;
+
+  // 受 `latestMutex` 保护的单区块已发布快照对（合并原 `latestBlock`/`latestSky`）。
+  struct LatestChunkEntry {
+    std::shared_ptr<LightChunkSnapshot> block;
+    std::shared_ptr<LightChunkSnapshot> sky;
   };
-  struct CachedChunkMeta {
-    std::uint64_t epoch = 0;
-    std::vector<SectionMetaSummary> sections;
+
+  // 受 `mutex` 保护的单区块共享状态（合并原 `versions`/`workerVersions`/`settledBlock`/
+  // `settledSky`/`processedGeneration`/`queuedControlCounts` 六张哈希表）。
+  struct SharedChunkEntry {
+    ChunkVersion version;
+    ChunkVersion workerVersion;
+    std::shared_ptr<const LightChunkSnapshot> settledBlock;
+    std::shared_ptr<const LightChunkSnapshot> settledSky;
+    std::uint64_t processedGeneration = 0;
+    std::uint32_t queuedControls = 0;
+    bool hasVersion = false;
+    bool hasWorkerVersion = false;
+    bool hasProcessed = false;
+
+    bool empty() const noexcept {
+      return !hasVersion && !hasWorkerVersion && !settledBlock && !settledSky &&
+             !hasProcessed && queuedControls == 0;
+    }
   };
   SectionMetaSummary sectionMetaSummary(const LightSectionView &view) const;
   SectionMetaSummary sectionMetaSummary(std::uint64_t key, int sectionY) const;
@@ -236,9 +254,7 @@ private:
       std::uint64_t key,
       const light_internal::FlatSet<std::uint64_t, light_internal::UInt64Hash>
           &removed,
-      const light_internal::FlatMap<std::uint64_t,
-                                    std::shared_ptr<LightChunkSnapshot>,
-                                    light_internal::UInt64Hash> &ready) const;
+      LightLayer layer) const;
   void executeLayers(const light_internal::PreparedBatch &prepared);
   // 返回本批摘要，供 `run()` 在持锁状态下维护“未计算”状态集合。
   light_internal::PreparedBatch
@@ -264,18 +280,14 @@ private:
   phmap::flat_hash_map<std::uint64_t, light_internal::PendingChunk,
                        light_internal::UInt64Hash>
       pending;
-  // `controlQueue` 中每个区块键的在途命令计数（受 `mutex` 保护），支持按区块判定 pending。
-  phmap::flat_hash_map<std::uint64_t, std::uint32_t, light_internal::UInt64Hash>
-      queuedControlCounts;
+
   // 当前正在执行批次所影响的区块键集合（含 3x3 邻域，受 `mutex` 保护），避免无关批次误判其他区块 pending。
   light_internal::FlatSet<std::uint64_t, light_internal::UInt64Hash> busyKeys;
   // 邻居边界变化后等待一次边界重算的区块集合（工作线程在 `mutex` 下维护，主线程的状态查询走同一把锁）。
   light_internal::FlatSet<std::uint64_t, light_internal::UInt64Hash> needsUpdate;
   std::shared_ptr<const LightOpticalTable> opticalTable;
 
-  light_internal::FlatMap<std::uint64_t, light_internal::DirectChunkMeta,
-                          light_internal::UInt64Hash>
-      directChunks;
+
   std::unique_ptr<
       light_internal::GrowableSpscRing<light_internal::GeometryInput>>
       inputQueue;
@@ -290,59 +302,33 @@ private:
       resultQueue;
   // 严格单调、永不复用的生命周期代次（受 `mutex` 保护，首次加载与每次卸载均递增）。
   std::uint64_t nextLifecycleEpoch = 0;
-  light_internal::FlatMap<std::uint64_t, ChunkVersion,
+  // 按锁域合并后的三张区块主表：
+  // 1) `latestChunks` 受 `latestMutex` 保护（合并原 `latestBlock`/`latestSky`）；
+  // 2) `sharedChunks` 受 `mutex` 保护（合并原 `versions`/`workerVersions`/`settledBlock`/
+  //    `settledSky`/`processedGeneration`/`queuedControlCounts`）；
+  // 3) `workerChunks` 由工作线程独占（合并原 `directChunks`/`lastReadyBlock`/`lastReadySky`/
+  //    `protocolBaseBlock`/`protocolBaseSky`/`batchMetaCache_`/`persistedLightChunks`/
+  //    `readyChunks`/`neighborDeferrals`）。
+  light_internal::FlatMap<std::uint64_t, LatestChunkEntry,
                           light_internal::UInt64Hash>
-      versions;
-  // 由工作线程随控制流同步维护的区块生命周期视图。
-  light_internal::FlatMap<std::uint64_t, ChunkVersion,
+      latestChunks;
+  light_internal::FlatMap<std::uint64_t, SharedChunkEntry,
                           light_internal::UInt64Hash>
-      workerVersions;
+      sharedChunks;
+  light_internal::FlatMap<std::uint64_t, light_internal::WorkerChunkState,
+                          light_internal::UInt64Hash>
+      workerChunks;
   light_internal::FlatMap<std::uint64_t, light_internal::SkyColumnSources,
                           light_internal::UInt64Hash>
       skyColumnSources;
-  light_internal::FlatMap<std::uint64_t, std::shared_ptr<LightChunkSnapshot>,
-                          light_internal::UInt64Hash>
-      latestBlock;
-  light_internal::FlatMap<std::uint64_t, std::shared_ptr<LightChunkSnapshot>,
-                          light_internal::UInt64Hash>
-      latestSky;
-  light_internal::FlatMap<std::uint64_t, std::shared_ptr<LightChunkSnapshot>,
-                          light_internal::UInt64Hash>
-      lastReadyBlock;
-  light_internal::FlatMap<std::uint64_t, std::shared_ptr<LightChunkSnapshot>,
-                          light_internal::UInt64Hash>
-      lastReadySky;
-  // 受 `mutex` 保护的最新已发布快照镜像（共享底层 `shared_ptr`，零额外页内存），
-  // 供 `evictionSnapshotForEpoch()` 与 `chunkStatus()` 在任意线程安全读取并判断未排空修订。
-  light_internal::FlatMap<std::uint64_t,
-                          std::shared_ptr<const LightChunkSnapshot>,
-                          light_internal::UInt64Hash>
-      settledBlock;
-  light_internal::FlatMap<std::uint64_t,
-                          std::shared_ptr<const LightChunkSnapshot>,
-                          light_internal::UInt64Hash>
-      settledSky;
-  // 单批次发布暂存（工作线程独占写入，批次结束后在 `mutex` 下搬入 `settledBlock`/`settledSky`）。
+  // 单批次发布暂存（工作线程独占写入，批次结束后在 `mutex` 下搬入 `sharedChunks`）。
   std::vector<std::pair<std::uint64_t, std::shared_ptr<const LightChunkSnapshot>>>
       batchPublishedBlock;
   std::vector<std::pair<std::uint64_t, std::shared_ptr<const LightChunkSnapshot>>>
       batchPublishedSky;
-  // 当前仍保持持久化 `isLightOn` 原始光照状态、尚未发生动态方块修改或传播改动的已加载区块集合。
-  light_internal::FlatSet<std::uint64_t, light_internal::UInt64Hash>
-      persistedLightChunks;
-  // 记录各区块上一次网络可见的完全收敛版本元数据，以及某层未收敛期间累积的待发布脏段列表。
-  light_internal::FlatMap<std::uint64_t, light_internal::ProtocolBaseMeta,
-                          light_internal::UInt64Hash>
-      protocolBaseBlock;
-  light_internal::FlatMap<std::uint64_t, light_internal::ProtocolBaseMeta,
-                          light_internal::UInt64Hash>
-      protocolBaseSky;
   light_internal::BlockPropagatorScratch blockScratch;
   light_internal::SkyPropagatorScratch skyScratch;
   light_internal::DirectSectionCache directSectionCache_;
-  mutable light_internal::FlatMap<std::uint64_t, CachedChunkMeta,
-                                  light_internal::UInt64Hash>
-      batchMetaCache_;
   std::uint64_t batchMetaEpoch_ = 1;
   std::uint64_t nextBlockLayerRevision = 0;
   std::uint64_t nextSkyLayerRevision = 0;
@@ -355,14 +341,7 @@ private:
   // 当前批次里最小的提交序号；等待接口用它判断本批次是否还有早于目标序号的
   // 工作在跑（对应原版按区块等待，而不是全局排空）。
   std::uint64_t busyMinGeneration = 0;
-  // 每个区块最近一次被处理到的提交序号（工作线程写入，等待方在 mutex 下读取）。
-  phmap::flat_hash_map<std::uint64_t, std::uint64_t, light_internal::UInt64Hash>
-      processedGeneration;
-  // 几何已经注册的区块（checkEdge 的等价状态）：跨区块边界传播只有在邻区块
-  // 几何就绪后才有意义，否则先推迟本区块，等邻居就绪再处理。
-  phmap::flat_hash_set<std::uint64_t, light_internal::UInt64Hash> readyChunks;
-  phmap::flat_hash_map<std::uint64_t, std::uint32_t, light_internal::UInt64Hash>
-      neighborDeferrals;
+
   bool neighborsReadyFor(std::uint64_t key) const;
   // 本批次新变为"几何就绪"的区块，用于在批次结束后唤醒邻居重传播。
   std::vector<std::uint64_t> justBecameReady;

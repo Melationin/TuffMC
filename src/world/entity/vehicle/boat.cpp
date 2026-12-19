@@ -1,7 +1,7 @@
 #include "world/entity/internal.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/entity/mob/ageable_mob.hpp"
 #include "tuff/world/entity/vehicles.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"

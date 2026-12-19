@@ -4,7 +4,7 @@
 // 解耦，供打火石点燃、实体碰撞跨维及传送门生成/复用测试共同调用。
 
 #include "tuff/world/level/world.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 
 #include <cstdint>
 #include <functional>

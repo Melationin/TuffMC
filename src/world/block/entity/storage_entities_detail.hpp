@@ -11,10 +11,30 @@
 #include "tuff/world/block/entity/block_entity.hpp"
 
 #include <memory>
+#include "tuff/world/block/block.hpp"
+#include "tuff/world/block/entity/storage_entities.hpp"
+#include "tuff/world/item/item_stack.hpp"
+#include <array>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace tuff {
 struct BlockRef;
 class Random;
+class Entity;
+class LivingEntity;
+class ServerPlayer;
+class Block;
+struct BlockPlaceContext;
+struct BlockUseContext;
+struct DamageSource;
+struct ExplosionHitContext;
+LivingEntity *explosionBlockIndirectSource(World &world,
+                                           const ExplosionHitContext &ctx);
+void defaultExplosionDestroy(World &world, Pos pos, const BlockState &state,
+                             const ExplosionHitContext &ctx);
 } // namespace tuff
 
 namespace tuff::storage_detail {
@@ -235,5 +255,63 @@ bool endGatewayTriggerEvent(World &world, Pos pos, const BlockState &state,
                             BlockEntity &be, int type, int data);
 bool spawnerTriggerEvent(World &world, Pos pos, const BlockState &state,
                          BlockEntity &be, int type, int data);
+
+
+// Internal cross-TU helpers shared across storage_entities*.cpp
+using Uuid4 = std::array<std::int32_t, 4>;
+
+inline constexpr std::array<PropertyKind, 6> kBookshelfSlotProps{
+    PropertyKind::Slot0Occupied, PropertyKind::Slot1Occupied,
+    PropertyKind::Slot2Occupied, PropertyKind::Slot3Occupied,
+    PropertyKind::Slot4Occupied, PropertyKind::Slot5Occupied,
+};
+
+struct LoadedSpawnerEntity {
+  std::shared_ptr<Entity> entity;
+  std::vector<std::shared_ptr<Entity>> owned;
+  bool hasNoConfiguration = false;
+};
+
+bool tagHasText(const nbt::Tag &tag);
+bool sameStack(const ItemStack &a, const ItemStack &b);
+std::string dyeColorNameFromItem(std::string_view itemId);
+const nbt::Tag *signLineClickEvent(const nbt::Tag &line);
+bool isHiveFireBlock(const BlockState &state);
+void applySpawnDataEquipment(World &world, Mob &mob,
+                             const nbt::Tag &spawnData);
+LoadedSpawnerEntity loadSpawnedEntity(World &world, const nbt::Tag &spawnData,
+                                      std::string_view entityId, Vec3 spawnPos);
+
+nbt::Tag encodeUuidList(const std::vector<Uuid4> &list);
+std::vector<Uuid4> decodeUuidList(const nbt::Tag *tag);
+std::optional<Vec3> spawnDataPosition(const nbt::Tag &spawnData);
+const nbt::Tag *pickWeightedData(World &world, const nbt::Tag &list);
+std::int64_t blockPosAsLong(Pos pos) noexcept;
+
+void jukeboxApplyItemChange(World &world, Pos pos, const BlockState &state,
+                            JukeboxBlockEntity &jukebox, ItemStack next,
+                            bool emitGameEvent);
+ServerPlayer *playerByUuid(World &world, const std::array<std::int32_t, 4> &uuid);
+bool vaultUseItemOn(World &world, Pos pos, const BlockState &state,
+                    const BlockUseContext &ctx);
+void creakingHeartRemoveProtector(World &world, CreakingHeartBlockEntity &heart,
+                                  const DamageSource *damageSource);
+bool isCreakingHeartWorldActive(const World &world);
+BlockState creakingHeartUpdateState(const BlockState &state, const World &world,
+                                    Pos pos);
+std::optional<BlockState>
+creakingHeartGetStateForPlacement(World &world, const Block &block,
+                                 const BlockPlaceContext &ctx);
+BlockState creakingHeartUpdateShape(World &world, Pos pos,
+                                    const BlockState &state, Direction, Pos,
+                                    const BlockState &);
+void creakingHeartTick(World &world, Pos pos, const BlockState &state,
+                       Random &);
+void creakingHeartAffectNeighborsAfterRemoval(World &world, Pos pos,
+                                              const BlockState &state, bool);
+void creakingHeartPlayerWillDestroy(World &world, Pos pos,
+                                    const BlockState &state, bool creative);
+void creakingHeartOnExplosionHit(World &world, Pos pos, const BlockState &state,
+                                 const ExplosionHitContext &ctx);
 
 } // namespace tuff::storage_detail

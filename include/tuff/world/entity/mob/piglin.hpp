@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/world/entity/mob/monster.hpp"
 /// @file piglin.hpp
 /// @brief 26.1 猪灵家族体系：`AbstractPiglin`、`Piglin`、`PiglinBrute`、
 /// `PiglinSpecificSensor`、`PiglinBruteSpecificSensor`、`PiglinAi` 与 `PiglinBruteAi`。

@@ -99,6 +99,8 @@ struct WardenSpawnTracker {
 /// 服务端权威玩家实体（`minecraft:player`），在构造时将 `isPlayer_` 置为 `true` 以便引擎快速识别玩家。
 class ServerPlayer : public LivingEntity {
 public:
+  ~ServerPlayer() override;
+
   static constexpr std::uint8_t kDataPlayerMainHandId = 15;
   static constexpr std::uint8_t kDataPlayerModeCustomisationId = 16;
   static constexpr std::uint8_t kDataPlayerAbsorptionId = 17;

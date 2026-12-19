@@ -2,7 +2,7 @@
 #include "tuff/world/loot/loot_context.hpp"
 
 #include "tuff/world/block/block.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
