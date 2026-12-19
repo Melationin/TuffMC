@@ -1,3 +1,8 @@
+#include "tuff/world/entity/vehicles.hpp"
+#include "tuff/world/entity/item/primed_tnt.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/item/falling_block.hpp"
+#include "tuff/world/entity/item/experience_orb.hpp"
 #include "world/entity/internal.hpp"
 #include "tuff/simulation/entity_tick_pass.hpp"
 #include "tuff/world/entity/entity_event.hpp"

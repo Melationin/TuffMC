@@ -1,8 +1,9 @@
+#include "tuff/world/entity/mob/pathfinder_mob.hpp"
 #include "tuff/world/entity/ai/goal/common_goals.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/entity/ai/goal/target_goals.hpp"
 #include "tuff/world/entity/ai/util/random_pos.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/level/world.hpp"
 

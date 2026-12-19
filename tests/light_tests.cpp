@@ -1042,13 +1042,9 @@ settledChunk(LightService &service, int chunkX, int chunkZ) {
   merged->protocolReady = block->protocolReady && sky->protocolReady;
   const std::size_t skyIndex = static_cast<std::size_t>(LightLayer::Sky);
   for (std::size_t i = 0; i < merged->sections.size(); ++i) {
-    const LightSectionSnapshot *source =
-        i < sky->sections.size() ? sky->sections[i].get() : nullptr;
-    if (!source)
+    if (i >= sky->sections.size())
       continue;
-    auto section = std::make_shared<LightSectionSnapshot>(*merged->sections[i]);
-    section->layers[skyIndex] = source->layers[skyIndex];
-    merged->sections[i] = std::move(section);
+    merged->sections[i].layers[skyIndex] = sky->sections[i].layers[skyIndex];
   }
   return merged;
 }
@@ -1516,9 +1512,9 @@ std::string lightLayerSignature(
       << snapshot->minBlockSectionY << ',' << snapshot->blockSectionCount
       << ',' << snapshot->skyLightEnabled << ';';
   for (const auto &section : snapshot->sections) {
-    out << section->sectionY << ':' << section->empty << ':';
+    out << section.sectionY << ':' << section.empty << ':';
     for (LightLayer layer : {LightLayer::Block, LightLayer::Sky}) {
-      const auto &data = section->layers[static_cast<std::size_t>(layer)];
+      const auto &data = section.layers[static_cast<std::size_t>(layer)];
       out << static_cast<int>(data.storage()) << ','
           << static_cast<int>(data.uniformValue()) << ','
           << data.packedByteCount() << ',';
@@ -1740,11 +1736,11 @@ void splitLightWorkerParityAndIsolation() {
                   rightBlock->revision != 0 && rightSky->revision != 0,
               "main stores two independently revised layer views");
       for (const auto &section : rightBlock->sections)
-        require(section->layers[static_cast<std::size_t>(LightLayer::Sky)]
+        require(section.layers[static_cast<std::size_t>(LightLayer::Sky)]
                     .isMissing(),
                 "block view never retains a combined sky cell layer");
       for (const auto &section : rightSky->sections)
-        require(section->layers[static_cast<std::size_t>(LightLayer::Block)]
+        require(section.layers[static_cast<std::size_t>(LightLayer::Block)]
                     .isMissing(),
                 "sky view never retains a combined block cell layer");
     }

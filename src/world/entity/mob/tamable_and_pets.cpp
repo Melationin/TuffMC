@@ -1,4 +1,6 @@
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/overworld_monsters.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/entity/mob/tamable_and_pets.hpp"
 #include "tuff/world/entity/mob/tamable_and_pets.hpp"
 #include "tuff/world/entity/ai/goal/animal_goals.hpp"
 #include "tuff/world/entity/ai/goal/combat_goals.hpp"

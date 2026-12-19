@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/world/entity/mob/water_animal.hpp"
 /// @file aquatic_mobs.hpp
 /// @brief 26.1 主世界波次 O-2 水生生物：`AbstractFish` 家族（`AbstractSchoolingFish`、
 /// `Cod`、`Salmon`、`TropicalFish`、`Pufferfish`）、`Squid`、`GlowSquid` 与 `Guardian`。

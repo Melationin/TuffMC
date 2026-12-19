@@ -1,4 +1,4 @@
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/allay.hpp"
 #include "tuff/core/flat_hash_map.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/ai/control/smooth_swimming_move_control.hpp"

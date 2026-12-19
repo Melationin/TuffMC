@@ -100,12 +100,7 @@ LightSectionSnapshot *WorkingChunk::sectionForEdit(int sectionY) {
   if (index >= snapshot->sections.size())
     return nullptr;
   mutableLayerSnapshot(snapshot);
-  auto &slot = snapshot->sections[index];
-  if (!slot)
-    return nullptr;
-  if (slot.use_count() > 1)
-    slot = std::make_shared<LightSectionSnapshot>(*slot);
-  return const_cast<LightSectionSnapshot *>(slot.get());
+  return &snapshot->sections[index];
 }
 
 LightValues::LightValues() = default;
@@ -189,10 +184,11 @@ void LightValues::ensureMixed() {
 }
 
 bool LightEngineHost::hasChunkGeometry(std::uint64_t key) const {
-  const auto it = directChunks.find(key);
-  if (it == directChunks.end())
+  const auto it = workerChunks.find(key);
+  if (it == workerChunks.end() || !it->second.hasDirect)
     return false;
-  if (it->second.chunk != nullptr && !it->second.chunk->isInvalidated())
+  if (it->second.direct.chunk != nullptr &&
+      !it->second.direct.chunk->isInvalidated())
     return true;
   return directWorld.context != nullptr;
 }
@@ -269,16 +265,17 @@ LightEngineHost::lookupDirectSectionCache(std::uint64_t key,
   entry.fastPropsBuilt = false;
   entry.key = key;
   entry.sectionY = sectionY;
-  const auto metaIt = directChunks.find(key);
-  if (metaIt == directChunks.end()) {
+  const auto metaIt = workerChunks.find(key);
+  if (metaIt == workerChunks.end() || !metaIt->second.hasDirect) {
     entry.present = false;
     entry.view = LightSectionView{};
     return nullptr;
   }
-  if (metaIt->second.chunk && !metaIt->second.chunk->isInvalidated()) {
+  const DirectChunkMeta &meta = metaIt->second.direct;
+  if (meta.chunk && !meta.chunk->isInvalidated()) {
     LightSectionView view = sectionViewOfLiveChunk(
-        *metaIt->second.chunk, sectionY, minBlockSectionY, blockSectionCount);
-    if (!metaIt->second.chunk->isInvalidated()) {
+        *meta.chunk, sectionY, minBlockSectionY, blockSectionCount);
+    if (!meta.chunk->isInvalidated()) {
       entry.present = true;
       entry.view = std::move(view);
       return &entry;
@@ -291,8 +288,7 @@ LightEngineHost::lookupDirectSectionCache(std::uint64_t key,
   }
   entry.present = true;
   entry.view = directWorld.readSection(
-      directWorld.context, metaIt->second.chunkX, metaIt->second.chunkZ,
-      sectionY);
+      directWorld.context, meta.chunkX, meta.chunkZ, sectionY);
   return &entry;
 }
 
@@ -394,10 +390,11 @@ const std::shared_ptr<LightChunkSnapshot> &
 LightEngineHost::storedLayerSnapshot(LightLayer layer,
                                      std::uint64_t key) const {
   static const std::shared_ptr<LightChunkSnapshot> empty;
-  const auto &source =
-      layer == LightLayer::Block ? lastReadyBlock : lastReadySky;
-  const auto found = source.find(key);
-  return found == source.end() ? empty : found->second;
+  const auto found = workerChunks.find(key);
+  if (found == workerChunks.end())
+    return empty;
+  return layer == LightLayer::Block ? found->second.lastReadyBlock
+                                    : found->second.lastReadySky;
 }
 
 } // namespace tuff::light_internal

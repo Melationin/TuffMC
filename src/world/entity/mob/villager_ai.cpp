@@ -1,4 +1,4 @@
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/ai/util/random_pos.hpp"

@@ -1,7 +1,8 @@
+#include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/ai/brain/villager_schedule.hpp"
 
 #include "tuff/world/block/block.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <array>

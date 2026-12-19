@@ -1,4 +1,5 @@
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/entity/mob/flying_and_witch.hpp"
 #include "tuff/world/entity/mob/flying_and_witch.hpp"
 #include "tuff/world/entity/ai/goal/common_goals.hpp"
 #include "tuff/world/entity/ai/goal/target_goals.hpp"

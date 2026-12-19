@@ -1,8 +1,9 @@
 #pragma once
+#include "tuff/world/entity/mob/ageable_mob.hpp"
 /// @file bee.hpp
 /// @brief 26.1 蜜蜂实体（`minecraft:bee`），对齐原版 `net.minecraft.world.entity.animal.bee.Bee`。
 
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/mob/neutral_mob.hpp"
 
 #include <cstdint>

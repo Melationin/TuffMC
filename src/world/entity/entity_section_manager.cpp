@@ -1,7 +1,7 @@
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 
 #include <algorithm>
 #include <cmath>

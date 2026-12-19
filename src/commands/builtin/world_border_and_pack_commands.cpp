@@ -5,7 +5,7 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/block_transform.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/level/chunk_map.hpp"
 #include "tuff/world/level/datapack_state.hpp"

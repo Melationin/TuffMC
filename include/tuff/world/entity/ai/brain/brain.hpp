@@ -453,6 +453,9 @@ protected:
 class Brain {
 public:
   Brain();
+  ~Brain();
+  Brain(Brain &&) noexcept;
+  Brain &operator=(Brain &&) noexcept;
 
   void registerMemory(MemoryModuleType type);
   bool isMemoryRegistered(MemoryModuleType type) const noexcept;
@@ -466,10 +469,10 @@ public:
   std::optional<MemoryValue> getMemory(MemoryModuleType type) const;
 
   template <class T> std::optional<T> getMemoryAs(MemoryModuleType type) const {
-    const auto it = memories_.find(type);
-    if (it == memories_.end() || !it->second.hasValue())
+    const MemoryValue *val = findMemoryValue(type);
+    if (!val)
       return std::nullopt;
-    if (const T *ptr = std::get_if<T>(&it->second.value))
+    if (const T *ptr = std::get_if<T>(val))
       return *ptr;
     return std::nullopt;
   }
@@ -520,6 +523,8 @@ public:
   void stopAll(World &world, LivingEntity &body);
 
 private:
+  const MemoryValue *findMemoryValue(MemoryModuleType type) const noexcept;
+
   struct AddBehavior {
     Activity activity;
     int priority;

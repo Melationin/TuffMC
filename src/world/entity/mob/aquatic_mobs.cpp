@@ -1,4 +1,4 @@
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/aquatic_mobs.hpp"
 #include "tuff/world/entity/mob/aquatic_mobs.hpp"
 #include "tuff/world/entity/ai/control/smooth_swimming_move_control.hpp"
 #include "tuff/world/entity/ai/goal/animal_goals.hpp"

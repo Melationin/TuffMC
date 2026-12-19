@@ -1,3 +1,6 @@
+#include "tuff/world/entity/decoration/armor_stand.hpp"
+#include "tuff/world/entity/mob/overworld_monsters.hpp"
+#include "tuff/world/entity/vehicle/vehicle.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "world/block/blocks/mechanism_world_traits.hpp"
 #include "world/block/entity/container_world_traits.hpp"

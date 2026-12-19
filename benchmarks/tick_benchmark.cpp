@@ -232,7 +232,7 @@ static void fingerprint(World &w, int tick, int minX, int maxX, int minZ,
           target.add(snapshot->revision);
           const std::size_t index = static_cast<std::size_t>(type);
           for (const auto &section : snapshot->sections) {
-            const auto &layer = section->layers[index];
+            const auto &layer = section.layers[index];
             target.add(static_cast<std::uint64_t>(layer.storage()));
             target.add(layer.uniformValue());
             if (layer.isMixed())

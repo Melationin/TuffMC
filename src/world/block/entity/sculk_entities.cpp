@@ -1,9 +1,10 @@
+#include "tuff/world/entity/mob/warden.hpp"
 #include "tuff/world/block/entity/sculk_entities.hpp"
 #include "world/block/entity/sculk_entities_detail.hpp"
 
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/property.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/mob_effects.hpp"

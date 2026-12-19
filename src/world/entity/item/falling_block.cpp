@@ -1,3 +1,4 @@
+#include "tuff/world/entity/item/falling_block.hpp"
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/core/shapes.hpp"

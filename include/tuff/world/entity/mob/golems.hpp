@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/world/entity/mob/pathfinder_mob.hpp"
 /// @file golems.hpp
 /// @brief 26.1 主世界傀儡生物：`AbstractGolem`、`IronGolem`、`SnowGolem` 与 `CopperGolem`。
 ///

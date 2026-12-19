@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/ai/navigation/wall_climber_navigation.hpp"
 #include "tuff/world/entity/entity_codec.hpp"

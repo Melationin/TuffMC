@@ -1,3 +1,4 @@
+#include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/projectiles.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/world/entity/decorative_entities.hpp"

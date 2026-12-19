@@ -15,6 +15,8 @@
 #include <string_view>
 
 namespace tuff {
+
+Entity::~Entity() = default;
 namespace {
 
 #include "../loot/requires_correct_tool.inc"

@@ -1,4 +1,4 @@
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/happy_ghast.hpp"
 #include "tuff/world/entity/ai/control/smooth_swimming_move_control.hpp"
 #include "tuff/world/entity/ai/goal/common_goals.hpp"
 #include "tuff/world/entity/ai/navigation/path_navigation.hpp"

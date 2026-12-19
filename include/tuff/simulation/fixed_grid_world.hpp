@@ -2769,4 +2769,8 @@ template <std::size_t SizeX, std::size_t SizeZ>
 using FixedGridContainerTraits =
     sim::ContainerWorldTraits<FixedGridWorld<SizeX, SizeZ>>;
 
+
+extern template class FixedGridWorld<32, 32>;
+extern template class FixedGridWorld<64, 64>;
+
 } // namespace tuff

@@ -1,3 +1,4 @@
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/entity/mob/ender_dragon.hpp"
 
 #include "tuff/world/block/block.hpp"

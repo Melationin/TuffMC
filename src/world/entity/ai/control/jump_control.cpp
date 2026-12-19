@@ -1,5 +1,5 @@
 #include "tuff/world/entity/ai/control/jump_control.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 
 namespace tuff {
 

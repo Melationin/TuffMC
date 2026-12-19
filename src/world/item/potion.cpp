@@ -1,6 +1,6 @@
 #include "tuff/world/item/potion.hpp"
 #include "tuff/core/hash.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/item/item.hpp"
 
 #include <algorithm>

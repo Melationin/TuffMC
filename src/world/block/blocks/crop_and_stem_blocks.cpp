@@ -7,7 +7,7 @@
 
 #include "tuff/core/shapes.hpp"
 #include "tuff/simulation/blocks/crop_and_stem_core.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/mob/illagers.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"

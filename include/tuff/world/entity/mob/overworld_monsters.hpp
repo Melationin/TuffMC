@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/world/entity/mob/monster.hpp"
 /// @file overworld_monsters.hpp
 /// @brief 26.1 主世界波次 O-1 敌对怪物：`AbstractSkeleton` 家族（`Skeleton`、`Stray`、`Bogged`、`Parched`）
 /// 与 `Enderman`。

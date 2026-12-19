@@ -6,7 +6,7 @@
 #include "tuff/core/shapes.hpp"
 #include "tuff/simulation/blocks/dripstone_core.hpp"
 #include "tuff/world/block/copper_family.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 
 #include <algorithm>
 #include <array>

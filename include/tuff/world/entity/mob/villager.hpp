@@ -1,4 +1,6 @@
 #pragma once
+#include "tuff/world/entity/mob/overworld_monsters.hpp"
+#include "tuff/world/entity/mob/ageable_mob.hpp"
 /// @file villager.hpp
 /// @brief 26.1 村民与僵尸村民体系：`AbstractVillager`、`Villager`、`VillagerAi` 与 `ZombieVillager`。
 ///

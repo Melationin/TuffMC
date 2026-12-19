@@ -4,7 +4,7 @@
 ///
 /// 源码对照：`net.minecraft.world.entity.projectile.ShulkerBullet`。
 
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
 
 #include <array>

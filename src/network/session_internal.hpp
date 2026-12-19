@@ -1,4 +1,7 @@
 #pragma once
+namespace tuff { class AbstractChestedHorse; }
+#include <mutex>
+#include <parallel_hashmap/phmap.h>
 // 协议会话子系统内部辅助工具：封装物品支持过滤、台阶替换判定、NBT/UUID 编解码、
 // 区块区段坐标打包、fastutil 风格区段变更集、LpVec3 向量压缩以及方块标签包替换。
 #include "tuff/network/session.hpp"
@@ -333,3 +336,16 @@ inline Bytes replaceBlockTagPacket(const Bytes &original, const ProtocolData &da
 } // namespace session_internal
 using namespace session_internal;
 } // namespace tuff::net
+
+namespace tuff::net::session_detail {
+
+inline constexpr int kCursorBundleSelection = -1;
+
+std::mutex &peerRegistryMutex();
+phmap::flat_hash_map<World *, std::vector<Session *>> &peerRegistryMap();
+std::pair<std::string, std::vector<std::string>>
+buildDeathMessage(const DamageSource &source, const ServerPlayer &victim,
+                  const World &world);
+int mountChestSlotCount(const AbstractChestedHorse *horse);
+
+} // namespace tuff::net::session_detail

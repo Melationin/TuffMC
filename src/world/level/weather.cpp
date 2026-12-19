@@ -1,7 +1,7 @@
 #include "world/level/internal.hpp"
 
 #include "tuff/core/shapes.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/mob/equine.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"

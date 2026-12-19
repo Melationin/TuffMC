@@ -2,7 +2,7 @@
 // 红石实现模块内部共享辅助工具：集中提供 `src/redstone/*.cpp` 通用的红石粉连接常量、
 // 方向表/旋转、快速位域属性读取及掉落拆除辅助函数，避免在各子模块中重复样板代码。
 
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/block/redstone.hpp"
 
 #include <array>

@@ -1,3 +1,5 @@
+#include "tuff/world/entity/mob/golems.hpp"
+#include "tuff/world/entity/mob/wither.hpp"
 // 红石机关 / 容器 / 杂项家族：`Observer`、`Tnt`、`PistonHead`、`PistonBase` 挂钩、
 // `RedstoneLamp`、`NoteBlock`、`DaylightDetector`、`Composter`、`LightningRod`、
 // `TripWireHook`、`NetherPortal`、`CarvedPumpkin`、`DriedGhast`、`RedstoneOre`、
@@ -19,8 +21,8 @@
 #include "tuff/world/block/rail.hpp"
 #include "tuff/world/block/random_tick.hpp"
 #include "tuff/world/block/redstone.hpp"
-#include "tuff/world/entity/entity.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/entity_base.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
 #include "tuff/world/item/item.hpp"

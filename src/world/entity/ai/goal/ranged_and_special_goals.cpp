@@ -1,8 +1,9 @@
+#include "tuff/world/entity/mob/pathfinder_mob.hpp"
 #include "tuff/world/entity/ai/goal/ranged_and_special_goals.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/ai/navigation/ground_path_navigation.hpp"
 #include "tuff/world/entity/ai/util/random_pos.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/level/world.hpp"
 

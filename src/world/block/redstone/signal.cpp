@@ -1,10 +1,11 @@
+#include "tuff/world/entity/vehicle/minecart.hpp"
 #include "world/block/redstone/internal.hpp"
 #include "world/gameplay_bindings.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
 #include "tuff/simulation/redstone_core_pack.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 
 namespace tuff {
 namespace {

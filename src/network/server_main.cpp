@@ -1,3 +1,8 @@
+#include "tuff/world/item/item.hpp"
+#include "tuff/world/entity/decoration/armor_stand.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/item/experience_orb.hpp"
+#include "tuff/world/entity/vehicles.hpp"
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -19,7 +24,7 @@
 #include "tuff/world/level/datapack_state.hpp"
 #include "tuff/world/level/dimension.hpp"
 #include "tuff/world/level/world_border.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/chunk/litematic.hpp"
 #include "tuff/world/chunk/region.hpp"

@@ -1,7 +1,7 @@
 #include "tuff/world/level/raid.hpp"
 
 #include "tuff/world/block/block.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/mob/illagers.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/level/poi.hpp"

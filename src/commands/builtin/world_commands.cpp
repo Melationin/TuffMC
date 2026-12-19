@@ -7,7 +7,7 @@
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/chunk/chunk_section.hpp"
 #include "tuff/world/chunk/storage.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/recipe.hpp"
 #include "tuff/world/level/dimension.hpp"

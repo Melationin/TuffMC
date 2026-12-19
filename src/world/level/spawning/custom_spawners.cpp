@@ -1,3 +1,7 @@
+#include "tuff/world/entity/mob/npc.hpp"
+#include "tuff/world/entity/mob/illagers.hpp"
+#include "tuff/world/entity/mob/overworld_monsters.hpp"
+#include "tuff/world/entity/mob/tamable_and_pets.hpp"
 // S-5：26.1 主世界 CustomSpawner 与 World::tickCustomSpawners 实现。
 // 逐条对照（只读 26.1 Java 源码）：
 //   * world/entity/npc/wanderingtrader/WanderingTraderSpawner.java
@@ -12,8 +16,8 @@
 #include "tuff/world/level/spawning/custom_spawners.hpp"
 
 #include "tuff/world/level/world.hpp"
-#include "tuff/world/entity/entity.hpp"
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/entity_base.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/level/poi.hpp"
 #include "tuff/core/shapes.hpp"

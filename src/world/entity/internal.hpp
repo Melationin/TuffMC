@@ -1,7 +1,7 @@
 #pragma once
 // 实体子系统内部辅助工具：封装流体判断、UUID 生成、爆炸射线步长、AABB/体素碰撞、
 // 支撑判定及区块区段空间索引等共用实现细节，避免在多个实体实现文件间重复代码。
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/simulation/collision_kernel.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"

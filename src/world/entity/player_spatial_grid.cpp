@@ -1,6 +1,6 @@
 #include "tuff/world/entity/player_spatial_grid.hpp"
 
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 
 #include <algorithm>
 #include <cmath>

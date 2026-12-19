@@ -1,8 +1,9 @@
 #pragma once
+#include "tuff/world/entity/mob/ageable_mob.hpp"
 /// @file tadpole_and_nautilus.hpp
 /// @brief 26.1 蝌蚪（`minecraft:tadpole`）与鹦鹉螺/僵尸鹦鹉螺（`AbstractNautilus`、`ZombieNautilus`）。
 
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/entity/mob/water_animal.hpp"
 
 #include <cstdint>

@@ -3,7 +3,7 @@
 /// @brief 定义 26.1 展示实体家族（`DisplayEntity`、`BlockDisplayEntity`、`ItemDisplayEntity`、`TextDisplayEntity`）
 /// 以及 `InteractionEntity`、`MarkerEntity`、`MannequinEntity`、`OminousItemSpawnerEntity`。
 
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 
 #include <cstdint>
 #include <optional>

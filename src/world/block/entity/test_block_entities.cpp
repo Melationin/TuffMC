@@ -3,7 +3,7 @@
 #include "tuff/core/codec.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/block_transform.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <algorithm>

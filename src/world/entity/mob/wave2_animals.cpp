@@ -1,4 +1,5 @@
-#include "tuff/world/entity/mob.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/entity/mob/wave2_animals.hpp"
 #include "tuff/world/entity/mob/wave2_animals.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/ai/goal/animal_goals.hpp"

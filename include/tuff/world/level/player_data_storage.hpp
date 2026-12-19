@@ -6,7 +6,8 @@
 /// 本头文件位于 `tuff_core`，严禁引入任何 `tuff/network/*` 头文件。
 
 #include "tuff/core/nbt.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
+#include "tuff/world/entity/player.hpp"
 #include "tuff/world/storage/world_layout.hpp"
 
 #include <array>

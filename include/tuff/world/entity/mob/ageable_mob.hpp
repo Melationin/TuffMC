@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/world/entity/mob/pathfinder_mob.hpp"
 /// @file ageable_mob.hpp
 /// @brief 定义可成长生物体系（`AgeableMob`、`Animal`、`CatOcelot`）。
 

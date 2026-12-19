@@ -1,6 +1,6 @@
 #include "tuff/world/level/world.hpp"
 
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 namespace tuff {

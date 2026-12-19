@@ -6,7 +6,7 @@
 #include "tuff/simulation/blocks/plant_and_flora_core.hpp"
 #include "tuff/world/block/bonemeal.hpp"
 #include "tuff/world/block/random_tick.hpp"
-#include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/vehicle/boat.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"

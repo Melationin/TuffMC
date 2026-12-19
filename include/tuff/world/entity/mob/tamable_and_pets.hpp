@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/world/entity/mob/livestock.hpp"
 /// @file tamable_and_pets.hpp
 /// @brief 26.1 主世界波次 O-3 驯服生物、宠物与特殊动物：`TamableAnimal`、驯服相关 AI 目标、
 /// `Wolf`、`Cat`、`Ocelot` 与 `Rabbit`（含 `RabbitJumpControl` / `RabbitMoveControl`）。

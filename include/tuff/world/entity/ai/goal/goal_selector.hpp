@@ -20,7 +20,10 @@ class GoalSelector {
 public:
   static constexpr std::size_t kFlagCount = 4;
 
-  GoalSelector() = default;
+  GoalSelector();
+  ~GoalSelector();
+  GoalSelector(GoalSelector &&) noexcept;
+  GoalSelector &operator=(GoalSelector &&) noexcept;
 
   void addGoal(int priority, std::unique_ptr<Goal> goal);
 
