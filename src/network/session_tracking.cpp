@@ -355,6 +355,24 @@ bool Session::chunkVisible(std::pair<int, int> chunk) const {
                                    effectiveViewDistance_, chunk.first,
                                    chunk.second);
 }
+bool Session::isChunkOnTrackedBorder(int chunkX, int chunkZ) const {
+  // Matches 26.1 ChunkMap.isChunkOnTrackedBorder (ChunkMap.java:234-248):
+  // true iff this chunk is tracked by the player and at least one of its 8
+  // neighbors is not tracked. Vanilla ChunkHolder.broadcastChanges sends
+  // ClientboundLightUpdatePacket only to borderPlayers (ChunkHolder.java:178-189)
+  // because interior chunks recompute light locally from block update packets.
+  if (!sentChunks_.contains(packChunkPosKey(chunkX, chunkZ)))
+    return false;
+  for (int dx = -1; dx <= 1; ++dx) {
+    for (int dz = -1; dz <= 1; ++dz) {
+      if ((dx != 0 || dz != 0) &&
+          !sentChunks_.contains(packChunkPosKey(chunkX + dx, chunkZ + dz))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 void Session::queuePendingChunk(std::pair<int, int> chunk) {
   const std::uint64_t key = packChunkPosKey(chunk.first, chunk.second);
   if (sentChunks_.contains(key) || !availableChunks_.contains(key) ||
@@ -602,6 +620,16 @@ void Session::lightPublished(
           snapshot->chunkX != previous->second.chunkX ||
           snapshot->chunkZ != previous->second.chunkZ)
         throw ProtocolError("stale light layer lifecycle reached the session");
+      // Matches 26.1 ChunkHolder.broadcastChanges (ChunkHolder.java:178-189) &
+      // ChunkMap.getPlayers(pos, /*borderOnly=*/true) (ChunkMap.java:1116-1127):
+      // dynamic light updates are only broadcast for chunks on the player's
+      // tracked border; interior chunks rely on client-side light recalculation
+      // triggered by block update packets. Still advance the tracked revision so
+      // a chunk that later becomes a border chunk sends a minimal delta.
+      if (!isChunkOnTrackedBorder(chunk.first, chunk.second)) {
+        previous->second = lightLayerVersion(*snapshot);
+        return;
+      }
       update = snapshot->deltaBaseRevision == previous->second.revision
                    ? prepareLayerLightUpdate(snapshot, *snapshot->layer,
                                              &previous->second)

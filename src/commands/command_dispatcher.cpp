@@ -739,7 +739,8 @@ bool parseArgumentInto(const Node &node, StringReader &reader,
             reader.string().substr(start, reader.cursor() - start));
     break;
   }
-  case Node::ArgumentKind::Resource: {
+  case Node::ArgumentKind::Resource:
+  case Node::ArgumentKind::LootTable: {
     auto id = reader.readIdentifier(&err);
     if (!id)
       return false;
@@ -755,7 +756,8 @@ bool parseArgumentInto(const Node &node, StringReader &reader,
     ctx.setStringCompat(node.name, *id);
     break;
   }
-  case Node::ArgumentKind::ResourceOrTag: {
+  case Node::ArgumentKind::ResourceOrTag:
+  case Node::ArgumentKind::ResourceOrTagKey: {
     bool isTag = false;
     if (reader.canRead() && reader.peek() == '#') {
       isTag = true;
@@ -1104,7 +1106,9 @@ std::vector<std::string> defaultSuggestionsForArgument(const Node &node,
     return {"*", "@a", "@e", "@p", "@s"};
   case Node::ArgumentKind::Resource:
   case Node::ArgumentKind::ResourceOrTag:
-  case Node::ArgumentKind::ResourceKey: {
+  case Node::ArgumentKind::ResourceOrTagKey:
+  case Node::ArgumentKind::ResourceKey:
+  case Node::ArgumentKind::LootTable: {
     std::vector<std::string> out;
     out.reserve(node.resourceValues.size());
     for (const auto &[k, _] : node.resourceValues)

@@ -30,6 +30,7 @@
 #include "tuff/world/chunk/region.hpp"
 #include "tuff/core/asset_locator.hpp"
 #include "tuff/network/session.hpp"
+#include "tuff/network/tick_pacing.hpp"
 #include "tuff/network/outbox.hpp"
 #include "tuff/network/player_list_store.hpp"
 #include "tuff/network/progression_sync.hpp"
@@ -2718,6 +2719,13 @@ int runServer(int argc, char **argv) {
     Socket listener(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (listener.get() == invalidSocket)
       throw ProtocolError("socket failed");
+#ifndef _WIN32
+    {
+      int reuse = 1;
+      ::setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &reuse,
+                   sizeof(reuse));
+    }
+#endif
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(static_cast<std::uint16_t>(port));
@@ -5333,8 +5341,7 @@ int runServer(int argc, char **argv) {
     std::int64_t tickCount = 0;
     std::uint64_t tickStateRevision = tickRate.stateRevision();
     std::uint64_t tickStepRevision = tickRate.stepRevision();
-    auto nextTick =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    tuff::net::TickPacingClock tickClock(std::chrono::steady_clock::now());
     // Matches 26.1 MinecraftServer.computeNextAutosaveInterval (MinecraftServer.java:1064-1075):
     // compute in float and truncate via static_cast<int> before clamping to >= 100 ticks.
     auto computeNextAutosaveInterval = [&]() -> int {
@@ -5374,7 +5381,7 @@ int runServer(int argc, char **argv) {
     ConsoleInput console(consoleEnabled);
     ServerWatchdog watchdog(watchdogMaxTickTimeMs, serverDir,
                             serverLogger.get());
-    watchdog.start(nextTick);
+    watchdog.start(tickClock.nextTick());
     if (consoleEnabled && !dedicatedMode)
       std::cout << "CONSOLE ready: type /tick ... (stop to shut down)"
                 << std::endl;
@@ -5473,19 +5480,8 @@ int runServer(int argc, char **argv) {
           pollConns.push_back(c);
         }
       }
-      int timeoutMs = 0;
-      // A sprinting server polls without waiting, like MinecraftServer.run:
-      // the loop must spin as fast as it can instead of pacing to the tick rate.
-      // When not sprinting, sleep at most until nextTick (capped at 5 ms for
-      // console/accept responsiveness) so /tick rate > 200 TPS is not throttled.
-      if (!tickRate.isSprinting()) {
-        const auto remainingMs =
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                nextTick - std::chrono::steady_clock::now())
-                .count();
-        timeoutMs =
-            static_cast<int>(std::clamp<std::int64_t>(remainingMs, 0, 5));
-      }
+      const int timeoutMs = tickClock.pollTimeoutMs(
+          std::chrono::steady_clock::now(), tickRate.isSprinting());
       watchdog.beginSocketWait();
 #ifdef _WIN32
       int pollResult = WSAPoll(pollFds.data(),
@@ -5494,7 +5490,7 @@ int runServer(int argc, char **argv) {
       int pollResult = ::poll(pollFds.data(),
                               static_cast<nfds_t>(pollFds.size()), timeoutMs);
 #endif
-      watchdog.endSocketWait(nextTick, ticks,
+      watchdog.endSocketWait(tickClock.nextTick(), ticks,
                              static_cast<int>(connections.size()),
                              static_cast<double>(tickRate.nanosecondsPerTick()) /
                                  1.0e6);
@@ -5814,9 +5810,8 @@ int runServer(int argc, char **argv) {
         tickStepRevision = tickRate.stepRevision();
         const auto targetInterval =
             std::chrono::nanoseconds(tickRate.nanosecondsPerTick());
-        if (stateChanged && !tickRate.isSprinting() &&
-            nextTick - now > targetInterval)
-          nextTick = now + targetInterval;
+        if (stateChanged && !tickRate.isSprinting())
+          tickClock.onTickRateChanged(now, targetInterval);
         if (stateChanged) {
           // Matches 26.1 MinecraftServer.onTickRateChanged (MinecraftServer.java:1077-1082):
           // shorten remaining autosave countdown whenever a lower tick rate reduces the interval.
@@ -5836,17 +5831,33 @@ int runServer(int argc, char **argv) {
       // Sync command-driven /tick rate|freeze|step updates before tickRate.tick()
       // decrements the step budget, matching vanilla ServerTickRateManager.
       syncTickState();
-      // MinecraftServer.run: a sprinting iteration ticks immediately and
-      // restarts the scheduler clock; otherwise the loop waits for the current
-      // tick rate.
+      // Matches 26.1 MinecraftServer.runServer (MinecraftServer.java:764-789):
+      // a sprinting iteration ticks immediately and resets both nextTick and
+      // lastOverloadWarning; otherwise advance nextTick by one tick interval
+      // so slow spikes accumulate catch-up debt (average 20 TPS) and only skip
+      // ahead when > (1s + 20 * tickNanos) behind after the warning cooldown.
       bool sprintingThisIteration = false;
       if (tickRate.isSprinting() && tickRate.checkShouldSprintThisTick(now)) {
         sprintingThisIteration = true;
-        nextTick = now;
+        tickClock.onSprintTick(now);
       }
-      if (now >= nextTick) {
+      if (tickClock.isTickDue(now)) {
         const auto tickStart = now;
-        watchdog.beginTick(tickStart, nextTick, ticks,
+        if (!sprintingThisIteration) {
+          const auto pace = tickClock.onNormalTickStart(
+              now, std::chrono::nanoseconds(tickRate.nanosecondsPerTick()));
+          if (pace.overloaded) {
+            const std::string warnMsg =
+                "Can't keep up! Is the server overloaded? Running " +
+                std::to_string(pace.behindMs) + "ms or " +
+                std::to_string(pace.behindTicks) + " ticks behind";
+            if (serverLogger)
+              serverLogger->warn("Server thread", warnMsg);
+            else
+              std::cout << warnMsg << std::endl;
+          }
+        }
+        watchdog.beginTick(tickStart, tickClock.nextTick(), ticks,
                            static_cast<int>(connections.size()),
                            static_cast<double>(tickRate.nanosecondsPerTick()) /
                                1.0e6);
@@ -5888,13 +5899,8 @@ int runServer(int argc, char **argv) {
             }
             if (countPlayPlayers() > 0)
               emptyTicks = 0;
-            const auto tickEnd = std::chrono::steady_clock::now();
-            nextTick += std::chrono::nanoseconds(tickRate.nanosecondsPerTick());
-            if (tickEnd - nextTick > std::chrono::seconds(1))
-              nextTick = tickEnd +
-                         std::chrono::nanoseconds(tickRate.nanosecondsPerTick());
             watchdog.endTick(
-                nextTick, ticks, static_cast<int>(connections.size()),
+                tickClock.nextTick(), ticks, static_cast<int>(connections.size()),
                 static_cast<double>(tickRate.nanosecondsPerTick()) / 1.0e6);
           }
         } else {
@@ -6063,13 +6069,8 @@ int runServer(int argc, char **argv) {
                     << tickRate.tickrate()
                     << (tickRate.isFrozen() ? " frozen" : "")
                     << std::endl;
-        if (!sprintingThisIteration) {
-          nextTick += std::chrono::nanoseconds(tickRate.nanosecondsPerTick());
-          if (tickEnd - nextTick > std::chrono::seconds(1))
-            nextTick =
-                tickEnd + std::chrono::nanoseconds(tickRate.nanosecondsPerTick());
-        }
-        watchdog.endTick(nextTick, ticks, static_cast<int>(connections.size()),
+        watchdog.endTick(tickClock.nextTick(), ticks,
+                         static_cast<int>(connections.size()),
                          static_cast<double>(tickRate.nanosecondsPerTick()) /
                              1.0e6);
         }

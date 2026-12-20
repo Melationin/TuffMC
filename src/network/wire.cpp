@@ -549,8 +549,12 @@ Bytes encodeCommandTree(const tuff::command::Node &root,
       flags |= kFlagRedirect;
     if (hasCustomSuggestions)
       flags |= kFlagCustomSuggestions;
-    if (node->restricted())
-      flags |= kFlagRestricted;
+    if (node->requirement) {
+      tuff::command::Source noPerm;
+      noPerm.permissionLevel = 0;
+      if (!node->requirement(noPerm))
+        flags |= kFlagRestricted;
+    }
     out.u8(flags);
     out.varInt(static_cast<std::int32_t>(childIds.size()));
     for (int childId : childIds)
@@ -753,6 +757,10 @@ Bytes encodeCommandTree(const tuff::command::Node &root,
         out.varInt(44); // minecraft:resource_or_tag
         out.string(node->resourceRegistry);
         break;
+      case AK::ResourceOrTagKey:
+        out.varInt(45); // minecraft:resource_or_tag_key
+        out.string(node->resourceRegistry);
+        break;
       case AK::Resource:
         out.varInt(46); // minecraft:resource
         out.string(node->resourceRegistry);
@@ -766,6 +774,9 @@ Bytes encodeCommandTree(const tuff::command::Node &root,
         break;
       case AK::TemplateRotation:
         out.varInt(50); // minecraft:template_rotation
+        break;
+      case AK::LootTable:
+        out.varInt(52); // minecraft:loot_table
         break;
       case AK::Uuid:
         out.varInt(56); // minecraft:uuid

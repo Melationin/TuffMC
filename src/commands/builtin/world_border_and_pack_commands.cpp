@@ -2524,7 +2524,7 @@ void registerLocateCommand(Dispatcher &dispatcher) {
           .requiresPermission(2)
           .then(literal("structure")
                     .then(argument("structure",
-                                   Node::ArgumentKind::ResourceOrTag)
+                                   Node::ArgumentKind::ResourceOrTagKey)
                               .registry("minecraft:worldgen/structure")
                               .executes([](const Context &ctx, Source &src,
                                            const CommandContext &cmd) {

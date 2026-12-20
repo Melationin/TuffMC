@@ -1,4 +1,5 @@
 #include "tuff/network/session.hpp"
+#include "tuff/network/tick_pacing.hpp"
 #include "tuff/core/hash.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
@@ -1115,6 +1116,136 @@ void immediateChunkSendThenLightUpdateAndForgetSkip(const ProtocolData &data) {
           "subsequent edit after initial light_update emits incremental delta");
 }
 
+void interiorChunkSkipsLightUpdateBorderSends(const ProtocolData &data) {
+  World world;
+  // 5x5 grid with viewDistance=3 so all 25 chunks are sent; (0,0) and its
+  // immediate cardinal neighbors are interior, while (2,0) is on the tracked
+  // border because (3,0) is not sent.
+  for (int cx = -2; cx <= 2; ++cx)
+    for (int cz = -2; cz <= 2; ++cz)
+      world.loadChunk(cx, cz);
+  world.enableLighting(LightWorkerOptions{1000, 4096, false, true});
+  auto *service = world.lightService();
+  require(service && service->waitIdleForTesting(),
+          "5x5 initial light batch completes");
+  service->drainPublished();
+
+  ServerOptions options;
+  for (int cx = -2; cx <= 2; ++cx)
+    for (int cz = -2; cz <= 2; ++cz)
+      options.chunks.push_back({cx, cz});
+  options.spawn = {8.5, 70, 8.5};
+  options.viewDistance = 3;
+  options.unlimitedNetwork = true;
+  options.sendChunksBeforeLightReady = false;
+  Session session(world, data, options);
+  world.observers().lightPublicationObserver =
+      [&](std::shared_ptr<const LightChunkSnapshot> snapshot) {
+        session.lightPublished(std::move(snapshot));
+      };
+  (void)join(session, data);
+  (void)drain(session);
+
+  // Dynamic light edit deep in interior chunk (0,0): affects (0,0) and at most
+  // (±1,0)/(0,±1), all of which have all 8 neighbors in sentChunks_. Vanilla
+  // ChunkHolder.broadcastChanges (borderOnly=true) emits ZERO light_update here.
+  require(world.setBlock({8, 8, 8},
+                         Blocks::REDSTONE_LAMP.defaultState().with("lit", "true")),
+          "interior light source placed");
+  require(service->waitIdleForTesting(), "interior light batch completes");
+  world.tick();
+  const int lightId = data.packet("play", "clientbound", "light_update");
+  auto interiorPackets = drain(session);
+  require(packetOf(interiorPackets, lightId).empty(),
+          "interior chunks do not emit light_update (vanilla borderOnly=true)");
+
+  // Dynamic light edit in tracked border chunk (2,0): (3,0) is not tracked, so
+  // (2,0) IS on the tracked border and MUST emit light_update.
+  require(world.setBlock({36, 8, 8},
+                         Blocks::REDSTONE_LAMP.defaultState().with("lit", "true")),
+          "border light source placed");
+  require(service->waitIdleForTesting(), "border light batch completes");
+  world.tick();
+  auto borderPackets = drain(session);
+  bool sawBorder20 = false;
+  for (const auto &body : borderPackets) {
+    Reader r(body);
+    if (r.varInt() == lightId) {
+      const int cx = r.varInt();
+      const int cz = r.varInt();
+      require(cx == 2 || cx == -2 || cz == 2 || cz == -2,
+              "only border chunks emit light_update");
+      if (cx == 2 && cz == 0)
+        sawBorder20 = true;
+    }
+  }
+  require(sawBorder20, "tracked border chunk (2,0) emits light_update");
+}
+
+void tickPacingCatchUpAndOverload() {
+  using Clock = TickPacingClock::Clock;
+  using namespace std::chrono;
+  constexpr auto kTick = milliseconds(50);
+  const auto t0 = Clock::time_point{};
+  TickPacingClock pacing(t0);
+
+  // Simulate a 10-tick world-eater heartbeat: 1 spike tick of 200ms followed by
+  // 9 fast ticks of 25ms (total work = 425ms <= 500ms budget). Vanilla catch-up
+  // must run ticks 2..7 back-to-back without sleeping and finish all 10 ticks
+  // at exactly 500ms (exact 20.0 TPS average) with zero overload skips.
+  auto now = t0;
+  for (int i = 0; i < 10; ++i) {
+    if (!pacing.isTickDue(now)) {
+      require(pacing.pollTimeoutMs(now, false) >= 0,
+              "pollTimeoutMs is non-negative when ahead");
+      now = pacing.nextTick();
+    } else {
+      require(pacing.pollTimeoutMs(now, false) == 0,
+              "pollTimeoutMs is 0 during catch-up");
+    }
+    const auto step = pacing.onNormalTickStart(now, kTick);
+    require(!step.overloaded, "200ms spike must NOT trigger overload skip");
+    now += (i == 0 ? milliseconds(200) : milliseconds(25));
+  }
+  // Tick 10 started at 450ms (deadline 450ms) and ended at 475ms; nextTick is
+  // 500ms -> exact 20.0 TPS average with zero dropped ticks!
+  require(pacing.nextTick() == t0 + milliseconds(500),
+          "10-tick cycle with 200ms spike catches up to exact 500ms deadline");
+  require(now == t0 + milliseconds(475),
+          "fast ticks after spike catch up cleanly inside 500ms budget");
+
+  // Sustained overload: after > 15s cooldown (10s + 100*50ms = 15s), falling
+  // > 2.0s (1s + 20*50ms) behind triggers vanilla overload skip, preserving
+  // sub-tick remainder, and enforces the 15s cooldown before skipping again.
+  auto t = t0;
+  TickPacingClock overloadedClock(t);
+  // Advance 300 normal ticks (15.0s) so nextTick - lastOverloadWarning == 15s.
+  for (int i = 0; i < 300; ++i) {
+    const auto s = overloadedClock.onNormalTickStart(t, kTick);
+    require(!s.overloaded, "normal ticks never trigger overload");
+    t += kTick;
+  }
+  // Now stall 2,130 ms (42 ticks + 30ms remainder behind nextTick).
+  const auto stalledNow = t + milliseconds(2130);
+  const auto skip = overloadedClock.onNormalTickStart(stalledNow, kTick);
+  require(skip.overloaded && skip.behindTicks == 42 && skip.behindMs == 2130,
+          "overload skip triggers above 2000ms with exact tick/ms count");
+  // nextTick advanced by 42*50ms + 50ms = 2150ms, preserving the 30ms phase!
+  require(overloadedClock.nextTick() == t + milliseconds(2150),
+          "overload skip preserves sub-tick remainder");
+
+  // Immediate second stall within 15s cooldown must NOT trigger another skip.
+  const auto secondStall = overloadedClock.nextTick() + milliseconds(2500);
+  const auto noSkip = overloadedClock.onNormalTickStart(secondStall, kTick);
+  require(!noSkip.overloaded, "overload warning cooldown prevents rapid skips");
+
+  // Sprint tick resets both nextTick and lastOverloadWarning.
+  overloadedClock.onSprintTick(secondStall);
+  require(overloadedClock.nextTick() == secondStall &&
+              overloadedClock.lastOverloadWarning() == secondStall,
+          "sprint tick resets nextTick and overload warning anchor");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1134,6 +1265,8 @@ int main(int argc, char **argv) {
     unpublishedLightDefersJoin(data);
     unknownOpticsRemainUnpublished(data);
     immediateChunkSendThenLightUpdateAndForgetSkip(data);
+    interiorChunkSkipsLightUpdateBorderSends(data);
+    tickPacingCatchUpAndOverload();
     lightBackpressure(data);
     if (const char *path = std::getenv("TUFF_PLAY_FIXTURE")) {
       std::ofstream file(path, std::ios::binary);

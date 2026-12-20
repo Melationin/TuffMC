@@ -1558,7 +1558,8 @@ bool canParseArgumentNode(const Node &node, StringReader &reader,
       return false;
     break;
   case Node::ArgumentKind::Resource:
-  case Node::ArgumentKind::ResourceKey: {
+  case Node::ArgumentKind::ResourceKey:
+  case Node::ArgumentKind::LootTable: {
     auto id = reader.readIdentifier(&err);
     if (!id)
       return false;
@@ -1568,7 +1569,8 @@ bool canParseArgumentNode(const Node &node, StringReader &reader,
     }
     break;
   }
-  case Node::ArgumentKind::ResourceOrTag: {
+  case Node::ArgumentKind::ResourceOrTag:
+  case Node::ArgumentKind::ResourceOrTagKey: {
     bool isTag = false;
     if (reader.canRead() && reader.peek() == '#') {
       isTag = true;

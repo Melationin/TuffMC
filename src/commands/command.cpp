@@ -1381,8 +1381,7 @@ Builder attachLootSources(Builder builder, LootTargetKind targetKind) {
 
   builder.then(
       literal("loot").then(
-          argument("loot_table", Node::ArgumentKind::Resource)
-              .registry("minecraft:loot_table")
+          argument("loot_table", Node::ArgumentKind::LootTable)
               .executes(makeExec(LootSourceKind::LootTable,
                                  LootToolMode::None))));
 
@@ -1407,8 +1406,7 @@ Builder attachLootSources(Builder builder, LootTargetKind targetKind) {
 
   builder.then(
       literal("fish").then(
-          argument("loot_table", Node::ArgumentKind::Resource)
-              .registry("minecraft:loot_table")
+          argument("loot_table", Node::ArgumentKind::LootTable)
               .then(argument("pos", Node::ArgumentKind::BlockPos)
                         .executes(makeExec(LootSourceKind::Fish,
                                            LootToolMode::None))

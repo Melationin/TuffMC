@@ -500,6 +500,7 @@ private:
   void refreshChunkView(bool force = false);
   void sendChunkBatch();
   bool chunkVisible(std::pair<int, int>) const;
+  bool isChunkOnTrackedBorder(int chunkX, int chunkZ) const;
   void queuePendingChunk(std::pair<int, int>);
   void expireChunk(std::pair<int, int>);
   bool hasChunk(Pos) const;
