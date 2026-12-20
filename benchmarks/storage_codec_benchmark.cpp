@@ -684,7 +684,7 @@ struct ChunkFixture {
   nbt::RootTag parsedTerrainRoot;
 
   // Incremental patch-save inputs
-  std::vector<terrain::CompactBlockEdit> blockEdits;
+  std::vector<terrain::SectionBlockPatchEntry> sectionPatches;
   terrain::TickListPatch tickPatch;
   std::vector<nbt::Tag> blockEntityTags;
   terrain::ChunkLightPatch lightPatch;
@@ -882,20 +882,22 @@ void populateChunkPois(ChunkFixture &fix) {
   fix.lz4PoiBytes = region::compressLz4BlockStream(fix.rawPoiBytes);
 }
 
-std::vector<terrain::CompactBlockEdit> buildCompactEditsForChunk(
+std::vector<terrain::SectionBlockPatchEntry> buildSectionPatchesForChunk(
     const worldgen::ProtoChunk &proto, const SupportedPalette &pal) {
-  std::vector<terrain::CompactBlockEdit> edits;
-  edits.reserve(64);
+  std::vector<terrain::SectionBlockPatchEntry> patches;
+  patches.reserve(4);
   // 16 edits across each of 4 sections: 0, 1, 2, 3
   for (int secIdx = 0; secIdx < 4; ++secIdx) {
-    const std::int8_t secY = static_cast<std::int8_t>(secIdx);
+    const int secY = secIdx;
     const int baseY = secY * 16;
+    const int storageIdx = secY - proto.minSectionY();
+    BlockPalettedContainer blocks = proto.section(storageIdx).blocks.clone();
     for (int j = 0; j < 16; ++j) {
       const int lx = (j * 3 + secIdx) & 15;
       const int ly = (j * 5 + 3) & 15;
       const int lz = (j * 7 + 2) & 15;
-      const std::uint16_t localIndex =
-          static_cast<std::uint16_t>((ly << 8) | (lz << 4) | lx);
+      const std::size_t localIndex =
+          static_cast<std::size_t>((ly << 8) | (lz << 4) | lx);
       const BlockState existing = proto.getBlockState(lx, baseY + ly, lz);
       BlockState replacement = pal.supportedAlternatives[0];
       for (const BlockState &cand : pal.supportedAlternatives) {
@@ -904,10 +906,11 @@ std::vector<terrain::CompactBlockEdit> buildCompactEditsForChunk(
           break;
         }
       }
-      edits.push_back(terrain::CompactBlockEdit{secY, localIndex, replacement.id()});
+      blocks.set(localIndex, replacement.id(), true);
     }
+    patches.push_back(terrain::SectionBlockPatchEntry{secY, std::move(blocks)});
   }
-  return edits;
+  return patches;
 }
 
 BenchmarkCorpus buildCorpus(const Options &opts, const SupportedPalette &pal) {
@@ -986,7 +989,7 @@ BenchmarkCorpus buildCorpus(const Options &opts, const SupportedPalette &pal) {
     fix.lightPatch = buildChunkLightPatch(rng);
     fix.tickPatch = buildChunkTicks(fix.cx, fix.cz, rng);
     fix.blockEntityTags = buildChunkBlockEntities(fix.cx, fix.cz, pal, rng);
-    fix.blockEdits = buildCompactEditsForChunk(proto, pal);
+    fix.sectionPatches = buildSectionPatchesForChunk(proto, pal);
 
     std::string err;
     require(terrain::patchChunkLight(root, fix.lightPatch, err),
@@ -1035,9 +1038,9 @@ BenchmarkCorpus buildCorpus(const Options &opts, const SupportedPalette &pal) {
     // Verify incremental patch-save path once
     nbt::RootTag checkRoot = fix.parsedTerrainRoot;
     const terrain::PatchResult pr =
-        terrain::patchBlockStatesCompact(checkRoot, fix.blockEdits);
-    require(pr.edited && pr.changedCells == 64 && pr.repackedSections == 4,
-            "patchBlockStatesCompact verification failed: " + pr.error);
+        terrain::patchBlockSections(checkRoot, fix.sectionPatches);
+    require(pr.edited && pr.repackedSections == 4,
+            "patchBlockSections verification failed: " + pr.error);
     require(terrain::patchChunkTicks(checkRoot, fix.tickPatch, err), err);
     require(terrain::patchBlockEntities(checkRoot, fix.blockEntityTags, err), err);
     require(terrain::patchChunkLight(checkRoot, fix.lightPatch, err), err);
@@ -1326,7 +1329,7 @@ int main(int argc, char **argv) {
         [](const ChunkFixture &fix) { return fix.parsedTerrainRoot; },
         [&](const ChunkFixture &fix, nbt::RootTag &workingRoot) {
           std::string err;
-          const auto pr = terrain::patchBlockStatesCompact(workingRoot, fix.blockEdits);
+          const auto pr = terrain::patchBlockSections(workingRoot, fix.sectionPatches);
           const bool okTicks = terrain::patchChunkTicks(workingRoot, fix.tickPatch, err);
           const bool okBe = terrain::patchBlockEntities(workingRoot, fix.blockEntityTags, err);
           const bool okLight = terrain::patchChunkLight(workingRoot, fix.lightPatch, err);
@@ -1334,7 +1337,7 @@ int main(int argc, char **argv) {
               terrain::validateChunkRootForSave(workingRoot, err, opts.worldgen);
           std::vector<std::uint8_t> out = terrain::encodeChunkNbt(workingRoot);
           consumeBytes(out);
-          consumeU64(pr.changedCells + (okTicks ? 1u : 0u) + (okBe ? 2u : 0u) +
+          consumeU64(pr.repackedSections + (okTicks ? 1u : 0u) + (okBe ? 2u : 0u) +
                      (okLight ? 4u : 0u) + (okVal ? 8u : 0u));
         }));
 
@@ -1432,7 +1435,7 @@ int main(int argc, char **argv) {
                         bool recordBreakdown) {
         std::string err;
         const auto t0 = Clock::now();
-        const auto pr = terrain::patchBlockStatesCompact(workingRoot, fix.blockEdits);
+        const auto pr = terrain::patchBlockSections(workingRoot, fix.sectionPatches);
         const bool okTicks = terrain::patchChunkTicks(workingRoot, fix.tickPatch, err);
         const bool okBe = terrain::patchBlockEntities(workingRoot, fix.blockEntityTags, err);
         const bool okLight = terrain::patchChunkLight(workingRoot, fix.lightPatch, err);
@@ -1458,7 +1461,7 @@ int main(int argc, char **argv) {
         consumeBytes(zTer);
         consumeBytes(zEnt);
         consumeBytes(zPoi);
-        consumeU64(pr.changedCells + (okTicks ? 1u : 0u) + (okBe ? 2u : 0u) +
+        consumeU64(pr.repackedSections + (okTicks ? 1u : 0u) + (okBe ? 2u : 0u) +
                    (okLight ? 4u : 0u) + (okVal ? 8u : 0u));
 
         const double totalUs = toUs(t0, t7);
@@ -1545,7 +1548,7 @@ int main(int argc, char **argv) {
         std::string err;
         const auto t0 = Clock::now();
         const auto pr =
-            terrain::patchBlockStatesCompact(workingRoot, fix.blockEdits);
+            terrain::patchBlockSections(workingRoot, fix.sectionPatches);
         const bool okTicks =
             terrain::patchChunkTicks(workingRoot, fix.tickPatch, err);
         const bool okBe =
@@ -1574,7 +1577,7 @@ int main(int argc, char **argv) {
         consumeBytes(lTer);
         consumeBytes(lEnt);
         consumeBytes(lPoi);
-        consumeU64(pr.changedCells + (okTicks ? 1u : 0u) + (okBe ? 2u : 0u) +
+        consumeU64(pr.repackedSections + (okTicks ? 1u : 0u) + (okBe ? 2u : 0u) +
                    (okLight ? 4u : 0u) + (okVal ? 8u : 0u));
 
         const double totalUs = toUs(t0, t7);

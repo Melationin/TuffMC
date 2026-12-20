@@ -3,6 +3,7 @@
 
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/chunk/heightmap.hpp"
+#include "tuff/world/chunk/paletted_container.hpp"
 #include "tuff/core/nbt.hpp"
 #include "tuff/world/chunk/region.hpp"
 
@@ -122,52 +123,26 @@ DecodedChunk decodeChunkAt(const std::filesystem::path &regionDirectory,
                            int chunkX, int chunkZ,
                            DecodeOptions options = {});
 
-// 面向测试夹具等常规路径的单格方块修改描述。
-struct BlockEdit {
-  std::int8_t sectionY = 0;
-  std::uint16_t localIndex = 0;
-  BlockState state;
-};
-
-// 主线程向后台存盘线程传递的紧凑修改记录。sectionY 与 localIndex 共同定位所属区块中的一个网格单元，
-// stateId 为进程内稳定的 BlockState 注册表 ID。8 字节包含全部字段与对齐填充；
-// 存在原因：在区块高频存盘快照中消除冗余字符串/状态拷贝，显著降低跨线程传输与按位置去重开销。
-struct CompactBlockEdit {
-  std::int8_t sectionY = 0;
-  std::uint16_t localIndex = 0;
-  BlockState::Id stateId = 0;
-};
-static_assert(sizeof(CompactBlockEdit) == 8,
-              "compact save edit must remain one 8-byte record");
-// 将 (sectionY, localIndex) 打包为单一 20 位整型键，便于快照构建时高效排序与去重。
-inline std::uint32_t compactCellKey(const CompactBlockEdit &edit) {
-  return (static_cast<std::uint32_t>(static_cast<std::uint8_t>(edit.sectionY))
-          << 12) |
-         edit.localIndex;
-}
-inline CompactBlockEdit compactEdit(const BlockEdit &edit) {
-  return {edit.sectionY, edit.localIndex, edit.state.id()};
-}
-
-// 汇报原地方块补丁应用结果（修改的格子数、重打包的区段数以及错误信息）。
+// 汇报原地方块补丁应用结果（重打包的区段数以及错误信息）。
 struct PatchResult {
   bool edited = false;
   std::string error;
-  std::size_t changedCells = 0;
   std::size_t repackedSections = 0;
 };
 
-// 原地修改调用方持有的已解码区块 NBT 根节点。修改按区段分组，同一单元以最后一次修改为准，
-// 且每个受影响的区段仅重新打包一次。绝不克隆整棵根节点。
-// nbt::Tag 可表达的结构与数值均会保留；但对于 DOM 无法无损表达的载荷（例如非规范 IEEE NaN 载荷），
-// 不保证输出逐字节完全一致。传入的 root 必须来自一次成功的 decodeChunkNbt 或 decodeChunkAt 调用。
-PatchResult patchBlockStates(nbt::RootTag &root,
-                             std::span<const BlockEdit> edits);
-// 生产环境存盘专用路径：仅在应用每个目标单元时按需解析 stateId，全程不物化 BlockEdit 向量。
-PatchResult patchBlockStatesCompact(
-    nbt::RootTag &root, std::span<const CompactBlockEdit> edits);
+// 按区段为单位的原地方块容器补丁：直接携带对应区段的写时隔离调色板容器快照，
+// 供后台存盘线程替换模板区段的 `block_states`，同时无损保留其余区段及未知 NBT 字段。
+struct SectionBlockPatchEntry {
+  int sectionY = 0;
+  BlockPalettedContainer blocks;
+};
 
-// 只读存盘前校验：复用与 patchBlockStates / decode 完全相同的 DataVersion/FULL、区段调色板、
+// 用按区段拍下的 `BlockPalettedContainer` 快照原地替换模板中对应区段的 `block_states`，
+// 保留区段内的 `biomes`、`BlockLight`、`SkyLight` 与未知标签，以及根级未知标签。
+PatchResult patchBlockSections(nbt::RootTag &root,
+                               std::span<const SectionBlockPatchEntry> patches);
+
+// 只读存盘前校验：复用与 patchBlockSections / decode 完全相同的 DataVersion/FULL、区段调色板、
 // 位打包存储及已支持状态规则；既不分配已解码区段载荷，也不会放宽支持范围。
 // `allowRegisteredUnsupported` 只放宽“已注册但未实现模拟”的方块状态（世界生成产出），
 // 未注册名称、损坏调色板等仍然拒绝。
@@ -227,7 +202,7 @@ bool patchChunkLight(
     std::string &error);
 
 // 仅用于测试夹具兼容性：编辑前会完整克隆一次根节点。
-// 生产存盘路径必须直接对自持有的 root 调用 patchBlockStates / patchBlockStatesCompact。
+// 生产存盘路径必须直接对自持有的 root 调用 patchBlockSections。
 struct EditResult {
   bool edited = false;
   std::string error;

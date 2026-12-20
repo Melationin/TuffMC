@@ -229,8 +229,8 @@ void EntitySectionManager::onEntityRemove(Entity &entity) {
   pendingEntitySweep_ = true;
   if (world_ != nullptr) {
     if (world_->observers().managedEntityMutationObserver && !entity.isPlayer()) {
-      world_->observers().managedEntityMutationObserver(entity.position, entity.position,
-                                            entity.uuid, true);
+      world_->observers().managedEntityMutationObserver(entity, entity.position,
+                                                        true);
     }
     world_->notifyEntityRemoved(entity);
   }

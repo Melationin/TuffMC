@@ -850,32 +850,6 @@ public:
     return true;
   }
 
-  bool requestSave(const ChunkTicketPos &position,
-                   std::uint64_t snapshotVersion,
-                   std::vector<terrain::BlockEdit> edits) {
-    // Expanded BlockEdit input remains fixture compatibility only. Normalize
-    // it into the same ordered, deduplicated compact representation used by
-    // WorldChunkManager's production path.
-    std::map<std::uint32_t, BlockState::Id> cells;
-    for (const terrain::BlockEdit &edit : edits) {
-      const auto compact = terrain::compactEdit(edit);
-      cells[terrain::compactCellKey(compact)] = compact.stateId;
-    }
-    std::vector<terrain::CompactBlockEdit> compact;
-    compact.reserve(cells.size());
-    for (const auto &[cell, stateId] : cells) {
-      const auto sectionBits = static_cast<std::uint8_t>(cell >> 12);
-      compact.push_back({std::bit_cast<std::int8_t>(sectionBits),
-                         static_cast<std::uint16_t>(cell & 0xfff), stateId});
-    }
-    ChunkSavePayload payload;
-    if (!compact.empty())
-      payload.edits =
-          std::make_shared<const std::vector<terrain::CompactBlockEdit>>(
-              std::move(compact));
-    return requestSavePayload(position, snapshotVersion, std::move(payload));
-  }
-
   bool requestSavePayload(const ChunkTicketPos &position,
                           std::uint64_t snapshotVersion,
                           ChunkSavePayload payload) {
@@ -888,9 +862,12 @@ public:
       return false;
     entry.status.dirtyVersion =
         std::max(entry.status.dirtyVersion, snapshotVersion);
+    if (!entry.status.demand &&
+        entry.status.state == ChunkResidencyState::EvictPending)
+      entry.status.state = ChunkResidencyState::Resident;
     Command command = Command::save(position, entry.status.epoch,
                                     snapshotVersion, false);
-    command.edits = std::move(payload.edits);
+    command.sectionPatches = std::move(payload.sectionPatches);
     command.ticks = std::move(payload.ticks);
     command.movingPistons = std::move(payload.movingPistons);
     command.blockEntities = std::move(payload.blockEntities);
@@ -907,6 +884,7 @@ public:
       return false;
     ++entry.inFlightSaves;
     entry.status.state = ChunkResidencyState::Saving;
+    entry.status.failure = ChunkLoadFailure::None;
     entry.status.detail.clear();
     if (!entry.status.demand)
       entry.evictAfterSave = true;
@@ -925,6 +903,9 @@ public:
       return false;
     entry.status.dirtyVersion =
         std::max(entry.status.dirtyVersion, snapshotVersion);
+    if (!entry.status.demand &&
+        entry.status.state == ChunkResidencyState::EvictPending)
+      entry.status.state = ChunkResidencyState::Resident;
     Command command = Command::save(position, entry.status.epoch,
                                     snapshotVersion, true);
     command.root.emplace(std::move(root));
@@ -932,6 +913,7 @@ public:
       return false;
     ++entry.inFlightSaves;
     entry.status.state = ChunkResidencyState::Saving;
+    entry.status.failure = ChunkLoadFailure::None;
     entry.status.detail.clear();
     if (!entry.status.demand)
       entry.evictAfterSave = true;
@@ -1226,7 +1208,7 @@ private:
     bool ownsRoot = false;
     bool directMode = false;
     std::optional<nbt::RootTag> root;
-    ChunkEditPatch edits;
+    ChunkSectionPatch sectionPatches;
     std::optional<ChunkTickSaveData> ticks;
     std::optional<std::vector<terrain::MovingPistonEntity>> movingPistons;
     std::optional<std::vector<nbt::Tag>> blockEntities;
@@ -1946,10 +1928,10 @@ private:
           return false;
         }
 
-        if (!command.directTerrain && command.edits &&
-            !command.edits->empty()) {
-          terrain::PatchResult patch =
-              terrain::patchBlockStatesCompact(workingRoot, *command.edits);
+        if (!command.directTerrain && command.sectionPatches &&
+            !command.sectionPatches->empty()) {
+          terrain::PatchResult patch = terrain::patchBlockSections(
+              workingRoot, *command.sectionPatches);
           if (!patch.edited && !patch.error.empty()) {
             Result result;
             result.kind = ResultKind::SaveDone;
@@ -2506,12 +2488,6 @@ bool ChunkLifecycleController::applyLoadingChanges(
 bool ChunkLifecycleController::markDirty(const ChunkTicketPos &position,
                                          std::uint64_t version) {
   return impl_->markDirty(position, version);
-}
-
-bool ChunkLifecycleController::requestSave(
-    const ChunkTicketPos &position, std::uint64_t snapshotVersion,
-    std::vector<terrain::BlockEdit> edits) {
-  return impl_->requestSave(position, snapshotVersion, std::move(edits));
 }
 
 bool ChunkLifecycleController::requestSavePayload(

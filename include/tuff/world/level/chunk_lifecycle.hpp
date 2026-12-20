@@ -27,6 +27,10 @@
 
 namespace tuff {
 
+using terrain::SectionBlockPatchEntry;
+using ChunkSectionPatch =
+    std::shared_ptr<const std::vector<SectionBlockPatchEntry>>;
+
 namespace worldgen {
 class ProtoChunk;
 } // namespace worldgen
@@ -346,13 +350,11 @@ public:
     terrain::TickListPatch ticks;
   };
 
-  // worker 在下一次写回前将该不可变增量补丁应用到保留的 NBT 模板上。
-  // 使用 `shared_ptr` 共享不可变补丁，使失败的重试请求或与新修改合并时无需在重试队列与命令队列间重复拷贝向量。
-  using ChunkEditPatch =
-      std::shared_ptr<const std::vector<terrain::CompactBlockEdit>>;
+  using SectionBlockPatchEntry = terrain::SectionBlockPatchEntry;
+  using ChunkSectionPatch = tuff::ChunkSectionPatch;
 
   struct ChunkSavePayload {
-    ChunkEditPatch edits;
+    ChunkSectionPatch sectionPatches;
     // `nullopt` 表示保持磁盘上原有的计划刻列表不变；有值时则携带完整的当前方块/流体计划刻列表，
     // 其内部有值但为空的 `optional` 可显式清空对应列表。
     std::optional<ChunkTickSaveData> ticks;
@@ -388,9 +390,6 @@ public:
   // `snapshotVersion` 精确标识本次请求所对应的快照版本（未必等于当前最新脏版本号）。
   // 若该快照旧于当前驻留代数中最后一次已受理或已成功写入的快照，则请求被拒绝；
   // 写入失败的快照允许以同一版本号重试。
-  bool requestSave(const ChunkTicketPos &position,
-                   std::uint64_t snapshotVersion,
-                   std::vector<terrain::BlockEdit> edits = {});
   bool requestSavePayload(const ChunkTicketPos &position,
                           std::uint64_t snapshotVersion,
                           ChunkSavePayload payload);

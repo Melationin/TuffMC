@@ -238,7 +238,31 @@ struct Installs {
   std::vector<std::uint64_t> epochs;
   std::vector<std::string> initialBlocks;
   std::vector<std::uint64_t> evictedEpochs;
+  std::optional<BlockPalettedContainer> lastSection0;
 };
+
+ChunkLifecycleController::ChunkSavePayload makeSingleCellSectionPayload(
+    int sectionY, std::size_t localIndex, const BlockState &state,
+    const BlockState &baseline = Blocks::STONE.defaultState()) {
+  BlockPalettedContainer blocks(baseline.id());
+  blocks.set(localIndex, state.id(), true);
+  auto patches = std::make_shared<std::vector<SectionBlockPatchEntry>>();
+  patches->push_back({sectionY, std::move(blocks)});
+  ChunkLifecycleController::ChunkSavePayload payload;
+  payload.sectionPatches = std::move(patches);
+  return payload;
+}
+
+ChunkLifecycleController::ChunkSavePayload makeSingleCellSectionPayloadFrom(
+    int sectionY, std::size_t localIndex, const BlockState &state,
+    BlockPalettedContainer baseline) {
+  baseline.set(localIndex, state.id(), true);
+  auto patches = std::make_shared<std::vector<SectionBlockPatchEntry>>();
+  patches->push_back({sectionY, std::move(baseline)});
+  ChunkLifecycleController::ChunkSavePayload payload;
+  payload.sectionPatches = std::move(patches);
+  return payload;
+}
 
 ChunkResidentCallbacks callbacksFor(Installs &installs) {
   ChunkResidentCallbacks callbacks;
@@ -246,6 +270,15 @@ ChunkResidentCallbacks callbacksFor(Installs &installs) {
     ++installs.count;
     installs.epochs.push_back(loaded.epoch);
     installs.initialBlocks.push_back(blockNameAt(loaded, 0));
+    if (!loaded.sections.empty() && loaded.sections[0].blockStates) {
+      const PackedBlockStates &bs = *loaded.sections[0].blockStates;
+      BlockPalettedContainer sec0(bs.palette[0].state.id());
+      if (bs.palette.size() > 1) {
+        for (std::size_t i = 0; i < 4096; ++i)
+          sec0.set(i, bs.palette[bs.cell(i)].state.id(), true);
+      }
+      installs.lastSection0 = std::move(sec0);
+    }
     return installs.accept;
   };
   callbacks.evict = [&](const ChunkTicketPos &, std::uint64_t epoch) {
@@ -486,9 +519,11 @@ void testDirtyVersionAndSavingReadd() {
   require(waitUntil(controller, [&] { return installs.count == 1; }),
           "resident chunk installed");
 
-  const std::vector<BlockEdit> edits{{0, 0, Blocks::AIR.defaultState()}};
   store->setBlockWrites(true);
-  require(controller.requestSave(position, 1, edits), "queue save v1");
+  require(controller.requestSavePayload(
+              position, 1,
+              makeSingleCellSectionPayload(0, 0, Blocks::AIR.defaultState())),
+          "queue save v1");
   store->waitForWrite();
   require(controller.markDirty(position, 2), "mark dirty v2 during save v1");
   store->releaseWrites();
@@ -500,7 +535,7 @@ void testDirtyVersionAndSavingReadd() {
                    status->savedDirtyVersion == 1;
           }),
           "save v1 ack does not clear dirty v2");
-  require(controller.requestSave(position, 2, {}), "queue save v2");
+  require(controller.requestSavePayload(position, 2, {}), "queue save v2");
   require(waitUntil(controller, [&] {
             auto status = controller.status(position);
             return status &&
@@ -510,7 +545,10 @@ void testDirtyVersionAndSavingReadd() {
           "save v2 catches up cleanly");
 
   store->setBlockWrites(true);
-  require(controller.requestSave(position, 3, edits), "queue save before remove");
+  require(controller.requestSavePayload(
+              position, 3,
+              makeSingleCellSectionPayload(0, 0, Blocks::AIR.defaultState())),
+          "queue save before remove");
   store->waitForWrite(3);
   controller.updateDemand(position, NoDemand);
   require(controller.status(position)->state == ChunkResidencyState::Saving,
@@ -539,8 +577,10 @@ void testSaveFailureRetryThenEvict() {
           "resident chunk installed");
 
   store->failNextWrites(1);
-  const std::vector<BlockEdit> edits{{0, 0, Blocks::AIR.defaultState()}};
-  require(controller.requestSave(position, 1, edits), "queue failing save");
+  require(controller.requestSavePayload(
+              position, 1,
+              makeSingleCellSectionPayload(0, 0, Blocks::AIR.defaultState())),
+          "queue failing save");
   require(waitUntil(controller, [&] {
             auto status = controller.status(position);
             return status && status->state == ChunkResidencyState::Resident &&
@@ -554,7 +594,8 @@ void testSaveFailureRetryThenEvict() {
                   ChunkResidencyState::EvictPending &&
               installs.evicts == 0,
           "failed dirty save cannot evict");
-  require(controller.requestSave(position, 1, {}), "retry from retained root");
+  require(controller.requestSavePayload(position, 1, {}),
+          "retry from retained root");
   require(waitUntil(controller, [&] {
             auto status = controller.status(position);
             return status && status->state == ChunkResidencyState::Absent &&
@@ -577,8 +618,10 @@ void testOwnedRootSave() {
   DecodedChunk decoded = decodeChunkNbt(makeChunkNbt(position));
   require(decoded.status == DecodeStatus::Ok,
           "owned save fixture decodes");
-  const std::vector<BlockEdit> edits{{0, 0, Blocks::AIR.defaultState()}};
-  require(patchBlockStates(decoded.root, edits).edited,
+  BlockPalettedContainer sec0(Blocks::STONE.defaultState().id());
+  sec0.set(0, Blocks::AIR.defaultState().id(), true);
+  const SectionBlockPatchEntry secPatch{0, std::move(sec0)};
+  require(patchBlockSections(decoded.root, {&secPatch, 1}).edited,
           "owned save fixture is patched before handoff");
   require(controller.requestSaveOwnedRoot(position, 1,
                                            std::move(decoded.root)),
@@ -608,9 +651,9 @@ void testExactSnapshotVersion() {
           "resident chunk installed");
   require(controller.markDirty(position, 2), "mark dirty snapshot v2");
   store->setBlockWrites(true);
-  require(controller.requestSave(
+  require(controller.requestSavePayload(
               position, 1,
-              std::vector<BlockEdit>{{0, 0, Blocks::AIR.defaultState()}}),
+              makeSingleCellSectionPayload(0, 0, Blocks::AIR.defaultState())),
           "older v1 snapshot is still allowed to persist");
   store->waitForWrite();
   controller.updateDemand(position, NoDemand);
@@ -625,7 +668,7 @@ void testExactSnapshotVersion() {
           "v1 ack does not clear dirty v2");
   require(installs.evicts == 0,
           "v1 ack cannot evict while v2 remains dirty");
-  require(!controller.requestSave(position, 1, {}),
+  require(!controller.requestSavePayload(position, 1, {}),
           "successfully written snapshot v1 cannot be replayed");
   controller.close();
 }
@@ -640,9 +683,10 @@ void testOwnedRootCannotRegressWrittenVersion() {
           "resident chunk installed");
 
   nbt::RootTag newer = decodeChunkNbt(makeChunkNbt(position)).root;
-  require(patchBlockStates(
-              newer, std::vector<BlockEdit>{{0, 0, Blocks::AIR.defaultState()}})
-              .edited,
+  BlockPalettedContainer newerSec0(Blocks::STONE.defaultState().id());
+  newerSec0.set(0, Blocks::AIR.defaultState().id(), true);
+  const SectionBlockPatchEntry newerPatch{0, std::move(newerSec0)};
+  require(patchBlockSections(newer, {&newerPatch, 1}).edited,
           "prepare v2 owned root");
   require(controller.requestSaveOwnedRoot(position, 2, std::move(newer)),
           "persist owned root v2");
@@ -715,9 +759,9 @@ void testInvalidOwnedRootKeepsTemplate() {
   require(store->writes().empty(),
           "no rejected owned root reached disk");
 
-  require(controller.requestSave(
+  require(controller.requestSavePayload(
               position, 1,
-              std::vector<BlockEdit>{{0, 0, Blocks::AIR.defaultState()}}),
+              makeSingleCellSectionPayload(0, 0, Blocks::AIR.defaultState())),
           "edit retry reuses the original worker template");
   require(waitUntil(controller, [&] {
             auto status = controller.status(position);
@@ -783,14 +827,14 @@ void testSameChunkWriteOrder() {
           "resident chunk installed");
 
   store->setBlockWrites(true);
-  require(controller.requestSave(
+  require(controller.requestSavePayload(
               position, 1,
-              std::vector<BlockEdit>{{0, 0, Blocks::AIR.defaultState()}}),
+              makeSingleCellSectionPayload(0, 0, Blocks::AIR.defaultState())),
           "queue first same-chunk write");
   store->waitForWrite();
-  require(controller.requestSave(
+  require(controller.requestSavePayload(
               position, 2,
-              std::vector<BlockEdit>{{0, 0, Blocks::STONE.defaultState()}}),
+              makeSingleCellSectionPayload(0, 0, Blocks::STONE.defaultState())),
           "queue second same-chunk write");
   store->releaseWrites();
   require(waitUntil(controller, [&] {
@@ -866,11 +910,13 @@ void testRealDiskFixture(const std::filesystem::path &sourceRegion,
             }),
             "real region load reaches Resident");
     require(installs.count == 1 &&
-                installs.initialBlocks[0] == "minecraft:stone",
+                installs.initialBlocks[0] == "minecraft:stone" &&
+                installs.lastSection0.has_value(),
             "real fixture decoded the expected stone template");
-    require(controller.requestSave(
+    require(controller.requestSavePayload(
                 position, 1,
-                std::vector<BlockEdit>{{0, 0, Blocks::AIR.defaultState()}}),
+                makeSingleCellSectionPayloadFrom(
+                    0, 0, Blocks::AIR.defaultState(), *installs.lastSection0)),
             "save real fixture edit");
     require(waitUntil(controller, [&] {
               auto status = controller.status(position);
@@ -1639,9 +1685,11 @@ void testDirectGeneratedChunkAndLz4LosslessTemplate() {
           "disk chunk loaded");
   require(controller.templateCountForTest() == 1,
           "disk chunk caches LZ4 compressed template");
-  require(controller.requestSave(
+  require(controller.requestSavePayload(
               diskPos, 1,
-              std::vector<terrain::BlockEdit>{{0, 1, BlockState("minecraft:gold_block")}}),
+              makeSingleCellSectionPayloadFrom(
+                  0, 1, BlockState("minecraft:gold_block"),
+                  snap->blockSections[4].clone())),
           "disk chunk edit save accepted");
   require(waitUntil(controller, [&] { return store->writeCalls >= 2; }),
           "disk chunk edit written");
@@ -1737,10 +1785,10 @@ void testConcurrentRegionFileCacheAndMultiWorkerIo(
             "all multi-region chunks loaded concurrently");
 
     for (const ChunkTicketPos &pos : coords) {
-      require(controller.requestSave(
+      require(controller.requestSavePayload(
                   pos, 1,
-                  std::vector<terrain::BlockEdit>{
-                      {0, 0, BlockState("minecraft:diamond_block")}}),
+                  makeSingleCellSectionPayload(
+                      0, 0, BlockState("minecraft:diamond_block"))),
               "save multi-region chunk edit");
     }
     require(waitUntil(controller, [&] {
@@ -1956,6 +2004,89 @@ void testDirectFullSaveAndTemplateSavePreserveBlendingData() {
   }
 }
 
+void testSectionPatchPreservesUnknownSectionAndRootTags() {
+  auto store = std::make_shared<BlockingStore>();
+  const ChunkTicketPos pos{21, -6};
+
+  nbt::RootTag root;
+  root.name = "Level";
+  root.value = nbt::Tag::makeCompound();
+  add(root.value, "DataVersion", number(3, 4786));
+  add(root.value, "xPos", number(3, pos.x));
+  add(root.value, "zPos", number(3, pos.z));
+  add(root.value, "Status", string("minecraft:full"));
+  add(root.value, "isLightOn", number(1, 0));
+  add(root.value, "custom_root_flag", string("root-ok"));
+
+  nbt::Tag stone = nbt::Tag::makeCompound();
+  add(stone, "Name", string("minecraft:stone"));
+  nbt::Tag states = nbt::Tag::makeCompound();
+  add(states, "palette", list(10, {std::move(stone)}));
+  nbt::Tag biomes = nbt::Tag::makeCompound();
+  add(biomes, "palette", list(8, {string("minecraft:forest")}));
+  nbt::Tag section = nbt::Tag::makeCompound();
+  add(section, "Y", number(1, 0));
+  add(section, "block_states", std::move(states));
+  add(section, "biomes", std::move(biomes));
+  add(section, "custom_sec_flag", number(3, 77));
+  add(root.value, "sections", list(10, {std::move(section)}));
+  store->customPayloads[pos] = nbt::writeRoot(root);
+
+  ChunkResidentCallbacks callbacks;
+  callbacks.install = [](LifecycleLoadedChunk &&) { return true; };
+  callbacks.evict = [](const ChunkTicketPos &, std::uint64_t) { return true; };
+  ChunkLifecycleController controller(store, std::move(callbacks));
+  require(controller.updateDemand(pos, LoadLevel),
+          "section patch fixture loads");
+  require(waitUntil(controller, [&] {
+            auto st = controller.status(pos);
+            return st && st->state == ChunkResidencyState::Resident;
+          }),
+          "section patch fixture reaches Resident");
+
+  BlockPalettedContainer sec0(Blocks::STONE.defaultState().id());
+  sec0.set(17, Blocks::GLASS.defaultState().id());
+  BlockPalettedContainer sec2(Blocks::AIR.defaultState().id());
+  sec2.set(5, Blocks::DIAMOND_BLOCK.defaultState().id());
+
+  auto patchVec = std::make_shared<std::vector<SectionBlockPatchEntry>>();
+  patchVec->push_back({0, std::move(sec0)});
+  patchVec->push_back({2, std::move(sec2)});
+  ChunkLifecycleController::ChunkSavePayload payload;
+  payload.sectionPatches = std::move(patchVec);
+
+  require(controller.requestSavePayload(pos, 1, std::move(payload)),
+          "sectionPatches payload accepted");
+  require(waitUntil(controller, [&] {
+            auto st = controller.status(pos);
+            return st && st->savedDirtyVersion == 1;
+          }),
+          "sectionPatches payload saved");
+
+  const nbt::RootTag savedRaw = nbt::parseRoot(store->writes().back());
+  require(savedRaw.value.get("custom_root_flag") != nullptr &&
+              savedRaw.value.get("custom_root_flag")->asStringView() ==
+                  "root-ok",
+          "sectionPatches preserves unknown root tag");
+  const DecodedChunk decoded = decodeChunkNbt(store->writes().back());
+  require(decoded.status == DecodeStatus::Ok && decoded.sections.size() == 2,
+          "sectionPatches writes updated existing section and synthesized section");
+  require(decoded.sections[0].blockStates->palette
+                  [decoded.sections[0].blockStates->cell(17)]
+                      .name == "minecraft:glass" &&
+              decoded.sections[1].y == 2 &&
+              decoded.sections[1].blockStates->palette
+                  [decoded.sections[1].blockStates->cell(5)]
+                      .name == "minecraft:diamond_block",
+          "sectionPatches encodes exact block states");
+  const nbt::Tag &sec0Tag = savedRaw.value.get("sections")->asList()[0];
+  require(sec0Tag.get("custom_sec_flag") != nullptr &&
+              sec0Tag.get("custom_sec_flag")->asNumber() == 77 &&
+              sec0Tag.get("biomes") != nullptr,
+          "sectionPatches preserves unknown section tag and biomes");
+  require(controller.close(), "sectionPatches controller closes cleanly");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1987,6 +2118,7 @@ int main(int argc, char **argv) {
     testSerializedChunkStoreFailureTrackingAndVersioning();
     testPostProcessingAndHeightmapsRoundTrip();
     testDirectFullSaveAndTemplateSavePreserveBlendingData();
+    testSectionPatchPreservesUnknownSectionAndRootTags();
     if (argc == 3)
       testRealDiskFixture(argv[2], scratch);
     std::cout << "chunk lifecycle tests passed"

@@ -2412,10 +2412,8 @@ void testRepeatedFailurePatchIsDeduplicatedByCell() {
                   target, attempt == 1 ? Blocks::AIR.defaultState()
                                        : Blocks::GLASS.defaultState()),
               "repeated-failure edit succeeds");
-      require(manager.pendingEditEntriesForTest(position) == 1 &&
-                  manager.pendingEditPayloadBytesForTest(position) ==
-                      WorldChunkManager::compactEditBytes,
-              "pending same-cell edits stay one compact eight-byte record");
+      require(manager.dirtySectionCountForTest(position) == 1,
+              "repeated same-section edits stay one dirty section bit");
       manager.serverTick(true, true);
       store->waitForWrite(attempt + 1);
       require(waitManager(manager, [&] {
@@ -2425,13 +2423,11 @@ void testRepeatedFailurePatchIsDeduplicatedByCell() {
                        status->dirtyVersion > status->savedDirtyVersion;
               }),
               "repeated failure leaves the chunk resident and dirty");
-      require(manager.retainedPatchEntriesForTest(position) == 1 &&
-                  manager.retainedPatchPayloadBytesForTest(position) ==
-                      WorldChunkManager::compactEditBytes,
-              "one repeatedly edited cell keeps one compact retained record");
+      require(manager.retainedSectionCountForTest(position) == 1,
+              "one repeatedly edited section keeps one retained section bit");
     }
-    std::cout << "autosave deduplicated retained="
-              << manager.retainedPatchEntriesForTest(position) << std::endl;
+    std::cout << "autosave deduplicated retained_sections="
+              << manager.retainedSectionCountForTest(position) << std::endl;
 
     require(manager.setBlock(target, Blocks::AIR.defaultState()),
             "final deduplicated edit succeeds");
@@ -2455,9 +2451,6 @@ void testRepeatedFailurePatchIsDeduplicatedByCell() {
 }
 
 void testCompactEditTransferAndTiming() {
-  static_assert(WorldChunkManager::compactEditBytes == 8,
-                "manager save records must stay eight bytes");
-
   auto negativeStore = std::make_shared<FakeStore>();
   const ChunkTicketPos negativePosition{140, -3};
   negativeStore->setPayload(
@@ -2481,9 +2474,8 @@ void testCompactEditTransferAndTiming() {
                      negativePosition.z * 16};
     manager.rawSetBlock(target, Blocks::GLASS.defaultState());
     manager.rawSetBlock(target, Blocks::AIR.defaultState());
-    require(manager.pendingEditEntriesForTest(negativePosition) == 1 &&
-                manager.pendingEditPayloadBytesForTest(negativePosition) == 8,
-            "same-cell negative-section edit keeps one compact record");
+    require(manager.dirtySectionCountForTest(negativePosition) == 1,
+            "same-cell negative-section edit keeps one dirty section bit");
     manager.setForced(negativePosition, false);
     require(waitManager(manager, [&] {
               return !negativeWorld.isChunkLoaded(negativePosition.x,
@@ -2546,16 +2538,14 @@ void testCompactEditTransferAndTiming() {
         std::chrono::duration_cast<std::chrono::microseconds>(denseEnd -
                                                               denseStart)
             .count();
-    std::cout << "compact_edits record_bytes="
-              << WorldChunkManager::compactEditBytes
+    std::cout << "dirty_section_mask"
               << " sparse_calls=64 sparse_us=" << sparseMicros
               << " dense_calls=4096 dense_us=" << denseMicros
-              << " pending_bytes="
-              << manager.pendingEditPayloadBytesForTest(position)
+              << " dirty_sections="
+              << manager.dirtySectionCountForTest(position)
               << std::endl;
-    require(manager.pendingEditEntriesForTest(position) == 4096 &&
-                manager.pendingEditPayloadBytesForTest(position) == 32768,
-            "dense section remains exactly 4096 eight-byte pending records");
+    require(manager.dirtySectionCountForTest(position) == 1,
+            "dense section remains one dirty section bit");
 
     manager.setForced(position, false);
     require(waitManager(manager, [&] {
@@ -2603,16 +2593,14 @@ void testRetainedCompactMerge() {
               return status && status->failure == ChunkLoadFailure::Io;
             }),
             "compact merge fixture reaches failed retained version");
-    require(manager.retainedPatchEntriesForTest(position) == 2 &&
-                manager.retainedPatchPayloadBytesForTest(position) == 16,
-            "two distinct failed cells retain two compact records");
+    require(manager.retainedSectionCountForTest(position) == 1,
+            "failed section save retains its dirty section bit");
     manager.rawSetBlock(first, Blocks::STONE.defaultState());
     manager.rawSetBlock(second, Blocks::AIR.defaultState());
     manager.rawSetBlock({position.x * 16 + 2, 0, 0},
                         Blocks::GLASS.defaultState());
-    require(manager.pendingEditEntriesForTest(position) == 3 &&
-                manager.pendingEditPayloadBytesForTest(position) == 24,
-            "newer pending changes are compact and cell-deduplicated");
+    require(manager.dirtySectionCountForTest(position) == 1,
+            "newer pending edits coalesce to one dirty section bit");
     require(manager.retrySave(position), "compact retained merge retries");
     require(waitManager(manager, [&] {
               const auto status = manager.lifecycleStatus(position);
@@ -2653,15 +2641,16 @@ void testRetainedCompactUnknownStateBlocksSave() {
     if (!resident)
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  require(resident, "unknown compact state template reaches Resident");
-  auto unknown = std::make_shared<std::vector<terrain::CompactBlockEdit>>();
-  unknown->push_back({0, 0, std::numeric_limits<BlockState::Id>::max()});
+  require(resident, "unknown section state template reaches Resident");
+  auto unknown = std::make_shared<std::vector<terrain::SectionBlockPatchEntry>>();
+  unknown->push_back(
+      {0, BlockPalettedContainer(std::numeric_limits<BlockState::Id>::max())});
   ChunkLifecycleController::ChunkSavePayload payload;
-  payload.edits = std::move(unknown);
+  payload.sectionPatches = std::move(unknown);
   const std::uint64_t version = controller.status(position)->epoch;
   require(controller.requestSavePayload(position, version,
                                        std::move(payload)),
-          "unknown compact state is accepted as an immutable payload");
+          "unknown section state is accepted as an immutable payload");
   bool failed = false;
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -2866,8 +2855,10 @@ void testInjectedStorePistonProgressMarksDirty() {
   nbt::RootTag root = decodeChunkNbt(makeChunkNbt(position)).root;
   const BlockState moving =
       Blocks::MOVING_PISTON.defaultState().with("facing", "east");
-  const BlockEdit movingEdit{0, 0, moving};
-  require(patchBlockStates(root, {&movingEdit, 1}).edited,
+  BlockPalettedContainer sec0(Blocks::STONE.defaultState().id());
+  sec0.set(0, moving.id(), true);
+  const SectionBlockPatchEntry movingPatch{0, std::move(sec0)};
+  require(patchBlockSections(root, {&movingPatch, 1}).edited,
           "injected piston fixture terrain patches");
   const MovingPistonEntity piston{
       pistonPos.x, pistonPos.y, pistonPos.z, Blocks::STONE.defaultState(), 5,
@@ -2941,16 +2932,18 @@ void testFullBlockEntityUnloadReloadAndDirtyTracking() {
     return static_cast<std::uint16_t>(((p.y & 15) << 8) | ((p.z & 15) << 4) |
                                       (p.x & 15));
   };
-  const std::array<BlockEdit, 4> terrainEdits{{
-      {0, cellIdx(chestPos), Blocks::CHEST.defaultState()},
-      {0, cellIdx(hopperPos),
-       Blocks::HOPPER.defaultState()
-           .with("facing", "down")
-           .with("enabled", "true")},
-      {0, cellIdx(compPos), Blocks::COMPARATOR.defaultState()},
-      {0, cellIdx(signPos), Blocks::OAK_SIGN.defaultState()},
-  }};
-  require(patchBlockStates(root, terrainEdits).edited,
+  BlockPalettedContainer sec0(Blocks::STONE.defaultState().id());
+  sec0.set(cellIdx(chestPos), Blocks::CHEST.defaultState().id(), true);
+  sec0.set(cellIdx(hopperPos),
+           Blocks::HOPPER.defaultState()
+               .with("facing", "down")
+               .with("enabled", "true")
+               .id(),
+           true);
+  sec0.set(cellIdx(compPos), Blocks::COMPARATOR.defaultState().id(), true);
+  sec0.set(cellIdx(signPos), Blocks::OAK_SIGN.defaultState().id(), true);
+  const SectionBlockPatchEntry terrainPatch{0, std::move(sec0)};
+  require(patchBlockSections(root, {&terrainPatch, 1}).edited,
           "full BE fixture terrain edits apply");
 
   auto initChest = std::make_shared<ChestBlockEntity>(chestPos, false);
@@ -3423,8 +3416,8 @@ void testTntAndItemShareEntityStoreLifecycle() {
     // This follows the same public managed movement hook used by a real tick;
     // the TNT record itself does not have an item-specific age counter.
     const Vec3 tntPosition = loadedTnt->position;
-    world.observers().managedEntityMutationObserver(tntPosition, tntPosition,
-                                        loadedTnt->uuid, false);
+    world.observers().managedEntityMutationObserver(*loadedTnt, tntPosition,
+                                                    false);
     manager.serverTick(true, true);
     require(waitManager(manager, [&] {
               const auto status = manager.lifecycleStatus(position);
@@ -7043,6 +7036,632 @@ void testCloseSyncFailurePropagatesToShutdownResult() {
   }
 }
 
+void testEdgeTriggeredDirtyCoalescingAndSync() {
+  auto terrain = std::make_shared<FakeStore>();
+  auto entities = std::make_shared<FakeEntityStore>();
+  const ChunkTicketPos posA{310, 0};
+  const ChunkTicketPos posB{311, 0};
+  terrain->setPayload(posA, makeChunkNbt(posA, DynamicKind::None, 0));
+  terrain->setPayload(posB, makeChunkNbt(posB, DynamicKind::None, 0));
+
+  World world(-64, 320);
+  {
+    WorldChunkManager manager(world, terrain, 2, 10, knownEmptyEntityData,
+                              entities);
+    AutosaveLimits limits;
+    limits.cooldown = std::chrono::milliseconds(10000);
+    limits.failureBackoff = std::chrono::milliseconds(0);
+    manager.setAutosaveLimitsForTest(limits);
+    manager.setForced(posA, true);
+    manager.setForced(posB, true);
+    require(waitManager(manager, [&] {
+              return world.isChunkLoaded(posA.x, posA.z) &&
+                     world.isChunkLoaded(posB.x, posB.z);
+            }),
+            "coalescing test chunks install");
+
+    WorldChunk *wcA = world.chunkMap().findWorldChunk(posA.x, posA.z);
+    require(wcA != nullptr && wcA->holder != nullptr &&
+                wcA->holder->persistence() != nullptr &&
+                world.chunkMap().findHolderMainThread(posA.x, posA.z) ==
+                    wcA->holder,
+            "resident WorldChunk maintains holder back-pointer and persistence");
+
+    const Pos baseA{posA.x * 16, 0, posA.z * 16};
+    // Multiple block mutations in section 0 & 1 before any pump/save.
+    require(manager.setBlock(baseA, Blocks::GLASS.defaultState()),
+            "coalescing edit 1 succeeds");
+    require(manager.setBlock({baseA.x + 1, 0, baseA.z},
+                             Blocks::GOLD_BLOCK.defaultState()),
+            "coalescing edit 2 succeeds");
+    require(manager.setBlock({baseA.x + 2, 16, baseA.z},
+                             Blocks::STONE.defaultState()),
+            "coalescing edit 3 in section 1 succeeds");
+
+    const int sec0Bit = 0 - wcA->minSectionY();
+    const int sec1Bit = 1 - wcA->minSectionY();
+    require((wcA->dirtySectionMask & (std::uint64_t{1} << sec0Bit)) != 0 &&
+                (wcA->dirtySectionMask & (std::uint64_t{1} << sec1Bit)) != 0,
+            "dirtySectionMask marks edited sections");
+
+    // Repeated tick, block-entity/piston, and entity mutations on posA.
+    world.scheduleTick({baseA.x + 3, 0, baseA.z}, Blocks::STONE, 5);
+    world.scheduleTick({baseA.x + 4, 0, baseA.z}, Blocks::STONE, 7);
+    auto itemA = std::make_shared<ItemEntity>(
+        world, Vec3{baseA.x + 5.5, 1.0, baseA.z + 5.5},
+        itemStack("minecraft:diamond", 1), Vec3{0.0, 0.0, 0.0});
+    itemA->uuid = {11, 22, 33, 44};
+    world.addEntity(itemA);
+    world.observers().managedEntityMutationObserver(
+        *itemA, itemA->position, false);
+    world.observers().pistonEntityMutationObserver(baseA);
+    world.observers().blockEntityMutationObserver({baseA.x + 1, 0, baseA.z});
+
+    const auto statusA1 = manager.lifecycleStatus(posA);
+    require(statusA1 && statusA1->dirtyVersion == 9,
+            "lifecycleStatus flushes kControllerDirtyPending and sees exact dirtyVersion=9");
+
+    // Save once; chunk enters 10s held cooldown.
+    require(manager.saveAllDirtyChunks(true) >= 1,
+            "saveAllDirtyChunks saves posA");
+    const auto savedA1 = manager.lifecycleStatus(posA);
+    require(savedA1 && savedA1->dirtyVersion == 9 &&
+                savedA1->savedDirtyVersion == 9,
+            "posA reaches clean savedDirtyVersion=9");
+
+    // Mutate repeatedly while in 10s cooldown (kCooldownScheduled path).
+    require(manager.setBlock(baseA, Blocks::DIAMOND_BLOCK.defaultState()),
+            "cooldown coalescing edit 1 succeeds");
+    require(manager.setBlock({baseA.x + 5, 0, baseA.z},
+                             Blocks::GLASS.defaultState()),
+            "cooldown coalescing edit 2 succeeds");
+    world.observers().blockEntityMutationObserver(baseA);
+    const auto statusA2 = manager.lifecycleStatus(posA);
+    require(statusA2 && statusA2->dirtyVersion == 12 &&
+                statusA2->savedDirtyVersion == 9,
+            "cooldown mutations coalesce and flush exact dirtyVersion=12");
+
+    // Explicitly flush all dirty chunks and verify latest block edits reached disk.
+    require(manager.saveAllDirtyChunks(true) >= 1,
+            "saveAllDirtyChunks flushes cooldown-coalesced edits");
+    const auto diskA = terrain->latestPayload(posA);
+    require(diskA.has_value(), "posA payload written");
+    const DecodedChunk decodedA = decodeChunkNbt(*diskA);
+    require(decodedA.status == DecodeStatus::Ok && !decodedA.sections.empty() &&
+                decodedA.sections[0].blockStates.has_value(),
+            "posA saved terrain decodes cleanly");
+    const auto &sec0A = *decodedA.sections[0].blockStates;
+    require(sec0A.palette[sec0A.cell(0)].name == "minecraft:diamond_block" &&
+                sec0A.palette[sec0A.cell(1)].name == "minecraft:gold_block" &&
+                sec0A.palette[sec0A.cell(5)].name == "minecraft:glass",
+            "all coalesced block edits on posA persisted to disk");
+
+    // Mutate posB repeatedly and invoke close() directly without pump/saveAllDirtyChunks.
+    const Pos baseB{posB.x * 16, 0, posB.z * 16};
+    require(manager.setBlock(baseB, Blocks::GLASS.defaultState()),
+            "posB edit 1 succeeds");
+    require(manager.setBlock({baseB.x + 2, 0, baseB.z},
+                             Blocks::DIAMOND_BLOCK.defaultState()),
+            "posB edit 2 succeeds");
+    world.scheduleTick({baseB.x + 3, 0, baseB.z}, Blocks::STONE, 4);
+    world.observers().pistonEntityMutationObserver(baseB);
+    auto itemB = std::make_shared<ItemEntity>(
+        world, Vec3{baseB.x + 4.5, 1.0, baseB.z + 4.5},
+        itemStack("minecraft:emerald", 2), Vec3{0.0, 0.0, 0.0});
+    itemB->uuid = {55, 66, 77, 88};
+    world.addEntity(itemB);
+
+    const ChunkShutdownResult shutdown = manager.close();
+    require(shutdown.complete && shutdown.unsavedChunks.empty(),
+            "close() drains and persists coalesced mutations cleanly");
+
+    const auto diskB = terrain->latestPayload(posB);
+    require(diskB.has_value(), "posB payload written on close");
+    const DecodedChunk decodedB = decodeChunkNbt(*diskB);
+    require(decodedB.status == DecodeStatus::Ok && !decodedB.sections.empty() &&
+                decodedB.sections[0].blockStates.has_value(),
+            "posB saved terrain decodes cleanly");
+    const auto &sec0B = *decodedB.sections[0].blockStates;
+    require(sec0B.palette[sec0B.cell(0)].name == "minecraft:glass" &&
+                sec0B.palette[sec0B.cell(2)].name == "minecraft:diamond_block" &&
+                !decodedB.blockTicks.empty(),
+            "close() persisted all coalesced block and tick mutations on posB");
+    const auto entB = entities->payload(posB);
+    require(entB.has_value(), "posB entity payload written on close");
+    const auto decodedEntB = entity_codec::decodeEntityChunk(*entB);
+    require(decodedEntB.status == entity_codec::DecodeStatus::Ok &&
+                decodedEntB.records.size() == 1 &&
+                entity_codec::recordUuid(decodedEntB.records[0]) == itemB->uuid,
+            "close() persisted coalesced entity mutation on posB");
+  }
+}
+
+void testNonResidentProtoHoldersHaveNullPersistence() {
+  class MinimalGen final : public worldgen::ChunkGenerator {
+  public:
+    int minY() const noexcept override { return -64; }
+    int height() const noexcept override { return 384; }
+    void fillFromNoise(worldgen::WorldGenRegion &, worldgen::ProtoChunk &chunk,
+                       std::int64_t) override {
+      const int bx = chunk.pos().x << 4;
+      const int bz = chunk.pos().z << 4;
+      const BlockState stone("minecraft:stone");
+      for (int lz = 0; lz < 16; ++lz)
+        for (int lx = 0; lx < 16; ++lx)
+          chunk.setBlockState(bx + lx, 0, bz + lz, stone, 3);
+    }
+  };
+
+  auto store = std::make_shared<FakeStore>();
+  auto entities = std::make_shared<FakeEntityStore>();
+  auto gen = std::make_shared<MinimalGen>();
+  World world(-64, 320);
+  {
+    WorldChunkManager manager(world, store, 2, 4, {}, entities, gen);
+    manager.setGenerationThreadsForTest(2);
+    manager.addPlayer(1, {0, 0});
+    require(waitManager(manager, [&] {
+              return world.isChunkLoaded(0, 0) &&
+                     manager.generationStats().bufferCompleted > 0;
+            }),
+            "resident center and non-resident buffer ProtoChunks generated");
+
+    std::size_t protoCount = 0;
+    std::size_t residentCount = 0;
+    world.chunkMap().holders().for_each(
+        [&](const ChunkMap::HolderMap::value_type &entry) {
+          const auto &holder = entry.second;
+          if (!holder)
+            return;
+          const HeldChunkKind kind = holder->heldKind();
+          if (kind == HeldChunkKind::World) {
+            ++residentCount;
+          } else {
+            if (kind == HeldChunkKind::Proto)
+              ++protoCount;
+            require(holder->persistence() == nullptr,
+                    "non-resident/buffer ChunkHolder must keep persistence_ == nullptr");
+          }
+        });
+    require(protoCount > 0 && residentCount > 0,
+            "verified both non-resident ProtoChunk holders and resident WorldChunk holders");
+    const ChunkHolder *centerHolder = world.chunkMap().findHolderMainThread(0, 0);
+    require(centerHolder != nullptr && centerHolder->persistence() != nullptr,
+            "resident managed ChunkHolder has allocated persistence_");
+    require(manager.close().complete,
+            "non-resident proto holder check closes cleanly");
+  }
+}
+
+void testDiskChunkMultiSectionDirtyPatchAndUnknownTagsRetry() {
+  auto store = std::make_shared<FakeStore>();
+  const ChunkTicketPos position{321, -17};
+
+  nbt::RootTag initialRoot;
+  initialRoot.name = "Level";
+  initialRoot.value = nbt::Tag::makeCompound();
+  add(initialRoot.value, "DataVersion", number(3, 4786));
+  add(initialRoot.value, "xPos", number(3, position.x));
+  add(initialRoot.value, "zPos", number(3, position.z));
+  add(initialRoot.value, "Status", string("minecraft:full"));
+  add(initialRoot.value, "isLightOn", number(1, 0));
+  add(initialRoot.value, "custom_top_scalar", number(4, 0x0102030405060708LL));
+  {
+    nbt::Tag ext = nbt::Tag::makeCompound();
+    add(ext, "marker", string("preserve-top"));
+    add(initialRoot.value, "custom_top_compound", std::move(ext));
+  }
+
+  auto makeSecWithUnknown = [](int secY, std::string blockName,
+                               std::string biomeName, std::string secMarker) {
+    nbt::Tag blockEntry = nbt::Tag::makeCompound();
+    add(blockEntry, "Name", string(std::move(blockName)));
+    nbt::Tag states = nbt::Tag::makeCompound();
+    add(states, "palette", list(10, {std::move(blockEntry)}));
+
+    nbt::Tag biomes = nbt::Tag::makeCompound();
+    add(biomes, "palette", list(8, {string(std::move(biomeName))}));
+
+    nbt::Tag section = nbt::Tag::makeCompound();
+    add(section, "Y", number(1, secY));
+    add(section, "block_states", std::move(states));
+    add(section, "biomes", std::move(biomes));
+    add(section, "custom_section_marker", string(std::move(secMarker)));
+    return section;
+  };
+  add(initialRoot.value, "sections",
+      list(10, {makeSecWithUnknown(0, "minecraft:stone", "minecraft:plains",
+                                   "sec-0-tag"),
+                makeSecWithUnknown(1, "minecraft:glass", "minecraft:desert",
+                                   "sec-1-tag")}));
+  store->setPayload(position, nbt::writeRoot(initialRoot));
+
+  World world(-64, 320);
+  {
+    WorldChunkManager manager(world, store, 2, 10, knownEmptyEntityData);
+    AutosaveLimits limits;
+    limits.cooldown = std::chrono::milliseconds(0);
+    limits.failureBackoff = std::chrono::milliseconds(0);
+    manager.setAutosaveLimitsForTest(limits);
+    manager.setForced(position, true);
+    require(waitManager(manager, [&] {
+              return world.isChunkLoaded(position.x, position.z);
+            }),
+            "unknown-tag multi-section fixture installs");
+
+    const Pos p0{position.x * 16 + 1, 2, position.z * 16 + 3};
+    const Pos p1{position.x * 16 + 4, 18, position.z * 16 + 5};
+    const Pos p2{position.x * 16 + 7, 35, position.z * 16 + 9};
+    require(manager.setBlock(p0, Blocks::DIAMOND_BLOCK.defaultState()),
+            "edit in section 0 succeeds");
+    require(manager.setBlock(p1, Blocks::GOLD_BLOCK.defaultState()),
+            "edit in section 1 succeeds");
+    require(manager.dirtySectionCountForTest(position) == 2,
+            "two edited sections set two dirty section bits");
+
+    store->failNextWrites(1);
+    manager.serverTick(true, true);
+    store->waitForWrite(1);
+    require(waitManager(manager, [&] {
+              const auto st = manager.lifecycleStatus(position);
+              return st && st->failure == ChunkLoadFailure::Io &&
+                     st->dirtyVersion > st->savedDirtyVersion;
+            }),
+            "first save failure keeps chunk resident and dirty");
+    require(manager.retainedSectionCountForTest(position) == 2,
+            "failed save retains both section bits");
+
+    // Edit an additional previously absent section (Y=2) before retry.
+    require(manager.setBlock(p2, Blocks::STONE.defaultState()),
+            "edit in section 2 before retry succeeds");
+    require(manager.retainedSectionCountForTest(position) == 2 &&
+                manager.dirtySectionCountForTest(position) == 1,
+            "retained and newly dirty section masks stay distinct until merge");
+
+    require(manager.retrySave(position), "retrySave submits merged sections");
+    require(waitManager(manager, [&] {
+              const auto st = manager.lifecycleStatus(position);
+              return st && store->successes() == 1 &&
+                     st->dirtyVersion <= st->savedDirtyVersion;
+            }),
+            "retry save flushes all three edited sections");
+    require(manager.retainedSectionCountForTest(position) == 0 &&
+                manager.dirtySectionCountForTest(position) == 0 &&
+                manager.inFlightSectionCountForTest(position) == 0,
+            "successful save clears all section dirty masks");
+
+    manager.setForced(position, false);
+    require(waitManager(manager, [&] {
+              return !world.isChunkLoaded(position.x, position.z);
+            }),
+            "multi-section fixture unloads");
+
+    const auto persistedBytes = store->latestPayload(position);
+    require(persistedBytes.has_value(), "persisted bytes captured");
+    const nbt::RootTag rawSaved = nbt::parseRoot(*persistedBytes);
+    require(rawSaved.value.get("custom_top_scalar") != nullptr &&
+                rawSaved.value.get("custom_top_scalar")->asNumber() ==
+                    0x0102030405060708LL &&
+                rawSaved.value.get("custom_top_compound") != nullptr &&
+                rawSaved.value.get("custom_top_compound")->get("marker") !=
+                    nullptr &&
+                rawSaved.value.get("custom_top_compound")
+                        ->get("marker")
+                        ->asStringView() == "preserve-top",
+            "unknown top-level NBT tags survive 100% losslessly");
+
+    const nbt::Tag *sectionsTag = rawSaved.value.get("sections");
+    require(sectionsTag != nullptr && sectionsTag->isList(),
+            "sections list preserved");
+    bool sawSec0Tag = false;
+    bool sawSec1Tag = false;
+    for (const nbt::Tag &sec : sectionsTag->asList()) {
+      const nbt::Tag *yTag = sec.get("Y");
+      if (!yTag || !yTag->isByte())
+        continue;
+      const int sy = static_cast<int>(yTag->asNumber());
+      if (sy == 0) {
+        const nbt::Tag *marker = sec.get("custom_section_marker");
+        const nbt::Tag *biomes = sec.get("biomes");
+        sawSec0Tag = marker && marker->asStringView() == "sec-0-tag" &&
+                     biomes && biomes->get("palette") != nullptr &&
+                     biomes->get("palette")->asList()[0].asStringView() ==
+                         "minecraft:plains";
+      } else if (sy == 1) {
+        const nbt::Tag *marker = sec.get("custom_section_marker");
+        const nbt::Tag *biomes = sec.get("biomes");
+        sawSec1Tag = marker && marker->asStringView() == "sec-1-tag" &&
+                     biomes && biomes->get("palette") != nullptr &&
+                     biomes->get("palette")->asList()[0].asStringView() ==
+                         "minecraft:desert";
+      }
+    }
+    require(sawSec0Tag && sawSec1Tag,
+            "unknown section tags and biomes survive 100% losslessly");
+
+    // Reload into a fresh WorldChunkManager and verify all edited blocks persisted.
+    World reloadWorld(-64, 320);
+    WorldChunkManager reloadMgr(reloadWorld, store, 2, 10,
+                                knownEmptyEntityData);
+    reloadMgr.setForced(position, true);
+    require(waitManager(reloadMgr, [&] {
+              return reloadWorld.isChunkLoaded(position.x, position.z);
+            }),
+            "reloaded chunk installs cleanly");
+    require(reloadWorld.getBlock(p0).name() == "minecraft:diamond_block" &&
+                reloadWorld.getBlock(p1).name() == "minecraft:gold_block" &&
+                reloadWorld.getBlock(p2).name() == "minecraft:stone",
+            "all multi-section block edits survive reload");
+    reloadMgr.setForced(position, false);
+    require(reloadMgr.close().complete, "reload manager closes cleanly");
+    require(manager.close().complete, "original manager closes cleanly");
+  }
+}
+
+void testPerEntityChunkTrackingSameCrossMoveRemovalAndUnload() {
+  auto terrain = std::make_shared<FakeStore>();
+  auto entities = std::make_shared<FakeEntityStore>();
+  const ChunkTicketPos src{330, 12};
+  const ChunkTicketPos dst{331, 12};
+  terrain->setPayload(src, makeChunkNbt(src));
+  terrain->setPayload(dst, makeChunkNbt(dst));
+
+  World world(-64, 320);
+  {
+    WorldChunkManager manager(world, terrain, 2, 10, knownEmptyEntityData,
+                              entities);
+    manager.setForced(src, true);
+    manager.setForced(dst, true);
+    require(waitManager(manager, [&] {
+              return world.isChunkLoaded(src.x, src.z) &&
+                     world.isChunkLoaded(dst.x, dst.z);
+            }),
+            "source and destination chunks load");
+
+    auto item = std::make_shared<ItemEntity>(
+        world, Vec3{src.x * 16.0 + 4.5, 1.0, src.z * 16.0 + 4.5},
+        itemStack("minecraft:diamond", 1), Vec3{0.0, 0.0, 0.0});
+    item->uuid = {17, 18, 19, 20};
+    require(world.addEntity(item) != nullptr, "item added to world");
+    require(manager.entityPositionLedgerSizeForTest() == 1 &&
+                item->persistenceChunkTracked &&
+                item->persistenceChunkX == src.x &&
+                item->persistenceChunkZ == src.z,
+            "added entity tracked in O(1) per-entity fields");
+
+    const std::uint64_t srcDirtyBeforeSame =
+        manager.lifecycleStatus(src)->dirtyVersion;
+    world.moveEntityForManagedTest(
+        *item, Vec3{src.x * 16.0 + 9.5, 1.0, src.z * 16.0 + 9.5});
+    require(manager.entityPositionLedgerSizeForTest() == 1 &&
+                item->persistenceChunkX == src.x &&
+                item->persistenceChunkZ == src.z &&
+                manager.lifecycleStatus(src)->dirtyVersion > srcDirtyBeforeSame,
+            "same-chunk movement dirties source chunk and keeps count=1");
+
+    const std::uint64_t srcDirtyBeforeCross =
+        manager.lifecycleStatus(src)->dirtyVersion;
+    const std::uint64_t dstDirtyBeforeCross =
+        manager.lifecycleStatus(dst)->dirtyVersion;
+    world.moveEntityForManagedTest(
+        *item, Vec3{dst.x * 16.0 + 2.5, 1.0, dst.z * 16.0 + 2.5});
+    require(manager.entityPositionLedgerSizeForTest() == 1 &&
+                item->persistenceChunkX == dst.x &&
+                item->persistenceChunkZ == dst.z &&
+                manager.lifecycleStatus(src)->dirtyVersion >
+                    srcDirtyBeforeCross &&
+                manager.lifecycleStatus(dst)->dirtyVersion >
+                    dstDirtyBeforeCross,
+            "cross-chunk movement updates per-entity chunk and dirties both chunks");
+
+    // Test removal clears tracking and decrements count.
+    const std::uint64_t dstDirtyBeforeRemove =
+        manager.lifecycleStatus(dst)->dirtyVersion;
+    item->discard();
+    world.tickEntities();
+    require(manager.entityPositionLedgerSizeForTest() == 0 &&
+                !item->persistenceChunkTracked &&
+                manager.lifecycleStatus(dst)->dirtyVersion >
+                    dstDirtyBeforeRemove,
+            "entity removal clears per-entity tracking and dirties destination chunk");
+
+    // Add another entity, save, and verify chunk unload clears tracking cleanly.
+    auto second = std::make_shared<ItemEntity>(
+        world, Vec3{src.x * 16.0 + 3.5, 1.0, src.z * 16.0 + 3.5},
+        itemStack("minecraft:emerald", 1), Vec3{0.0, 0.0, 0.0});
+    second->uuid = {21, 22, 23, 24};
+    require(world.addEntity(second) != nullptr, "second item added");
+    require(manager.entityPositionLedgerSizeForTest() == 1,
+            "second item tracked");
+    require(manager.saveAllDirtyChunks(true) >= 1,
+            "dirty chunks flushed before unload");
+    manager.setForced(src, false);
+    manager.setForced(dst, false);
+    require(waitManager(manager, [&] {
+              return !world.isChunkLoaded(src.x, src.z) &&
+                     !world.isChunkLoaded(dst.x, dst.z);
+            }),
+            "source and destination chunks unload");
+    require(manager.entityPositionLedgerSizeForTest() == 0 &&
+                !second->persistenceChunkTracked,
+            "chunk eviction clears per-entity tracking and reaches ledger=0");
+    require(manager.close().complete,
+            "per-entity chunk tracking test closes cleanly");
+  }
+}
+
+void testNoDemandMutationCancelsEvictPendingPersistsAndEvicts() {
+  auto terrain = std::make_shared<FakeStore>();
+  auto entities = std::make_shared<FakeEntityStore>();
+  const ChunkTicketPos pos{340, 0};
+  terrain->setPayload(pos, makeChunkNbt(pos, DynamicKind::None, 0));
+
+  World world(-64, 320);
+  {
+    WorldChunkManager manager(world, terrain, 2, 10, knownEmptyEntityData,
+                              entities);
+    manager.setForced(pos, true);
+    require(waitManager(manager, [&] { return world.isChunkLoaded(pos.x, pos.z); }),
+            "no-demand mutation test chunk loads");
+
+    ChunkHolder *holder = world.chunkMap().findHolderMainThread(pos.x, pos.z);
+    require(holder != nullptr && holder->persistence() != nullptr &&
+                holder->persistence()->hasDemand() &&
+                !holder->persistence()->isDirty(),
+            "loaded chunk starts with hasDemand=true and isDirty=false");
+
+    // Pause autosave/eviction so dropping demand parks the clean chunk in EvictPending.
+    manager.setAutoSaveEnabled(false);
+    manager.setForced(pos, false);
+    require(!holder->persistence()->hasDemand(),
+            "demand drop clears ChunkPersistenceState::kHasDemand immediately");
+    const auto evictPendingStatus = manager.lifecycleStatus(pos);
+    require(evictPendingStatus &&
+                evictPendingStatus->state == ChunkResidencyState::EvictPending &&
+                world.isChunkLoaded(pos.x, pos.z),
+            "clean no-demand chunk parks in EvictPending while autoSave=false");
+
+    // Mutate the no-demand chunk while it is in EvictPending.
+    const Pos editPos{pos.x * 16 + 3, 0, pos.z * 16 + 3};
+    require(manager.setBlock(editPos, Blocks::DIAMOND_BLOCK.defaultState()),
+            "mutation on no-demand EvictPending chunk succeeds");
+    require(holder->persistence()->isDirty() &&
+                holder->persistence()->dirtyVersion == 1 &&
+                holder->persistence()->savedDirtyVersion == 0,
+            "ChunkPersistenceState tracks dirtyVersion=1 savedDirtyVersion=0");
+    const auto cancelledStatus = manager.lifecycleStatus(pos);
+    require(cancelledStatus &&
+                cancelledStatus->state == ChunkResidencyState::Resident &&
+                cancelledStatus->dirtyVersion == 1,
+            "no-demand mutation immediately cancels EvictPending -> Resident");
+
+    // Re-enable autoSave; pump() alone must save the no-demand edit and evict.
+    manager.setAutoSaveEnabled(true);
+    require(waitManager(manager, [&] {
+              return !world.isChunkLoaded(pos.x, pos.z) &&
+                     !manager.isManaged(pos);
+            }),
+            "no-demand chunk saves mutation and evicts via pump()");
+    require(terrain->successes() == 1,
+            "no-demand mutation persisted exactly once before eviction");
+    const auto saved = terrain->latestPayload(pos);
+    require(saved.has_value(), "saved payload present after eviction");
+    const DecodedChunk decoded = decodeChunkNbt(*saved);
+    require(decoded.status == DecodeStatus::Ok && !decoded.sections.empty() &&
+                decoded.sections[0].blockStates.has_value(),
+            "saved payload decodes cleanly");
+    const auto &sec0 = *decoded.sections[0].blockStates;
+    const std::size_t cellIdx = (3u << 4) | 3u;
+    require(sec0.palette[sec0.cell(cellIdx)].name == "minecraft:diamond_block",
+            "no-demand mutation survived save and eviction");
+    require(manager.close().complete,
+            "no-demand mutation test closes cleanly");
+  }
+}
+
+void testSavedDirtyVersionAndFailureRetryWithoutLifecycleStatus() {
+  auto terrain = std::make_shared<FakeStore>();
+  auto entities = std::make_shared<FakeEntityStore>();
+  const ChunkTicketPos pos{341, 0};
+  terrain->setPayload(pos, makeChunkNbt(pos, DynamicKind::None, 0));
+
+  World world(-64, 320);
+  {
+    WorldChunkManager manager(world, terrain, 2, 10, knownEmptyEntityData,
+                              entities);
+    AutosaveLimits limits;
+    limits.cooldown = std::chrono::milliseconds(0);
+    limits.failureBackoff = std::chrono::milliseconds(0);
+    manager.setAutosaveLimitsForTest(limits);
+    manager.setForced(pos, true);
+    require(waitManager(manager, [&] { return world.isChunkLoaded(pos.x, pos.z); }),
+            "savedDirtyVersion test chunk loads");
+
+    ChunkPersistenceState *ps =
+        world.chunkMap().findHolderMainThread(pos.x, pos.z)->persistence();
+    require(ps != nullptr && ps->hasDemand() && ps->dirtyVersion == 0 &&
+                ps->savedDirtyVersion == 0 && !ps->isDirty(),
+            "initial persistence state is clean with demand");
+
+    const Pos p0{pos.x * 16, 0, pos.z * 16};
+    // 1. First edit and save without ever calling lifecycleStatus().
+    require(manager.setBlock(p0, Blocks::GLASS.defaultState()),
+            "edit v1 succeeds");
+    require(ps->dirtyVersion == 1 && ps->savedDirtyVersion == 0 && ps->isDirty(),
+            "edit v1 marks persistence state dirty");
+    manager.serverTick(true, true);
+    require(waitManager(manager, [&] {
+              return !ps->isDirty() && ps->savedDirtyVersion == 1;
+            }),
+            "v1 save advances ChunkPersistenceState::savedDirtyVersion to 1");
+    require(terrain->successes() == 1, "v1 produced 1 successful write");
+
+    // 2. Inject failure on v2, verify savedDirtyVersion stays 1, then retry.
+    terrain->failNextWrites(1);
+    require(manager.setBlock(p0, Blocks::GOLD_BLOCK.defaultState()),
+            "edit v2 succeeds");
+    require(ps->dirtyVersion == 2 && ps->savedDirtyVersion == 1 && ps->isDirty(),
+            "edit v2 increments dirtyVersion while savedDirtyVersion=1");
+    manager.serverTick(true, true);
+    terrain->waitForWrite(2);
+    require(waitManager(manager, [&] {
+              return ps->inFlightVersion == 0 && ps->savedDirtyVersion == 1 &&
+                     ps->isDirty();
+            }),
+            "failed v2 write leaves savedDirtyVersion=1 and isDirty=true");
+    manager.serverTick(true, true);
+    require(waitManager(manager, [&] {
+              return !ps->isDirty() && ps->savedDirtyVersion == 2;
+            }),
+            "retry succeeds and advances savedDirtyVersion to 2");
+    require(terrain->successes() == 2, "retry produced 2nd successful write");
+
+    // 3. Edit v4 while v3 is in-flight, verify savedDirtyVersion steps 3 -> 4.
+    terrain->setBlockWrites(true);
+    require(manager.setBlock(p0, Blocks::DIAMOND_BLOCK.defaultState()),
+            "edit v3 succeeds");
+    manager.serverTick(true, true);
+    terrain->waitForWrite(4);
+    require(ps->inFlightVersion == 3 && ps->dirtyVersion == 3 &&
+                ps->savedDirtyVersion == 2,
+            "v3 is in flight while savedDirtyVersion stays 2");
+    require(manager.setBlock(p0, Blocks::EMERALD_BLOCK.defaultState()),
+            "edit v4 during in-flight v3 succeeds");
+    require(ps->dirtyVersion == 4 && ps->savedDirtyVersion == 2 && ps->isDirty(),
+            "v4 stays dirty during in-flight v3");
+    terrain->releaseWrites();
+    require(waitManager(manager, [&] {
+              return ps->inFlightVersion == 0 && ps->savedDirtyVersion >= 3;
+            }),
+            "in-flight v3 completion advances savedDirtyVersion to 3");
+    require(ps->isDirty() && ps->dirtyVersion == 4,
+            "v4 remains dirty after v3 completes");
+    manager.serverTick(true, true);
+    require(waitManager(manager, [&] {
+              return !ps->isDirty() && ps->savedDirtyVersion == 4;
+            }),
+            "v4 saves and advances savedDirtyVersion to 4");
+
+    // Only now inspect lifecycleStatus() and confirm controller matches 4/4.
+    const auto finalStatus = manager.lifecycleStatus(pos);
+    require(finalStatus && finalStatus->dirtyVersion == 4 &&
+                finalStatus->savedDirtyVersion == 4,
+            "controller dirtyVersion and savedDirtyVersion match 4/4");
+    require(manager.close().complete,
+            "savedDirtyVersion test closes cleanly");
+
+    const auto saved = terrain->latestPayload(pos);
+    require(saved.has_value(), "final payload saved");
+    const DecodedChunk decoded = decodeChunkNbt(*saved);
+    require(decoded.status == DecodeStatus::Ok && !decoded.sections.empty() &&
+                decoded.sections[0].blockStates.has_value(),
+            "final payload decodes cleanly");
+    const auto &sec0 = *decoded.sections[0].blockStates;
+    require(sec0.palette[sec0.cell(0)].name == "minecraft:emerald_block",
+            "final coalesced v4 block persisted");
+  }
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc == 3 && std::string(argv[1]) == "compact") {
@@ -7087,6 +7706,7 @@ int main(int argc, char **argv) {
     testReacquiredDemandCannotBypassAutosaveTick();
     testCooldownPromotionConsumesCandidateBudget();
     testRepeatedFailurePatchIsDeduplicatedByCell();
+    testRetainedCompactMerge();
     testFrozenPumpExpiresNoDemandCooldownAndFailure();
     testNoDemandUnloadSkipsHeldCooldownAndTickTimeLoop();
     testDynamicBlockerBacklogRefillsWithinBudget();
@@ -7100,6 +7720,12 @@ int main(int argc, char **argv) {
     testPersistedLightOpticalEditWhilePausedClearsIsLightOn();
     testPassengerUuidLedgerClearedOnUnload();
     testCloseSyncFailurePropagatesToShutdownResult();
+    testEdgeTriggeredDirtyCoalescingAndSync();
+    testNonResidentProtoHoldersHaveNullPersistence();
+    testDiskChunkMultiSectionDirtyPatchAndUnknownTagsRetry();
+    testPerEntityChunkTrackingSameCrossMoveRemovalAndUnload();
+    testNoDemandMutationCancelsEvictPendingPersistsAndEvicts();
+    testSavedDirtyVersionAndFailureRetryWithoutLifecycleStatus();
     if (argc >= 3) {
       testRealWorldDiskCycle(argv[2], scratch);
       testRealWorldLightPersistenceCycle(argv[2], scratch);

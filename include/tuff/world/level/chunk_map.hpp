@@ -30,7 +30,9 @@
 
 namespace tuff {
 
+class ChunkHolder;
 class ChunkMap;
+struct ChunkPersistenceState;
 class LightService;
 class RawChunkStore;
 class World;
@@ -62,6 +64,10 @@ struct WorldChunk : public BaseChunk {
 
   WorldChunk() : BaseChunk(ChunkKind::World) {}
 
+  // 仅限主线程访问的反向指针与持久化脏状态（供 WorldChunkManager O(1) 定位）。
+  ChunkHolder *holder = nullptr;
+  std::uint8_t persistenceDirtyFlags = 0;
+  std::uint64_t dirtySectionMask = 0;
   bool loaded = true;
   bool hasPendingLightCell = false;
   std::uint64_t randomTickingSectionMask = 0;
@@ -274,6 +280,14 @@ public:
   const GenTaskState *genState() const noexcept { return gen_.get(); }
   void releaseGenStateIfIdle();
 
+  // 仅限主线程访问：常驻受管区块的持久化状态（非驻留/生成缓冲区块保持 nullptr）。
+  ChunkPersistenceState *persistence() noexcept { return persistence_.get(); }
+  const ChunkPersistenceState *persistence() const noexcept {
+    return persistence_.get();
+  }
+  ChunkPersistenceState &ensurePersistence();
+  void clearPersistence() noexcept;
+
   std::atomic<std::uint32_t> generationRefCount{0};
 
   // Protected by WorldGenScheduler::spatialMutex_ (except writeRegionLockedAtomic).
@@ -299,6 +313,7 @@ private:
 
   std::mutex genInitMtx_;
   std::unique_ptr<GenTaskState> gen_;
+  std::unique_ptr<ChunkPersistenceState> persistence_;
 };
 
 // 统一区块资源管理器（`World` 成员）：
@@ -341,6 +356,7 @@ public:
   WorldChunk *findWorldChunk(int x, int z) const noexcept {
     return findWorldChunk(packChunkKey(x, z));
   }
+  ChunkHolder *findHolderMainThread(int chunkX, int chunkZ) const noexcept;
   const WorldIndexMap &worldIndex() const noexcept { return worldIndex_; }
   std::uint64_t worldIndexRevision() const noexcept {
     return worldIndexRevision_;

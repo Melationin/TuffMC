@@ -390,6 +390,11 @@ public:
       std::numeric_limits<std::uint32_t>::max();
   std::uint64_t entitySection = 0;
   std::uint32_t entitySectionIndex = kInvalidSectionIndex;
+  // `WorldChunkManager` 持久化区块追踪缓存：以 O(1) 原位记录实体上次已知的区块坐标，
+  // 消除全局 UUID 哈希表 `entityLastPositions_`。
+  bool persistenceChunkTracked = false;
+  int persistenceChunkX = 0;
+  int persistenceChunkZ = 0;
   // 速度脉冲单调版本号；使每个网络追踪会话（`TrackedEntity`）都能独立观测速度变化，而不破坏其他客户端的同步状态。
   std::uint64_t motionRevision = 0;
   bool blocksBuilding = false;
@@ -803,6 +808,9 @@ public:
   std::function<void(Entity &leashee, Entity *newHolder)> onLeashChanged;
 
   World *lastWorldPtr() const noexcept { return lastWorld_; }
+  bool isRegisteredInWorld() const noexcept {
+    return levelCallback_ != nullptr;
+  }
   Vec3 getLookAngle() const;
   virtual void signalTo(Vec3 target) { (void)target; }
 

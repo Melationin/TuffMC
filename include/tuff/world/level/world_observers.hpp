@@ -80,9 +80,9 @@ struct WorldObservers {
   std::function<void(Pos)> blockEntityMutationObserver;
   // 方块实体客户端同步更新通知钩子（对应 `ServerLevel.sendBlockUpdated` / `BlockEntity.getUpdatePacket` 广播）。
   std::function<void(const BlockEntity &)> blockEntitySyncObserver;
-  // 运行时实体刻/增删观测器：同时传递旧坐标与新坐标，使托管管理器只需标脏源区块和目标区块；
-  // 持久 UUID 用于在跨区块移交时独立于运行时实体 ID 追踪实体归属。
-  std::function<void(Vec3, Vec3, const std::array<std::int32_t, 4> &, bool)>
+  // 运行时实体刻/增删观测器：由 `WorldChunkManager` 基于实体内置的持久化区块坐标
+  // 实现 O(1) 源/目标区块标脏，无需全局 UUID 哈希表。
+  std::function<void(Entity &, Vec3, bool)>
       managedEntityMutationObserver;
   // 可选安装的 `TicketType::EnderPearl` 钩子，由 `WorldChunkManager` 注入以在珍珠落点区块续期加载票。
   std::function<std::int64_t(int chunkX, int chunkZ)> enderPearlTicketObserver;

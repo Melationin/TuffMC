@@ -5,6 +5,7 @@
 // 为在线服务端提供接近原版 ServerChunkCache/ChunkMap 的驻留与安全持久化协调层。
 
 #include "tuff/world/level/chunk_lifecycle.hpp"
+#include "tuff/world/level/chunk_persistence_state.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/tickets.hpp"
 
@@ -137,8 +138,6 @@ struct ChunkTickReadiness {
 class WorldChunkManager {
 public:
   using EntityUuid = std::array<std::int32_t, 4>;
-  static constexpr std::size_t compactEditBytes =
-      sizeof(terrain::CompactBlockEdit);
   // 可选的第 7 个参数挂载 26.1 世界生成器：磁盘缺失区块不再以 Missing 结束，
   // 而是由专用生成线程按加载票等级生成，FULL 生成后经普通 install 路径进入 World 并落盘。
   WorldChunkManager(World &world, std::filesystem::path regionDirectory,
@@ -211,32 +210,20 @@ public:
   std::uint64_t tickTimeEntriesVisitedForTest() const {
     return tickTimeEntriesVisited_;
   }
-  std::size_t pendingEditEntriesForTest(
+  std::size_t dirtySectionCountForTest(
       const ChunkTicketPos &position) const {
-    const auto found = managed_.find(position);
-    return found == managed_.end() ? 0 : found->second.pendingEdits.size();
+    const ChunkPersistenceState *chunk = findManagedChunk(position);
+    return chunk ? chunk->dirtySectionCount() : 0;
   }
-  std::size_t pendingEditPayloadBytesForTest(
+  std::size_t retainedSectionCountForTest(
       const ChunkTicketPos &position) const {
-    return pendingEditEntriesForTest(position) * compactEditBytes;
+    const ChunkPersistenceState *chunk = findManagedChunk(position);
+    return chunk ? chunk->retainedSectionCount() : 0;
   }
-  std::size_t retainedPatchEntriesForTest(
+  std::size_t inFlightSectionCountForTest(
       const ChunkTicketPos &position) const {
-    const auto found = managed_.find(position);
-    return found != managed_.end() && found->second.retainedPatch
-               ? found->second.retainedPatch->size()
-               : 0;
-  }
-  std::size_t retainedPatchPayloadBytesForTest(
-      const ChunkTicketPos &position) const {
-    return retainedPatchEntriesForTest(position) * compactEditBytes;
-  }
-  std::size_t inFlightPatchEntriesForTest(
-      const ChunkTicketPos &position) const {
-    const auto found = managed_.find(position);
-    return found != managed_.end() && found->second.inFlightPatch
-               ? found->second.inFlightPatch->size()
-               : 0;
+    const ChunkPersistenceState *chunk = findManagedChunk(position);
+    return chunk ? chunk->inFlightSectionCount() : 0;
   }
   void setAutosaveLimitsForTest(AutosaveLimits limits) {
     autosaveLimits_ = std::move(limits);
@@ -291,10 +278,10 @@ public:
   std::size_t entityReadMetadataCountForTest() const;
   std::size_t readinessCacheSizeForTest() const { return readiness_.size(); }
   std::size_t entityPositionLedgerSizeForTest() const {
-    return entityLastPositions_.size();
+    return trackedEntityCount_;
   }
   std::size_t lifecycleCoordinateCountForTest() const {
-    return managed_.size();
+    return managedHolders_.size();
   }
   ChunkLifecycleController::MemoryBreakdown
   lifecycleMemoryBreakdownForTest() const;
@@ -309,46 +296,20 @@ private:
     std::uint64_t epoch = 0;
   };
 
-  // 单个驻留受管区块的增量修改与保存状态机。
-  // 存在原因：通过 epoch、dirtyVersion、pendingEdits 与 retainedPatch 将主线程模拟修改
-  // 与后台 I/O 快照解耦，避免保存期间的新写入丢失或阻塞主线程。
-  struct ManagedChunk {
-    std::uint64_t epoch = 0;
-    std::uint64_t dirtyVersion = 0;
-    std::uint64_t inFlightVersion = 0;
-    std::uint64_t failedVersion = 0;
-    std::uint64_t terrainDirtyVersion = 0;
-    std::uint64_t savedTerrainVersion = 0;
-    std::uint64_t inFlightTerrainVersion = 0;
-    bool poiSlotPresent = false;
-    bool poiDirty = false;
-    std::uint64_t poiDirtyRevision = 0;
-    std::uint64_t inFlightPoiVersion = 0;
-    std::uint64_t inFlightPoiRevision = 0;
-    std::int64_t lastObservedGameTime = 0;
-    std::int64_t transientEventRetryTime = 0;
-    bool transientEventRetryScheduled = false;
-    bool entityDataReady = false;
-    bool entitySlotPresent = false;
-    std::string entityDataDetail;
-    // 压缩的 sectionY/localIndex 键 -> 进程内稳定的 BlockState ID。
-    std::map<std::uint32_t, BlockState::Id> pendingEdits;
-    ChunkLifecycleController::ChunkEditPatch retainedPatch;
-    ChunkLifecycleController::ChunkEditPatch inFlightPatch;
-    std::chrono::steady_clock::time_point nextSaveAttempt{};
-    bool cooldownScheduled = false;
-    bool dynamicBlocked = false;
-    phmap::flat_hash_set<int> writableSections;
-    std::string blocker;
-    bool initialLightComplete = false;
-    bool initialLightBaselineRecorded = false;
-    bool needsLightSave = false;
-    bool generated = false;
-    bool directEncode = false;
-    bool hadPostProcessing = false;
-    std::uint64_t savedBlockLightRevision = 0;
-    std::uint64_t savedSkyLightRevision = 0;
-  };
+  ChunkPersistenceState *findManagedChunk(int cx, int cz) const noexcept {
+    if (const World::Chunk *wc = world_.chunkAt(cx, cz);
+        wc != nullptr && wc->holder != nullptr) {
+      return wc->holder->persistence();
+    }
+    const auto it = managedHolders_.find(ChunkTicketPos{cx, cz});
+    return (it != managedHolders_.end() && it->second)
+               ? it->second->persistence()
+               : nullptr;
+  }
+  ChunkPersistenceState *
+  findManagedChunk(const ChunkTicketPos &position) const noexcept {
+    return findManagedChunk(position.x, position.z);
+  }
 
   // 回调绑定与世界驻留安装/淘汰（在加载安装和卸载阶段协调 World 与控制器状态）。
   void initializeCallbacks();
@@ -356,6 +317,9 @@ private:
   void detachWorldCallbacks();
   bool installLoaded(LifecycleLoadedChunk &&loaded);
   bool evictLoaded(const ChunkTicketPos &position, std::uint64_t epoch);
+  void markChunkDirty(const ChunkTicketPos &position,
+                      ChunkPersistenceState &chunk, bool terrainDirty);
+  void flushPendingControllerDirtySync();
   void recordBlockMutation(Pos pos, const BlockState &oldState,
                            const BlockState &newState);
   void recordTickMutation(Pos pos);
@@ -364,35 +328,42 @@ private:
   void recordPoiMutation(int chunkX, int chunkZ);
   void recordLightPublished(int chunkX, int chunkZ);
   void processLightSaveCompletions();
-  void finishInFlightSave(const ChunkTicketPos &position, ManagedChunk &chunk,
-                          bool succeeded);
+  void finishInFlightSave(const ChunkTicketPos &position,
+                          ChunkPersistenceState &chunk, bool succeeded,
+                          std::uint64_t completedVersion = 0);
 
   // 对齐原版 26.1 PersistentEntitySectionManager：仅按实体位置变更标脏涉及区块，
   // 不做跨区块保存顺序阻塞，各区块独立快照并在卸载/关服时统一 flush。
-  void recordEntityMutation(
-      Vec3 oldPosition, Vec3 newPosition,
-      const EntityUuid &uuid, bool removed);
+  void recordEntityMutation(Entity &entity, Vec3 oldPosition, bool removed);
   // 异步保存队列调度、冷却退避与阻塞检测（区分可重试瞬态阻塞与永久持久化阻塞）。
   void observeTickTime();
   void processSaveCompletions();
   void processDemandSaveCandidates(std::size_t maxEntries);
   void processEvictionRetries(std::size_t maxEntries);
   bool processAutosaveCandidate(const ChunkTicketPos &position,
+                                ChunkPersistenceState &chunk,
                                 std::chrono::steady_clock::time_point now);
   void processAutosaveBudget();
   void processNoDemandSaveBudget(std::size_t maxEntries);
-  void enqueueDynamicRetry(const ChunkTicketPos &position);
-  void reclassifyDynamicRetry(const ChunkTicketPos &position);
-  void reclassifyCooldown(const ChunkTicketPos &position);
-  void enqueueDemandSaveCandidate(const ChunkTicketPos &position);
-  void enqueueEvictionRetry(const ChunkTicketPos &position);
-  void enqueueAutosaveCandidate(const ChunkTicketPos &position);
+  void enqueueDynamicRetry(const ChunkTicketPos &position,
+                           ChunkPersistenceState &chunk);
+  void reclassifyDynamicRetry(const ChunkTicketPos &position,
+                              ChunkPersistenceState &chunk);
+  void reclassifyCooldown(const ChunkTicketPos &position,
+                          ChunkPersistenceState &chunk);
+  void enqueueDemandSaveCandidate(const ChunkTicketPos &position,
+                                  ChunkPersistenceState &chunk);
+  void enqueueEvictionRetry(const ChunkTicketPos &position,
+                            ChunkPersistenceState &chunk);
+  void enqueueAutosaveCandidate(const ChunkTicketPos &position,
+                                ChunkPersistenceState &chunk);
   void deferSaveCandidate(const ChunkTicketPos &position,
+                          ChunkPersistenceState &chunk,
                           std::chrono::milliseconds delay);
   void noteDynamicBlocker(const ChunkTicketPos &position,
-                          std::string reason);
-  bool scheduleSave(const ChunkTicketPos &position, ManagedChunk &chunk,
-                    bool forceRetry);
+                          ChunkPersistenceState &chunk, std::string reason);
+  bool scheduleSave(const ChunkTicketPos &position,
+                    ChunkPersistenceState &chunk, bool forceRetry);
   bool persistenceBlocker(const ChunkTicketPos &position,
                           std::string &reason) const;
   bool transientUnloadBlocker(const ChunkTicketPos &position,
@@ -407,9 +378,10 @@ private:
   void prepareTickingChunk(const ChunkTicketPos &position);
   void postProcessChunkGeneration(const ChunkTicketPos &position,
                                   World::Chunk &worldChunk,
-                                  ManagedChunk &managed);
+                                  ChunkPersistenceState &managed);
   void startTickingChunk(const ChunkTicketPos &position,
-                         World::Chunk &worldChunk, ManagedChunk &managed);
+                         World::Chunk &worldChunk,
+                         ChunkPersistenceState &managed);
   void flushOffTerrainPois();
 
   // 在线世界生成：主线程非阻塞向 WorldGenScheduler 提交/取消需求与优先中心，
@@ -433,28 +405,25 @@ private:
   std::shared_ptr<RawEntityStore> entityStore_;
   std::shared_ptr<RawChunkStore> poiStore_;
   std::unique_ptr<ChunkLifecycleController> controller_;
-  phmap::flat_hash_map<ChunkTicketPos, ManagedChunk, ChunkTicketPosHash>
-      managed_;
+  phmap::flat_hash_map<ChunkTicketPos, std::shared_ptr<ChunkHolder>,
+                       ChunkTicketPosHash>
+      managedHolders_;
   phmap::flat_hash_map<ChunkTicketPos, ChunkTickReadiness, ChunkTicketPosHash>
       readiness_;
   phmap::flat_hash_map<ChunkTicketPos, std::string, ChunkTicketPosHash> errors_;
   std::deque<SaveCandidate> autosaveCandidates_;
-  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> autosaveQueued_;
   std::deque<SaveCandidate> demandSaveCandidates_;
-  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> demandSaveQueued_;
   std::deque<SaveCandidate> evictionRetries_;
-  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> evictionRetryQueued_;
-  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> savingInFlight_;
+  std::vector<SaveCandidate> savingInFlightList_;
+  std::size_t inFlightSaveCount_ = 0;
+  std::vector<SaveCandidate> pendingControllerDirtySync_;
   std::deque<SaveCandidate> heldDynamicRetries_;
-  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> heldDynamicQueued_;
   std::deque<SaveCandidate> noDemandDynamicRetries_;
-  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash>
-      noDemandDynamicQueued_;
   phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> pendingLightSave_;
   phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash>
       lightNotificationQueue_;
   phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> tickTimeSensitive_;
-  phmap::flat_hash_map<EntityUuid, Vec3, EntityUuidHash> entityLastPositions_;
+  std::size_t trackedEntityCount_ = 0;
   std::set<std::pair<std::chrono::steady_clock::time_point,
                      ChunkTicketPos>>
       heldSaveCooldowns_;

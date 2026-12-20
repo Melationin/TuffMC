@@ -84,6 +84,17 @@ std::vector<std::int64_t> packedData(const std::vector<std::uint16_t> &cells,
   }
   return result;
 }
+
+BlockPalettedContainer containerFromSection(const PackedBlockStates &bs) {
+  BlockPalettedContainer container(bs.palette[0].state.id());
+  if (bs.palette.size() > 1) {
+    for (std::size_t i = 0; i < 4096; ++i) {
+      container.set(i, bs.palette[bs.cell(i)].state.id(), true);
+    }
+  }
+  return container;
+}
+
 nbt::RootTag chunkTemplate() {
   const auto supported = supportedStates();
   nbt::RootTag root{"Level", nbt::Tag::makeCompound()};
@@ -278,14 +289,16 @@ void testInPlaceBatchEdits() {
   const std::int8_t *untouchedSky =
       same.root.value.get("sections")->asList()[1].get("SkyLight")->asBytes().data();
   const nbt::Tag *unknownNode = same.root.value.get("unknown_compound");
-  const std::array<BlockEdit, 3> sameEdits{{
-      {0, 0, supported[16]},
-      {0, 1, supported[17]},
-      {0, 4094, supported[16]},
+  BlockPalettedContainer sameSec0 =
+      containerFromSection(*same.sections[0].blockStates);
+  sameSec0.set(0, supported[16].id(), true);
+  sameSec0.set(1, supported[17].id(), true);
+  sameSec0.set(4094, supported[16].id(), true);
+  const std::array<SectionBlockPatchEntry, 1> samePatches{{
+      {0, std::move(sameSec0)},
   }};
-  PatchResult samePatch = patchBlockStates(same.root, sameEdits);
+  PatchResult samePatch = patchBlockSections(same.root, samePatches);
   require(samePatch.edited && samePatch.error.empty() &&
-              samePatch.changedCells == 3 &&
               samePatch.repackedSections == 1,
           "three edits in one section share one final repack");
   require(same.root.value.get("sections")->asList()[1].get("SkyLight")->asBytes().data() ==
@@ -306,14 +319,18 @@ void testInPlaceBatchEdits() {
   DecodedChunk different = decodeChunkNbt(bytes);
   const nbt::Tag *differentUnknown =
       different.root.value.get("unknown_compound");
-  const std::array<BlockEdit, 2> differentEdits{{
-      {0, 2, supported[16]},
-      {1, 5, supported[6]},
+  BlockPalettedContainer diffSec0 =
+      containerFromSection(*different.sections[0].blockStates);
+  diffSec0.set(2, supported[16].id(), true);
+  BlockPalettedContainer diffSec1(supported[17].id());
+  diffSec1.set(5, supported[6].id(), true);
+  const std::array<SectionBlockPatchEntry, 2> differentPatches{{
+      {0, std::move(diffSec0)},
+      {1, std::move(diffSec1)},
   }};
   PatchResult differentPatch =
-      patchBlockStates(different.root, differentEdits);
+      patchBlockSections(different.root, differentPatches);
   require(differentPatch.edited &&
-              differentPatch.changedCells == 2 &&
               differentPatch.repackedSections == 2,
           "edits in two sections repack each affected section once");
   require(different.root.value.get("unknown_compound") == differentUnknown,
@@ -331,16 +348,16 @@ void testInPlaceBatchEdits() {
   const std::int64_t *noOpData =
       noOp.root.value.get("sections")->asList()[0].get("block_states")
           ->get("data")->asLongs().data();
-  const std::array<BlockEdit, 4> noOpEdits{{
-      {0, 0, supported[16]},
-      {0, 0, supported[0]},
-      {0, 4094, supported[15]},
-      {1, 7, supported[17]},
-  }};
-  PatchResult noOpPatch = patchBlockStates(noOp.root, noOpEdits);
-  require(!noOpPatch.edited && noOpPatch.changedCells == 0 &&
-              noOpPatch.repackedSections == 0,
-          "batch no-op reports no changed or repacked sections");
+  PatchResult emptyNoOp = patchBlockSections(noOp.root, {});
+  require(!emptyNoOp.edited && emptyNoOp.repackedSections == 0,
+          "empty section patch reports no repacked sections");
+  const SectionBlockPatchEntry missingAirPatch{
+      2, BlockPalettedContainer(supported[0].id())};
+  PatchResult airNoOp =
+      patchBlockSections(noOp.root, std::span<const SectionBlockPatchEntry>(&missingAirPatch, 1));
+  require(!airNoOp.edited && airNoOp.error.empty() &&
+              airNoOp.repackedSections == 0,
+          "uniform-air patch on missing section is a clean no-op");
   require(encodeChunkNbt(noOp.root) == bytes &&
               noOp.root.value.get("sections")->asList()[1].get("SkyLight")->asBytes().data() ==
                   noOpSky &&
@@ -355,69 +372,91 @@ void testInPlaceBatchEdits() {
           "move-owned compatibility wrapper edits without cloning its root");
 }
 
-void testCompactBatchEdits() {
-  static_assert(sizeof(CompactBlockEdit) == 8,
-                "compact edit transfer must stay at eight bytes");
+void testSectionPatchBatchValidationAndAtomicity() {
   const auto supported = supportedStates();
   const auto bytes = nbt::writeRoot(chunkTemplate());
 
-  DecodedChunk compact = decodeChunkNbt(bytes);
-  const std::array<CompactBlockEdit, 4> edits{{
-      {0, 0, supported[0].id()},
-      {0, 1, supported[17].id()},
-      {0, 0, supported[15].id()}, // last write for the cell wins
-      {1, 7, supported[0].id()},
+  DecodedChunk chunk = decodeChunkNbt(bytes);
+  BlockPalettedContainer sec0First =
+      containerFromSection(*chunk.sections[0].blockStates);
+  sec0First.set(0, supported[16].id(), true);
+  BlockPalettedContainer sec0Last =
+      containerFromSection(*chunk.sections[0].blockStates);
+  sec0Last.set(1, supported[17].id(), true);
+  sec0Last.set(0, supported[15].id(), true);
+  BlockPalettedContainer sec1(supported[17].id());
+  sec1.set(7, supported[0].id(), true);
+
+  const std::array<SectionBlockPatchEntry, 3> patches{{
+      {0, std::move(sec0First)},
+      {1, std::move(sec1)},
+      {0, std::move(sec0Last)}, // last patch for sectionY wins
   }};
-  PatchResult patched = patchBlockStatesCompact(compact.root, edits);
-  if (!(patched.edited && patched.error.empty() &&
-        patched.changedCells == 3 && patched.repackedSections == 2))
-    throw std::runtime_error("compact edits patch effective cells: error=" +
-                             patched.error + " changed=" +
-                             std::to_string(patched.changedCells) +
-                             " repacked=" +
-                             std::to_string(patched.repackedSections) +
-                             " air=" + std::to_string(supported[0].id()) +
-                             " glass=" + std::to_string(supported[16].id()) +
-                             " stone=" + std::to_string(supported[15].id()));
-  DecodedChunk decoded = decodeChunkNbt(encodeChunkNbt(compact.root));
+  PatchResult patched = patchBlockSections(chunk.root, patches);
+  require(patched.edited && patched.error.empty() &&
+              patched.repackedSections == 2,
+          "section patches deduplicate by sectionY and repack affected sections");
+  DecodedChunk decoded = decodeChunkNbt(encodeChunkNbt(chunk.root));
   const auto &sec0 = *decoded.sections[0].blockStates;
-  const auto &sec1 = *decoded.sections[1].blockStates;
-  if (!(decoded.status == DecodeStatus::Ok &&
-        sec0.palette[sec0.cell(0)].state == supported[15] &&
-        sec0.palette[sec0.cell(1)].state == supported[17] &&
-        sec1.palette[sec1.cell(7)].state == supported[0]))
-    throw std::runtime_error("compact patch resolves stable state ids");
+  const auto &sec1Dec = *decoded.sections[1].blockStates;
+  require(decoded.status == DecodeStatus::Ok &&
+              sec0.palette[sec0.cell(0)].state == supported[15] &&
+              sec0.palette[sec0.cell(1)].state == supported[17] &&
+              sec1Dec.palette[sec1Dec.cell(7)].state == supported[0],
+          "last section patch per sectionY wins cleanly");
 
   DecodedChunk rejected = decodeChunkNbt(bytes);
-  const CompactBlockEdit unknown{0, 2, 0xffffffffu};
-  PatchResult unknownPatch =
-      patchBlockStatesCompact(rejected.root,
-                              std::span<const CompactBlockEdit>(&unknown, 1));
+  const SectionBlockPatchEntry unknownSingle{
+      0, BlockPalettedContainer(0xffffffffu)};
+  PatchResult unknownPatch = patchBlockSections(
+      rejected.root, std::span<const SectionBlockPatchEntry>(&unknownSingle, 1));
   require(!unknownPatch.edited &&
-              unknownPatch.error == "unknown block state id",
-          "unknown compact state id is rejected instead of decaying to air");
-  const CompactBlockEdit missing{2, 0, supported[16].id()};
-  PatchResult missingPatch =
-      patchBlockStatesCompact(rejected.root,
-                              std::span<const CompactBlockEdit>(&missing, 1));
-  require(missingPatch.edited && missingPatch.error.empty() &&
-              missingPatch.changedCells == 1,
-          "compact edit synthesizes a default air section when missing");
-  const CompactBlockEdit outOfBounds{-128, 0, supported[16].id()};
+              unknownPatch.error == "unknown or unsupported block state",
+          "unknown single-value state id is rejected instead of decaying to air");
+
+  BlockPalettedContainer unknownPacked(supported[0].id());
+  unknownPacked.set(2, 0xffffffffu, true);
+  const std::array<SectionBlockPatchEntry, 2> atomicBadState{{
+      {0, containerFromSection(*chunk.sections[0].blockStates)},
+      {2, std::move(unknownPacked)},
+  }};
+  PatchResult atomicStateRes =
+      patchBlockSections(rejected.root, atomicBadState);
+  require(!atomicStateRes.edited &&
+              atomicStateRes.error == "unknown or unsupported block state" &&
+              encodeChunkNbt(rejected.root) == bytes,
+          "invalid packed state in any entry aborts atomically without mutating root");
+
+  const std::array<SectionBlockPatchEntry, 2> atomicOutOfBounds{{
+      {0, std::move(sec0Last)},
+      {-128, BlockPalettedContainer(supported[16].id())},
+  }};
   PatchResult outOfBoundsPatch =
-      patchBlockStatesCompact(rejected.root,
-                              std::span<const CompactBlockEdit>(&outOfBounds, 1));
+      patchBlockSections(rejected.root, atomicOutOfBounds);
   require(!outOfBoundsPatch.edited &&
-              outOfBoundsPatch.error == "section Y is out of range",
-          "compact edit still rejects an out-of-range section Y");
+              outOfBoundsPatch.error == "section Y is out of range" &&
+              encodeChunkNbt(rejected.root) == bytes,
+          "out-of-range section Y aborts atomically without mutating earlier sections");
+
+  BlockPalettedContainer missingSec2(supported[0].id());
+  missingSec2.set(0, supported[16].id(), true);
+  const SectionBlockPatchEntry missing{2, std::move(missingSec2)};
+  PatchResult missingPatch = patchBlockSections(
+      rejected.root, std::span<const SectionBlockPatchEntry>(&missing, 1));
+  require(missingPatch.edited && missingPatch.error.empty() &&
+              missingPatch.repackedSections == 1,
+          "section patch synthesizes a default air section when missing");
 }
 
 void testMovingPistonCodec() {
   nbt::RootTag root = chunkTemplate();
   const BlockState moving =
       Blocks::MOVING_PISTON.defaultState().with("facing", "east");
-  const BlockEdit terrainEdit{0, 255, moving};
-  require(patchBlockStates(root, {&terrainEdit, 1}).edited,
+  BlockPalettedContainer sec0 = containerFromSection(
+      *decodeChunkNbt(encodeChunkNbt(root)).sections[0].blockStates);
+  sec0.set(255, moving.id(), true);
+  const SectionBlockPatchEntry terrainPatch{0, std::move(sec0)};
+  require(patchBlockSections(root, {&terrainPatch, 1}).edited,
           "moving piston codec terrain cell patches");
   const MovingPistonEntity piston{
       -1, 0, -1, Blocks::STONE.defaultState(), 5, 0.25f, true, false};
@@ -510,8 +549,11 @@ void testUnifiedBlockEntitiesCodec() {
   nbt::RootTag root = chunkTemplate();
   const BlockState moving =
       Blocks::MOVING_PISTON.defaultState().with("facing", "east");
-  const BlockEdit movingEdit{0, 255, moving};
-  require(patchBlockStates(root, {&movingEdit, 1}).edited,
+  BlockPalettedContainer sec0 = containerFromSection(
+      *decodeChunkNbt(encodeChunkNbt(root)).sections[0].blockStates);
+  sec0.set(255, moving.id(), true);
+  const SectionBlockPatchEntry movingPatch{0, std::move(sec0)};
+  require(patchBlockSections(root, {&movingPatch, 1}).edited,
           "unified BE test moving_piston terrain cell patches");
 
   // 1. Chest with items + CustomName in extraNbt
@@ -1004,11 +1046,19 @@ void testPalettePruningAndBlendingData() {
               decoded.blendingDataTag->get("max_section")->asNumber() == 20,
           "DecodedChunk::blendingDataTag populated from root blending_data");
 
-  // Patch cell 0 to a state not in indices 0..1 -> must succeed & prune to 3 entries!
-  const BlockEdit newEdit{0, 0, supported[supported.size() - 1]};
-  PatchResult patched =
-      patchBlockStates(decoded.root, std::span<const BlockEdit>(&newEdit, 1));
-  require(patched.edited && patched.error.empty() && patched.changedCells == 1,
+  // Patch cell 0 to a state not in indices 0..1, and also bloat+overwrite cells 50..150
+  // without compact() -> patchBlockSections must prune unused entries to 3 (4-bit)!
+  BlockPalettedContainer sec0Container =
+      containerFromSection(*decoded.sections[0].blockStates);
+  for (std::size_t i = 0; i < 16; ++i)
+    sec0Container.set(50 + i, supported[2 + (i % (supported.size() - 4))].id(), true);
+  for (std::size_t i = 0; i < 16; ++i)
+    sec0Container.set(50 + i, supported[0].id(), true);
+  sec0Container.set(0, supported[supported.size() - 1].id(), true);
+  const SectionBlockPatchEntry newPatch{0, std::move(sec0Container)};
+  PatchResult patched = patchBlockSections(
+      decoded.root, std::span<const SectionBlockPatchEntry>(&newPatch, 1));
+  require(patched.edited && patched.error.empty() && patched.repackedSections == 1,
           "S4C-P0-4: edit on 4096-entry palette with unused entries succeeds: " +
               patched.error);
   DecodedChunk afterPrune = decodeChunkNbt(encodeChunkNbt(decoded.root));
@@ -1026,11 +1076,13 @@ void testPalettePruningAndBlendingData() {
           "blending_data preserved across incremental save patching");
 
   // 2. Collapsing a section back to a single distinct state drops `data` (bits=0).
-  const std::array<BlockEdit, 2> collapseEdits{{
-      {0, 0, supported[0]},
-      {0, 10, supported[0]},
-  }};
-  PatchResult collapsed = patchBlockStates(afterPrune.root, collapseEdits);
+  BlockPalettedContainer collapseContainer =
+      containerFromSection(*afterPrune.sections[0].blockStates);
+  collapseContainer.set(0, supported[0].id(), true);
+  collapseContainer.set(10, supported[0].id(), true);
+  const SectionBlockPatchEntry collapsePatch{0, std::move(collapseContainer)};
+  PatchResult collapsed = patchBlockSections(
+      afterPrune.root, std::span<const SectionBlockPatchEntry>(&collapsePatch, 1));
   require(collapsed.edited && collapsed.error.empty(),
           "collapsing section to single state succeeds");
   const nbt::Tag &sec0States =
@@ -1058,7 +1110,7 @@ int main(int argc, char **argv) {
     std::filesystem::create_directories(scratch);
     testNbtBoundaryRoundTrip();
     testInPlaceBatchEdits();
-    testCompactBatchEdits();
+    testSectionPatchBatchValidationAndAtomicity();
     testSavedTickPatch();
     testMovingPistonCodec();
     testUnifiedBlockEntitiesCodec();

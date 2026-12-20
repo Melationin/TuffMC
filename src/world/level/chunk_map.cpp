@@ -1,5 +1,6 @@
 #include "tuff/world/level/chunk_map.hpp"
 
+#include "tuff/world/level/chunk_persistence_state.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/levelgen/noise_chunk_generator.hpp"
 #include "tuff/world/levelgen/worldgen_scheduler.hpp"
@@ -120,6 +121,8 @@ void ChunkHolder::releaseOutgoingLocked() noexcept {
       if (owner_ != nullptr)
         owner_->invalidateWorldCaches(key_, raw);
       raw->resizeMutex = nullptr;
+      if (raw->holder == this)
+        raw->holder = nullptr;
     }
     world_.~shared_ptr<WorldChunk>();
     kind_ = HeldChunkKind::Empty;
@@ -163,6 +166,7 @@ void ChunkHolder::setWorld(std::shared_ptr<WorldChunk> world) {
     world->clearInvalidated();
     world->resizeMutex = &chunkMtx_;
     WorldChunk *raw = world.get();
+    raw->holder = this;
     new (&world_) std::shared_ptr<WorldChunk>(std::move(world));
     kind_ = HeldChunkKind::World;
     if (owner_ != nullptr && raw->loaded)
@@ -344,6 +348,7 @@ std::shared_ptr<WorldChunk> ChunkHolder::promoteProtoToWorld(
   proto_.~shared_ptr<worldgen::ProtoChunk>();
   worldChunk->clearInvalidated();
   worldChunk->resizeMutex = &chunkMtx_;
+  worldChunk->holder = this;
   WorldChunk *raw = worldChunk.get();
   new (&world_) std::shared_ptr<WorldChunk>(worldChunk);
   kind_ = HeldChunkKind::World;
@@ -394,6 +399,14 @@ void ChunkHolder::releaseGenStateIfIdle() {
     gen_.reset();
 }
 
+ChunkPersistenceState &ChunkHolder::ensurePersistence() {
+  if (!persistence_)
+    persistence_ = std::make_unique<ChunkPersistenceState>();
+  return *persistence_;
+}
+
+void ChunkHolder::clearPersistence() noexcept { persistence_.reset(); }
+
 // ---------------------------------------------------------------------------
 // ChunkMap
 // ---------------------------------------------------------------------------
@@ -422,6 +435,20 @@ std::shared_ptr<ChunkHolder> ChunkMap::findHolder(std::uint64_t key) const {
   std::shared_ptr<ChunkHolder> out;
   holders_.if_contains(key, [&](const HolderMap::value_type &entry) {
     out = entry.second;
+  });
+  return out;
+}
+
+ChunkHolder *ChunkMap::findHolderMainThread(int chunkX,
+                                            int chunkZ) const noexcept {
+  const std::uint64_t key = packChunkKey(chunkX, chunkZ);
+  if (WorldChunk *wc = findWorldChunk(key);
+      wc != nullptr && wc->holder != nullptr) {
+    return wc->holder;
+  }
+  ChunkHolder *out = nullptr;
+  holders_.if_contains(key, [&](const HolderMap::value_type &entry) {
+    out = entry.second.get();
   });
   return out;
 }

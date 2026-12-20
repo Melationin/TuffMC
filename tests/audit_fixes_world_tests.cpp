@@ -718,7 +718,7 @@ gotBook->item.components->get<ComponentId::WrittenBookContent>()->pages.size() =
 }
 
 void testAudit14UnlitChunksAndMissingSections() {
-  // 1) patchBlockStates synthesizes missing valid air sections AND missing block_states
+  // 1) patchBlockSections synthesizes missing valid air sections AND missing block_states
   // in SkyLight-only sections while preserving SkyLight nibbles and section Y sort order.
   {
     nbt::RootTag root{"Level", nbt::Tag::makeCompound()};
@@ -747,24 +747,36 @@ void testAudit14UnlitChunksAndMissingSections() {
 
     root.value.put("sections", nbtList(10, {std::move(sec0), std::move(sec12)}));
 
-    // First: no-op air edit on missing section 15 must NOT insert an empty section.
-    const terrain::BlockEdit noopAir{15, 0, Blocks::AIR.defaultState()};
+    // First: uniform-air patch on missing section 15 or SkyLight-only section 12
+    // must NOT synthesize an unnecessary section or block_states.
+    const std::array<terrain::SectionBlockPatchEntry, 2> noopPatches{
+        terrain::SectionBlockPatchEntry{
+            15, BlockPalettedContainer(Blocks::AIR.defaultState().id())},
+        terrain::SectionBlockPatchEntry{
+            12, BlockPalettedContainer(Blocks::AIR.defaultState().id())},
+    };
     const terrain::PatchResult noopRes =
-        terrain::patchBlockStates(root, std::span<const terrain::BlockEdit>(&noopAir, 1));
-    require(!noopRes.edited && noopRes.error.empty() && noopRes.changedCells == 0,
-            "air no-op on missing section stays a clean no-op");
-    require(root.value.get("sections")->asList().size() == 2,
-            "air no-op does not synthesize unnecessary section");
+        terrain::patchBlockSections(root, noopPatches);
+    require(!noopRes.edited && noopRes.error.empty() &&
+                noopRes.repackedSections == 0,
+            "air no-op on missing or SkyLight-only section stays a clean no-op");
+    require(root.value.get("sections")->asList().size() == 2 &&
+                root.value.get("sections")->asList()[1].get("block_states") ==
+                    nullptr,
+            "air no-op does not synthesize unnecessary section or block_states");
 
     // Next: place stone in omitted section 10 and glass in SkyLight-only section 12.
-    const std::array<terrain::BlockEdit, 2> edits{
-        terrain::BlockEdit{10, 0, Blocks::STONE.defaultState()},
-        terrain::BlockEdit{12, 17, Blocks::GLASS.defaultState()},
+    BlockPalettedContainer sec10Blocks(Blocks::AIR.defaultState().id());
+    sec10Blocks.set(0, Blocks::STONE.defaultState().id(), true);
+    BlockPalettedContainer sec12Blocks(Blocks::AIR.defaultState().id());
+    sec12Blocks.set(17, Blocks::GLASS.defaultState().id(), true);
+    const std::array<terrain::SectionBlockPatchEntry, 2> patches{
+        terrain::SectionBlockPatchEntry{10, std::move(sec10Blocks)},
+        terrain::SectionBlockPatchEntry{12, std::move(sec12Blocks)},
     };
-    const terrain::PatchResult res = terrain::patchBlockStates(root, edits);
-    require(res.edited && res.error.empty() && res.changedCells == 2 &&
-                res.repackedSections == 2,
-            "patchBlockStates synthesizes missing air section and SkyLight-only block_states: " +
+    const terrain::PatchResult res = terrain::patchBlockSections(root, patches);
+    require(res.edited && res.error.empty() && res.repackedSections == 2,
+            "patchBlockSections synthesizes missing air section and SkyLight-only block_states: " +
                 res.error);
 
     const terrain::DecodedChunk decoded =
@@ -788,12 +800,22 @@ void testAudit14UnlitChunksAndMissingSections() {
                 (*decoded.sections[2].skyLight)[42] == 0x7A,
             "SkyLight-only section gains block_states while keeping SkyLight intact");
 
-    // Out-of-bounds below yPos (-5 < -4) must still be rejected.
-    const terrain::BlockEdit belowMin{-5, 0, Blocks::STONE.defaultState()};
+    // Out-of-bounds below yPos (-5 < -4) must still be rejected atomically.
+    const std::array<terrain::SectionBlockPatchEntry, 2> badPatches{
+        terrain::SectionBlockPatchEntry{
+            10, BlockPalettedContainer(Blocks::DIAMOND_BLOCK.defaultState().id())},
+        terrain::SectionBlockPatchEntry{
+            -5, BlockPalettedContainer(Blocks::STONE.defaultState().id())},
+    };
     const terrain::PatchResult badRes =
-        terrain::patchBlockStates(root, std::span<const terrain::BlockEdit>(&belowMin, 1));
+        terrain::patchBlockSections(root, badPatches);
     require(!badRes.edited && badRes.error == "section Y is out of range",
             "section Y below yPos is rejected");
+    const terrain::DecodedChunk afterReject =
+        terrain::decodeChunkNbt(terrain::encodeChunkNbt(root));
+    require(afterReject.sections[1].blockStates->palette[
+                afterReject.sections[1].blockStates->cell(0)].name == "minecraft:stone",
+            "atomic rejection leaves earlier valid section untouched");
 
     // End-to-end WorldChunkManager edit in omitted section Y=10 saves & reloads.
     auto terrain = std::make_shared<MemTerrainStore>();

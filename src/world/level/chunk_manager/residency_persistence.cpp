@@ -15,6 +15,7 @@
 #include "tuff/world/levelgen/structure.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <iostream>
@@ -35,52 +36,6 @@ std::int32_t savedDelay(std::int64_t trigger, std::int64_t currentTime) {
       static_cast<std::uint64_t>(trigger) -
       static_cast<std::uint64_t>(currentTime);
   return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(difference));
-}
-terrain::CompactBlockEdit compactEdit(std::uint32_t cell,
-                                       BlockState::Id stateId) {
-  const auto sectionBits = static_cast<std::uint8_t>(cell >> 12);
-  return {std::bit_cast<std::int8_t>(sectionBits),
-          static_cast<std::uint16_t>(cell & 0xfff), stateId};
-}
-ChunkLifecycleController::ChunkEditPatch makeEditPatch(
-    const std::map<std::uint32_t, BlockState::Id> &pending,
-    const ChunkLifecycleController::ChunkEditPatch &retained) {
-  auto output =
-      std::make_shared<std::vector<terrain::CompactBlockEdit>>();
-  if (!retained) {
-    output->reserve(pending.size());
-    for (const auto &[cell, stateId] : pending)
-      output->push_back(compactEdit(cell, stateId));
-    return output;
-  }
-  constexpr std::size_t kMaximumCells =
-      World::kSectionCapacity * 4096u;
-  output->reserve(std::min(kMaximumCells,
-                           retained->size() + pending.size()));
-  std::size_t oldIndex = 0;
-  auto pendingIt = pending.begin();
-  while (oldIndex < retained->size() && pendingIt != pending.end()) {
-    const auto &old = (*retained)[oldIndex];
-    const std::uint32_t oldCell = terrain::compactCellKey(old);
-    const std::uint32_t pendingCell = pendingIt->first;
-    if (oldCell < pendingCell) {
-      output->push_back(old);
-      ++oldIndex;
-    } else if (pendingCell < oldCell) {
-      output->push_back(compactEdit(pendingCell, pendingIt->second));
-      ++pendingIt;
-    } else {
-      // Newer pending value wins without constructing a temporary tree.
-      output->push_back(compactEdit(pendingCell, pendingIt->second));
-      ++oldIndex;
-      ++pendingIt;
-    }
-  }
-  for (; oldIndex < retained->size(); ++oldIndex)
-    output->push_back((*retained)[oldIndex]);
-  for (; pendingIt != pending.end(); ++pendingIt)
-    output->push_back(compactEdit(pendingIt->first, pendingIt->second));
-  return output;
 }
 } // namespace
 
@@ -193,12 +148,12 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
 
   World::Chunk chunk;
   chunk.loaded = false;
-  phmap::flat_hash_set<int> writableSections;
+  ChunkPersistenceState managed;
   const int worldMinSecY = world_.minY() >> 4;
   const int worldSecCount = world_.sectionCount();
-  writableSections.reserve(static_cast<std::size_t>(worldSecCount));
+  managed.initWritableSections(worldMinSecY);
   for (int i = 0; i < worldSecCount; ++i)
-    writableSections.insert(worldMinSecY + i);
+    managed.markSectionWritable(worldMinSecY + i);
 
   if (loaded.generatedProto) {
     auto holder = world_.chunkMap().findHolder(position);
@@ -215,7 +170,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     const auto &protoBase = static_cast<const BaseChunk &>(proto);
     for (int i = 0; i < count; ++i) {
       const int secY = minSecY + i;
-      writableSections.insert(secY);
+      managed.markSectionWritable(secY);
       const std::size_t idx = static_cast<std::size_t>(i);
       if (i < protoCount) {
         chunk.sections[idx] = protoBase.sections[idx].share();
@@ -304,7 +259,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
         section.skyLight.reset();
         chunk.biomeSections[index] =
             std::move((*loaded.prebuiltBiomes)[static_cast<std::size_t>(i)]);
-        writableSections.insert(sectionY);
+        managed.markSectionWritable(sectionY);
       }
     }
   }
@@ -327,7 +282,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     // 生成模板（encodeProtoChunkToNbt）对全部区段都写了 block_states，包括纯空气段，
     // 因此生成区块的每个区段都必须可写，否则在空区段放置方块会被误判为模板缺失。
     if (loadedSection.blockStates || loaded.generated)
-      writableSections.insert(sectionY);
+      managed.markSectionWritable(sectionY);
     World::Section &section = chunk.sections[sectionIndex];
     if (loadedSection.biomes && !loadedSection.biomes->palette.empty()) {
       const auto &srcBiomes = *loadedSection.biomes;
@@ -547,8 +502,6 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
 
   std::vector<std::shared_ptr<Entity>> storedEntities;
   storedEntities.reserve(loaded.entityRecords.size());
-  std::vector<std::pair<EntityUuid, Vec3>> entityPositions;
-  entityPositions.reserve(loaded.entityRecords.size());
   phmap::flat_hash_set<EntityUuid, EntityUuidHash> entityUuids;
   // 单个 GeneralEntityData 的骑乘树：root 进 storedEntities，乘客按 root 之后的顺序紧随其后。
   std::vector<std::shared_ptr<Entity>> treePassengers;
@@ -667,7 +620,6 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
       return false;
     }
     entity->uuid = uuid;
-    entityPositions.emplace_back(uuid, position);
     storedEntities.push_back(std::move(entity));
     for (auto &passenger : treePassengers) {
       if (!passenger || passenger->uuid == EntityUuid{} ||
@@ -677,7 +629,6 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
             "duplicate or zero persisted passenger entity UUID";
         return false;
       }
-      entityPositions.emplace_back(passenger->uuid, passenger->position);
       storedEntities.push_back(std::move(passenger));
     }
     treePassengers.clear();
@@ -723,12 +674,31 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     errors_[position] = error.what();
     return false;
   }
-  for (const auto &[uuid, position] : entityPositions)
-    entityLastPositions_[uuid] = position;
+  std::shared_ptr<ChunkHolder> holder = world_.chunkMap().findHolder(position);
+  if (!holder) {
+    errors_[position] = "ChunkHolder missing after installManagedChunk";
+    return false;
+  }
 
-  ManagedChunk managed;
+  for (const auto &ent : storedEntities) {
+    if (!ent || ent->isPlayer())
+      continue;
+    const int ecx = static_cast<int>(std::floor(ent->position.x)) >> 4;
+    const int ecz = static_cast<int>(std::floor(ent->position.z)) >> 4;
+    if (!ent->persistenceChunkTracked) {
+      ent->persistenceChunkTracked = true;
+      ++trackedEntityCount_;
+    }
+    ent->persistenceChunkX = ecx;
+    ent->persistenceChunkZ = ecz;
+  }
+
   const auto status = controller_->status(position);
   managed.epoch = status ? status->epoch : loaded.epoch;
+  managed.savedDirtyVersion = status ? status->savedDirtyVersion : 0;
+  managed.setHasDemand(status ? status->demand
+                              : (tickets_.query(position).loadingLevel <=
+                                 ticket_levels::FullChunkLevel));
   managed.lastObservedGameTime = world_.gameTime();
   managed.entityDataReady =
       static_cast<bool>(entityStore_) ||
@@ -737,16 +707,19 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
   managed.entitySlotPresent = loaded.entitySlotPresent;
   managed.poiSlotPresent = loaded.poiSlotPresent;
   managed.entityDataDetail = std::move(entityData.detail);
-  managed.writableSections = std::move(writableSections);
   managed.initialLightComplete = loaded.isLightOn;
   managed.needsLightSave = world_.lightingEnabled() && !loaded.isLightOn;
   managed.generated = loaded.generated;
   managed.directEncode = loaded.directEncode;
   managed.hadPostProcessing = hadPostProcessing;
-  if (managed.needsLightSave)
+  if (managed.needsLightSave &&
+      managed.setFlagEdge(ChunkPersistenceState::kPendingLightSave)) {
     pendingLightSave_.insert(position);
+  }
   dirtyOffTerrainPois_.erase(position);
-  managed_.emplace(position, std::move(managed));
+  ChunkPersistenceState &fresh = holder->ensurePersistence();
+  fresh = std::move(managed);
+  managedHolders_.emplace(position, std::move(holder));
   const bool deferGeneratedLightDirty =
       loaded.generated && world_.lightingEnabled() && !loaded.isLightOn;
   if (loaded.generated) {
@@ -756,27 +729,22 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     //   仍在卸载/关服时落盘）；
     // - 若仍在等待异步光照首次收敛，则暂不提前触发自动保存，待 processLightSaveCompletions 收敛后落盘；
     //   若收敛前发生逐出（evictLoaded / applyTicketUpdate）或关服（close），则立刻同步 markDirty 并以 isLightOn=false 落盘。
-    ManagedChunk &fresh = managed_.at(position);
     fresh.terrainDirtyVersion = ++fresh.dirtyVersion;
-    if (!deferGeneratedLightDirty) {
-      (void)controller_->markDirty(position, fresh.dirtyVersion);
-      if (!saveOnlyOnUnload_)
-        enqueueAutosaveCandidate(position);
-    }
   }
   if (poiStore_) {
     if (const PoiChunkColumn *poiCol =
             world_.pois().findColumn(position.x, position.z);
         poiCol != nullptr && poiCol->dirty) {
-      ManagedChunk &fresh = managed_.at(position);
       fresh.poiDirty = true;
       fresh.poiDirtyRevision = poiCol->revision;
-      if (!deferGeneratedLightDirty) {
+      if (!deferGeneratedLightDirty)
         ++fresh.dirtyVersion;
-        (void)controller_->markDirty(position, fresh.dirtyVersion);
-        enqueueAutosaveCandidate(position);
-      }
     }
+  }
+  if (!deferGeneratedLightDirty && fresh.dirtyVersion > 0) {
+    (void)controller_->markDirty(position, fresh.dirtyVersion);
+    if (!saveOnlyOnUnload_ || fresh.poiDirty)
+      enqueueAutosaveCandidate(position, fresh);
   }
   errors_.erase(position);
   refreshReadinessAround(position);
@@ -787,57 +755,67 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
 
 bool WorldChunkManager::evictLoaded(const ChunkTicketPos &position,
                                     std::uint64_t epoch) {
-  auto found = managed_.find(position);
-  if (found == managed_.end() || found->second.epoch != epoch)
+  auto found = managedHolders_.find(position);
+  if (found == managedHolders_.end() || !found->second)
     return false;
+  ChunkHolder *holder = found->second.get();
+  ChunkPersistenceState *chunkPtr = holder->persistence();
+  if (!chunkPtr || chunkPtr->epoch != epoch)
+    return false;
+  ChunkPersistenceState &chunk = *chunkPtr;
   if (!autoSaveEnabled_ && !closing_.load(std::memory_order_acquire))
     return false;
   std::string reason;
   if (persistenceBlocker(position, reason)) {
-    noteDynamicBlocker(position, std::move(reason));
+    noteDynamicBlocker(position, chunk, std::move(reason));
     return false;
   }
-  found->second.dynamicBlocked = false;
+  chunk.clearFlag(ChunkPersistenceState::kDynamicBlocked);
   bool allowTransientDrop = false;
   if (transientUnloadBlocker(position, reason)) {
-    if (!found->second.transientEventRetryScheduled) {
-      found->second.transientEventRetryScheduled = true;
-      found->second.transientEventRetryTime = world_.gameTime() + 1;
+    if (!chunk.transientEventRetryScheduled) {
+      chunk.transientEventRetryScheduled = true;
+      chunk.transientEventRetryTime = world_.gameTime() + 1;
       errors_[position] = std::move(reason);
       return false;
     }
-    if (world_.gameTime() < found->second.transientEventRetryTime) {
+    if (world_.gameTime() < chunk.transientEventRetryTime) {
       errors_[position] = std::move(reason);
       return false;
     }
     allowTransientDrop = true;
   }
-  const auto status = controller_->status(position);
-  if (status && found->second.dirtyVersion > status->dirtyVersion) {
-    (void)controller_->markDirty(position, found->second.dirtyVersion);
-    enqueueDemandSaveCandidate(position);
-    errors_[position] = "dirty managed chunk cannot be evicted";
-    return false;
+  if (chunk.isDirty()) {
+    if (chunk.inFlightVersion != 0) {
+      // 控制器 drain() 可能在 processSaveCompletions() 之前直接触发 evictLoaded()：
+      // 先从控制器同步已完成的在途保存版本，再判断是否有更新的未落盘编辑。
+      const auto status = controller_->status(position);
+      if (status && status->savedDirtyVersion >= chunk.inFlightVersion)
+        finishInFlightSave(position, chunk, true, status->savedDirtyVersion);
+    }
+    if (chunk.isDirty()) {
+      chunk.clearFlag(ChunkPersistenceState::kControllerDirtyPending);
+      (void)controller_->markDirty(position, chunk.dirtyVersion);
+      enqueueDemandSaveCandidate(position, chunk);
+      errors_[position] = "dirty managed chunk cannot be evicted";
+      return false;
+    }
   }
-  if (status &&
-      status->dirtyVersion > status->savedDirtyVersion) {
-    errors_[position] = "dirty managed chunk cannot be evicted";
-    return false;
-  }
-  std::vector<EntityUuid> detachedUuids;
+  chunk.clearFlag(ChunkPersistenceState::kControllerDirtyPending);
+  std::vector<std::shared_ptr<Entity>> detachedCandidates;
   {
     // 在 removeManagedChunk 递归卸下以本区块为根载具的跨区块骑乘树之前，先收集所有
-    // 候选非玩家实体及其递归乘客 UUID；卸载后仅删除已实际脱离 World 的条目，
-    // 确保根载具位于邻区块而保留在 World 中的乘客不会被误删。
+    // 候选受追踪非玩家实体及其递归乘客；卸载后仅清理已实际脱离 World 的条目，
+    // 确保根载具位于邻区块而保留在 World 中的乘客不会被误清。
     const std::vector<Entity *> chunkEntities =
         world_.entitiesInSectionRange(position.x, position.x, position.z,
                                       position.z);
-    detachedUuids.reserve(chunkEntities.size());
-    auto collectTree = [&](auto &&self, const Entity *entity) -> void {
+    detachedCandidates.reserve(chunkEntities.size());
+    auto collectTree = [&](auto &&self, Entity *entity) -> void {
       if (!entity)
         return;
-      if (!entity->isPlayer() && entity->uuid != EntityUuid{})
-        detachedUuids.push_back(entity->uuid);
+      if (!entity->isPlayer() && entity->persistenceChunkTracked)
+        detachedCandidates.push_back(entity->shared_from_this());
       if (entity->isVehicle()) {
         for (const auto &passenger : entity->getPassengers()) {
           if (passenger)
@@ -845,41 +823,46 @@ bool WorldChunkManager::evictLoaded(const ChunkTicketPos &position,
         }
       }
     };
-    for (const Entity *entity : chunkEntities)
+    for (Entity *entity : chunkEntities)
       collectTree(collectTree, entity);
   }
   if (!world_.removeManagedChunk(position.x, position.z, reason,
                                  allowTransientDrop)) {
     if (reason == "chunk is pinned by active world generation") {
-      found->second.transientEventRetryScheduled = true;
-      found->second.transientEventRetryTime = world_.gameTime() + 1;
+      chunk.transientEventRetryScheduled = true;
+      chunk.transientEventRetryTime = world_.gameTime() + 1;
       errors_[position] = std::move(reason);
       return false;
     }
-    found->second.blocker = reason;
+    chunk.blocker = reason;
     errors_[position] = std::move(reason);
     return false;
   }
-  for (const EntityUuid &uuid : detachedUuids) {
-    if (!world_.hasEntityUuid(uuid))
-      entityLastPositions_.erase(uuid);
+  for (const std::shared_ptr<Entity> &ent : detachedCandidates) {
+    if (ent && ent->persistenceChunkTracked && !ent->isRegisteredInWorld()) {
+      ent->persistenceChunkTracked = false;
+      ent->persistenceChunkX = 0;
+      ent->persistenceChunkZ = 0;
+      if (trackedEntityCount_ > 0)
+        --trackedEntityCount_;
+    }
   }
-  if (entityLastPositions_.empty() && entityLastPositions_.bucket_count() > 256)
-    entityLastPositions_.rehash(0);
-  if (found->second.cooldownScheduled) {
-    heldSaveCooldowns_.erase({found->second.nextSaveAttempt, position});
-    noDemandSaveCooldowns_.erase({found->second.nextSaveAttempt, position});
+  if (chunk.hasFlag(ChunkPersistenceState::kCooldownScheduled)) {
+    heldSaveCooldowns_.erase({chunk.nextSaveAttempt, position});
+    noDemandSaveCooldowns_.erase({chunk.nextSaveAttempt, position});
   }
-  autosaveQueued_.erase(position);
-  demandSaveQueued_.erase(position);
-  evictionRetryQueued_.erase(position);
-  savingInFlight_.erase(position);
-  heldDynamicQueued_.erase(position);
-  noDemandDynamicQueued_.erase(position);
-  pendingLightSave_.erase(position);
-  lightNotificationQueue_.erase(position);
-  tickTimeSensitive_.erase(position);
-  managed_.erase(found);
+  if (chunk.clearFlagEdge(ChunkPersistenceState::kSavingInFlight) &&
+      inFlightSaveCount_ > 0) {
+    --inFlightSaveCount_;
+  }
+  if (chunk.clearFlagEdge(ChunkPersistenceState::kPendingLightSave))
+    pendingLightSave_.erase(position);
+  if (chunk.clearFlagEdge(ChunkPersistenceState::kLightNotified))
+    lightNotificationQueue_.erase(position);
+  if (chunk.clearFlagEdge(ChunkPersistenceState::kTickTimeSensitive))
+    tickTimeSensitive_.erase(position);
+  holder->clearPersistence();
+  managedHolders_.erase(found);
   errors_.erase(position);
   refreshReadinessAround(position);
   if (managedChunkRemoved)
@@ -887,75 +870,133 @@ bool WorldChunkManager::evictLoaded(const ChunkTicketPos &position,
   return true;
 }
 
+void WorldChunkManager::markChunkDirty(const ChunkTicketPos &position,
+                                       ChunkPersistenceState &chunk,
+                                       bool terrainDirty) {
+  ++chunk.dirtyVersion;
+  if (terrainDirty)
+    chunk.terrainDirtyVersion = chunk.dirtyVersion;
+  if (!chunk.hasDemand()) {
+    chunk.clearFlag(ChunkPersistenceState::kControllerDirtyPending);
+    (void)controller_->markDirty(position, chunk.dirtyVersion);
+    if (chunk.inFlightVersion == 0 &&
+        !chunk.hasFlag(ChunkPersistenceState::kSavingInFlight) &&
+        chunk.blocker.empty() &&
+        !chunk.hasFlag(ChunkPersistenceState::kCooldownScheduled)) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now < chunk.nextSaveAttempt) {
+        deferSaveCandidate(
+            position, chunk,
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                chunk.nextSaveAttempt - now));
+      } else {
+        enqueueDemandSaveCandidate(position, chunk);
+      }
+    }
+    return;
+  }
+  if (chunk.setFlagEdge(ChunkPersistenceState::kControllerDirtyPending))
+    pendingControllerDirtySync_.push_back({position, chunk.epoch});
+  if (!chunk.hasFlag(ChunkPersistenceState::kAutosaveQueued |
+                    ChunkPersistenceState::kCooldownScheduled |
+                    ChunkPersistenceState::kSavingInFlight) &&
+      chunk.blocker.empty() && !(saveOnlyOnUnload_ && chunk.generated)) {
+    enqueueAutosaveCandidate(position, chunk);
+  }
+}
+
+void WorldChunkManager::flushPendingControllerDirtySync() {
+  if (pendingControllerDirtySync_.empty())
+    return;
+  std::vector<SaveCandidate> pending;
+  pending.swap(pendingControllerDirtySync_);
+  for (const SaveCandidate &candidate : pending) {
+    ChunkPersistenceState *chunk = findManagedChunk(candidate.position);
+    if (!chunk || chunk->epoch != candidate.epoch)
+      continue;
+    if (chunk->clearFlagEdge(ChunkPersistenceState::kControllerDirtyPending))
+      (void)controller_->markDirty(candidate.position, chunk->dirtyVersion);
+  }
+}
+
 void WorldChunkManager::recordBlockMutation(Pos pos,
                                             const BlockState &oldState,
                                             const BlockState &newState) {
   if (!accepting() || oldState == newState)
     return;
-  const ChunkTicketPos position{pos.x >> 4, pos.z >> 4};
-  auto found = managed_.find(position);
-  if (found == managed_.end())
+  const int cx = pos.x >> 4;
+  const int cz = pos.z >> 4;
+  World::Chunk *wc = world_.chunkAt(cx, cz);
+  ChunkPersistenceState *chunkPtr =
+      (wc != nullptr && wc->holder != nullptr) ? wc->holder->persistence()
+                                               : nullptr;
+  if (!chunkPtr) {
+    const auto it = managedHolders_.find(ChunkTicketPos{cx, cz});
+    if (it == managedHolders_.end() || !it->second)
+      return;
+    chunkPtr = it->second->persistence();
+  }
+  if (!chunkPtr)
     return;
-  ManagedChunk &chunk = found->second;
+  ChunkPersistenceState &chunk = *chunkPtr;
+  const ChunkTicketPos position{cx, cz};
   const int sectionY = pos.y >> 4;
-  if (!chunk.writableSections.contains(sectionY)) {
+  if (!chunk.isSectionWritable(sectionY)) {
     chunk.blocker = "edited block belongs to a section absent from the save template";
     errors_[position] = chunk.blocker;
   }
-  if (!newState.isSchemaState() || findBlockByName(newState.name()) == nullptr) {
+  if (!newState.isSchemaState()) {
     chunk.blocker = "edited block state is outside the persistent codec support";
     errors_[position] = chunk.blocker;
   }
-  chunk.terrainDirtyVersion = ++chunk.dirtyVersion;
-  if (LightService *light = world_.lightService()) {
-    const auto table = light->opticalTable();
-    if (!table ||
-        table->classForState(oldState.id()) !=
-            table->classForState(newState.id())) {
-      chunk.initialLightComplete = false;
-      chunk.needsLightSave = true;
-      pendingLightSave_.insert(position);
+  if (wc != nullptr) {
+    const int secRel = sectionY - wc->minSectionY();
+    if (secRel >= 0 && secRel < 64)
+      wc->dirtySectionMask |= (std::uint64_t{1} << secRel);
+  }
+  if (!chunk.needsLightSave || chunk.initialLightComplete) {
+    if (LightService *light = world_.lightService()) {
+      const auto table = light->opticalTable();
+      if (!table ||
+          table->classForState(oldState.id()) !=
+              table->classForState(newState.id())) {
+        chunk.initialLightComplete = false;
+        chunk.needsLightSave = true;
+        if (chunk.setFlagEdge(ChunkPersistenceState::kPendingLightSave))
+          pendingLightSave_.insert(position);
+      }
     }
   }
-  if (!chunk.directEncode) {
-    const std::uint16_t localIndex =
-        static_cast<std::uint16_t>(((pos.y & 15) << 8) |
-                                   ((pos.z & 15) << 4) | (pos.x & 15));
-    const std::uint32_t cell =
-        (static_cast<std::uint32_t>(
-             static_cast<std::uint8_t>(static_cast<std::int8_t>(sectionY)))
-         << 12) |
-        localIndex;
-    chunk.pendingEdits[cell] = newState.id();
-  }
-  (void)controller_->markDirty(position, chunk.dirtyVersion);
-  enqueueAutosaveCandidate(position);
+  if (!chunk.directEncode)
+    chunk.markSectionDirty(sectionY);
+  markChunkDirty(position, chunk, /*terrainDirty=*/true);
 }
 
 void WorldChunkManager::recordTickMutation(Pos pos) {
   if (!accepting() || unpackingSavedTicks_)
     return;
-  const ChunkTicketPos position{pos.x >> 4, pos.z >> 4};
-  auto found = managed_.find(position);
-  if (found == managed_.end())
+  const int cx = pos.x >> 4;
+  const int cz = pos.z >> 4;
+  ChunkPersistenceState *chunk = findManagedChunk(cx, cz);
+  if (!chunk)
     return;
-  ManagedChunk &chunk = found->second;
-  chunk.lastObservedGameTime = world_.gameTime();
-  if (world_.chunkTickCount(position.x, position.z) != 0)
-    tickTimeSensitive_.insert(position);
-  else
+  const ChunkTicketPos position{cx, cz};
+  chunk->lastObservedGameTime = world_.gameTime();
+  if (world_.chunkTickCount(cx, cz) != 0) {
+    if (chunk->setFlagEdge(ChunkPersistenceState::kTickTimeSensitive))
+      tickTimeSensitive_.insert(position);
+  } else if (chunk->clearFlagEdge(ChunkPersistenceState::kTickTimeSensitive)) {
     tickTimeSensitive_.erase(position);
-  chunk.terrainDirtyVersion = ++chunk.dirtyVersion;
-  (void)controller_->markDirty(position, chunk.dirtyVersion);
-  enqueueAutosaveCandidate(position);
+  }
+  markChunkDirty(position, *chunk, /*terrainDirty=*/true);
 }
 
 void WorldChunkManager::recordLightPublished(int chunkX, int chunkZ) {
   if (closed_.load(std::memory_order_acquire))
     return;
-  const ChunkTicketPos position{chunkX, chunkZ};
-  if (managed_.contains(position))
-    lightNotificationQueue_.insert(position);
+  ChunkPersistenceState *chunk = findManagedChunk(chunkX, chunkZ);
+  if (chunk && chunk->setFlagEdge(ChunkPersistenceState::kLightNotified))
+    lightNotificationQueue_.insert(ChunkTicketPos{chunkX, chunkZ});
 }
 
 void WorldChunkManager::processLightSaveCompletions() {
@@ -964,17 +1005,22 @@ void WorldChunkManager::processLightSaveCompletions() {
     return;
   phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> candidates;
   candidates.swap(lightNotificationQueue_);
+  for (const ChunkTicketPos &position : candidates) {
+    if (ChunkPersistenceState *chunk = findManagedChunk(position))
+      chunk->clearFlag(ChunkPersistenceState::kLightNotified);
+  }
   candidates.insert(pendingLightSave_.begin(), pendingLightSave_.end());
   for (const ChunkTicketPos &position : candidates) {
-    auto found = managed_.find(position);
-    if (found == managed_.end()) {
+    ChunkPersistenceState *chunkPtr = findManagedChunk(position);
+    if (!chunkPtr) {
       pendingLightSave_.erase(position);
       continue;
     }
-    ManagedChunk &chunk = found->second;
+    ChunkPersistenceState &chunk = *chunkPtr;
     const World::Chunk *worldChunk = world_.chunkAt(position.x, position.z);
     if (!worldChunk) {
-      pendingLightSave_.erase(position);
+      if (chunk.clearFlagEdge(ChunkPersistenceState::kPendingLightSave))
+        pendingLightSave_.erase(position);
       continue;
     }
     const LightService::ChunkStatus lstatus =
@@ -1001,7 +1047,8 @@ void WorldChunkManager::processLightSaveCompletions() {
          (skySnap && skySnap->lifecycleEpoch == worldChunk->lightLifecycleEpoch));
     if (!ready) {
       // 保留尚未就绪的候选，避免一次性发布通知被无关批次或瞬时 pending 吞掉后永久漏存。
-      pendingLightSave_.insert(position);
+      if (chunk.setFlagEdge(ChunkPersistenceState::kPendingLightSave))
+        pendingLightSave_.insert(position);
       continue;
     }
 
@@ -1015,7 +1062,8 @@ void WorldChunkManager::processLightSaveCompletions() {
       chunk.savedSkyLightRevision = skyRev;
       chunk.initialLightBaselineRecorded = true;
       chunk.needsLightSave = false;
-      pendingLightSave_.erase(position);
+      if (chunk.clearFlagEdge(ChunkPersistenceState::kPendingLightSave))
+        pendingLightSave_.erase(position);
       continue;
     }
     if (firstBaseline || chunk.needsLightSave ||
@@ -1024,43 +1072,63 @@ void WorldChunkManager::processLightSaveCompletions() {
       chunk.initialLightComplete = true;
       chunk.needsLightSave = false;
       chunk.initialLightBaselineRecorded = true;
-      pendingLightSave_.erase(position);
+      if (chunk.clearFlagEdge(ChunkPersistenceState::kPendingLightSave))
+        pendingLightSave_.erase(position);
       chunk.terrainDirtyVersion = ++chunk.dirtyVersion;
-      (void)controller_->markDirty(position, chunk.dirtyVersion);
-      if (!saveOnlyOnUnload_)
-        enqueueAutosaveCandidate(position);
+      if (chunk.hasDemand()) {
+        if (chunk.setFlagEdge(ChunkPersistenceState::kControllerDirtyPending))
+          pendingControllerDirtySync_.push_back({position, chunk.epoch});
+        if (!saveOnlyOnUnload_)
+          enqueueAutosaveCandidate(position, chunk);
+      } else {
+        chunk.clearFlag(ChunkPersistenceState::kControllerDirtyPending);
+        (void)controller_->markDirty(position, chunk.dirtyVersion);
+        if (chunk.inFlightVersion == 0 &&
+            !chunk.hasFlag(ChunkPersistenceState::kSavingInFlight) &&
+            chunk.blocker.empty() &&
+            !chunk.hasFlag(ChunkPersistenceState::kCooldownScheduled)) {
+          enqueueDemandSaveCandidate(position, chunk);
+        }
+      }
     }
   }
 }
 
-void WorldChunkManager::recordEntityMutation(
-    Vec3 oldPosition, Vec3 newPosition,
-    const EntityUuid &uuid, bool removed) {
-  if (!accepting())
+void WorldChunkManager::recordEntityMutation(Entity &entity,
+                                             Vec3 oldPosition,
+                                             bool removed) {
+  if (!accepting() || entity.isPlayer())
     return;
-  const auto indexed = entityLastPositions_.find(uuid);
-  const Vec3 indexedPosition =
-      indexed == entityLastPositions_.end() ? oldPosition : indexed->second;
-  const ChunkTicketPos oldChunk{
-      static_cast<int>(std::floor(indexedPosition.x)) >> 4,
-      static_cast<int>(std::floor(indexedPosition.z)) >> 4};
+  const ChunkTicketPos oldChunk =
+      entity.persistenceChunkTracked
+          ? ChunkTicketPos{entity.persistenceChunkX, entity.persistenceChunkZ}
+          : ChunkTicketPos{static_cast<int>(std::floor(oldPosition.x)) >> 4,
+                           static_cast<int>(std::floor(oldPosition.z)) >> 4};
   const ChunkTicketPos newChunk{
-      static_cast<int>(std::floor(newPosition.x)) >> 4,
-      static_cast<int>(std::floor(newPosition.z)) >> 4};
+      static_cast<int>(std::floor(entity.position.x)) >> 4,
+      static_cast<int>(std::floor(entity.position.z)) >> 4};
 
   if (removed) {
-    entityLastPositions_.erase(uuid);
+    if (entity.persistenceChunkTracked) {
+      entity.persistenceChunkTracked = false;
+      entity.persistenceChunkX = 0;
+      entity.persistenceChunkZ = 0;
+      if (trackedEntityCount_ > 0)
+        --trackedEntityCount_;
+    }
   } else {
-    entityLastPositions_[uuid] = newPosition;
+    if (!entity.persistenceChunkTracked) {
+      entity.persistenceChunkTracked = true;
+      ++trackedEntityCount_;
+    }
+    entity.persistenceChunkX = newChunk.x;
+    entity.persistenceChunkZ = newChunk.z;
   }
 
   const auto touch = [&](const ChunkTicketPos &position) {
-    auto found = managed_.find(position);
-    if (found == managed_.end())
-      return;
-    found->second.terrainDirtyVersion = ++found->second.dirtyVersion;
-    (void)controller_->markDirty(position, found->second.dirtyVersion);
-    enqueueAutosaveCandidate(position);
+    ChunkPersistenceState *chunk = findManagedChunk(position);
+    if (chunk)
+      markChunkDirty(position, *chunk, /*terrainDirty=*/true);
   };
   touch(oldChunk);
   if (newChunk != oldChunk)
@@ -1074,45 +1142,45 @@ void WorldChunkManager::recordPistonMutation(Pos pos) {
 void WorldChunkManager::recordBlockEntityMutation(Pos pos) {
   if (!accepting())
     return;
-  const ChunkTicketPos position{pos.x >> 4, pos.z >> 4};
-  auto found = managed_.find(position);
-  if (found == managed_.end())
+  const int cx = pos.x >> 4;
+  const int cz = pos.z >> 4;
+  ChunkPersistenceState *chunk = findManagedChunk(cx, cz);
+  if (!chunk)
     return;
-  found->second.terrainDirtyVersion = ++found->second.dirtyVersion;
-  (void)controller_->markDirty(position, found->second.dirtyVersion);
-  enqueueAutosaveCandidate(position);
+  markChunkDirty(ChunkTicketPos{cx, cz}, *chunk, /*terrainDirty=*/true);
 }
 
 void WorldChunkManager::recordPoiMutation(int chunkX, int chunkZ) {
   if (!accepting() || !poiStore_)
     return;
   const ChunkTicketPos position{chunkX, chunkZ};
-  auto found = managed_.find(position);
-  if (found == managed_.end()) {
+  ChunkPersistenceState *chunk = findManagedChunk(chunkX, chunkZ);
+  if (!chunk) {
     // 脱载区块上的 POI 变更（例如村民在地形已卸载后释放床/工作站认领）：
     // 记录到脱载脏集合，在 pump/saveAll/close 时独立刷回 poi/r.x.z.mca。
     dirtyOffTerrainPois_.insert(position);
     return;
   }
-  ManagedChunk &chunk = found->second;
   const PoiChunkColumn *col = world_.pois().findColumn(chunkX, chunkZ);
-  chunk.poiDirty = true;
+  chunk->poiDirty = true;
   if (col)
-    chunk.poiDirtyRevision = col->revision;
-  ++chunk.dirtyVersion;
-  (void)controller_->markDirty(position, chunk.dirtyVersion);
-  enqueueAutosaveCandidate(position);
+    chunk->poiDirtyRevision = col->revision;
+  markChunkDirty(position, *chunk, /*terrainDirty=*/false);
 }
 
 void WorldChunkManager::finishInFlightSave(const ChunkTicketPos &position,
-                                           ManagedChunk &chunk,
-                                           bool succeeded) {
+                                           ChunkPersistenceState &chunk,
+                                           bool succeeded,
+                                           std::uint64_t completedVersion) {
   if (succeeded) {
+    chunk.savedDirtyVersion = std::max(
+        chunk.savedDirtyVersion, std::max(completedVersion, chunk.inFlightVersion));
     if (chunk.inFlightTerrainVersion != 0) {
       chunk.savedTerrainVersion =
           std::max(chunk.savedTerrainVersion, chunk.inFlightTerrainVersion);
       chunk.inFlightTerrainVersion = 0;
-      chunk.retainedPatch.reset();
+      chunk.inFlightSectionMask = 0;
+      chunk.inFlightSectionOverflow.clear();
     }
     if (chunk.inFlightPoiVersion != 0) {
       chunk.poiSlotPresent = true;
@@ -1126,14 +1194,28 @@ void WorldChunkManager::finishInFlightSave(const ChunkTicketPos &position,
       chunk.inFlightPoiRevision = 0;
     }
     chunk.inFlightVersion = 0;
-    chunk.inFlightPatch.reset();
     chunk.failedVersion = 0;
   } else {
+    if (chunk.inFlightTerrainVersion != 0) {
+      chunk.retainedSectionMask |= chunk.inFlightSectionMask;
+      for (int secY : chunk.inFlightSectionOverflow) {
+        if (std::find(chunk.retainedSectionOverflow.begin(),
+                      chunk.retainedSectionOverflow.end(),
+                      secY) == chunk.retainedSectionOverflow.end()) {
+          chunk.retainedSectionOverflow.push_back(secY);
+        }
+      }
+      chunk.inFlightSectionMask = 0;
+      chunk.inFlightSectionOverflow.clear();
+    }
     chunk.inFlightTerrainVersion = 0;
     chunk.inFlightPoiVersion = 0;
     chunk.inFlightPoiRevision = 0;
     chunk.inFlightVersion = 0;
-    chunk.inFlightPatch.reset();
+  }
+  if (chunk.clearFlagEdge(ChunkPersistenceState::kSavingInFlight) &&
+      inFlightSaveCount_ > 0) {
+    --inFlightSaveCount_;
   }
 }
 
@@ -1145,80 +1227,72 @@ void WorldChunkManager::observeTickTime() {
   for (auto it = tickTimeSensitive_.begin(); it != tickTimeSensitive_.end();) {
     const ChunkTicketPos position = *it;
     ++tickTimeEntriesVisited_;
-    auto found = managed_.find(position);
-    if (found == managed_.end()) {
+    ChunkPersistenceState *chunk = findManagedChunk(position);
+    if (!chunk) {
       it = tickTimeSensitive_.erase(it);
       continue;
     }
-    ManagedChunk &chunk = found->second;
-    if (chunk.lastObservedGameTime == now) {
+    if (chunk->lastObservedGameTime == now) {
       ++it;
       continue;
     }
     if (world_.chunkTickCount(position.x, position.z) == 0) {
-      chunk.lastObservedGameTime = now;
+      chunk->lastObservedGameTime = now;
+      chunk->clearFlag(ChunkPersistenceState::kTickTimeSensitive);
       it = tickTimeSensitive_.erase(it);
       continue;
     }
-    const auto status = controller_->status(position);
-    if (!status || !status->demand) {
+    if (!chunk->hasDemand()) {
       // 无加载需求的区块已进入卸载/落盘流程，不得随 gameTime 推进反复标脏，
       // 否则异步写盘期间每刻递增 dirtyVersion 会导致无限重试写盘、无法驱逐。
       ++it;
       continue;
     }
-    chunk.lastObservedGameTime = now;
-    chunk.terrainDirtyVersion = ++chunk.dirtyVersion;
-    (void)controller_->markDirty(position, chunk.dirtyVersion);
-    enqueueAutosaveCandidate(position);
+    chunk->lastObservedGameTime = now;
+    markChunkDirty(position, *chunk, /*terrainDirty=*/true);
     ++it;
   }
 }
 
 bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
-                                     ManagedChunk &chunk, bool forceRetry) {
-  if (!chunk.blocker.empty())
-    return false;
-  const auto status = controller_->status(position);
-  if (!status ||
-      (status->state != ChunkResidencyState::Resident &&
-       status->state != ChunkResidencyState::EvictPending) ||
-      status->state == ChunkResidencyState::Saving ||
-      chunk.inFlightVersion != 0)
+                                     ChunkPersistenceState &chunk,
+                                     bool forceRetry) {
+  if (!chunk.blocker.empty() || chunk.inFlightVersion != 0 ||
+      chunk.hasFlag(ChunkPersistenceState::kSavingInFlight))
     return false;
   const auto now = std::chrono::steady_clock::now();
   if (!forceRetry && now < chunk.nextSaveAttempt)
     return false;
   if (forceRetry) {
-    if (chunk.cooldownScheduled) {
+    if (chunk.clearFlagEdge(ChunkPersistenceState::kCooldownScheduled)) {
       heldSaveCooldowns_.erase({chunk.nextSaveAttempt, position});
       noDemandSaveCooldowns_.erase({chunk.nextSaveAttempt, position});
     }
-    chunk.cooldownScheduled = false;
     chunk.nextSaveAttempt = {};
     chunk.failedVersion = 0;
   }
-  if (chunk.dirtyVersion <= status->savedDirtyVersion)
+  if (!chunk.isDirty())
     return true;
   std::string dynamicReason;
   if (persistenceBlocker(position, dynamicReason)) {
-    noteDynamicBlocker(position, std::move(dynamicReason));
+    noteDynamicBlocker(position, chunk, std::move(dynamicReason));
     return false;
   }
-  chunk.dynamicBlocked = false;
+  chunk.clearFlag(ChunkPersistenceState::kDynamicBlocked);
 
   const PoiChunkColumn *poiCol =
       world_.pois().findColumn(position.x, position.z);
   const bool needTerrainSave =
       chunk.terrainDirtyVersion > chunk.savedTerrainVersion ||
-      !chunk.pendingEdits.empty() || chunk.retainedPatch != nullptr;
+      chunk.hasDirtySections() || chunk.hasRetainedSections();
   const bool needPoiSave =
       poiStore_ != nullptr &&
       (chunk.poiDirty || (poiCol != nullptr && poiCol->dirty));
 
   ChunkLifecycleController::ChunkSavePayload payload;
   payload.writeTerrain = needTerrainSave;
-  ChunkLifecycleController::ChunkEditPatch editPatch;
+  std::uint64_t maskToSave = 0;
+  std::vector<int> overflowToSave;
 
   if (needTerrainSave) {
     const std::int64_t snapshotTime = world_.gameTime();
@@ -1286,10 +1360,49 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
       }
       payload.directTerrain = std::move(snap);
     } else {
-      editPatch = chunk.retainedPatch;
-      if (!chunk.pendingEdits.empty())
-        editPatch = makeEditPatch(chunk.pendingEdits, chunk.retainedPatch);
-      payload.edits = editPatch;
+      maskToSave = chunk.dirtySectionMask | chunk.retainedSectionMask;
+      overflowToSave = chunk.retainedSectionOverflow;
+      for (int secY : chunk.dirtySectionOverflow) {
+        if (std::find(overflowToSave.begin(), overflowToSave.end(), secY) ==
+            overflowToSave.end()) {
+          overflowToSave.push_back(secY);
+        }
+      }
+      if (maskToSave != 0 || !overflowToSave.empty()) {
+        if (!worldChunk) {
+          errors_[position] = "resident chunk is missing from World";
+          return false;
+        }
+        auto sectionPatches =
+            std::make_shared<std::vector<SectionBlockPatchEntry>>();
+        sectionPatches->reserve(
+            static_cast<std::size_t>(std::popcount(maskToSave)) +
+            overflowToSave.size());
+        const int worldMinSecY = worldChunk->minSectionY();
+        const int worldSecCount = world_.sectionCount();
+        std::uint64_t bits = maskToSave;
+        while (bits != 0) {
+          const unsigned bit = static_cast<unsigned>(std::countr_zero(bits));
+          bits &= (bits - 1);
+          const int secY = chunk.writableSectionBase + static_cast<int>(bit);
+          const int secIdx = secY - worldMinSecY;
+          if (secIdx >= 0 && secIdx < worldSecCount) {
+            sectionPatches->push_back(
+                {secY, worldChunk->sections[static_cast<std::size_t>(secIdx)]
+                           .blocks.clone()});
+          }
+        }
+        for (int secY : overflowToSave) {
+          const int secIdx = secY - worldMinSecY;
+          if (secIdx >= 0 && secIdx < worldSecCount) {
+            sectionPatches->push_back(
+                {secY, worldChunk->sections[static_cast<std::size_t>(secIdx)]
+                           .blocks.clone()});
+          }
+        }
+        if (!sectionPatches->empty())
+          payload.sectionPatches = std::move(sectionPatches);
+      }
       // Matches 26.1 LevelChunk + SerializableChunkData.java:378-385:
       // serialize the 4 live resident heightmaps on incremental template-patched saves
       // instead of leaving Heightmaps cleared after block edits.
@@ -1305,11 +1418,11 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
     World::ItemEntitySnapshotResult itemSnapshot =
         world_.snapshotChunkItemEntities(position.x, position.z);
     if (itemSnapshot.hasUnsupported) {
-      noteDynamicBlocker(position, std::move(itemSnapshot.detail));
+      noteDynamicBlocker(position, chunk, std::move(itemSnapshot.detail));
       return false;
     }
     if (!entityStore_ && !itemSnapshot.records.empty()) {
-      noteDynamicBlocker(position, "entity store is unavailable");
+      noteDynamicBlocker(position, chunk, "entity store is unavailable");
       return false;
     }
     if (!itemSnapshot.records.empty() || chunk.entitySlotPresent) {
@@ -1436,14 +1549,16 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
         chunk.initialLightComplete = true;
         chunk.initialLightBaselineRecorded = true;
         chunk.needsLightSave = false;
-        pendingLightSave_.erase(position);
+        if (chunk.clearFlagEdge(ChunkPersistenceState::kPendingLightSave))
+          pendingLightSave_.erase(position);
       } else if (lightInvalidated || chunk.directEncode) {
         // 未通过完整收敛校验时绝不以 isLightOn=1 落盘旧快照，写入 isLightOn=0 并保持待补存队列。
         terrain::ChunkLightPatch lightPatch;
         lightPatch.isLightOn = false;
         chunk.initialLightComplete = false;
         chunk.needsLightSave = true;
-        pendingLightSave_.insert(position);
+        if (chunk.setFlagEdge(ChunkPersistenceState::kPendingLightSave))
+          pendingLightSave_.insert(position);
         payload.light = std::move(lightPatch);
       }
     } else if (chunk.directEncode && worldChunk &&
@@ -1502,10 +1617,16 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
     errors_[position] = "snapshot version was rejected by lifecycle owner";
     return false;
   }
+  chunk.clearFlag(ChunkPersistenceState::kControllerDirtyPending);
   if (needTerrainSave) {
-    chunk.retainedPatch = std::move(editPatch);
-    chunk.inFlightPatch = chunk.retainedPatch;
-    chunk.pendingEdits.clear();
+    if (!chunk.directEncode) {
+      chunk.inFlightSectionMask = maskToSave;
+      chunk.inFlightSectionOverflow = std::move(overflowToSave);
+      chunk.dirtySectionMask = 0;
+      chunk.dirtySectionOverflow.clear();
+      chunk.retainedSectionMask = 0;
+      chunk.retainedSectionOverflow.clear();
+    }
     chunk.inFlightTerrainVersion = snapshotVersion;
   }
   if (needPoiSave) {
@@ -1513,7 +1634,10 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
     chunk.inFlightPoiRevision = poiRevision;
   }
   chunk.inFlightVersion = snapshotVersion;
-  savingInFlight_.insert(position);
+  if (chunk.setFlagEdge(ChunkPersistenceState::kSavingInFlight)) {
+    ++inFlightSaveCount_;
+    savingInFlightList_.push_back({position, chunk.epoch});
+  }
   errors_.erase(position);
   return true;
 }
@@ -1524,11 +1648,10 @@ ChunkTickReadiness WorldChunkManager::computeReadiness(
   const ChunkDemandSnapshot demand = tickets_.query(position);
   result.loadingLevel = demand.loadingLevel;
   result.simulationLevel = demand.simulationLevel;
-  auto center = managed_.find(position);
-  result.entityDataReady =
-      center != managed_.end() && center->second.entityDataReady;
-  if (center != managed_.end() && !center->second.entityDataDetail.empty())
-    result.limitation = center->second.entityDataDetail;
+  const ChunkPersistenceState *center = findManagedChunk(position);
+  result.entityDataReady = center != nullptr && center->entityDataReady;
+  if (center != nullptr && !center->entityDataDetail.empty())
+    result.limitation = center->entityDataDetail;
   else if (!result.entityDataReady)
     result.limitation = "entity chunk data is not known empty";
 
@@ -1536,7 +1659,7 @@ ChunkTickReadiness WorldChunkManager::computeReadiness(
     for (int dx = -radius; dx <= radius; ++dx) {
       for (int dz = -radius; dz <= radius; ++dz) {
         const ChunkTicketPos nearby{position.x + dx, position.z + dz};
-        if (!managed_.contains(nearby))
+        if (!isManaged(nearby))
           return false;
         if (tickets_.query(nearby).loadingLevel >
             ticket_levels::FullChunkLevel)
@@ -1579,7 +1702,7 @@ ChunkTickReadiness WorldChunkManager::computeReadiness(
 
 void WorldChunkManager::postProcessChunkGeneration(
     const ChunkTicketPos &position, World::Chunk &worldChunk,
-    ManagedChunk &managed) {
+    ChunkPersistenceState &managed) {
   bool processedAny = false;
   const int minSecY = world_.minY() >> 4;
   for (std::size_t s = 0; s < worldChunk.postProcessing.size(); ++s) {
@@ -1616,16 +1739,22 @@ void WorldChunkManager::postProcessChunkGeneration(
         managed.generated && world_.lightingEnabled() &&
         !managed.initialLightComplete;
     if (!deferGeneratedLightDirty) {
-      (void)controller_->markDirty(position, managed.dirtyVersion);
+      if (managed.hasDemand()) {
+        if (managed.setFlagEdge(ChunkPersistenceState::kControllerDirtyPending))
+          pendingControllerDirtySync_.push_back({position, managed.epoch});
+      } else {
+        managed.clearFlag(ChunkPersistenceState::kControllerDirtyPending);
+        (void)controller_->markDirty(position, managed.dirtyVersion);
+      }
       if (!saveOnlyOnUnload_ || !managed.generated)
-        enqueueAutosaveCandidate(position);
+        enqueueAutosaveCandidate(position, managed);
     }
   }
 }
 
 void WorldChunkManager::startTickingChunk(const ChunkTicketPos &position,
                                           World::Chunk &worldChunk,
-                                          ManagedChunk &managed) {
+                                          ChunkPersistenceState &managed) {
   std::vector<terrain::SavedTick> pendingBlocks =
       std::move(worldChunk.pendingSavedBlockTicks);
   worldChunk.pendingSavedBlockTicks.clear();
@@ -1668,28 +1797,30 @@ void WorldChunkManager::startTickingChunk(const ChunkTicketPos &position,
         fluid);
   }
   managed.lastObservedGameTime = now;
-  if (world_.chunkTickCount(position.x, position.z) != 0)
+  if (world_.chunkTickCount(position.x, position.z) != 0 &&
+      managed.setFlagEdge(ChunkPersistenceState::kTickTimeSensitive)) {
     tickTimeSensitive_.insert(position);
+  }
 }
 
 void WorldChunkManager::prepareTickingChunk(const ChunkTicketPos &position) {
-  auto managedIt = managed_.find(position);
-  if (managedIt == managed_.end())
+  ChunkPersistenceState *managed = findManagedChunk(position);
+  if (!managed)
     return;
   World::Chunk *worldChunk = world_.chunkAt(position.x, position.z);
   if (!worldChunk)
     return;
   if (worldChunk->hasPendingPostProcessing())
-    postProcessChunkGeneration(position, *worldChunk, managedIt->second);
-  // Re-fetch managed iterator in case callbacks rehashed managed_.
-  managedIt = managed_.find(position);
-  if (managedIt == managed_.end())
+    postProcessChunkGeneration(position, *worldChunk, *managed);
+  // Re-fetch managed pointer in case callbacks changed residency.
+  managed = findManagedChunk(position);
+  if (!managed)
     return;
   worldChunk = world_.chunkAt(position.x, position.z);
   if (!worldChunk)
     return;
   if (worldChunk->hasPendingSavedTicks())
-    startTickingChunk(position, *worldChunk, managedIt->second);
+    startTickingChunk(position, *worldChunk, *managed);
 }
 
 void WorldChunkManager::refreshReadinessAround(
@@ -1698,7 +1829,7 @@ void WorldChunkManager::refreshReadinessAround(
   for (int dx = -2; dx <= 2; ++dx) {
     for (int dz = -2; dz <= 2; ++dz) {
       const ChunkTicketPos nearby{position.x + dx, position.z + dz};
-      if (managed_.contains(nearby)) {
+      if (isManaged(nearby)) {
         const ChunkTickReadiness next = computeReadiness(nearby);
         readiness_[nearby] = next;
         if (next.blockTickPrepared)
@@ -1727,7 +1858,7 @@ void WorldChunkManager::refreshReadinessForChanges(
     affected.insert(change.position);
   std::vector<ChunkTicketPos> newlyReady;
   for (const ChunkTicketPos &position : affected) {
-    if (managed_.contains(position)) {
+    if (isManaged(position)) {
       const ChunkTickReadiness next = computeReadiness(position);
       readiness_[position] = next;
       if (next.blockTickPrepared)

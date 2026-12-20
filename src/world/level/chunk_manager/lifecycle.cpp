@@ -191,6 +191,12 @@ WorldChunkManager::~WorldChunkManager() noexcept {
     // Explicit close() is the inspectable path. Destruction remains noexcept.
   }
   stopGenerationThread();
+  for (auto &[pos, holder] : managedHolders_) {
+    (void)pos;
+    if (holder)
+      holder->clearPersistence();
+  }
+  managedHolders_.clear();
 }
 
 void WorldChunkManager::installWorldCallbacks() {
@@ -205,9 +211,8 @@ void WorldChunkManager::installWorldCallbacks() {
   world_.observers().blockEntityMutationObserver =
       [this](Pos pos) { recordBlockEntityMutation(pos); };
   world_.observers().managedEntityMutationObserver =
-      [this](Vec3 oldPosition, Vec3 newPosition,
-             const std::array<std::int32_t, 4> &uuid, bool removed) {
-        recordEntityMutation(oldPosition, newPosition, uuid, removed);
+      [this](Entity &entity, Vec3 oldPosition, bool removed) {
+        recordEntityMutation(entity, oldPosition, removed);
       };
   world_.observers().blockTickPositionReady = [this](Pos pos) {
     const ChunkTicketPos key{pos.x >> 4, pos.z >> 4};
@@ -252,9 +257,8 @@ void WorldChunkManager::installWorldCallbacks() {
     return tickets_.tickets().storage().shouldKeepDimensionActive();
   };
   world_.observers().chunkEntitiesLoaded = [this](int chunkX, int chunkZ) {
-    const ChunkTicketPos key{chunkX, chunkZ};
-    const auto found = managed_.find(key);
-    return found != managed_.end() && found->second.entityDataReady;
+    const ChunkPersistenceState *chunk = findManagedChunk(chunkX, chunkZ);
+    return chunk != nullptr && chunk->entityDataReady;
   };
   world_.pois().setDirtyObserver([this](int chunkX, int chunkZ) {
     recordPoiMutation(chunkX, chunkZ);
@@ -305,6 +309,14 @@ void WorldChunkManager::detachWorldCallbacks() {
   world_.pois().setDirtyObserver({});
   world_.pois().setChunkLoader({});
   world_.pois().setChunkSaver({});
+  for (const auto &ent : world_.entities) {
+    if (ent && ent->persistenceChunkTracked) {
+      ent->persistenceChunkTracked = false;
+      ent->persistenceChunkX = 0;
+      ent->persistenceChunkZ = 0;
+    }
+  }
+  trackedEntityCount_ = 0;
 }
 
 void WorldChunkManager::initializeCallbacks() {
@@ -567,46 +579,42 @@ void WorldChunkManager::applyTicketUpdate(const TicketSystemUpdate &update) {
       cancelGeneration(change.position, true);
   }
   for (const ChunkLevelChange &change : update.loadingChanges) {
-    auto managed = managed_.find(change.position);
-    if (managed == managed_.end()) {
+    ChunkPersistenceState *chunk = findManagedChunk(change.position);
+    if (!chunk) {
       if (change.newLevel > ticket_levels::FullChunkLevel)
         errors_.erase(change.position);
       continue;
     }
-    reclassifyCooldown(change.position);
-    reclassifyDynamicRetry(change.position);
-    if (change.newLevel <= ticket_levels::FullChunkLevel) {
-      managed->second.transientEventRetryScheduled = false;
+    const bool newDemand = change.newLevel <= ticket_levels::FullChunkLevel;
+    chunk->setHasDemand(newDemand);
+    reclassifyCooldown(change.position, *chunk);
+    reclassifyDynamicRetry(change.position, *chunk);
+    if (newDemand) {
+      chunk->transientEventRetryScheduled = false;
       continue;
     }
     // 失去加载需求准备卸载时，若非写盘失败退避且 noDemandCooldown==0，则清除残留的
     // 常驻 10 秒自动保存冷却，使脏块可以立即落盘驱逐而不必干等冷却到期。
     if (autosaveLimits_.noDemandCooldown.count() <= 0 &&
-        managed->second.failedVersion == 0) {
-      if (managed->second.cooldownScheduled) {
+        chunk->failedVersion == 0) {
+      if (chunk->clearFlagEdge(ChunkPersistenceState::kCooldownScheduled)) {
         heldSaveCooldowns_.erase(
-            {managed->second.nextSaveAttempt, change.position});
+            {chunk->nextSaveAttempt, change.position});
         noDemandSaveCooldowns_.erase(
-            {managed->second.nextSaveAttempt, change.position});
-        managed->second.cooldownScheduled = false;
+            {chunk->nextSaveAttempt, change.position});
       }
-      managed->second.nextSaveAttempt = {};
+      chunk->nextSaveAttempt = {};
     }
     // The demand edge is the only work this socket-facing path extracts. Held
     // and unrelated resident chunks remain absent from this loop.
-    if (managed->second.inFlightVersion != 0) {
-      enqueueDemandSaveCandidate(change.position);
+    if (chunk->inFlightVersion != 0) {
+      enqueueDemandSaveCandidate(change.position, *chunk);
+    } else if (chunk->isDirty()) {
+      if (chunk->clearFlagEdge(ChunkPersistenceState::kControllerDirtyPending))
+        (void)controller_->markDirty(change.position, chunk->dirtyVersion);
+      enqueueDemandSaveCandidate(change.position, *chunk);
     } else {
-      auto status = controller_->status(change.position);
-      if (status && managed->second.dirtyVersion > status->dirtyVersion) {
-        (void)controller_->markDirty(change.position,
-                                     managed->second.dirtyVersion);
-        status = controller_->status(change.position);
-      }
-      if (status && status->dirtyVersion > status->savedDirtyVersion)
-        enqueueDemandSaveCandidate(change.position);
-      else
-        enqueueEvictionRetry(change.position);
+      enqueueEvictionRetry(change.position, *chunk);
     }
   }
   refreshReadinessForChanges(update.loadingChanges, update.simulationChanges);
@@ -618,6 +626,7 @@ void WorldChunkManager::pump() {
   if (!accepting())
     return;
   observeTickTime();
+  flushPendingControllerDirtySync();
   publishGenerationKeepCenters();
   processCompletedGeneration();
   controller_->drain();
@@ -638,7 +647,7 @@ void WorldChunkManager::pump() {
     processDemandSaveCandidates(remainingChecks());
     processEvictionRetries(remainingChecks());
   }
-  pumpSaveStats_.inFlight = savingInFlight_.size();
+  pumpSaveStats_.inFlight = inFlightSaveCount_;
   world_.drainLightPublications();
   processLightSaveCompletions();
 }
@@ -649,6 +658,11 @@ void WorldChunkManager::serverTick(bool tickChunks, bool runsNormally) {
   if (runsNormally || !tickChunks) {
     const TicketHolderLookup holders = [this](const ChunkTicketPos &position) {
       TicketHolderState result;
+      if (findManagedChunk(position) != nullptr) {
+        result.present = true;
+        result.readyForSaving = true;
+        return result;
+      }
       const auto status = controller_->status(position);
       result.present =
           status &&
@@ -677,26 +691,35 @@ void WorldChunkManager::serverTick(bool tickChunks, bool runsNormally) {
 }
 
 void WorldChunkManager::processSaveCompletions() {
-  std::vector<ChunkTicketPos> saving(savingInFlight_.begin(),
-                                     savingInFlight_.end());
+  if (savingInFlightList_.empty())
+    return;
+  std::vector<SaveCandidate> saving;
+  saving.swap(savingInFlightList_);
   const auto now = std::chrono::steady_clock::now();
-  for (const ChunkTicketPos &position : saving) {
-    auto found = managed_.find(position);
-    if (found == managed_.end()) {
-      savingInFlight_.erase(position);
+  for (const SaveCandidate &candidate : saving) {
+    ChunkPersistenceState *chunkPtr = findManagedChunk(candidate.position);
+    if (!chunkPtr || chunkPtr->epoch != candidate.epoch)
       continue;
-    }
-    ManagedChunk &chunk = found->second;
+    ChunkPersistenceState &chunk = *chunkPtr;
     if (chunk.inFlightVersion == 0) {
-      savingInFlight_.erase(position);
-      chunk.inFlightPatch.reset();
+      if (chunk.clearFlagEdge(ChunkPersistenceState::kSavingInFlight) &&
+          inFlightSaveCount_ > 0) {
+        --inFlightSaveCount_;
+      }
+      chunk.inFlightSectionMask = 0;
+      chunk.inFlightSectionOverflow.clear();
       continue;
     }
+    const ChunkTicketPos &position = candidate.position;
     const auto status = controller_->status(position);
     if (!status) {
       chunk.inFlightVersion = 0;
-      chunk.inFlightPatch.reset();
-      savingInFlight_.erase(position);
+      chunk.inFlightSectionMask = 0;
+      chunk.inFlightSectionOverflow.clear();
+      if (chunk.clearFlagEdge(ChunkPersistenceState::kSavingInFlight) &&
+          inFlightSaveCount_ > 0) {
+        --inFlightSaveCount_;
+      }
       continue;
     }
     const bool succeeded =
@@ -705,64 +728,64 @@ void WorldChunkManager::processSaveCompletions() {
         status->state == ChunkResidencyState::Resident &&
         status->failure == ChunkLoadFailure::Io &&
         status->savedDirtyVersion < chunk.inFlightVersion;
-    if (!succeeded && !failed)
+    if (!succeeded && !failed) {
+      savingInFlightList_.push_back(candidate);
       continue;
+    }
 
     const std::uint64_t completedVersion = chunk.inFlightVersion;
-    finishInFlightSave(position, chunk, succeeded);
-    savingInFlight_.erase(position);
-    const bool newerDirty =
-        status->dirtyVersion > status->savedDirtyVersion ||
-        chunk.dirtyVersion > status->savedDirtyVersion;
+    finishInFlightSave(position, chunk, succeeded,
+                       succeeded ? status->savedDirtyVersion : 0);
+    const bool newerDirty = chunk.isDirty();
 
     if (succeeded) {
-      // The worker root now contains the accepted patch. A version accepted
-      // while it was in flight remains in pendingEdits and becomes a new patch.
-      chunk.dynamicBlocked = false;
+      // The worker root now contains the accepted section patches. Any section
+      // edited while in flight remains marked in dirtySectionMask for next save.
+      chunk.clearFlag(ChunkPersistenceState::kDynamicBlocked);
       if (newerDirty) {
-        if (status->demand) {
-          deferSaveCandidate(position, autosaveLimits_.cooldown);
-          enqueueAutosaveCandidate(position);
-        } else if (autosaveLimits_.noDemandCooldown.count() > 0) {
-          // No-demand cooldown is consumed by bounded pump work even while
-          // the game tick is frozen.
-          deferSaveCandidate(position, autosaveLimits_.noDemandCooldown);
+        if (chunk.hasDemand()) {
+          deferSaveCandidate(position, chunk, autosaveLimits_.cooldown);
+          enqueueAutosaveCandidate(position, chunk);
         } else {
-          chunk.nextSaveAttempt = {};
-          enqueueDemandSaveCandidate(position);
+          if (chunk.clearFlagEdge(ChunkPersistenceState::kControllerDirtyPending))
+            (void)controller_->markDirty(position, chunk.dirtyVersion);
+          if (autosaveLimits_.noDemandCooldown.count() > 0) {
+            // No-demand cooldown is consumed by bounded pump work even while
+            // the game tick is frozen.
+            deferSaveCandidate(position, chunk, autosaveLimits_.noDemandCooldown);
+          } else {
+            chunk.nextSaveAttempt = {};
+            enqueueDemandSaveCandidate(position, chunk);
+          }
         }
-      } else if (!status->demand) {
-        enqueueEvictionRetry(position);
+      } else if (!chunk.hasDemand()) {
+        enqueueEvictionRetry(position, chunk);
       } else {
         chunk.nextSaveAttempt = now + autosaveLimits_.cooldown;
       }
     } else {
       // A failed write may have failed before mutating the worker template.
-      // Keep the exact shared snapshot for retry; pendingEdits already owns the
-      // newer delta and is merged on the next accepted version.
+      // Retained section bits were restored into retainedSectionMask by
+      // finishInFlightSave; dirtySectionMask holds newer edits for next save.
       chunk.failedVersion = completedVersion;
-      deferSaveCandidate(position, autosaveLimits_.failureBackoff);
-      if (status->demand)
-        enqueueAutosaveCandidate(position);
+      deferSaveCandidate(position, chunk, autosaveLimits_.failureBackoff);
+      if (chunk.hasDemand())
+        enqueueAutosaveCandidate(position, chunk);
       chunk.failedVersion = 0;
     }
   }
 }
 
 void WorldChunkManager::enqueueDemandSaveCandidate(
-    const ChunkTicketPos &position) {
-  auto found = managed_.find(position);
-  if (found != managed_.end() &&
-      demandSaveQueued_.insert(position).second)
-    demandSaveCandidates_.push_back({position, found->second.epoch});
+    const ChunkTicketPos &position, ChunkPersistenceState &chunk) {
+  if (chunk.setFlagEdge(ChunkPersistenceState::kDemandSaveQueued))
+    demandSaveCandidates_.push_back({position, chunk.epoch});
 }
 
 void WorldChunkManager::enqueueEvictionRetry(
-    const ChunkTicketPos &position) {
-  auto found = managed_.find(position);
-  if (found != managed_.end() &&
-      evictionRetryQueued_.insert(position).second)
-    evictionRetries_.push_back({position, found->second.epoch});
+    const ChunkTicketPos &position, ChunkPersistenceState &chunk) {
+  if (chunk.setFlagEdge(ChunkPersistenceState::kEvictionRetryQueued))
+    evictionRetries_.push_back({position, chunk.epoch});
 }
 
 void WorldChunkManager::processDemandSaveCandidates(std::size_t maxEntries) {
@@ -771,40 +794,34 @@ void WorldChunkManager::processDemandSaveCandidates(std::size_t maxEntries) {
   while (entries < maxEntries && !demandSaveCandidates_.empty() &&
          pumpSaveStats_.submissions + submissions <
              autosaveLimits_.maxSubmissions &&
-         savingInFlight_.size() < autosaveLimits_.maxInFlightSaves) {
+         inFlightSaveCount_ < autosaveLimits_.maxInFlightSaves) {
     const SaveCandidate candidate = demandSaveCandidates_.front();
     demandSaveCandidates_.pop_front();
     ++entries;
-    auto found = managed_.find(candidate.position);
-    if (found == managed_.end()) {
-      demandSaveQueued_.erase(candidate.position);
+    ChunkPersistenceState *chunkPtr = findManagedChunk(candidate.position);
+    if (!chunkPtr || chunkPtr->epoch != candidate.epoch)
       continue;
-    }
-    if (found->second.epoch != candidate.epoch)
-      continue;
-    demandSaveQueued_.erase(candidate.position);
+    ChunkPersistenceState &chunk = *chunkPtr;
+    chunk.clearFlag(ChunkPersistenceState::kDemandSaveQueued);
     const ChunkTicketPos &position = candidate.position;
-    if (found->second.inFlightVersion != 0)
+    if (chunk.inFlightVersion != 0)
       continue;
-    ManagedChunk &chunk = found->second;
-    const auto status = controller_->status(position);
-    if (!status)
-      continue;
-    if (status->demand) {
+    if (chunk.hasDemand()) {
       // Demand returned before eviction: only the real server-tick autosave
       // path may now submit this chunk.
-      enqueueAutosaveCandidate(position);
+      enqueueAutosaveCandidate(position, chunk);
       continue;
     }
-    if (status->dirtyVersion <= status->savedDirtyVersion) {
-      enqueueEvictionRetry(position);
+    if (!chunk.isDirty()) {
+      enqueueEvictionRetry(position, chunk);
       continue;
     }
     const auto now = std::chrono::steady_clock::now();
     if (now < chunk.nextSaveAttempt) {
       deferSaveCandidate(
-          position, std::chrono::duration_cast<std::chrono::milliseconds>(
-                        chunk.nextSaveAttempt - now));
+          position, chunk,
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              chunk.nextSaveAttempt - now));
       continue;
     }
     if (scheduleSave(position, chunk, false))
@@ -821,131 +838,106 @@ void WorldChunkManager::processEvictionRetries(std::size_t maxEntries) {
     const SaveCandidate candidate = evictionRetries_.front();
     evictionRetries_.pop_front();
     ++entries;
-    auto found = managed_.find(candidate.position);
-    if (found == managed_.end()) {
-      evictionRetryQueued_.erase(candidate.position);
+    ChunkPersistenceState *chunk = findManagedChunk(candidate.position);
+    if (!chunk || chunk->epoch != candidate.epoch)
       continue;
-    }
-    if (found->second.epoch != candidate.epoch)
-      continue;
-    evictionRetryQueued_.erase(candidate.position);
+    chunk->clearFlag(ChunkPersistenceState::kEvictionRetryQueued);
     const ChunkTicketPos &position = candidate.position;
-    auto status = controller_->status(position);
-    if (!status)
-      continue;
-    if (status->demand) {
-      enqueueAutosaveCandidate(position);
+    if (chunk->hasDemand()) {
+      enqueueAutosaveCandidate(position, *chunk);
       continue;
     }
-    if (found->second.dirtyVersion > status->dirtyVersion) {
-      (void)controller_->markDirty(position, found->second.dirtyVersion);
-      status = controller_->status(position);
-      if (!status)
-        continue;
-    }
-    if (status->dirtyVersion > status->savedDirtyVersion) {
-      enqueueDemandSaveCandidate(position);
+    if (chunk->isDirty()) {
+      if (chunk->clearFlagEdge(ChunkPersistenceState::kControllerDirtyPending))
+        (void)controller_->markDirty(position, chunk->dirtyVersion);
+      enqueueDemandSaveCandidate(position, *chunk);
       continue;
     }
-    if (status->state != ChunkResidencyState::EvictPending)
-      continue;
-    if (!controller_->retryEviction(position))
-      retryLater.push_back(position);
+    if (!controller_->retryEviction(position)) {
+      const auto status = controller_->status(position);
+      if (status && status->state == ChunkResidencyState::EvictPending)
+        retryLater.push_back(position);
+    }
   }
-  for (const ChunkTicketPos &position : retryLater)
-    enqueueEvictionRetry(position);
+  for (const ChunkTicketPos &position : retryLater) {
+    if (ChunkPersistenceState *chunk = findManagedChunk(position))
+      enqueueEvictionRetry(position, *chunk);
+  }
   pumpSaveStats_.candidateChecks += entries;
 }
 
 void WorldChunkManager::enqueueAutosaveCandidate(
-    const ChunkTicketPos &position) {
-  auto found = managed_.find(position);
-  if (found == managed_.end() || !found->second.blocker.empty() ||
-      found->second.inFlightVersion != 0 ||
-      savingInFlight_.contains(position))
+    const ChunkTicketPos &position, ChunkPersistenceState &chunk) {
+  if (!chunk.blocker.empty() || chunk.inFlightVersion != 0 ||
+      chunk.hasFlag(ChunkPersistenceState::kSavingInFlight))
     return;
-  ManagedChunk &chunk = found->second;
   if (saveOnlyOnUnload_ && chunk.generated)
     return;
-  if (chunk.cooldownScheduled)
+  if (chunk.hasFlag(ChunkPersistenceState::kCooldownScheduled))
     return;
   const auto now = std::chrono::steady_clock::now();
   if (now < chunk.nextSaveAttempt) {
     deferSaveCandidate(
-        position, std::chrono::duration_cast<std::chrono::milliseconds>(
-                      chunk.nextSaveAttempt - now));
+        position, chunk,
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            chunk.nextSaveAttempt - now));
     return;
   }
-  if (autosaveQueued_.insert(position).second)
+  if (chunk.setFlagEdge(ChunkPersistenceState::kAutosaveQueued))
     autosaveCandidates_.push_back({position, chunk.epoch});
 }
 
 void WorldChunkManager::reclassifyDynamicRetry(
-    const ChunkTicketPos &position) {
-  auto found = managed_.find(position);
-  if (found == managed_.end())
-    return;
-  const auto status = controller_->status(position);
-  if (status && !status->demand) {
-    if (heldDynamicQueued_.erase(position) &&
-        noDemandDynamicQueued_.insert(position).second)
-      noDemandDynamicRetries_.push_back({position, found->second.epoch});
-  } else if (noDemandDynamicQueued_.erase(position) &&
-             heldDynamicQueued_.insert(position).second) {
-    heldDynamicRetries_.push_back({position, found->second.epoch});
+    const ChunkTicketPos &position, ChunkPersistenceState &chunk) {
+  if (!chunk.hasDemand()) {
+    if (chunk.clearFlagEdge(ChunkPersistenceState::kHeldDynamicQueued) &&
+        chunk.setFlagEdge(ChunkPersistenceState::kNoDemandDynamicQueued))
+      noDemandDynamicRetries_.push_back({position, chunk.epoch});
+  } else if (chunk.clearFlagEdge(
+                 ChunkPersistenceState::kNoDemandDynamicQueued) &&
+             chunk.setFlagEdge(ChunkPersistenceState::kHeldDynamicQueued)) {
+    heldDynamicRetries_.push_back({position, chunk.epoch});
   }
 }
 
 void WorldChunkManager::reclassifyCooldown(
-    const ChunkTicketPos &position) {
-  auto found = managed_.find(position);
-  if (found == managed_.end() || !found->second.cooldownScheduled)
+    const ChunkTicketPos &position, ChunkPersistenceState &chunk) {
+  if (!chunk.hasFlag(ChunkPersistenceState::kCooldownScheduled))
     return;
-  ManagedChunk &chunk = found->second;
   heldSaveCooldowns_.erase({chunk.nextSaveAttempt, position});
   noDemandSaveCooldowns_.erase({chunk.nextSaveAttempt, position});
-  const auto status = controller_->status(position);
-  if (status && !status->demand)
+  if (!chunk.hasDemand())
     noDemandSaveCooldowns_.insert({chunk.nextSaveAttempt, position});
   else
     heldSaveCooldowns_.insert({chunk.nextSaveAttempt, position});
 }
 
 void WorldChunkManager::deferSaveCandidate(
-    const ChunkTicketPos &position, std::chrono::milliseconds delay) {
-  auto found = managed_.find(position);
-  if (found == managed_.end())
-    return;
-  ManagedChunk &chunk = found->second;
-  if (chunk.cooldownScheduled)
+    const ChunkTicketPos &position, ChunkPersistenceState &chunk,
+    std::chrono::milliseconds delay) {
+  if (chunk.hasFlag(ChunkPersistenceState::kCooldownScheduled))
     return;
   chunk.nextSaveAttempt = std::chrono::steady_clock::now() + delay;
-  chunk.cooldownScheduled = true;
-  reclassifyCooldown(position);
+  chunk.setFlag(ChunkPersistenceState::kCooldownScheduled);
+  reclassifyCooldown(position, chunk);
 }
 
 void WorldChunkManager::enqueueDynamicRetry(
-    const ChunkTicketPos &position) {
-  auto found = managed_.find(position);
-  if (found == managed_.end())
-    return;
-  const auto status = controller_->status(position);
-  if (status && !status->demand) {
-    if (noDemandDynamicQueued_.insert(position).second)
-      noDemandDynamicRetries_.push_back({position, found->second.epoch});
-  } else if (heldDynamicQueued_.insert(position).second) {
-    heldDynamicRetries_.push_back({position, found->second.epoch});
+    const ChunkTicketPos &position, ChunkPersistenceState &chunk) {
+  if (!chunk.hasDemand()) {
+    if (chunk.setFlagEdge(ChunkPersistenceState::kNoDemandDynamicQueued))
+      noDemandDynamicRetries_.push_back({position, chunk.epoch});
+  } else if (chunk.setFlagEdge(ChunkPersistenceState::kHeldDynamicQueued)) {
+    heldDynamicRetries_.push_back({position, chunk.epoch});
   }
 }
 
 void WorldChunkManager::noteDynamicBlocker(
-    const ChunkTicketPos &position, std::string reason) {
-  auto found = managed_.find(position);
-  if (found == managed_.end())
-    return;
-  found->second.dynamicBlocked = true;
-  errors_[position] = reason;
-  enqueueDynamicRetry(position);
+    const ChunkTicketPos &position, ChunkPersistenceState &chunk,
+    std::string reason) {
+  chunk.setFlag(ChunkPersistenceState::kDynamicBlocked);
+  errors_[position] = std::move(reason);
+  enqueueDynamicRetry(position, chunk);
 }
 
 void WorldChunkManager::processNoDemandSaveBudget(
@@ -956,7 +948,7 @@ void WorldChunkManager::processNoDemandSaveBudget(
   while (entries < maxEntries &&
          pumpSaveStats_.submissions + submissions <
              autosaveLimits_.maxSubmissions &&
-         savingInFlight_.size() < autosaveLimits_.maxInFlightSaves) {
+         inFlightSaveCount_ < autosaveLimits_.maxInFlightSaves) {
     const auto now = std::chrono::steady_clock::now();
     if (!noDemandSaveCooldowns_.empty() &&
         noDemandSaveCooldowns_.begin()->first <= now) {
@@ -964,17 +956,16 @@ void WorldChunkManager::processNoDemandSaveBudget(
           noDemandSaveCooldowns_.begin()->second;
       noDemandSaveCooldowns_.erase(noDemandSaveCooldowns_.begin());
       ++entries;
-      auto found = managed_.find(position);
-      if (found == managed_.end())
+      ChunkPersistenceState *chunk = findManagedChunk(position);
+      if (!chunk)
         continue;
-      const auto status = controller_->status(position);
-      if (status && status->demand) {
-        reclassifyCooldown(position);
-        enqueueAutosaveCandidate(position);
+      if (chunk->hasDemand()) {
+        reclassifyCooldown(position, *chunk);
+        enqueueAutosaveCandidate(position, *chunk);
         continue;
       }
-      found->second.cooldownScheduled = false;
-      if (processAutosaveCandidate(position, now))
+      chunk->clearFlag(ChunkPersistenceState::kCooldownScheduled);
+      if (processAutosaveCandidate(position, *chunk, now))
         ++submissions;
       continue;
     }
@@ -984,30 +975,22 @@ void WorldChunkManager::processNoDemandSaveBudget(
     noDemandDynamicRetries_.pop_front();
     dynamicChecked = true;
     ++entries;
-    auto found = managed_.find(candidate.position);
-    if (found == managed_.end()) {
-      noDemandDynamicQueued_.erase(candidate.position);
+    ChunkPersistenceState *chunk = findManagedChunk(candidate.position);
+    if (!chunk || chunk->epoch != candidate.epoch ||
+        !chunk->clearFlagEdge(ChunkPersistenceState::kNoDemandDynamicQueued))
       continue;
-    }
-    if (found->second.epoch != candidate.epoch ||
-        !noDemandDynamicQueued_.contains(candidate.position))
-      continue;
-    noDemandDynamicQueued_.erase(candidate.position);
-    const auto status = controller_->status(candidate.position);
-    if (!status)
-      continue;
-    if (status->demand) {
-      enqueueAutosaveCandidate(candidate.position);
-      enqueueDynamicRetry(candidate.position);
+    if (chunk->hasDemand()) {
+      enqueueAutosaveCandidate(candidate.position, *chunk);
+      enqueueDynamicRetry(candidate.position, *chunk);
       continue;
     }
     std::string reason;
     if (persistenceBlocker(candidate.position, reason)) {
-      noteDynamicBlocker(candidate.position, std::move(reason));
+      noteDynamicBlocker(candidate.position, *chunk, std::move(reason));
       continue;
     }
-    found->second.dynamicBlocked = false;
-    if (processAutosaveCandidate(candidate.position, now))
+    chunk->clearFlag(ChunkPersistenceState::kDynamicBlocked);
+    if (processAutosaveCandidate(candidate.position, *chunk, now))
       ++submissions;
   }
   pumpSaveStats_.candidateChecks += entries;
@@ -1015,22 +998,17 @@ void WorldChunkManager::processNoDemandSaveBudget(
 }
 
 bool WorldChunkManager::processAutosaveCandidate(
-    const ChunkTicketPos &position,
+    const ChunkTicketPos &position, ChunkPersistenceState &chunk,
     std::chrono::steady_clock::time_point now) {
-  auto found = managed_.find(position);
-  if (found == managed_.end())
-    return false;
-  ManagedChunk &chunk = found->second;
-  const auto status = controller_->status(position);
-  if (!status || chunk.inFlightVersion != 0 ||
-      status->state == ChunkResidencyState::Saving ||
-      status->dirtyVersion <= status->savedDirtyVersion ||
-      !chunk.blocker.empty())
+  if (chunk.inFlightVersion != 0 ||
+      chunk.hasFlag(ChunkPersistenceState::kSavingInFlight) ||
+      !chunk.isDirty() || !chunk.blocker.empty())
     return false;
   if (now < chunk.nextSaveAttempt) {
     deferSaveCandidate(
-        position, std::chrono::duration_cast<std::chrono::milliseconds>(
-                      chunk.nextSaveAttempt - now));
+        position, chunk,
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            chunk.nextSaveAttempt - now));
     return false;
   }
   return scheduleSave(position, chunk, false);
@@ -1038,7 +1016,7 @@ bool WorldChunkManager::processAutosaveCandidate(
 
 void WorldChunkManager::processAutosaveBudget() {
   autosaveStats_ = {};
-  autosaveStats_.inFlight = savingInFlight_.size();
+  autosaveStats_.inFlight = inFlightSaveCount_;
   autosaveStats_.queued = autosaveCandidates_.size() +
                           heldSaveCooldowns_.size() +
                           heldDynamicRetries_.size();
@@ -1049,7 +1027,7 @@ void WorldChunkManager::processAutosaveBudget() {
   const auto deadline = std::chrono::steady_clock::now() +
                         autosaveLimits_.candidateTimeBudget;
   if (autosaveLimits_.maxInFlightSaves == 0 ||
-      savingInFlight_.size() >= autosaveLimits_.maxInFlightSaves)
+      inFlightSaveCount_ >= autosaveLimits_.maxInFlightSaves)
     return;
 
   const bool preferDynamic = preferHeldDynamic_;
@@ -1058,7 +1036,7 @@ void WorldChunkManager::processAutosaveBudget() {
   while (autosaveStats_.candidateChecks <
              autosaveLimits_.maxCandidateChecks &&
          autosaveStats_.submissions < autosaveLimits_.maxSubmissions &&
-         savingInFlight_.size() < autosaveLimits_.maxInFlightSaves) {
+         inFlightSaveCount_ < autosaveLimits_.maxInFlightSaves) {
     const auto now = std::chrono::steady_clock::now();
     if (hasTimeBudget && autosaveStats_.candidateChecks > 0 && now >= deadline)
       break;
@@ -1067,16 +1045,15 @@ void WorldChunkManager::processAutosaveBudget() {
       const ChunkTicketPos position = heldSaveCooldowns_.begin()->second;
       heldSaveCooldowns_.erase(heldSaveCooldowns_.begin());
       ++autosaveStats_.candidateChecks;
-      auto found = managed_.find(position);
-      if (found == managed_.end())
+      ChunkPersistenceState *chunk = findManagedChunk(position);
+      if (!chunk)
         continue;
-      const auto status = controller_->status(position);
-      if (status && !status->demand) {
-        reclassifyCooldown(position);
+      if (!chunk->hasDemand()) {
+        reclassifyCooldown(position, *chunk);
         continue;
       }
-      found->second.cooldownScheduled = false;
-      if (processAutosaveCandidate(position, now))
+      chunk->clearFlag(ChunkPersistenceState::kCooldownScheduled);
+      if (processAutosaveCandidate(position, *chunk, now))
         ++autosaveStats_.submissions;
       continue;
     }
@@ -1088,29 +1065,21 @@ void WorldChunkManager::processAutosaveBudget() {
       heldDynamicRetries_.pop_front();
       dynamicAttempted = true;
       ++autosaveStats_.candidateChecks;
-      auto found = managed_.find(candidate.position);
-      if (found == managed_.end()) {
-        heldDynamicQueued_.erase(candidate.position);
+      ChunkPersistenceState *chunk = findManagedChunk(candidate.position);
+      if (!chunk || chunk->epoch != candidate.epoch ||
+          !chunk->clearFlagEdge(ChunkPersistenceState::kHeldDynamicQueued))
         continue;
-      }
-      if (found->second.epoch != candidate.epoch ||
-          !heldDynamicQueued_.contains(candidate.position))
-        continue;
-      heldDynamicQueued_.erase(candidate.position);
-      const auto status = controller_->status(candidate.position);
-      if (!status)
-        continue;
-      if (!status->demand) {
-        enqueueDynamicRetry(candidate.position);
+      if (!chunk->hasDemand()) {
+        enqueueDynamicRetry(candidate.position, *chunk);
         continue;
       }
       std::string reason;
       if (persistenceBlocker(candidate.position, reason)) {
-        noteDynamicBlocker(candidate.position, std::move(reason));
+        noteDynamicBlocker(candidate.position, *chunk, std::move(reason));
         continue;
       }
-      found->second.dynamicBlocked = false;
-      if (processAutosaveCandidate(candidate.position, now))
+      chunk->clearFlag(ChunkPersistenceState::kDynamicBlocked);
+      if (processAutosaveCandidate(candidate.position, *chunk, now))
         ++autosaveStats_.submissions;
       continue;
     }
@@ -1118,17 +1087,15 @@ void WorldChunkManager::processAutosaveBudget() {
       break;
     const SaveCandidate candidate = autosaveCandidates_.front();
     autosaveCandidates_.pop_front();
-    auto found = managed_.find(candidate.position);
-    if (found != managed_.end() &&
-        found->second.epoch == candidate.epoch)
-      autosaveQueued_.erase(candidate.position);
+    ChunkPersistenceState *chunk = findManagedChunk(candidate.position);
     ++autosaveStats_.candidateChecks;
-    if (found != managed_.end() &&
-        found->second.epoch == candidate.epoch &&
-        processAutosaveCandidate(candidate.position, now))
-      ++autosaveStats_.submissions;
+    if (chunk && chunk->epoch == candidate.epoch) {
+      chunk->clearFlag(ChunkPersistenceState::kAutosaveQueued);
+      if (processAutosaveCandidate(candidate.position, *chunk, now))
+        ++autosaveStats_.submissions;
+    }
   }
-  autosaveStats_.inFlight = savingInFlight_.size();
+  autosaveStats_.inFlight = inFlightSaveCount_;
   autosaveStats_.queued = autosaveCandidates_.size() +
                           heldSaveCooldowns_.size() +
                           heldDynamicRetries_.size();
@@ -1136,9 +1103,9 @@ void WorldChunkManager::processAutosaveBudget() {
 
 std::vector<std::pair<int, int>> WorldChunkManager::managedChunks() const {
   std::vector<std::pair<int, int>> result;
-  result.reserve(managed_.size());
-  for (const auto &[position, chunk] : managed_) {
-    (void)chunk;
+  result.reserve(managedHolders_.size());
+  for (const auto &[position, holder] : managedHolders_) {
+    (void)holder;
     result.emplace_back(position.x, position.z);
   }
   return result;
@@ -1167,12 +1134,11 @@ void WorldChunkManager::rawSetBlock(Pos pos, BlockState state) {
 bool WorldChunkManager::retrySave(const ChunkTicketPos &position) {
   if (!accepting())
     return false;
-  auto found = managed_.find(position);
-  if (found == managed_.end() ||
-      savingInFlight_.size() >= autosaveLimits_.maxInFlightSaves)
+  ChunkPersistenceState *chunk = findManagedChunk(position);
+  if (!chunk || inFlightSaveCount_ >= autosaveLimits_.maxInFlightSaves)
     return false;
-  found->second.failedVersion = 0;
-  const bool queued = scheduleSave(position, found->second, true);
+  chunk->failedVersion = 0;
+  const bool queued = scheduleSave(position, *chunk, true);
   pump();
   return queued;
 }
@@ -1184,7 +1150,7 @@ void WorldChunkManager::flushOffTerrainPois() {
                                         dirtyOffTerrainPois_.end());
   dirtyOffTerrainPois_.clear();
   for (const ChunkTicketPos &pos : positions) {
-    if (managed_.contains(pos))
+    if (managedHolders_.contains(pos))
       continue;
     if (!world_.pois().flushChunk(pos.x, pos.z))
       dirtyOffTerrainPois_.insert(pos);
@@ -1195,37 +1161,38 @@ std::size_t WorldChunkManager::saveAllDirtyChunks(bool flush) {
   if (!accepting())
     return 0;
   observeTickTime();
+  flushPendingControllerDirtySync();
   world_.drainLightPublications();
   processLightSaveCompletions();
   flushOffTerrainPois();
   if (poiStore_) {
-    for (auto &[position, chunk] : managed_) {
+    for (auto &[position, holder] : managedHolders_) {
+      ChunkPersistenceState *chunk = holder ? holder->persistence() : nullptr;
+      if (!chunk)
+        continue;
       if (const PoiChunkColumn *poiCol =
               world_.pois().findColumn(position.x, position.z);
-          poiCol != nullptr && poiCol->dirty && !chunk.poiDirty) {
-        chunk.poiDirty = true;
-        chunk.poiDirtyRevision = poiCol->revision;
-        ++chunk.dirtyVersion;
-        (void)controller_->markDirty(position, chunk.dirtyVersion);
+          poiCol != nullptr && poiCol->dirty && !chunk->poiDirty) {
+        chunk->poiDirty = true;
+        chunk->poiDirtyRevision = poiCol->revision;
+        ++chunk->dirtyVersion;
+        if (!chunk->hasDemand()) {
+          chunk->clearFlag(ChunkPersistenceState::kControllerDirtyPending);
+          (void)controller_->markDirty(position, chunk->dirtyVersion);
+        } else if (chunk->setFlagEdge(
+                       ChunkPersistenceState::kControllerDirtyPending)) {
+          pendingControllerDirtySync_.push_back({position, chunk->epoch});
+        }
       }
     }
   }
   std::size_t submitted = 0;
-  for (auto &[position, chunk] : managed_) {
-    auto status = controller_->status(position);
-    if (!status)
+  for (auto &[position, holder] : managedHolders_) {
+    ChunkPersistenceState *chunk = holder ? holder->persistence() : nullptr;
+    if (!chunk || !chunk->blocker.empty())
       continue;
-    if (!chunk.blocker.empty())
-      continue;
-    if (chunk.dirtyVersion > status->dirtyVersion) {
-      (void)controller_->markDirty(position, chunk.dirtyVersion);
-      status = controller_->status(position);
-      if (!status)
-        continue;
-    }
-    if (chunk.inFlightVersion == 0 &&
-        status->dirtyVersion > status->savedDirtyVersion) {
-      if (scheduleSave(position, chunk, /*forceRetry=*/true))
+    if (chunk->inFlightVersion == 0 && chunk->isDirty()) {
+      if (scheduleSave(position, *chunk, /*forceRetry=*/true))
         ++submitted;
     }
   }
@@ -1236,23 +1203,14 @@ std::size_t WorldChunkManager::saveAllDirtyChunks(bool flush) {
       world_.drainLightPublications();
       processLightSaveCompletions();
       flushOffTerrainPois();
-      bool anyInFlight = !savingInFlight_.empty();
+      bool anyInFlight = inFlightSaveCount_ > 0;
       bool newlyQueued = false;
-      for (auto &[position, chunk] : managed_) {
-        if (!chunk.blocker.empty() || chunk.inFlightVersion != 0)
+      for (auto &[position, holder] : managedHolders_) {
+        ChunkPersistenceState *chunk = holder ? holder->persistence() : nullptr;
+        if (!chunk || !chunk->blocker.empty() || chunk->inFlightVersion != 0)
           continue;
-        auto status = controller_->status(position);
-        if (!status)
-          continue;
-        if (chunk.dirtyVersion > status->dirtyVersion) {
-          (void)controller_->markDirty(position, chunk.dirtyVersion);
-          status = controller_->status(position);
-          if (!status)
-            continue;
-        }
-        if (status->dirtyVersion > status->savedDirtyVersion &&
-            chunk.failedVersion != status->dirtyVersion) {
-          if (scheduleSave(position, chunk, /*forceRetry=*/true)) {
+        if (chunk->isDirty() && chunk->failedVersion != chunk->dirtyVersion) {
+          if (scheduleSave(position, *chunk, /*forceRetry=*/true)) {
             ++submitted;
             newlyQueued = true;
           }
@@ -1275,28 +1233,34 @@ std::size_t WorldChunkManager::saveAllDirtyChunks(bool flush) {
 
 std::optional<ManagedChunkInfo>
 WorldChunkManager::managedStatus(const ChunkTicketPos &position) const {
-  if (!managed_.contains(position) && !errors_.contains(position))
+  const ChunkPersistenceState *managed = findManagedChunk(position);
+  if (managed == nullptr && !errors_.contains(position))
     return std::nullopt;
-  auto lifecycle = controller_->status(position);
+  auto lifecycle = lifecycleStatus(position);
   if (!lifecycle)
     return std::nullopt;
   ManagedChunkInfo result;
   result.lifecycle = std::move(*lifecycle);
   if (const LightService *light = world_.lightService())
     result.light = light->chunkStatus(position.x, position.z);
-  if (auto managed = managed_.find(position); managed != managed_.end())
-    result.blocker = managed->second.blocker;
+  if (managed != nullptr)
+    result.blocker = managed->blocker;
   if (auto error = errors_.find(position); error != errors_.end())
     result.error = error->second;
   return result;
 }
 
 bool WorldChunkManager::isManaged(const ChunkTicketPos &position) const {
-  return managed_.contains(position);
+  return findManagedChunk(position) != nullptr;
 }
 
 std::optional<ChunkLifecycleStatus>
 WorldChunkManager::lifecycleStatus(const ChunkTicketPos &position) const {
+  ChunkPersistenceState *chunk = findManagedChunk(position);
+  if (chunk &&
+      chunk->clearFlagEdge(ChunkPersistenceState::kControllerDirtyPending)) {
+    (void)controller_->markDirty(position, chunk->dirtyVersion);
+  }
   return controller_->status(position);
 }
 ChunkTickReadiness
@@ -1304,8 +1268,8 @@ WorldChunkManager::tickReadiness(const ChunkTicketPos &position) const {
   auto found = readiness_.find(position);
   if (found != readiness_.end())
     return found->second;
-  return managed_.contains(position) ? computeReadiness(position)
-                                     : ChunkTickReadiness{};
+  return findManagedChunk(position) != nullptr ? computeReadiness(position)
+                                               : ChunkTickReadiness{};
 }
 
 
@@ -1322,11 +1286,12 @@ ChunkShutdownResult WorldChunkManager::close() {
   if (generationStore_)
     generationStore_->flushPending();
   observeTickTime();
+  flushPendingControllerDirtySync();
 
   std::vector<ChunkTicketPos> initiallyManaged;
-  initiallyManaged.reserve(managed_.size());
-  for (const auto &[position, chunk] : managed_) {
-    (void)chunk;
+  initiallyManaged.reserve(managedHolders_.size());
+  for (const auto &[position, holder] : managedHolders_) {
+    (void)holder;
     initiallyManaged.push_back(position);
   }
 
@@ -1345,27 +1310,38 @@ ChunkShutdownResult WorldChunkManager::close() {
     drain();
     if (poiStore_) {
       flushOffTerrainPois();
-      for (auto &[position, chunk] : managed_) {
+      for (auto &[position, holder] : managedHolders_) {
+        ChunkPersistenceState *chunk = holder ? holder->persistence() : nullptr;
+        if (!chunk)
+          continue;
         if (const PoiChunkColumn *poiCol =
                 world_.pois().findColumn(position.x, position.z);
-            poiCol != nullptr && poiCol->dirty && !chunk.poiDirty) {
-          chunk.poiDirty = true;
-          chunk.poiDirtyRevision = poiCol->revision;
-          ++chunk.dirtyVersion;
-          (void)controller_->markDirty(position, chunk.dirtyVersion);
+            poiCol != nullptr && poiCol->dirty && !chunk->poiDirty) {
+          chunk->poiDirty = true;
+          chunk->poiDirtyRevision = poiCol->revision;
+          ++chunk->dirtyVersion;
+          chunk->clearFlag(ChunkPersistenceState::kControllerDirtyPending);
+          (void)controller_->markDirty(position, chunk->dirtyVersion);
         }
       }
     }
     for (;;) {
       bool queued = false;
       bool waiting = false;
-      for (auto &[position, chunk] : managed_) {
+      for (auto &[position, holder] : managedHolders_) {
+        ChunkPersistenceState *chunkPtr =
+            holder ? holder->persistence() : nullptr;
+        if (!chunkPtr)
+          continue;
+        ChunkPersistenceState &chunk = *chunkPtr;
+        if (chunk.clearFlagEdge(ChunkPersistenceState::kControllerDirtyPending))
+          (void)controller_->markDirty(position, chunk.dirtyVersion);
         auto status = controller_->status(position);
         if (!status)
           continue;
         if (chunk.inFlightVersion != 0 &&
             status->savedDirtyVersion >= chunk.inFlightVersion) {
-          finishInFlightSave(position, chunk, true);
+          finishInFlightSave(position, chunk, true, status->savedDirtyVersion);
         } else if (chunk.inFlightVersion != 0 &&
                    status->state == ChunkResidencyState::Resident &&
                    status->failure == ChunkLoadFailure::Io &&
@@ -1378,10 +1354,10 @@ ChunkShutdownResult WorldChunkManager::close() {
           continue;
         std::string dynamicReason;
         if (persistenceBlocker(position, dynamicReason)) {
-          noteDynamicBlocker(position, std::move(dynamicReason));
+          noteDynamicBlocker(position, chunk, std::move(dynamicReason));
           continue;
         }
-        chunk.dynamicBlocked = false;
+        chunk.clearFlag(ChunkPersistenceState::kDynamicBlocked);
         if (chunk.inFlightVersion != 0 ||
             status->state == ChunkResidencyState::Saving) {
           waiting = true;
@@ -1417,7 +1393,14 @@ ChunkShutdownResult WorldChunkManager::close() {
       for (int pass = 0; pass < 2000; ++pass) {
         bool waiting = false;
         drain();
-        for (auto &[position, chunk] : managed_) {
+        for (auto &[position, holder] : managedHolders_) {
+          ChunkPersistenceState *chunkPtr =
+              holder ? holder->persistence() : nullptr;
+          if (!chunkPtr)
+            continue;
+          ChunkPersistenceState &chunk = *chunkPtr;
+          if (chunk.clearFlagEdge(ChunkPersistenceState::kControllerDirtyPending))
+            (void)controller_->markDirty(position, chunk.dirtyVersion);
           const auto status = controller_->status(position);
           if (!status)
             continue;
@@ -1430,7 +1413,8 @@ ChunkShutdownResult WorldChunkManager::close() {
             continue;
           if (chunk.inFlightVersion != 0 &&
               refreshed->savedDirtyVersion >= chunk.inFlightVersion) {
-            finishInFlightSave(position, chunk, true);
+            finishInFlightSave(position, chunk, true,
+                               refreshed->savedDirtyVersion);
           } else if (chunk.inFlightVersion != 0 &&
                      refreshed->state == ChunkResidencyState::Resident &&
                      refreshed->failure == ChunkLoadFailure::Io &&
@@ -1458,10 +1442,10 @@ ChunkShutdownResult WorldChunkManager::close() {
     }
 
     for (const ChunkTicketPos &position : initiallyManaged) {
-      auto found = managed_.find(position);
-      if (found == managed_.end())
+      ChunkPersistenceState *chunkPtr = findManagedChunk(position);
+      if (!chunkPtr)
         continue;
-      ManagedChunk &chunk = found->second;
+      ChunkPersistenceState &chunk = *chunkPtr;
       const auto status = controller_->status(position);
       if (!status)
         continue;
@@ -1491,15 +1475,17 @@ ChunkShutdownResult WorldChunkManager::close() {
 
     if (unsaved.empty()) {
       for (const ChunkTicketPos &position : initiallyManaged) {
-        if (!managed_.contains(position))
+        if (ChunkPersistenceState *chunk = findManagedChunk(position))
+          chunk->setHasDemand(false);
+        else
           continue;
         controller_->updateDemand(position, ticket_levels::NoTicketSource);
         (void)controller_->retryEviction(position);
         drain();
       }
       for (const ChunkTicketPos &position : initiallyManaged) {
-        auto found = managed_.find(position);
-        if (found == managed_.end() || unsaved.contains(position))
+        ChunkPersistenceState *chunkPtr = findManagedChunk(position);
+        if (!chunkPtr || unsaved.contains(position))
           continue;
         const auto status = controller_->status(position);
         ChunkShutdownIssue issue;
@@ -1507,9 +1493,9 @@ ChunkShutdownResult WorldChunkManager::close() {
         issue.state = status ? status->state : ChunkResidencyState::Absent;
         issue.dirtyVersion = status ? status->dirtyVersion : 0;
         issue.savedDirtyVersion = status ? status->savedDirtyVersion : 0;
-        issue.error = found->second.blocker.empty()
+        issue.error = chunkPtr->blocker.empty()
                           ? "managed chunk could not be evicted during shutdown"
-                          : found->second.blocker;
+                          : chunkPtr->blocker;
         unsaved.insert(position);
         result.unsavedChunks.push_back(std::move(issue));
       }
@@ -1549,8 +1535,7 @@ ChunkShutdownResult WorldChunkManager::close() {
     for (const ChunkTicketPos &position : initiallyManaged) {
       if (unsaved.contains(position))
         continue;
-      auto found = managed_.find(position);
-      if (found == managed_.end())
+      if (!isManaged(position))
         continue;
       const auto status = controller_->status(position);
       ChunkShutdownIssue issue;
@@ -1675,7 +1660,7 @@ bool WorldChunkManager::requestChunkGeneration(
 
 void WorldChunkManager::requestBufferGeneration(const ChunkTicketPos &position,
                                                 int loadingLevel) {
-  if (!generator_ || !accepting() || managed_.contains(position))
+  if (!generator_ || !accepting() || isManaged(position))
     return;
   const auto status = worldgen::generationStatusForLevel(loadingLevel);
   if (!status)
@@ -1795,7 +1780,7 @@ void WorldChunkManager::processCompletedGeneration() {
     if (!controller_->completeGeneratedChunkDirect(
             item.pos, item.epoch, std::move(loaded))) {
       // 仅当该坐标仍受管或仍持有 FULL 驻留需求时保留诊断文本，避免已退出的历史坐标永久滞留 errors_。
-      if (managed_.contains(item.pos) ||
+      if (isManaged(item.pos) ||
           tickets_.query(item.pos).loadingLevel <=
               ticket_levels::FullChunkLevel) {
         errors_[item.pos] =
