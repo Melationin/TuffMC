@@ -2659,6 +2659,69 @@ void testS3CReauditContainerFixes() {
              hopper->getItem(i).count == 1);
     }
   }
+
+  // 5. A-P0-2: Reentrant blockEntityMutationObserver deleting source dropper
+  //    mid-dropperTick and source dispenser mid-dispenseShulkerBox.
+  {
+    World w;
+    setupPlatform(w);
+    const Pos dropperPos{22, 64, 6};
+    const Pos chestPos{23, 64, 6};
+    w.setBlock(dropperPos,
+               Blocks::DROPPER.defaultState().with("facing", "east"), 3);
+    w.setBlock(chestPos, Blocks::CHEST.defaultState(), 3);
+    auto dropper = dispenserEntityAt(w, dropperPos);
+    auto chest = chestEntityAt(w, chestPos);
+    assert(dropper != nullptr && chest != nullptr);
+    dropper->setItem(0, itemStack(Items::DIAMOND, 2));
+
+    bool deletedDropper = false;
+    w.observers().blockEntityMutationObserver = [&](Pos mutatedPos) {
+      if (mutatedPos == chestPos && !deletedDropper) {
+        deletedDropper = true;
+        w.removeBlockEntity(dropperPos);
+      }
+    };
+    dropperTick(w, dropperPos, w.getBlock(dropperPos), w.random);
+    assert(deletedDropper);
+    assert(w.containerEntity(dropperPos) == nullptr);
+    assert(dropper->removed);
+    assert(chest->getItem(0).is(Items::DIAMOND) && chest->getItem(0).count == 1);
+  }
+  {
+    World w;
+    setupPlatform(w);
+    const Pos dispPos{26, 64, 6};
+    const Pos targetPos{27, 64, 6};
+    w.setBlock(dispPos,
+               Blocks::DISPENSER.defaultState().with("facing", "east"), 3);
+    auto disp = dispenserEntityAt(w, dispPos);
+    assert(disp != nullptr);
+    ItemComponentData comp;
+    auto &items = comp.getOrEmplace<ComponentId::Container>();
+    items.resize(27);
+    items[0] = itemStack(Items::EMERALD, 3);
+    disp->setItem(
+        0, withItemComponents(itemStack(Items::RED_SHULKER_BOX, 1),
+                              std::move(comp)));
+
+    bool deletedDisp = false;
+    w.observers().blockEntityMutationObserver = [&](Pos mutatedPos) {
+      if (mutatedPos == targetPos && !deletedDisp) {
+        deletedDisp = true;
+        w.removeBlockEntity(dispPos);
+      }
+    };
+    dispenserTick(w, dispPos, w.getBlock(dispPos), w.random);
+    assert(deletedDisp);
+    assert(w.containerEntity(dispPos) == nullptr);
+    assert(disp->removed);
+    assert(w.getBlock(targetPos).is(Blocks::RED_SHULKER_BOX));
+    auto placedShulker = shulkerBoxEntityAt(w, targetPos);
+    assert(placedShulker != nullptr);
+    assert(placedShulker->getItem(0).is(Items::EMERALD) &&
+           placedShulker->getItem(0).count == 3);
+  }
 }
 
 } // namespace

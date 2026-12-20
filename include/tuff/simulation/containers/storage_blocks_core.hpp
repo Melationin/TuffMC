@@ -53,6 +53,20 @@ template <typename W> struct ContainerWorldTraitsDefault {
     }
   }
 
+  template <typename Handle>
+  static bool isContainerStillAt(const W &world, Pos pos,
+                                 const Handle &h) noexcept {
+    if constexpr (requires { world.containerAt(pos); }) {
+      if constexpr (requires { h.removed; }) {
+        return !h.removed && world.containerAt(pos) == &h;
+      } else {
+        return world.containerAt(pos) == &h;
+      }
+    } else {
+      return true;
+    }
+  }
+
   static std::span<const ItemStack> containerItems(const W &world,
                                                    Pos pos) noexcept {
     if constexpr (requires { world.containerAt(pos)->inv.items; }) {
@@ -572,6 +586,21 @@ inline void shulkerBoxAffectRemovalT(W &world, Pos pos, const BlockState &state,
 }
 
 // ---------------------------------------------------------------------------
+// Brewing Stand
+// ---------------------------------------------------------------------------
+template <typename W, typename Traits = ContainerWorldTraits<W>>
+inline void brewingStandOnPlaceT(W &world, Pos pos, const BlockState &state,
+                                 const BlockState &, bool) {
+  Traits::ensureContainer(world, pos, state);
+}
+
+template <typename W, typename Traits = ContainerWorldTraits<W>>
+inline void brewingStandAffectRemovalT(W &world, Pos pos,
+                                         const BlockState &state, bool) {
+  Traits::updateNeighbourForOutputSignal(world, pos, state.block());
+}
+
+// ---------------------------------------------------------------------------
 // Composter
 // ---------------------------------------------------------------------------
 inline int composterAnalogSignal(const BlockState &state) noexcept {
@@ -698,6 +727,14 @@ inline void registerStorageBlocksPack(
     beh.tick = &composterTickT<W, Traits>;
     beh.getAnalogOutputSignal = &detail::composterAnalogAdapter<W>;
     table.registerBlock(Blocks::COMPOSTER, beh, mode);
+  }
+
+  {
+    auto beh = detail::storageExistingOrEmpty(table, Blocks::BREWING_STAND, mode);
+    beh.onPlace = &brewingStandOnPlaceT<W, Traits>;
+    beh.affectNeighborsAfterRemoval = &brewingStandAffectRemovalT<W, Traits>;
+    beh.getAnalogOutputSignal = &detail::containerAnalogAdapter<W, Traits>;
+    table.registerBlock(Blocks::BREWING_STAND, beh, mode);
   }
 
   forEachRegisteredBlock([&](const Block &block) {

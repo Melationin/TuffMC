@@ -7,6 +7,7 @@
 #include "tuff/core/pos.hpp"
 #include "tuff/generated/tags.hpp"
 #include "tuff/simulation/block_behaviour_table.hpp"
+#include "tuff/simulation/blocks/fire_core.hpp"
 #include "tuff/simulation/containers/container_inventory.hpp"
 #include "tuff/simulation/containers/hopper_core.hpp"
 #include "tuff/simulation/containers/storage_blocks_core.hpp"
@@ -492,6 +493,8 @@ inline ItemStack consumeDispenseRemainderHandleT(
           world, pos, facing, kLevelEventSoundDispenserDispense);
     return remainder;
   }
+  if (!Traits::isContainerStillAt(world, pos, entity))
+    return dispensed;
   ItemStack leftover =
       dispenserInsertItemHandleT<W, Traits>(world, entity, remainder);
   if (!leftover.empty())
@@ -688,10 +691,15 @@ inline ItemStack dispenseFlintAndSteelT(W &world, Pos pos,
     const bool soul = canSurviveFireAtT<W, Traits>(world, target, true);
     if (soul || canSurviveFireAtT<W, Traits>(world, target, false) ||
         dispenser_detail::isPortalPlacementAt<W, Traits>(world, target, facing)) {
-      world.setBlock(
-          target,
-          soul ? Blocks::SOUL_FIRE.defaultState() : Blocks::FIRE.defaultState(),
-          3);
+      const BlockState fireState =
+          soul ? Blocks::SOUL_FIRE.defaultState()
+               : tuff::fire_sim::fireGetStateForPlacementT(
+                     world, target,
+                     [](W &w, Pos p, const BlockState &s, Direction d) {
+                       return dispenser_detail::faceSturdy<W, Traits>(w, p, s,
+                                                                      d);
+                     });
+      world.setBlock(target, fireState, 3);
       dispenser_detail::onFlintAndSteelPlacedFire<W, Traits>(world, pos, state,
                                                              target, soul);
       dispenser_detail::hurtFlintAndSteel<W, Traits>(world, stack);
@@ -883,6 +891,8 @@ inline void executeDispenseItemT(W &world, Pos pos, const BlockState &state,
     updated = defaultDispenseItemBehaviorT<W, Traits>(world, pos, facing, stack);
   }
 
+  if (!Traits::isContainerStillAt(world, pos, entity))
+    return;
   if (!(updated == stack)) {
     Traits::dispenserSetItem(entity, slot, updated);
     Traits::setDispenserChanged(world, entity);
@@ -891,10 +901,12 @@ inline void executeDispenseItemT(W &world, Pos pos, const BlockState &state,
 
 template <typename W, typename Traits = ContainerWorldTraits<W>>
 inline void dispenserTickT(W &world, Pos pos, const BlockState &state) {
-  auto *entity = Traits::dispenserAt(world, pos);
+  auto entity = Traits::dispenserAt(world, pos);
   if (!entity)
     return;
   const int slot = dispenserGetRandomSlotHandleT<W, Traits>(world, *entity);
+  if (!Traits::isContainerStillAt(world, pos, *entity))
+    return;
   if (slot < 0) {
     dispenser_detail::onDispenserFail<W, Traits>(world, pos, state);
     return;
@@ -904,10 +916,12 @@ inline void dispenserTickT(W &world, Pos pos, const BlockState &state) {
 
 template <typename W, typename Traits = ContainerWorldTraits<W>>
 inline void dropperTickT(W &world, Pos pos, const BlockState &state) {
-  auto *entity = Traits::dispenserAt(world, pos);
+  auto entity = Traits::dispenserAt(world, pos);
   if (!entity)
     return;
   const int slot = dispenserGetRandomSlotHandleT<W, Traits>(world, *entity);
+  if (!Traits::isContainerStillAt(world, pos, *entity))
+    return;
   if (slot < 0) {
     dispenser_detail::onDropperFail<W, Traits>(world, pos);
     return;
@@ -923,6 +937,8 @@ inline void dropperTickT(W &world, Pos pos, const BlockState &state) {
     if (opposite(facing) == Direction::Up &&
         composterTryInsertItemT<W, Traits>(world, targetPos, targetState,
                                            src)) {
+      if (!Traits::isContainerStillAt(world, pos, *entity))
+        return;
       ItemStack copy = src;
       --copy.count;
       Traits::dispenserSetItem(*entity, slot, copy);
@@ -939,6 +955,8 @@ inline void dropperTickT(W &world, Pos pos, const BlockState &state) {
     single.count = 1;
     ItemStack remainder = addItemToResolvedT<W, Traits>(
         world, nullptr, into, single, opposite(facing));
+    if (!Traits::isContainerStillAt(world, pos, *entity))
+      return;
     if (remainder.empty()) {
       ItemStack copy = src;
       --copy.count;
@@ -954,6 +972,8 @@ inline void dropperTickT(W &world, Pos pos, const BlockState &state) {
     single.count = 1;
     if (auto extra = dispenser_detail::tryDropperInsertExtra<W, Traits>(
             world, targetPos, facing, single)) {
+      if (!Traits::isContainerStillAt(world, pos, *entity))
+        return;
       if (*extra) {
         ItemStack copy = src;
         --copy.count;

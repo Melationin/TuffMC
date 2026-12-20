@@ -1478,7 +1478,7 @@ void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
   const sim::HopperTickStatus tickStatus =
       sim::hopperPushItemsTickT<World, sim::ContainerWorldTraits<World>>(
           world, pos, state, *hopper, now);
-  if (tickStatus == sim::HopperTickStatus::NoOp) {
+  if (tickStatus == sim::HopperTickStatus::NoOp && !hopper->removed) {
     ++stats.cachedNoOpTransfers;
     const bool enabled = state.getView("enabled", "true") == "true";
     if (slot.sleepMode == ContainerSleepMode::Active &&
@@ -1489,7 +1489,8 @@ void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
       hopper->sleepIndefinite(world);
     }
   }
-  if (prevCooldown > 0 && hopper->cooldownTime != prevCooldown &&
+  if (!hopper->removed && prevCooldown > 0 &&
+      hopper->cooldownTime != prevCooldown &&
       world.observers().blockEntityMutationObserver) {
     world.observers().blockEntityMutationObserver(pos);
   }
@@ -3537,13 +3538,15 @@ float composterChance(std::string_view itemId) {
 }
 
 void brewingStandOnPlace(World &world, Pos pos, const BlockState &state,
-                         const BlockState &, bool) {
-  ensureContainerBlockEntity(world, pos, state);
+                         const BlockState &oldState, bool movedByPiston) {
+  sim::brewingStandOnPlaceT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, oldState, movedByPiston);
 }
 
 void brewingStandAffectRemoval(World &world, Pos pos, const BlockState &state,
-                               bool) {
-  world.updateNeighbourForOutputSignal(pos, state.block());
+                               bool movedByPiston) {
+  sim::brewingStandAffectRemovalT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, state, movedByPiston);
 }
 
 void furnaceOnPlace(World &world, Pos pos, const BlockState &state,

@@ -188,35 +188,26 @@ template <> struct AquaticWorldTraits<World> {
 
   static void spawnBabyTurtle(World &, Pos, int) noexcept {}
 
-  static void spawnTadpoles(World &w, Pos pos) {
-    const int tadpoleAmount = 2 + w.random.nextInt(4);
-    for (int i = 1; i <= tadpoleAmount; ++i) {
-      auto tadpole = createMob(w, "minecraft:tadpole");
-      if (!tadpole)
-        continue;
-      const double xPos =
-          static_cast<double>(pos.x) +
-          std::clamp(w.random.nextDouble(), static_cast<double>(0.2f),
-                     0.7999999970197678);
-      const double zPos =
-          static_cast<double>(pos.z) +
-          std::clamp(w.random.nextDouble(), static_cast<double>(0.2f),
-                     0.7999999970197678);
-      const float yRot = static_cast<float>(1 + w.random.nextInt(360));
-      tadpole->setPos(xPos, static_cast<double>(pos.y) - 0.5, zPos);
-      tadpole->oldPosition = tadpole->position;
-      tadpole->yaw = yRot;
-      tadpole->oldYaw = yRot;
-      tadpole->pitch = 0.0f;
-      tadpole->oldPitch = 0.0f;
-      tadpole->setYHeadRot(yRot);
-      tadpole->yHeadRotO = yRot;
-      tadpole->yBodyRot = yRot;
-      tadpole->yBodyRotO = yRot;
-      tadpole->setPersistenceRequired();
-      tadpole->setSpawnReason(EntitySpawnReason::Breeding);
-      w.addEntity(std::move(tadpole));
-    }
+  static void spawnTadpole(World &w, Pos pos, double xOffset, double zOffset,
+                           float yRot) {
+    auto tadpole = createMob(w, "minecraft:tadpole");
+    if (!tadpole)
+      return;
+    const double xPos = static_cast<double>(pos.x) + xOffset;
+    const double zPos = static_cast<double>(pos.z) + zOffset;
+    tadpole->setPos(xPos, static_cast<double>(pos.y) - 0.5, zPos);
+    tadpole->oldPosition = tadpole->position;
+    tadpole->yaw = yRot;
+    tadpole->oldYaw = yRot;
+    tadpole->pitch = 0.0f;
+    tadpole->oldPitch = 0.0f;
+    tadpole->setYHeadRot(yRot);
+    tadpole->yHeadRotO = yRot;
+    tadpole->yBodyRot = yRot;
+    tadpole->yBodyRotO = yRot;
+    tadpole->setPersistenceRequired();
+    tadpole->setSpawnReason(EntitySpawnReason::Breeding);
+    w.addEntity(std::move(tadpole));
   }
 
   static bool hasTag(const World &w, const BlockState &state,

@@ -385,6 +385,34 @@ void testStandardBlocksPackComposition() {
   grid.scheduleTick({22, 10, 0}, Blocks::SCULK_SENSOR, 1);
   tickN(grid, 11);
   assert(grid.getBlock({22, 10, 0}).getView("sculk_sensor_phase") == "inactive");
+
+  // 5. Sculk sensor vibration frequency 7 -> comparator outputs 7 while active, drops to 0 after cooldown.
+  grid.rawSetBlock({24, 9, 0}, Blocks::STONE.defaultState());
+  grid.rawSetBlock({25, 9, 0}, Blocks::STONE.defaultState());
+  assert(grid.setBlock({24, 10, 0}, Blocks::SCULK_SENSOR.defaultState()));
+  assert(grid.setBlock(
+      {25, 10, 0},
+      Blocks::COMPARATOR.defaultState().with("facing", "west")));
+  redstone_sim::diodeSetPlacedByT(grid, {25, 10, 0},
+                                  grid.getBlock({25, 10, 0}));
+  grid.triggerSculkVibration({24, 10, 0}, 7);
+  assert(grid.sculkVibrationFrequency({24, 10, 0}) == 7);
+  assert(grid.getBlock({24, 10, 0}).getView("sculk_sensor_phase") == "active");
+  assert(grid.getAnalogOutputSignal({24, 10, 0}, grid.getBlock({24, 10, 0}),
+                                    Direction::West) == 7);
+  tickN(grid, 2);
+  assert(grid.comparatorOutput({25, 10, 0}) == 7);
+  tickN(grid, 28); // active -> cooldown at tick 30
+  assert(grid.getBlock({24, 10, 0}).getView("sculk_sensor_phase") == "cooldown");
+  tickN(grid, 2);
+  assert(grid.comparatorOutput({25, 10, 0}) == 0);
+  tickN(grid, 8);
+  assert(grid.getBlock({24, 10, 0}).getView("sculk_sensor_phase") == "inactive");
+  assert(grid.comparatorOutput({25, 10, 0}) == 0);
+
+  // Replacing the sculk sensor clears its stored vibration frequency.
+  assert(grid.setBlock({24, 10, 0}, Blocks::AIR.defaultState()));
+  assert(grid.sculkVibrationFrequency({24, 10, 0}) == 0);
 }
 
 } // namespace

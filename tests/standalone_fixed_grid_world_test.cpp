@@ -483,6 +483,27 @@ void testReviewRegressionBoundsEventsAndGuards() {
   }
   assert(threwOverflow);
   assert(world.gameTime() == std::numeric_limits<std::int64_t>::max());
+
+  // 6. dayTime overflow protection (time_ < INT64_MAX, dayTime_ == INT64_MAX):
+  //    tick() must throw std::overflow_error without mutating time_ or dayTime_.
+  FixedGridWorld<16, 16> dayOverflowWorld(0, 16, 0, 0);
+  redstone_core::registerRedstoneCorePack(dayOverflowWorld.behaviours());
+  dayOverflowWorld.finalizeBehaviours();
+  dayOverflowWorld.setGameTime(42);
+  dayOverflowWorld.setDayTime(std::numeric_limits<std::int64_t>::max());
+  bool threwDayOverflow = false;
+  try {
+    dayOverflowWorld.tick();
+  } catch (const std::overflow_error &) {
+    threwDayOverflow = true;
+  }
+  assert(threwDayOverflow);
+  assert(dayOverflowWorld.gameTime() == 42);
+  assert(dayOverflowWorld.dayTime() == std::numeric_limits<std::int64_t>::max());
+
+  // 7. setComparatorOutput ignores out-of-bounds positions.
+  dayOverflowWorld.setComparatorOutput({-10, 5, 5}, 9);
+  assert(dayOverflowWorld.comparatorOutput({-10, 5, 5}) == 0);
 }
 
 void testWorldEaterPackStandalonePistonRailMinecartTnt() {

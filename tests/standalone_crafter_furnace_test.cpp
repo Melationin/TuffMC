@@ -319,9 +319,26 @@ void testFurnaceBlastSmokerAndBuckets() {
 
   tickN(grid, 99);
   assert(grid.containerAt(blastPos)->inv.getItem(2).is(Items::IRON_INGOT));
+  assert(grid.containerAt(blastPos)->inv.getItem(0).empty());
+  assert(grid.containerAt(blastPos)->cookingTotalTime == 100);
   assert(grid.containerAt(smokerPos)->inv.getItem(2).is(Items::COOKED_BEEF));
+  assert(grid.containerAt(smokerPos)->inv.getItem(0).empty());
+  assert(grid.containerAt(smokerPos)->cookingTotalTime == 100);
   assert(grid.containerAt(furPos)->inv.getItem(2).empty());
   assert(grid.containerAt(furPos)->cookingTimer == 100);
+
+  // Verify BlastFurnace & Smoker preserve 100-tick cookingTotalTime across
+  // multi-item -> last-item completion as well.
+  assert(grid.setContainerItem(blastPos, 0, ItemStack(Items::RAW_IRON, 2)));
+  assert(grid.containerAt(blastPos)->cookingTotalTime == 100);
+  tickN(grid, 100);
+  assert(grid.containerAt(blastPos)->inv.getItem(2).count == 2);
+  assert(grid.containerAt(blastPos)->inv.getItem(0).count == 1);
+  assert(grid.containerAt(blastPos)->cookingTotalTime == 100);
+  tickN(grid, 100);
+  assert(grid.containerAt(blastPos)->inv.getItem(2).count == 3);
+  assert(grid.containerAt(blastPos)->inv.getItem(0).empty());
+  assert(grid.containerAt(blastPos)->cookingTotalTime == 100);
 
   tickN(grid, 100);
   assert(grid.containerAt(furPos)->inv.getItem(2).is(Items::IRON_INGOT));

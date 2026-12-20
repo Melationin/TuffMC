@@ -7,6 +7,7 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string_view>
@@ -17,7 +18,7 @@ inline constexpr std::array<Direction, 6> kAllDirections{
     Direction::Down,  Direction::Up,   Direction::North,
     Direction::South, Direction::West, Direction::East};
 
-template <class W> struct SculkWorldTraits {
+template <class W> struct SculkWorldTraitsDefault {
   static void playSound(W &, std::string_view, Pos, float, float) noexcept {}
 
   static void gameEvent(W &, Pos, const BlockState &) noexcept {}
@@ -58,6 +59,12 @@ template <class W> struct SculkWorldTraits {
   }
 };
 
+template <class W> struct SculkWorldTraits : SculkWorldTraitsDefault<W> {};
+
+inline bool sculkSensorCanActivate(const BlockState &state) noexcept {
+  return state.getView("sculk_sensor_phase", "inactive") == "inactive";
+}
+
 inline bool sculkSensorIsActive(const BlockState &state) noexcept {
   return state.getView("sculk_sensor_phase", "inactive") == "active";
 }
@@ -90,6 +97,27 @@ inline void updateSculkSensorNeighborsT(W &world, Pos pos,
                                         const BlockState &state) {
   world.updateNeighborsAt(pos, state.block());
   world.updateNeighborsAt(pos.relative(Direction::Down), state.block());
+}
+
+template <class W>
+inline void sculkSensorActivateT(W &world, Pos pos, const BlockState &state,
+                                 int calculatedPower = 15,
+                                 int vibrationFrequency = 0) {
+  if (!state.is(Blocks::SCULK_SENSOR) &&
+      !state.is(Blocks::CALIBRATED_SCULK_SENSOR)) {
+    return;
+  }
+  const int activeTicks =
+      state.is(Blocks::CALIBRATED_SCULK_SENSOR) ? 10 : 30;
+  const int clampedPower = std::clamp(calculatedPower, 0, 15);
+  world.setBlock(
+      pos,
+      state.with("sculk_sensor_phase", "active")
+          .with(PropertyKind::Power, static_cast<std::uint8_t>(clampedPower)),
+      3);
+  world.scheduleTick(pos, state.block(), activeTicks);
+  updateSculkSensorNeighborsT(world, pos, state);
+  (void)vibrationFrequency;
 }
 
 template <class W>

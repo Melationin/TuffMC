@@ -116,13 +116,7 @@ inline void furnaceServerTickT(W &world, Pos pos, const BlockState &state,
                 Traits::setFurnaceSlotItem(world, furnace, 1,
                                            itemStack(Items::WATER_BUCKET, 1));
               }
-              --ingredient.count;
-              // Avoid resetting cookingTimer/total via setItem(0) when
-              // remaining > 0; cookingTimer is already 0 and
-              // cookingTotalTime already set above.
-              Traits::setFurnaceSlotItem(
-                  world, furnace, 0,
-                  ingredient.count > 0 ? ingredient : ItemStack{});
+              Traits::shrinkFurnaceInput(world, furnace);
               if constexpr (requires {
                               Traits::onFurnaceRecipeCooked(world, furnace,
                                                             recipe->recipeId);
@@ -151,7 +145,7 @@ inline void furnaceServerTickT(W &world, Pos pos, const BlockState &state,
     changed = true;
     world.setBlock(pos, state.with("lit", isLit ? "true" : "false"), 3);
   }
-  if (changed)
+  if (changed && Traits::isContainerStillAt(world, pos, furnace))
     Traits::setFurnaceChanged(world, furnace);
 }
 

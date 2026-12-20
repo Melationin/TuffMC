@@ -372,6 +372,47 @@ void testComposterAndLiveComparatorCircuit() {
   tickN(grid, 2);
   assert(grid.comparatorOutput({2, 10, 4}) == 5);
   assert(grid.getBlock({3, 10, 4}).getView("power") == "5");
+
+  // 3. A-P1-4: BrewingStand 5-slot container, comparator analog signal & content drop.
+  const Pos brewPos{0, 10, 8};
+  const Pos brewComp{1, 10, 8};
+  const Pos brewWire{2, 10, 8};
+  assert(grid.setBlock(brewPos, Blocks::BREWING_STAND.defaultState()));
+  assert(grid.setBlock(
+      brewComp, redstone_sim::comparatorPlacementStateT(Direction::East)));
+  assert(grid.setBlock(
+      brewWire, redstone_sim::redstoneWirePlacementStateT(grid, brewWire)));
+  assert(grid.containerAt(brewPos) != nullptr);
+  assert(grid.containerAt(brewPos)->inv.size() == 5);
+  assert(grid.getAnalogOutputSignal(brewPos, grid.getBlock(brewPos),
+                                    Direction::East) == 0);
+
+  // 1 potion in slot 0 (1/5 full -> floor(14 * 0.2) + 1 = 3).
+  assert(grid.setContainerItem(brewPos, 0, ItemStack(Items::POTION, 1)));
+  assert(grid.getAnalogOutputSignal(brewPos, grid.getBlock(brewPos),
+                                    Direction::East) == 3);
+  tickN(grid, 2);
+  assert(grid.comparatorOutput(brewComp) == 3);
+  assert(grid.getBlock(brewWire).getView("power") == "3");
+
+  // Full 5 slots -> signal 15.
+  assert(grid.setContainerItem(brewPos, 1, ItemStack(Items::POTION, 1)));
+  assert(grid.setContainerItem(brewPos, 2, ItemStack(Items::POTION, 1)));
+  assert(grid.setContainerItem(brewPos, 3, ItemStack(Items::NETHER_WART, 64)));
+  assert(grid.setContainerItem(brewPos, 4, ItemStack(Items::BLAZE_POWDER, 64)));
+  assert(grid.getAnalogOutputSignal(brewPos, grid.getBlock(brewPos),
+                                    Direction::East) == 15);
+  tickN(grid, 2);
+  assert(grid.comparatorOutput(brewComp) == 15);
+  assert(grid.getBlock(brewWire).getView("power") == "15");
+
+  const std::size_t itemsBeforeBreak = grid.gridEntityCount();
+  assert(grid.removeBlock(brewPos));
+  assert(grid.containerAt(brewPos) == nullptr);
+  assert(grid.gridEntityCount() > itemsBeforeBreak);
+  tickN(grid, 2);
+  assert(grid.comparatorOutput(brewComp) == 0);
+  assert(grid.getBlock(brewWire).getView("power") == "0");
 }
 
 } // namespace

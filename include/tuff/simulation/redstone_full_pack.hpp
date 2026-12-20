@@ -84,11 +84,9 @@ inline int constAnalogOutputT(W &, Pos, const BlockState &, Direction) {
 } // namespace detail
 
 template <class W>
-inline void registerRedstoneFullPack(
+inline void registerRedstoneFullExtrasPack(
     BlockBehaviourTable<W> &table,
     BehaviourRegistrationMode mode = BehaviourRegistrationMode::AllowOverride) {
-  redstone_core::registerRedstoneCorePack(
-      table, BehaviourRegistrationMode::AllowOverride);
 
   // 红石粉
   {
@@ -359,6 +357,14 @@ inline void registerRedstoneFullPack(
       table.registerBlock(block, candleCakeBeh, mode);
     }
   });
+}
+
+template <class W>
+inline void registerRedstoneFullPack(
+    BlockBehaviourTable<W> &table,
+    BehaviourRegistrationMode mode = BehaviourRegistrationMode::AllowOverride) {
+  redstone_core::registerRedstoneCorePack(table, mode);
+  registerRedstoneFullExtrasPack(table, mode);
 }
 
 } // namespace tuff::redstone_sim

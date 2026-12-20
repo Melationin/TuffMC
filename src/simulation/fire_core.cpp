@@ -243,12 +243,13 @@ FireOdds fireFlammability(const BlockState &state) {
 }
 
 std::span<const Block *const> allFlammableBlocks() noexcept {
-  static const std::array<const Block *, 207> kBlocks = [] {
-    std::array<const Block *, 207> out{};
-    for (std::size_t i = 0; i < kFireFlammabilityEntries.size(); ++i)
-      out[i] = kFireFlammabilityEntries[i].block;
-    return out;
-  }();
+  static const std::array<const Block *, kFireFlammabilityEntries.size()>
+      kBlocks = [] {
+        std::array<const Block *, kFireFlammabilityEntries.size()> out{};
+        for (std::size_t i = 0; i < kFireFlammabilityEntries.size(); ++i)
+          out[i] = kFireFlammabilityEntries[i].block;
+        return out;
+      }();
   return kBlocks;
 }
 

@@ -1,6 +1,9 @@
 #include "tuff/core/allocator.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/entity/entity_base.hpp"
+#include "tuff/world/entity/item/falling_block.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/item/primed_tnt.hpp"
 #include "tuff/world/chunk/storage.hpp"
 #include <algorithm>
 #include <charconv>

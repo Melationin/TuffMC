@@ -10,6 +10,7 @@
 #include "tuff/simulation/block_event.hpp"
 #include "tuff/simulation/block_event_queue.hpp"
 #include "tuff/simulation/block_mutation.hpp"
+#include "tuff/simulation/blocks/sculk_core.hpp"
 #include "tuff/simulation/containers/container_inventory.hpp"
 #include "tuff/simulation/containers/crafter_core.hpp"
 #include "tuff/simulation/containers/furnace_core.hpp"
@@ -20,6 +21,7 @@
 #include "tuff/simulation/neighbor_updater.hpp"
 #include "tuff/simulation/piston_core.hpp"
 #include "tuff/simulation/redstone/common.hpp"
+#include "tuff/simulation/redstone/controls_core.hpp"
 #include "tuff/simulation/scheduled_tick.hpp"
 #include "tuff/simulation/tick_queue.hpp"
 #include "tuff/world/block/block.hpp"
@@ -60,13 +62,13 @@ struct GridContainerBlockEntity {
   int transferCooldown = -1;
   std::int64_t tickedGameTime = 0;
   Direction hopperFacing = Direction::Down;
-  std::uint16_t crafterDisabledMask = 0;
   int crafterCraftingTicksRemaining = 0;
   bool crafterTriggered = false;
   int litTimeRemaining = 0;
   int litTotalTime = 0;
   int cookingTimer = 0;
   int cookingTotalTime = 200;
+  bool removed = false;
 
   [[nodiscard]] bool isOnCooldown() const noexcept {
     return transferCooldown > 0;
@@ -698,6 +700,7 @@ public:
         sit != tickers.pistonTickerSlots.end()) {
       sit->second->removed = true;
       tickers.pistonTickerSlots.erase(sit);
+      tickers.hasDeadBlockEntityTickers = true;
     }
   }
 
@@ -714,22 +717,37 @@ public:
     tickers.pendingPistonTickers.clear();
   }
 
-  void sweepPistonTickers() {
+  void sweepUnifiedTickers() {
     auto &tickers = blockEntityTickers_;
-    auto sweepUnifiedPistons =
-        [](std::vector<GridUnifiedBlockEntityTicker> &list) {
-          std::erase_if(list, [](const GridUnifiedBlockEntityTicker &entry) {
-            return entry.kind == GridBlockEntityTickerKind::Piston &&
-                   (!entry.piston || entry.piston->removed);
-          });
-        };
-    sweepUnifiedPistons(tickers.unifiedBlockEntityTickers);
-    sweepUnifiedPistons(tickers.pendingUnifiedBlockEntityTickers);
-    std::erase_if(tickers.pistonTickers,
-                  [](const std::unique_ptr<GridPistonTickerSlot> &slot) {
-                    return !slot || slot->removed;
-                  });
+    if (!tickers.hasDeadBlockEntityTickers) {
+      return;
+    }
+    tickers.hasDeadBlockEntityTickers = false;
+    auto isDeadEntry = [](const GridUnifiedBlockEntityTicker &entry) noexcept {
+      switch (entry.kind) {
+      case GridBlockEntityTickerKind::Piston:
+        return !entry.piston || entry.piston->removed;
+      case GridBlockEntityTickerKind::Hopper:
+        return !entry.hopper || entry.hopper->removed;
+      case GridBlockEntityTickerKind::Crafter:
+        return !entry.crafter || entry.crafter->removed;
+      case GridBlockEntityTickerKind::Furnace:
+        return !entry.furnace || entry.furnace->removed;
+      }
+      return true;
+    };
+    std::erase_if(tickers.unifiedBlockEntityTickers, isDeadEntry);
+    std::erase_if(tickers.pendingUnifiedBlockEntityTickers, isDeadEntry);
+    auto sweepSlots = [](auto &list) {
+      std::erase_if(list, [](const auto &slot) { return !slot || slot->removed; });
+    };
+    sweepSlots(tickers.pistonTickers);
+    sweepSlots(tickers.hopperTickers);
+    sweepSlots(tickers.crafterTickers);
+    sweepSlots(tickers.furnaceTickers);
   }
+
+  void sweepPistonTickers() { sweepUnifiedTickers(); }
 
   void registerHopperTicker(Pos p) {
     auto &tickers = blockEntityTickers_;
@@ -750,15 +768,6 @@ public:
   void mergePendingHopperTickers() {
     auto &tickers = blockEntityTickers_;
     mergePosTickers(tickers.hopperTickers, tickers.pendingHopperTickers);
-  }
-
-  void sweepHopperTickers() {
-    auto &tickers = blockEntityTickers_;
-    sweepPosTickers(tickers.hopperTickers,
-                    GridBlockEntityTickerKind::Hopper,
-                    [](const GridUnifiedBlockEntityTicker &entry) {
-                      return !entry.hopper || entry.hopper->removed;
-                    });
   }
 
   void registerCrafterTicker(Pos p) {
@@ -782,15 +791,6 @@ public:
     mergePosTickers(tickers.crafterTickers, tickers.pendingCrafterTickers);
   }
 
-  void sweepCrafterTickers() {
-    auto &tickers = blockEntityTickers_;
-    sweepPosTickers(tickers.crafterTickers,
-                    GridBlockEntityTickerKind::Crafter,
-                    [](const GridUnifiedBlockEntityTicker &entry) {
-                      return !entry.crafter || entry.crafter->removed;
-                    });
-  }
-
   void registerFurnaceTicker(Pos p) {
     auto &tickers = blockEntityTickers_;
     registerPosTicker(p, tickers.furnaceTickerSlots, tickers.furnaceTickers,
@@ -812,15 +812,6 @@ public:
     mergePosTickers(tickers.furnaceTickers, tickers.pendingFurnaceTickers);
   }
 
-  void sweepFurnaceTickers() {
-    auto &tickers = blockEntityTickers_;
-    sweepPosTickers(tickers.furnaceTickers,
-                    GridBlockEntityTickerKind::Furnace,
-                    [](const GridUnifiedBlockEntityTicker &entry) {
-                      return !entry.furnace || entry.furnace->removed;
-                    });
-  }
-
   [[nodiscard]] GridBlockEntityTickerManager &blockEntityTickers() noexcept {
     return blockEntityTickers_;
   }
@@ -835,16 +826,23 @@ public:
   }
 
   // ---- Lightweight Grid Containers ----
+  [[nodiscard]] std::shared_ptr<GridContainerBlockEntity>
+  containerSharedAt(Pos p) const noexcept {
+    if (auto it = containers_.find(p); it != containers_.end())
+      return it->second;
+    return nullptr;
+  }
+
   [[nodiscard]] GridContainerBlockEntity *containerAt(Pos p) noexcept {
     if (auto it = containers_.find(p); it != containers_.end())
-      return &it->second;
+      return it->second.get();
     return nullptr;
   }
 
   [[nodiscard]] const GridContainerBlockEntity *
   containerAt(Pos p) const noexcept {
     if (auto it = containers_.find(p); it != containers_.end())
-      return &it->second;
+      return it->second.get();
     return nullptr;
   }
 
@@ -868,28 +866,36 @@ public:
       }
     };
     if (auto it = containers_.find(p); it != containers_.end()) {
-      if (it->second.inv.kind == kind &&
-          (slots < 0 || it->second.inv.size() == slots)) {
-        it->second.pos = p;
+      if (it->second && it->second->inv.kind == kind &&
+          (slots < 0 || it->second->inv.size() == slots)) {
+        it->second->pos = p;
+        it->second->removed = false;
         syncTickerForKind(kind);
-        return it->second;
+        return *it->second;
       }
-      it->second = GridContainerBlockEntity{
-          sim::ContainerInventory(kind, slots), p};
+      if (it->second)
+        it->second->removed = true;
+      it->second = std::make_shared<GridContainerBlockEntity>(
+          GridContainerBlockEntity{sim::ContainerInventory(kind, slots), p});
       syncTickerForKind(kind);
-      return it->second;
+      return *it->second;
     }
-    auto [it, _] = containers_.emplace(
-        p, GridContainerBlockEntity{sim::ContainerInventory(kind, slots), p});
+    auto ptr = std::make_shared<GridContainerBlockEntity>(
+        GridContainerBlockEntity{sim::ContainerInventory(kind, slots), p});
+    auto [it, _] = containers_.emplace(p, std::move(ptr));
     syncTickerForKind(kind);
-    return it->second;
+    return *it->second;
   }
 
   void removeContainer(Pos p) noexcept {
     unregisterHopperTicker(p);
     unregisterCrafterTicker(p);
     unregisterFurnaceTicker(p);
-    containers_.erase(p);
+    if (auto it = containers_.find(p); it != containers_.end()) {
+      if (it->second)
+        it->second->removed = true;
+      containers_.erase(it);
+    }
   }
 
   [[nodiscard]] std::size_t containerCount() const noexcept {
@@ -1098,7 +1104,7 @@ public:
   }
 
   GridEntity *spawnItemEntity(Vec3 pos, ItemStack stack, Vec3 vel = {},
-                              int pickupDelay = 10) {
+                              int pickupDelay = 0) {
     if (stack.empty())
       return nullptr;
     return addGridEntity(
@@ -1110,6 +1116,14 @@ public:
   }
 
   void markEntityRemoved() noexcept { hasRemovedEntities_ = true; }
+
+  void onEntityInsideBlock(Pos bp, const BlockState &s, GridEntity &entity) {
+    if (s.block().isPressurePlate()) {
+      redstone_sim::pressurePlateEntityInsideT(*this, bp, s, entity);
+    } else if (s.is(Blocks::TRIPWIRE)) {
+      redstone_sim::tripWireEntityInsideT(*this, bp, s, entity);
+    }
+  }
 
   [[nodiscard]] bool noCollision(const Aabb &box) const {
     const int minX = static_cast<int>(std::floor(box.minX - 1.0e-7)) - 1;
@@ -1410,6 +1424,10 @@ public:
     if (time_ == std::numeric_limits<std::int64_t>::max()) {
       throw std::overflow_error("FixedGridWorld::tick gameTime overflow");
     }
+    if (dayTime_.has_value() &&
+        *dayTime_ == std::numeric_limits<std::int64_t>::max()) {
+      throw std::overflow_error("FixedGridWorld::tick dayTime overflow");
+    }
     ticking_ = true;
     handlingTick_ = true;
     struct TickGuard {
@@ -1527,7 +1545,43 @@ public:
     return 0;
   }
 
-  void setComparatorOutput(Pos p, int value) { comparatorOutputs_[p] = value; }
+  void setComparatorOutput(Pos p, int value) {
+    if (!inBounds(p)) {
+      return;
+    }
+    comparatorOutputs_[p] = value;
+  }
+
+  [[nodiscard]] int sculkVibrationFrequency(Pos p) const noexcept {
+    if (auto it = sculkVibrationFrequencies_.find(p);
+        it != sculkVibrationFrequencies_.end()) {
+      return it->second;
+    }
+    return 0;
+  }
+
+  void setSculkVibrationFrequency(Pos p, int freq) {
+    if (!inBounds(p)) {
+      return;
+    }
+    sculkVibrationFrequencies_[p] = freq;
+  }
+
+  void triggerSculkVibration(Pos p, int frequency, int power = 15) {
+    if (!inBounds(p)) {
+      return;
+    }
+    const BlockState state = getBlock(p);
+    if (!state.is(Blocks::SCULK_SENSOR) &&
+        !state.is(Blocks::CALIBRATED_SCULK_SENSOR)) {
+      return;
+    }
+    if (!sculk_sim::sculkSensorCanActivate(state)) {
+      return;
+    }
+    setSculkVibrationFrequency(p, frequency);
+    sculk_sim::sculkSensorActivateT(*this, p, state, power, frequency);
+  }
 
   [[nodiscard]] bool hasAnalogOutputSignal(const BlockState &s) const noexcept {
     return behaviours_.hasAnalogOutputSignal(s.block());
@@ -1591,12 +1645,23 @@ public:
 
   [[nodiscard]] int blockBrightness(Pos) const noexcept { return 0; }
 
-  [[nodiscard]] int rawBrightness(Pos) const noexcept {
-    return defaultRawBrightness_;
+  [[nodiscard]] int rawBrightness(Pos pos) const noexcept {
+    if (defaultRawBrightness_.has_value()) {
+      return *defaultRawBrightness_;
+    }
+    return std::max(blockBrightness(pos), std::max(0, 15 - skyDarken_));
   }
   void setDefaultRawBrightness(int value) noexcept {
     defaultRawBrightness_ = value;
   }
+
+  [[nodiscard]] int difficultyId() const noexcept { return difficultyId_; }
+  void setDifficultyId(int value) noexcept { difficultyId_ = value; }
+
+  [[nodiscard]] bool isHumidBiome(Pos = {}) const noexcept {
+    return humidBiome_;
+  }
+  void setHumidBiome(bool value) noexcept { humidBiome_ = value; }
 
   [[nodiscard]] std::int64_t dayTime() const noexcept {
     return dayTime_.value_or(time_);
@@ -1706,19 +1771,24 @@ private:
       if (!old.sameBlock(state) && old.is(Blocks::COMPARATOR)) {
         world.comparatorOutputs_.erase(pos);
       }
+      if (!old.sameBlock(state) &&
+          (old.is(Blocks::SCULK_SENSOR) ||
+           old.is(Blocks::CALIBRATED_SCULK_SENSOR))) {
+        world.sculkVibrationFrequencies_.erase(pos);
+      }
       const bool keepContainer =
           old.sameBlock(state) ||
           (sim::isCopperChestBlockState(old) &&
            sim::isCopperChestBlockState(state));
       if (!keepContainer) {
-        if (auto *c = world.containerAt(pos)) {
+        if (auto c = world.containerSharedAt(pos)) {
           const bool dropItems =
               !(flags & BlockUpdateFlags::kSkipBlockEntitySideEffects);
+          const bool wasTrapped =
+              (c->inv.kind == sim::ContainerKind::TrappedChest);
           if (dropItems && c->inv.kind != sim::ContainerKind::ShulkerBox) {
             sim::dropContainerContentsT<FixedGridWorld>(world, pos, c->inv);
           }
-          const bool wasTrapped =
-              (c->inv.kind == sim::ContainerKind::TrappedChest);
           world.removeContainer(pos);
           if (wasTrapped) {
             world.updateNeighborsAt(pos, Blocks::TRAPPED_CHEST);
@@ -2065,7 +2135,7 @@ private:
           if (inBounds(pos)) {
             const BlockState state = getBlock(pos);
             if (state.is(Blocks::HOPPER)) {
-              if (auto *hopper = containerAt(pos);
+              if (auto hopper = containerSharedAt(pos);
                   hopper && hopper->inv.kind == sim::ContainerKind::Hopper) {
                 sim::hopperPushItemsTickT(*this, pos, state, *hopper, time_);
               }
@@ -2079,7 +2149,7 @@ private:
           if (inBounds(pos)) {
             const BlockState state = getBlock(pos);
             if (state.is(Blocks::CRAFTER)) {
-              if (auto *crafter = containerAt(pos);
+              if (auto crafter = containerSharedAt(pos);
                   crafter && crafter->inv.kind == sim::ContainerKind::Crafter) {
                 sim::crafterServerTickT(*this, pos, state, *crafter);
               }
@@ -2095,7 +2165,7 @@ private:
             const sim::ContainerKind expected =
                 sim::containerKindFromBlockState(state);
             if (sim::isFurnaceContainerKind(expected)) {
-              if (auto *furnace = containerAt(pos);
+              if (auto furnace = containerSharedAt(pos);
                   furnace && furnace->inv.kind == expected) {
                 sim::furnaceServerTickT(*this, pos, state, *furnace);
               }
@@ -2106,10 +2176,7 @@ private:
       }
     }
 
-    sweepPistonTickers();
-    sweepHopperTickers();
-    sweepCrafterTickers();
-    sweepFurnaceTickers();
+    sweepUnifiedTickers();
   }
 
   template <typename SlotT, typename MakeEntryFn>
@@ -2136,6 +2203,7 @@ private:
     if (auto sit = slotMap.find(p); sit != slotMap.end()) {
       sit->second->removed = true;
       slotMap.erase(sit);
+      blockEntityTickers_.hasDeadBlockEntityTickers = true;
     }
   }
 
@@ -2148,23 +2216,6 @@ private:
     for (auto &slot : pending)
       list.push_back(std::move(slot));
     pending.clear();
-  }
-
-  template <typename SlotT, typename DeadUnifiedPred>
-  void sweepPosTickers(std::vector<std::unique_ptr<SlotT>> &list,
-                       GridBlockEntityTickerKind kind,
-                       DeadUnifiedPred &&isDead) {
-    auto &tickers = blockEntityTickers_;
-    auto sweepUnified = [&](std::vector<GridUnifiedBlockEntityTicker> &uList) {
-      std::erase_if(uList, [&](const GridUnifiedBlockEntityTicker &entry) {
-        return entry.kind == kind && isDead(entry);
-      });
-    };
-    sweepUnified(tickers.unifiedBlockEntityTickers);
-    sweepUnified(tickers.pendingUnifiedBlockEntityTickers);
-    std::erase_if(list, [](const std::unique_ptr<SlotT> &slot) {
-      return !slot || slot->removed;
-    });
   }
 
   int minY_ = -64;
@@ -2189,12 +2240,15 @@ private:
   bool waterEvaporates_ = false;
   bool raining_ = false;
   int skyDarken_ = 0;
-  int defaultRawBrightness_ = 15;
+  std::optional<int> defaultRawBrightness_;
+  int difficultyId_ = 1;
+  bool humidBiome_ = false;
   std::optional<std::int64_t> dayTime_;
   mutable bool wireShouldSignal_ = true;
   std::deque<redstone_sim::GridTorchToggle> recentTorchToggles_;
   PosMap<int> comparatorOutputs_;
-  PosMap<GridContainerBlockEntity> containers_;
+  PosMap<int> sculkVibrationFrequencies_;
+  PosMap<std::shared_ptr<GridContainerBlockEntity>> containers_;
   CraftingMatcher craftingMatcher_;
   SmeltingMatcher smeltingMatcher_;
   PosMap<std::shared_ptr<GridPistonEntity>> pistonEntities_;
@@ -2209,8 +2263,8 @@ private:
 struct GridResolvedContainerView {
   Pos firstPos{};
   Pos secondPos{};
-  GridContainerBlockEntity *first = nullptr;
-  GridContainerBlockEntity *second = nullptr;
+  std::shared_ptr<GridContainerBlockEntity> first;
+  std::shared_ptr<GridContainerBlockEntity> second;
 
   [[nodiscard]] bool valid() const noexcept { return first != nullptr; }
   [[nodiscard]] int size() const noexcept {
@@ -2265,10 +2319,18 @@ struct ContainerWorldTraits<FixedGridWorld<SizeX, SizeZ>>
     return world.hasTag(aboveState, BlockTag::DoesNotBlockHoppers);
   }
 
-  static HopperHandle *hopperAt(W &world, Pos pos) noexcept {
-    auto *c = world.containerAt(pos);
-    return (c && c->inv.kind == ContainerKind::Hopper) ? c : nullptr;
+  static bool isContainerStillAt(const W &world, Pos pos,
+                                 const GridContainerBlockEntity &h) noexcept {
+    return !h.removed && world.containerAt(pos) == &h;
   }
+
+  static std::shared_ptr<HopperHandle> hopperAt(W &world, Pos pos) noexcept {
+    auto c = world.containerSharedAt(pos);
+    return (c && c->inv.kind == ContainerKind::Hopper) ? std::move(c)
+                                                       : nullptr;
+  }
+
+  static void unpackHopperLoot(W &, HopperHandle &) noexcept {}
 
   static Pos hopperPos(const HopperHandle &h) noexcept { return h.pos; }
   static Direction hopperFacing(const HopperHandle &h) noexcept {
@@ -2330,7 +2392,7 @@ struct ContainerWorldTraits<FixedGridWorld<SizeX, SizeZ>>
   static ResolvedView resolveView(W &world, Pos pos) {
     if (!world.isLoaded(pos))
       return {};
-    auto *entity = world.containerAt(pos);
+    auto entity = world.containerSharedAt(pos);
     if (!entity)
       return {};
     const BlockState state = world.getBlock(pos);
@@ -2338,18 +2400,21 @@ struct ContainerWorldTraits<FixedGridWorld<SizeX, SizeZ>>
       if (const auto partnerPos =
               resolveDoubleChestPartnerT<W, ContainerWorldTraits<W>>(world, pos,
                                                                      state)) {
-        if (auto *partner = world.containerAt(*partnerPos)) {
+        if (auto partner = world.containerSharedAt(*partnerPos)) {
           if (state.getView("type", "single") == "right")
-            return {pos, *partnerPos, entity, partner};
-          return {*partnerPos, pos, partner, entity};
+            return {pos, *partnerPos, std::move(entity), std::move(partner)};
+          return {*partnerPos, pos, std::move(partner), std::move(entity)};
         }
       }
     }
-    return {pos, {}, entity, nullptr};
+    return {pos, {}, std::move(entity), nullptr};
   }
 
-  static ResolvedView viewForHopper(W &, HopperHandle &h) noexcept {
-    return {h.pos, {}, &h, nullptr};
+  static ResolvedView viewForHopper(W &world, HopperHandle &h) noexcept {
+    auto shared = world.containerSharedAt(h.pos);
+    if (shared.get() != &h)
+      return {};
+    return {h.pos, {}, std::move(shared), nullptr};
   }
   static bool viewValid(const ResolvedView &v) noexcept { return v.valid(); }
   static int viewSize(const ResolvedView &v) noexcept { return v.size(); }
@@ -2369,7 +2434,7 @@ struct ContainerWorldTraits<FixedGridWorld<SizeX, SizeZ>>
     return v.first && !v.second && v.first->inv.kind == ContainerKind::Hopper;
   }
   static HopperHandle *viewAsSingleHopper(ResolvedView &v) noexcept {
-    return viewIsSingleHopper(v) ? v.first : nullptr;
+    return viewIsSingleHopper(v) ? v.first.get() : nullptr;
   }
   static bool viewIsSingleFurnace(const ResolvedView &v) noexcept {
     return v.first && !v.second && isFurnaceContainerKind(v.first->inv.kind);
@@ -2474,13 +2539,14 @@ struct ContainerWorldTraits<FixedGridWorld<SizeX, SizeZ>>
   // -------------------------------------------------------------------------
   using DispenserHandle = GridContainerBlockEntity;
 
-  static DispenserHandle *dispenserAt(W &world, Pos pos) noexcept {
-    auto *c = world.containerAt(pos);
+  static std::shared_ptr<DispenserHandle> dispenserAt(W &world,
+                                                      Pos pos) noexcept {
+    auto c = world.containerSharedAt(pos);
     if (!c)
       return nullptr;
     return (c->inv.kind == ContainerKind::Dispenser ||
             c->inv.kind == ContainerKind::Dropper)
-               ? c
+               ? std::move(c)
                : nullptr;
   }
   static int dispenserSize(const DispenserHandle &d) noexcept {
@@ -2556,7 +2622,7 @@ struct ContainerWorldTraits<FixedGridWorld<SizeX, SizeZ>>
 
   static void spawnDispensedItem(W &world, Pos, Vec3 spawnPos, ItemStack stack,
                                  Vec3 motion) {
-    world.spawnItemEntity(spawnPos, std::move(stack), motion, 10);
+    world.spawnItemEntity(spawnPos, std::move(stack), motion, 0);
   }
   static void spawnDispensedTnt(W &world, Pos target) {
     world.spawnPrimedTntOnly(target, 80);
@@ -2660,9 +2726,10 @@ struct ContainerWorldTraits<FixedGridWorld<SizeX, SizeZ>>
   // -------------------------------------------------------------------------
   using CrafterHandle = GridContainerBlockEntity;
 
-  static CrafterHandle *crafterAt(W &world, Pos pos) noexcept {
-    auto *c = world.containerAt(pos);
-    return (c && c->inv.kind == ContainerKind::Crafter) ? c : nullptr;
+  static std::shared_ptr<CrafterHandle> crafterAt(W &world, Pos pos) noexcept {
+    auto c = world.containerSharedAt(pos);
+    return (c && c->inv.kind == ContainerKind::Crafter) ? std::move(c)
+                                                        : nullptr;
   }
   static const ItemStack &crafterGetItem(const CrafterHandle &c,
                                          int slot) noexcept {
@@ -2676,7 +2743,7 @@ struct ContainerWorldTraits<FixedGridWorld<SizeX, SizeZ>>
     world.setContainerChanged(c.pos);
   }
   static void setCrafterTriggered(W &world, Pos pos, bool triggered) noexcept {
-    if (auto *c = crafterAt(world, pos))
+    if (auto c = crafterAt(world, pos))
       c->crafterTriggered = triggered;
   }
   static int crafterCraftingTicksRemaining(const CrafterHandle &c) noexcept {
@@ -2748,6 +2815,9 @@ struct ContainerWorldTraits<FixedGridWorld<SizeX, SizeZ>>
                                  const ItemStack &stack) {
     world.setContainerSlotInternal(f, slot, stack);
   }
+  static void shrinkFurnaceInput(W &, FurnaceHandle &f) {
+    (void)f.inv.removeItem(0, 1);
+  }
   static int furnaceMaxStackSize(const FurnaceHandle &f,
                                  const ItemStack &stack) noexcept {
     return f.inv.maxStackSize(stack);
@@ -2769,6 +2839,19 @@ template <std::size_t SizeX, std::size_t SizeZ>
 using FixedGridContainerTraits =
     sim::ContainerWorldTraits<FixedGridWorld<SizeX, SizeZ>>;
 
+namespace sculk_sim {
+
+template <std::size_t SizeX, std::size_t SizeZ>
+struct SculkWorldTraits<FixedGridWorld<SizeX, SizeZ>>
+    : SculkWorldTraitsDefault<FixedGridWorld<SizeX, SizeZ>> {
+  static int sculkSensorAnalogOutput(FixedGridWorld<SizeX, SizeZ> &w, Pos pos,
+                                     const BlockState &state,
+                                     Direction) noexcept {
+    return sculkSensorIsActive(state) ? w.sculkVibrationFrequency(pos) : 0;
+  }
+};
+
+} // namespace sculk_sim
 
 extern template class FixedGridWorld<32, 32>;
 extern template class FixedGridWorld<64, 64>;

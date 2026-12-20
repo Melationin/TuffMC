@@ -168,6 +168,7 @@ struct GridBlockEntityTickerManager {
   std::vector<GridUnifiedBlockEntityTicker> unifiedBlockEntityTickers;
   std::vector<GridUnifiedBlockEntityTicker> pendingUnifiedBlockEntityTickers;
   bool tickingUnifiedBlockEntities = false;
+  bool hasDeadBlockEntityTickers = false;
 
   void enqueueUnifiedTicker(GridUnifiedBlockEntityTicker entry) {
     (tickingUnifiedBlockEntities ? pendingUnifiedBlockEntityTickers
@@ -239,7 +240,7 @@ struct GridEntity {
 
   // Item fields
   ItemStack itemStack{};
-  int pickupDelay = 10;
+  int pickupDelay = 0;
   int itemAge = 0;
   bool noPhysics = false;
 
@@ -299,7 +300,7 @@ struct GridEntity {
   }
 
   static GridEntity makeItem(Vec3 pos, ItemStack stack, Vec3 vel = {},
-                             int delay = 10) {
+                             int delay = 0) {
     GridEntity e;
     e.kind = GridEntityKind::Item;
     e.width = 0.25;
@@ -469,6 +470,9 @@ struct GridEntity {
   }
 
   template <class W> void applyEffectsFromBlocks(W &world) {
+    if constexpr (requires { world.synchronizeEntityAfterMove(*this, position); }) {
+      world.synchronizeEntityAfterMove(*this, position);
+    }
     const Aabb box = boundingBox().deflate(1.0e-5);
     const int minX = static_cast<int>(std::floor(box.minX));
     const int maxX = static_cast<int>(std::floor(box.maxX));
@@ -486,6 +490,8 @@ struct GridEntity {
           } else if (s.is(Blocks::HOPPER) && isItemEntity() &&
                      !itemStack.empty()) {
             sim::hopperEntityInsideT(world, bp, s, *this);
+          } else if constexpr (requires { world.onEntityInsideBlock(bp, s, *this); }) {
+            world.onEntityInsideBlock(bp, s, *this);
           }
         }
       }

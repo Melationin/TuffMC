@@ -35,12 +35,13 @@ ItemEntity::ItemEntity(World &world, Vec3 pos, ItemStack stack, Vec3 motion,
 
 ItemEntity::ItemEntity(World &world, Vec3 pos, ItemStack stack, Vec3 motion)
     : Entity("minecraft:item"), item(std::move(stack)) {
+  (void)world;
   entityData_.define(kDataItemId, EntityDataSerializer::ItemStack, ItemStack{});
   entityData_.set(kDataItemId, item);
   setPos(pos);
   setDeltaMovement(motion);
-  yaw = world.random.nextFloat() * 360.0f;
-  bobOffs = world.random.nextFloat() * static_cast<float>(std::numbers::pi) *
+  yaw = random_.nextFloat() * 360.0f;
+  bobOffs = random_.nextFloat() * static_cast<float>(std::numbers::pi) *
             2.0f;
   oldPosition = position;
 }

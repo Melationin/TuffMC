@@ -17,7 +17,7 @@ namespace tuff {
 template <class W>
 void registerStandardBlocksPack(BlockBehaviourTable<W> &table) {
   world_eater_pack::registerWorldEaterPack(table);
-  redstone_sim::registerRedstoneFullPack(
+  redstone_sim::registerRedstoneFullExtrasPack(
       table, BehaviourRegistrationMode::AllowOverride);
   building_sim::registerBuildingDecorPack(
       table, BehaviourRegistrationMode::AllowOverride);

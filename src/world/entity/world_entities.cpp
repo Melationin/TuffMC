@@ -114,8 +114,7 @@ std::shared_ptr<Entity> World::addEntityWithId(std::shared_ptr<Entity> entity,
   if (entity->isItemEntity())
     wakeHopperItemWatchers(entity->position);
   if (observers().managedEntityMutationObserver && !entity->isPlayer())
-    observers().managedEntityMutationObserver(entity->position, entity->position,
-                                  entity->uuid, false);
+    observers().managedEntityMutationObserver(*entity, entity->position, false);
   if (observers().entityAddedObserver)
     observers().entityAddedObserver(*entity);
   entity->lastWorld_ = this;
@@ -183,8 +182,7 @@ bool World::detachEntityForDimensionTransfer(
   if (it == entities.end())
     return false;
   if (observers().managedEntityMutationObserver && !entity->isPlayer())
-    observers().managedEntityMutationObserver(entity->position, entity->position,
-                                  entity->uuid, true);
+    observers().managedEntityMutationObserver(*entity, entity->position, true);
   if (entity->isPlayer())
     playerGrid_.remove(*entity);
   prepareEntityDimensionTransfer(*this, *entity);
@@ -966,8 +964,8 @@ void World::synchronizeEntityAfterMove(Entity &entity, Vec3 previousPosition) {
   if (entity.isItemEntity())
     wakeHopperItemWatchers(entity.position);
   if (observers().managedEntityMutationObserver && !entity.isPlayer())
-    observers().managedEntityMutationObserver(previousPosition, entity.position, entity.uuid,
-                                  entity.isRemoved());
+    observers().managedEntityMutationObserver(entity, previousPosition,
+                                              entity.isRemoved());
 }
 
 void World::moveEntityForManagedTest(const Entity &entity, Vec3 to) {
@@ -982,8 +980,7 @@ void World::moveEntityForManagedTest(const Entity &entity, Vec3 to) {
   (*mutableEntity)->setPos(to);
   entityManager_->updateEntity(**mutableEntity);
   if (observers().managedEntityMutationObserver && !(*mutableEntity)->isPlayer())
-    observers().managedEntityMutationObserver(from, (*mutableEntity)->position,
-                                  (*mutableEntity)->uuid, false);
+    observers().managedEntityMutationObserver(**mutableEntity, from, false);
 }
 
 std::vector<std::array<std::int32_t, 4>>
@@ -1337,7 +1334,7 @@ struct WorldEntityTickHooks {
     world.entityManager_->updateEntity(entity);
     if (world.observers().managedEntityMutationObserver && !entity.isPlayer()) {
       world.observers().managedEntityMutationObserver(
-          previousPosition, entity.position, entity.uuid, false);
+          entity, previousPosition, entity.isRemoved());
     }
   }
 

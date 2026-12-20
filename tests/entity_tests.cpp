@@ -791,6 +791,9 @@ void explosionFireAndSourceAttribution() {
   //    SOUL_FIRE on soul_fire_base_blocks, never on GLASS (non-solid-render).
   {
     World world = floorWorld();
+    for (int x = -5; x <= 5; ++x)
+      for (int z = -5; z <= 5; ++z)
+        world.rawSetBlock({x, 63, z}, defaultState("smooth_stone"));
     world.setSeed(777);
     world.rawSetBlock({1, 63, 1}, Blocks::GLASS.defaultState());
     world.rawSetBlock({-1, 63, 0}, Blocks::SOUL_SAND.defaultState());

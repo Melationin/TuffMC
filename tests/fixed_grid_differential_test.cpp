@@ -771,6 +771,50 @@ void testScenario7FluidEnvParity() {
   assert(h.grid.getBlock({11, 10, 24}).is(Blocks::BRAIN_CORAL_BLOCK));
   assert(h.grid.getBlock({18, 14, 24}).isAir());
   assert(h.grid.getBlock({18, 13, 24}).isAir());
+
+  // 7. Frogspawn hatch RNG parity between World and FixedGridWorld.
+  {
+    DualWorldHarness<32, 32> fh(0, 32, 0, 0, {{3, 8, 3}, {7, 12, 7}},
+                                1000000, /*fullRedstonePack=*/true,
+                                /*buildingDecorPack=*/true,
+                                /*fluidEnvPack=*/true);
+    fh.world.rules.randomTickSpeed = 0;
+    fh.world.rules.advanceWeather = false;
+    fh.world.rules.spawnMobs = false;
+    fh.world.customSpawnersEnabled = false;
+    fh.world.random.setSeed(26104);
+    fh.grid.random.setSeed(26104);
+
+    for (int x = 4; x <= 6; ++x) {
+      for (int z = 4; z <= 6; ++z) {
+        fh.setBlock({x, 8, z}, Blocks::SMOOTH_STONE.defaultState());
+        if (x != 5 || z != 5) {
+          fh.setBlock({x, 9, z}, Blocks::SMOOTH_STONE.defaultState());
+        }
+      }
+    }
+    fh.setBlock({5, 9, 5}, Blocks::WATER.defaultState());
+    fh.setBlock({5, 10, 5}, Blocks::FROGSPAWN.defaultState());
+    assert(fh.world.random.nextInt() == fh.grid.random.nextInt());
+
+    const auto frogTicks = fh.grid.scheduledTicks();
+    assert(frogTicks.size() == 1);
+    const int ticksUntilHatch =
+        static_cast<int>(frogTicks[0].trigger - fh.grid.gameTime());
+    assert(ticksUntilHatch >= 3600 && ticksUntilHatch < 12000);
+    fh.tickN(ticksUntilHatch - 1);
+    assert(!fh.grid.getBlock({5, 10, 5}).isAir());
+    assert(fh.world.random.nextInt() == fh.grid.random.nextInt());
+
+    Blocks::FROGSPAWN.tick(fh.world, {5, 10, 5}, fh.world.getBlock({5, 10, 5}),
+                           fh.world.random);
+    fh.grid.behaviours().tick(fh.grid, {5, 10, 5},
+                              fh.grid.getBlock({5, 10, 5}));
+    assert(fh.world.getBlock({5, 10, 5}).isAir());
+    assert(fh.grid.getBlock({5, 10, 5}).isAir());
+    assert(fh.world.entities.size() >= 2 && fh.world.entities.size() <= 5);
+    assert(fh.world.random.nextInt() == fh.grid.random.nextInt());
+  }
 }
 
 void testScenario8PlantFloraParity() {
@@ -1564,36 +1608,55 @@ void testScenario14DropperElevatorDoubleChestAndEjectionParity() {
   assert(h.grid.containerAt({0, 12, 0})->inv.getItem(0).is(Items::EMERALD));
   assert(h.grid.gridEntityCount() == 0);
 
-  // 2. Dropper air-ejection velocity & position parity.
+  // 2. Dropper consecutive multi-dispense (3 ejections without re-seeding):
+  //    verify exact deltaMovement, position, and pickupDelay == 0 parity.
   h.world.random.setSeed(77777);
   h.grid.random.setSeed(77777);
   const Pos ejectPos{5, 10, 2};
   h.setBlock(ejectPos, Blocks::DROPPER.defaultState().with("facing", "east"));
   setBothItem(ejectPos, 0, ItemStack(Items::GOLD_INGOT, 3));
-  h.setBlock({4, 10, 2}, Blocks::REDSTONE_BLOCK.defaultState());
-  h.tickN(4);
-  assertContainerParity({ejectPos});
-  assert(h.grid.containerAt(ejectPos)->inv.getItem(0).count == 2);
-
   const Aabb ejectBox{5.0, 9.0, 1.0, 8.0, 12.0, 4.0};
-  const ItemEntity *wDrop = nullptr;
-  for (Entity *e : h.world.entitiesIn(ejectBox)) {
-    if (auto *ie = dynamic_cast<const ItemEntity *>(e))
-      wDrop = ie;
-  }
-  const GridEntity *gDrop = nullptr;
-  for (GridEntity *ge : h.grid.entitiesIn(ejectBox)) {
-    if (ge && ge->isItemEntity())
-      gDrop = ge;
-  }
   auto vecExact = [](const Vec3 &a, const Vec3 &b) {
     return a.x == b.x && a.y == b.y && a.z == b.z;
   };
-  assert(wDrop != nullptr && gDrop != nullptr);
-  assert(wDrop->item == gDrop->itemStack);
-  assert(vecExact(wDrop->oldPosition, gDrop->oldPosition));
-  assert(vecExact(wDrop->position, gDrop->position));
-  assert(vecExact(wDrop->deltaMovement, gDrop->deltaMovement));
+  std::vector<int> seenWIds;
+  std::vector<int> seenGIds;
+  for (int shot = 0; shot < 3; ++shot) {
+    h.setBlock({4, 10, 2}, Blocks::REDSTONE_BLOCK.defaultState());
+    h.tickN(4);
+    assertContainerParity({ejectPos});
+    assert(h.grid.containerAt(ejectPos)->inv.getItem(0).count == 2 - shot);
+
+    const ItemEntity *wDrop = nullptr;
+    for (Entity *e : h.world.entitiesIn(ejectBox)) {
+      if (auto *ie = dynamic_cast<const ItemEntity *>(e);
+          ie &&
+          std::find(seenWIds.begin(), seenWIds.end(), ie->id) ==
+              seenWIds.end()) {
+        wDrop = ie;
+      }
+    }
+    const GridEntity *gDrop = nullptr;
+    for (GridEntity *ge : h.grid.entitiesIn(ejectBox)) {
+      if (ge && ge->isItemEntity() &&
+          std::find(seenGIds.begin(), seenGIds.end(), ge->id) ==
+              seenGIds.end()) {
+        gDrop = ge;
+      }
+    }
+    assert(wDrop != nullptr && gDrop != nullptr);
+    seenWIds.push_back(wDrop->id);
+    seenGIds.push_back(gDrop->id);
+    assert(wDrop->item == gDrop->itemStack);
+    assert(wDrop->pickupDelay == 0 && gDrop->pickupDelay == 0);
+    assert(vecExact(wDrop->oldPosition, gDrop->oldPosition));
+    assert(vecExact(wDrop->position, gDrop->position));
+    assert(vecExact(wDrop->deltaMovement, gDrop->deltaMovement));
+
+    h.setBlock({4, 10, 2}, Blocks::AIR.defaultState());
+    h.tickN(1);
+  }
+  assert(h.grid.containerAt(ejectPos)->inv.isEmpty());
 }
 
 void testScenario15DispenserBucketTntQcAndShulkerParity() {

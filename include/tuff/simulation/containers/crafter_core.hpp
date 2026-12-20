@@ -199,7 +199,7 @@ inline void crafterDispenseItemT(W &world, Pos pos,
 
 template <typename W, typename Traits = ContainerWorldTraits<W>>
 inline void crafterTickT(W &world, Pos pos, const BlockState &state) {
-  auto *crafter = Traits::crafterAt(world, pos);
+  auto crafter = Traits::crafterAt(world, pos);
   if (!crafter)
     return;
   std::optional<SimCraftingMatch> match =
@@ -210,10 +210,17 @@ inline void crafterTickT(W &world, Pos pos, const BlockState &state) {
   }
   Traits::setCrafterCraftingTicksRemaining(*crafter, 6);
   world.setBlock(pos, state.with("crafting", "true"), 2);
+  if (!Traits::isContainerStillAt(world, pos, *crafter))
+    return;
   crafterDispenseItemT<W, Traits>(world, pos, *crafter, match->result, state);
+  if (!Traits::isContainerStillAt(world, pos, *crafter))
+    return;
   for (const ItemStack &rem : match->remainders) {
-    if (!rem.empty())
+    if (!rem.empty()) {
       crafterDispenseItemT<W, Traits>(world, pos, *crafter, rem, state);
+      if (!Traits::isContainerStillAt(world, pos, *crafter))
+        return;
+    }
   }
   for (int i = 0; i < 9; ++i) {
     const ItemStack &slotStack = Traits::crafterGetItem(*crafter, i);

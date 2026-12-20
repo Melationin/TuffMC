@@ -256,6 +256,41 @@ void testDripstoneAndAmethyst() {
   assert(grid.getBlock({6, 11, 0}).isAir());
 }
 
+void testFrostedIceBrightnessAndFireConfigSetters() {
+  // 1. defaultRawBrightness == 0 suppresses frosted ice melting even with default skyDarken_ == 0.
+  {
+    Grid darkGrid(0, 32, -8, -8);
+    initGrid(darkGrid, 99);
+    assert(darkGrid.skyDarken() == 0);
+    darkGrid.setDefaultRawBrightness(0);
+    assert(darkGrid.setBlock({0, 10, 0}, Blocks::FROSTED_ICE.defaultState()));
+    tickN(darkGrid, 600);
+    assert(darkGrid.getBlock({0, 10, 0}).is(Blocks::FROSTED_ICE));
+    assert(propertyValue(darkGrid.getBlock({0, 10, 0}), PropertyKind::Age) == 0);
+  }
+
+  // 2. Default brightness (15) melts frosted ice to water over ticks.
+  {
+    Grid brightGrid(0, 32, -8, -8);
+    initGrid(brightGrid, 99);
+    assert(brightGrid.setBlock({0, 10, 0}, Blocks::FROSTED_ICE.defaultState()));
+    tickN(brightGrid, 600);
+    assert(brightGrid.getBlock({0, 10, 0}).is(Blocks::WATER));
+  }
+
+  // 3. Fire difficultyId / isHumidBiome setters on FixedGridWorld.
+  {
+    Grid fireGrid(0, 32, -8, -8);
+    initGrid(fireGrid, 123);
+    assert(fireGrid.difficultyId() == 1);
+    assert(!fireGrid.isHumidBiome({0, 10, 0}));
+    fireGrid.setDifficultyId(3);
+    fireGrid.setHumidBiome(true);
+    assert(fireGrid.difficultyId() == 3);
+    assert(fireGrid.isHumidBiome({0, 10, 0}));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -266,6 +301,7 @@ int main() {
   testCoralDryingAndSurvival();
   testFireTntAndSoulFire();
   testDripstoneAndAmethyst();
+  testFrostedIceBrightnessAndFireConfigSetters();
   std::cout << "standalone_fluid_env_test passed\n";
   return 0;
 }

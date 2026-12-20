@@ -81,9 +81,21 @@ template <class W> struct FireWorldTraits {
     return state.is(Blocks::SOUL_SAND) || state.is(Blocks::SOUL_SOIL);
   }
 
-  static int difficultyId(const W &) noexcept { return 1; }
+  static int difficultyId(const W &w) noexcept {
+    if constexpr (requires { w.difficultyId(); }) {
+      return w.difficultyId();
+    } else {
+      return 1;
+    }
+  }
 
-  static bool isHumidBiome(const W &, Pos) noexcept { return false; }
+  static bool isHumidBiome(const W &w, Pos pos) noexcept {
+    if constexpr (requires { w.isHumidBiome(pos); }) {
+      return w.isHumidBiome(pos);
+    } else {
+      return false;
+    }
+  }
 
   static bool anyPlayerCloseEnough(const W &, Pos) noexcept { return true; }
 
@@ -193,14 +205,13 @@ template <class W> inline bool soulFireCanSurviveT(W &world, Pos p) {
   return FireWorldTraits<W>::hasSoulFireBase(world, belowState);
 }
 
-template <class W> inline BlockState firePlacementStateT(W &world, Pos pos) {
+template <class W, class FaceSturdyFn>
+inline BlockState fireGetStateForPlacementT(W &world, Pos pos,
+                                            FaceSturdyFn &&faceSturdyFn) {
   const Pos belowPos = pos.relative(Direction::Down);
   const BlockState belowState = world.getBlock(belowPos);
-  if (FireWorldTraits<W>::hasSoulFireBase(world, belowState))
-    return Blocks::SOUL_FIRE.defaultState();
   if (!tuff::fire_sim::fireCanBurn(belowState) &&
-      !FireWorldTraits<W>::faceSturdy(world, belowPos, belowState,
-                                      Direction::Up, SupportType::Full)) {
+      !faceSturdyFn(world, belowPos, belowState, Direction::Up)) {
     BlockState result = Blocks::FIRE.defaultState();
     for (Direction dir : detail::kAllDirections) {
       const std::string_view prop = detail::facePropertyName(dir);
@@ -213,6 +224,17 @@ template <class W> inline BlockState firePlacementStateT(W &world, Pos pos) {
     return result;
   }
   return Blocks::FIRE.defaultState();
+}
+
+template <class W> inline BlockState firePlacementStateT(W &world, Pos pos) {
+  const Pos belowPos = pos.relative(Direction::Down);
+  const BlockState belowState = world.getBlock(belowPos);
+  if (FireWorldTraits<W>::hasSoulFireBase(world, belowState))
+    return Blocks::SOUL_FIRE.defaultState();
+  return fireGetStateForPlacementT(
+      world, pos, [](W &w, Pos p, const BlockState &s, Direction d) {
+        return FireWorldTraits<W>::faceSturdy(w, p, s, d, SupportType::Full);
+      });
 }
 
 template <class W>

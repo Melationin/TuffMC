@@ -7,6 +7,7 @@
 #include "tuff/simulation/redstone/torch_core.hpp"
 #include "tuff/simulation/redstone/wire_core.hpp"
 #include "tuff/simulation/redstone_full_pack.hpp"
+#include "tuff/simulation/world_eater_pack.hpp"
 #include "tuff/world/block/block.hpp"
 
 #include <cassert>
@@ -366,6 +367,102 @@ void testControlsAndConsumers() {
   assert(!poweredOf(grid.getBlock({23, 10, 0})));
 }
 
+void testEntityInsideMovementDrivenByTickOnly() {
+  Grid grid(0, 32, -8, -8);
+  initGrid(grid);
+
+  // 1. Minecart moving naturally into a light weighted pressure plate via grid.tick() only.
+  assert(grid.setBlock({12, 10, 0}, Blocks::LIGHT_WEIGHTED_PRESSURE_PLATE.defaultState()));
+  placeWire(grid, {13, 10, 0});
+  GridEntity *cart =
+      grid.addGridEntity(GridEntity::makeMinecart({11.3, 10.0, 0.5}));
+  cart->onGround = true;
+  cart->setDeltaMovement(0.35, 0.0, 0.0);
+
+  bool platePowered = false;
+  for (int t = 0; t < 15; ++t) {
+    grid.tick();
+    if (redstone_sim::pressurePlateSignalOf(grid.getBlock({12, 10, 0})) == 1) {
+      platePowered = true;
+      break;
+    }
+  }
+  assert(platePowered);
+  assert(wirePower(grid, {13, 10, 0}) == 1);
+
+  cart->discard();
+  tickN(grid, 12);
+  assert(redstone_sim::pressurePlateSignalOf(grid.getBlock({12, 10, 0})) == 0);
+  assert(wirePower(grid, {13, 10, 0}) == 0);
+
+  // 2. Item entity moving naturally into a tripwire via grid.tick() only.
+  assert(grid.setBlock({20, 10, 6}, Blocks::STONE.defaultState()));
+  assert(grid.setBlock({24, 10, 6}, Blocks::STONE.defaultState()));
+  assert(grid.setBlock({21, 10, 6},
+                       Blocks::TRIPWIRE_HOOK.defaultState().with("facing", "east")));
+  redstone_sim::tripWireHookSetPlacedByT(grid, {21, 10, 6},
+                                         grid.getBlock({21, 10, 6}));
+  assert(grid.setBlock({22, 10, 6},
+                       redstone_sim::tripWirePlacementStateT(grid, {22, 10, 6})));
+  assert(grid.setBlock({23, 10, 6},
+                       Blocks::TRIPWIRE_HOOK.defaultState().with("facing", "west")));
+  redstone_sim::tripWireHookSetPlacedByT(grid, {23, 10, 6},
+                                         grid.getBlock({23, 10, 6}));
+  placeWire(grid, {20, 10, 7});
+
+  GridEntity *item = grid.spawnItemEntity(
+      {22.5, 10.6, 5.65}, ItemStack(Items::STONE, 1), {0.0, 0.0, 0.25}, 0);
+  assert(item != nullptr);
+  bool tripwireTriggered = false;
+  for (int t = 0; t < 15; ++t) {
+    grid.tick();
+    if (poweredOf(grid.getBlock({21, 10, 6}))) {
+      tripwireTriggered = true;
+      break;
+    }
+  }
+  assert(tripwireTriggered);
+  assert(poweredOf(grid.getBlock({23, 10, 6})));
+  assert(wirePower(grid, {20, 10, 7}) == 15);
+
+  item->discard();
+  tickN(grid, 20);
+  assert(!poweredOf(grid.getBlock({21, 10, 6})));
+  assert(wirePower(grid, {20, 10, 7}) == 0);
+}
+
+void testStrictPackCompositionModes() {
+  // 1. registerRedstoneFullPack respects Strict mode.
+  {
+    BlockBehaviourTable<Grid> strictTable;
+    redstone_sim::registerRedstoneFullPack(strictTable,
+                                           BehaviourRegistrationMode::Strict);
+    bool threwDuplicate = false;
+    try {
+      redstone_sim::registerRedstoneFullPack(strictTable,
+                                             BehaviourRegistrationMode::Strict);
+    } catch (const std::logic_error &) {
+      threwDuplicate = true;
+    }
+    assert(threwDuplicate);
+  }
+
+  // 2. registerWorldEaterPack + registerRedstoneFullExtrasPack composes cleanly in Strict mode.
+  {
+    BlockBehaviourTable<Grid> composedTable;
+    world_eater_pack::registerWorldEaterPack(composedTable);
+    redstone_sim::registerRedstoneFullExtrasPack(
+        composedTable, BehaviourRegistrationMode::Strict);
+    composedTable.finalize();
+    assert(composedTable.supportOf(Blocks::PISTON) ==
+           BehaviourSupport::Implemented);
+    assert(composedTable.supportOf(Blocks::REDSTONE_WIRE) ==
+           BehaviourSupport::Implemented);
+    assert(composedTable.supportOf(Blocks::COMPARATOR) ==
+           BehaviourSupport::Implemented);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -374,6 +471,8 @@ int main() {
   testRepeaterDelayAndSideLocking();
   testComparatorCompareSubtractAndAnalogSources();
   testControlsAndConsumers();
+  testEntityInsideMovementDrivenByTickOnly();
+  testStrictPackCompositionModes();
   std::cout << "standalone_redstone_full_test passed\n";
   return 0;
 }

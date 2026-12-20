@@ -183,30 +183,70 @@ void testQuasiConnectivityAndItemEjection() {
   assert(grid.getBlock(dispPos).getView("triggered") == "true");
   assert(grid.hasScheduledTick(dispPos, Blocks::DROPPER));
 
-  // Verify exact 26.1 eject position and velocity after 4 ticks.
+  // Verify exact 26.1 eject position and velocity across 2 consecutive ejections.
   GridRandom expectedRng(2222);
-  const double pow = expectedRng.nextDouble() * 0.1 + 0.2;
-  const double dev = 0.0172275 * 6.0;
-  auto tri = [&](double origin) {
-    return origin + dev * (expectedRng.nextDouble() - expectedRng.nextDouble());
+  auto predictNextEjectionMotion = [&]() -> Vec3 {
+    (void)expectedRng.nextInt(1); // single-slot reservoir selection
+    const double pow = expectedRng.nextDouble() * 0.1 + 0.2;
+    const double dev = 0.0172275 * 6.0;
+    auto tri = [&](double origin) {
+      return origin +
+             dev * (expectedRng.nextDouble() - expectedRng.nextDouble());
+    };
+    const Vec3 spawnMotion{tri(1.0 * pow), tri(0.2), tri(0.0)};
+    // Tick 4 also runs tickGridEntities() once after scheduled block tick:
+    // gravity -= 0.04 on Y, then air drag *= 0.98 on all axes.
+    return {spawnMotion.x * 0.98, (spawnMotion.y - 0.04) * 0.98,
+            spawnMotion.z * 0.98};
   };
-  const Vec3 expectedMotion{tri(1.0 * pow), tri(0.2), tri(0.0)};
 
+  const Vec3 expectedMotion1 = predictNextEjectionMotion();
   tickN(grid, 4);
   assert(grid.containerAt(dispPos)->inv.getItem(0).count == 1);
   assert(grid.gridEntityCount() == 1);
-  const GridEntity *itemEnt = grid.gridEntities().front().get();
-  assert(itemEnt->isItemEntity());
-  assert(itemEnt->itemStack.is(Items::GOLD_INGOT));
-  assert(itemEnt->itemStack.count == 1);
-  // Note: tick 4 also ran tickGridEntities() once after scheduled block tick!
+  const GridEntity *itemEnt1 = grid.gridEntities().front().get();
+  assert(itemEnt1->isItemEntity());
+  assert(itemEnt1->itemStack.is(Items::GOLD_INGOT));
+  assert(itemEnt1->itemStack.count == 1);
+  assert(itemEnt1->pickupDelay == 0);
   // Check oldPosition matches exact spawn position before entity tick moved it.
-  assert(std::abs(itemEnt->oldPosition.x - (dispPos.x + 0.5 + 0.7)) < 1e-12);
-  assert(std::abs(itemEnt->oldPosition.y - (dispPos.y + 0.5 - 0.15625)) < 1e-12);
-  assert(std::abs(itemEnt->oldPosition.z - (dispPos.z + 0.5)) < 1e-12);
-  (void)expectedMotion;
+  assert(std::abs(itemEnt1->oldPosition.x - (dispPos.x + 0.5 + 0.7)) < 1e-12);
+  assert(std::abs(itemEnt1->oldPosition.y - (dispPos.y + 0.5 - 0.15625)) <
+         1e-12);
+  assert(std::abs(itemEnt1->oldPosition.z - (dispPos.z + 0.5)) < 1e-12);
+  assert(std::abs(itemEnt1->deltaMovement.x - expectedMotion1.x) < 1e-12);
+  assert(std::abs(itemEnt1->deltaMovement.y - expectedMotion1.y) < 1e-12);
+  assert(std::abs(itemEnt1->deltaMovement.z - expectedMotion1.z) < 1e-12);
 
   // Unpower QC and notify -> triggered clears.
+  grid.setBlock({7, 11, 6}, Blocks::AIR.defaultState(), 3);
+  grid.setBlock({6, 10, 7}, Blocks::AIR.defaultState(), 3);
+  assert(grid.getBlock(dispPos).getView("triggered") == "false");
+
+  // Second consecutive ejection without re-seeding RNG.
+  const int firstId = itemEnt1->id;
+  const Vec3 expectedMotion2 = predictNextEjectionMotion();
+  assert(grid.setBlock({7, 11, 6}, Blocks::REDSTONE_BLOCK.defaultState(), 3));
+  grid.setBlock({6, 10, 7}, Blocks::STONE.defaultState(), 3);
+  tickN(grid, 4);
+  assert(grid.containerAt(dispPos)->inv.isEmpty());
+  const GridEntity *itemEnt2 = nullptr;
+  for (const auto &e : grid.gridEntities()) {
+    if (e && !e->isRemoved() && e->id != firstId) {
+      itemEnt2 = e.get();
+      break;
+    }
+  }
+  assert(itemEnt2 != nullptr);
+  assert(itemEnt2->isItemEntity() && itemEnt2->itemStack.is(Items::GOLD_INGOT));
+  assert(std::abs(itemEnt2->oldPosition.x - (dispPos.x + 0.5 + 0.7)) < 1e-12);
+  assert(std::abs(itemEnt2->oldPosition.y - (dispPos.y + 0.5 - 0.15625)) <
+         1e-12);
+  assert(std::abs(itemEnt2->oldPosition.z - (dispPos.z + 0.5)) < 1e-12);
+  assert(std::abs(itemEnt2->deltaMovement.x - expectedMotion2.x) < 1e-12);
+  assert(std::abs(itemEnt2->deltaMovement.y - expectedMotion2.y) < 1e-12);
+  assert(std::abs(itemEnt2->deltaMovement.z - expectedMotion2.z) < 1e-12);
+
   grid.setBlock({7, 11, 6}, Blocks::AIR.defaultState(), 3);
   grid.setBlock({6, 10, 7}, Blocks::AIR.defaultState(), 3);
   assert(grid.getBlock(dispPos).getView("triggered") == "false");
@@ -370,6 +410,77 @@ void testDispenserCoreBehaviors() {
   }
 }
 
+void testFlintAndSteelSideFireAndShulkerRehashSafety() {
+  // 1. A-P1-5: Flint & steel dispenser side-attached fire directional property
+  //    (air below target, oak planks to the east -> east=true).
+  {
+    Grid grid(0, 32, -4, -4);
+    initGrid(grid, 4444);
+    const Pos dispPos{10, 10, 10};
+    const Pos targetPos{11, 10, 10};
+    const Pos eastPlanks{12, 10, 10};
+    const Pos powerPos{9, 10, 10};
+    assert(grid.setBlock(
+        dispPos, Blocks::DISPENSER.defaultState().with("facing", "east"), 3));
+    assert(grid.setBlock(eastPlanks, Blocks::OAK_PLANKS.defaultState(), 3));
+    assert(grid.getBlock(targetPos.relative(Direction::Down)).isAir());
+    grid.setContainerItem(dispPos, 0, ItemStack(Items::FLINT_AND_STEEL, 1));
+
+    pulsePos(grid, powerPos);
+    const BlockState fire = grid.getBlock(targetPos);
+    assert(fire.is(Blocks::FIRE));
+    assert(fire.getView("east") == "true");
+    assert(fire.getView("north") == "false");
+    assert(fire.getView("south") == "false");
+    assert(fire.getView("west") == "false");
+    assert(fire.getView("up") == "false");
+    assert(grid.containerAt(dispPos)->inv.getItem(0).damageValue() == 1);
+  }
+
+  // 2. A-P0-1: Forced container flat_hash_map rehash during dispenseShulkerBox
+  //    across 1..105 containers.
+  {
+    Grid grid(0, 32, -4, -4);
+    initGrid(grid, 5555);
+    const Pos dispPos{1, 10, 1};
+    const Pos targetPos{2, 10, 1};
+    const Pos powerPos{0, 10, 1};
+    assert(grid.setBlock({2, 9, 1}, Blocks::SMOOTH_STONE.defaultState(), 3));
+    assert(grid.setBlock(
+        dispPos, Blocks::DISPENSER.defaultState().with("facing", "east"), 3));
+    const GridContainerBlockEntity *stableDispPtr = grid.containerAt(dispPos);
+    assert(stableDispPtr != nullptr);
+
+    for (int step = 0; step < 105; ++step) {
+      const Pos chestPos{4 + (step % 22), 10 + (step / 22), 4};
+      assert(grid.setBlock(chestPos, Blocks::CHEST.defaultState(), 3));
+
+      ItemComponentData comp;
+      auto &items = comp.getOrEmplace<ComponentId::Container>();
+      items.resize(27);
+      items[0] = ItemStack(Items::EMERALD, (step % 64) + 1);
+      grid.setContainerItem(
+          dispPos, 0,
+          withItemComponents(ItemStack(Items::RED_SHULKER_BOX, 1),
+                             std::move(comp)));
+
+      pulsePos(grid, powerPos);
+      assert(grid.getBlock(targetPos).is(Blocks::RED_SHULKER_BOX));
+      const auto *shulk = grid.containerAt(targetPos);
+      assert(shulk != nullptr);
+      assert(shulk->inv.getItem(0).is(Items::EMERALD));
+      assert(shulk->inv.getItem(0).count == (step % 64) + 1);
+      assert(grid.containerAt(dispPos) == stableDispPtr);
+      assert(stableDispPtr->inv.getItem(0).empty());
+
+      assert(grid.setBlock(targetPos, Blocks::AIR.defaultState(),
+                           BlockUpdateFlags::kAll |
+                               BlockUpdateFlags::kSkipBlockEntitySideEffects));
+    }
+    assert(grid.containerCount() == 106);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -377,6 +488,7 @@ int main() {
   testDropperContainerFullNonEjectAndElevator();
   testQuasiConnectivityAndItemEjection();
   testDispenserCoreBehaviors();
+  testFlintAndSteelSideFireAndShulkerRehashSafety();
   std::cout << "standalone_dispenser_dropper_test passed\n";
   return 0;
 }

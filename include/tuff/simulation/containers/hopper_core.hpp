@@ -340,7 +340,8 @@ inline bool hopperEjectItemsT(W &world, Pos pos,
           ItemStack taken = Traits::hopperRemoveItem(self, slot, 1);
           composterTryInsertItemT<W, Traits>(world, targetPos, targetState,
                                              taken);
-          Traits::setHopperChanged(world, self);
+          if (Traits::isContainerStillAt(world, pos, self))
+            Traits::setHopperChanged(world, self);
           return true;
         }
       }
@@ -354,6 +355,8 @@ inline bool hopperEjectItemsT(W &world, Pos pos,
                                             fromDir);
   }
   Traits::viewUnpackLoot(world, dest, /*skipCrafter=*/true);
+  if (!Traits::isContainerStillAt(world, pos, self))
+    return false;
   if (isResolvedContainerFullT<W, Traits>(world, dest))
     return false;
 
@@ -366,6 +369,8 @@ inline bool hopperEjectItemsT(W &world, Pos pos,
     ItemStack single = Traits::hopperRemoveItem(self, slot, 1);
     ItemStack remainder = addItemToResolvedT<W, Traits>(
         world, &self, dest, std::move(single), fromDir);
+    if (!Traits::isContainerStillAt(world, pos, self))
+      return false;
     if (remainder.empty()) {
       Traits::setHopperChanged(world, self);
       return true;
@@ -390,6 +395,8 @@ inline bool tryTakeInItemFromSlotT(W &world, typename Traits::HopperHandle &dest
     auto destView = Traits::viewForHopper(world, dest);
     ItemStack remainder = addItemToResolvedT<W, Traits>(
         world, nullptr, destView, std::move(single), Direction::Up);
+    if (!Traits::isContainerStillAt(world, Traits::hopperPos(dest), dest))
+      return false;
     if (remainder.empty()) {
       Traits::viewSetHalfChanged(world, srcView, slot);
       Traits::setHopperChanged(world, dest);
@@ -409,10 +416,14 @@ inline bool hopperSuckInItemsT(W &world, typename Traits::HopperHandle &self) {
   if (aboveState.is(Blocks::COMPOSTER)) {
     ItemStack boneMeal =
         composterTryExtractBoneMealT<W, Traits>(world, abovePos, aboveState);
+    if (!Traits::isContainerStillAt(world, selfPos, self))
+      return false;
     if (!boneMeal.empty()) {
       auto destView = Traits::viewForHopper(world, self);
       ItemStack remainder = addItemToResolvedT<W, Traits>(
           world, nullptr, destView, std::move(boneMeal), Direction::Down);
+      if (!Traits::isContainerStillAt(world, selfPos, self))
+        return false;
       if (remainder.empty()) {
         Traits::setHopperChanged(world, self);
         return true;
@@ -424,6 +435,8 @@ inline bool hopperSuckInItemsT(W &world, typename Traits::HopperHandle &self) {
   auto src = Traits::resolveView(world, abovePos);
   if (Traits::viewValid(src)) {
     Traits::viewUnpackLoot(world, src, /*skipCrafter=*/true);
+    if (!Traits::isContainerStillAt(world, selfPos, self))
+      return false;
     if (Traits::viewIsEmpty(src)) {
       Traits::onCachedEmptyCheck(world);
       return false;
@@ -462,7 +475,7 @@ inline bool hopperSuckInItemsT(W &world, typename Traits::HopperHandle &self) {
           sucked = true;
           return false;
         }
-        return true;
+        return Traits::isContainerStillAt(world, selfPos, self);
       });
   return sucked;
 }
@@ -476,17 +489,23 @@ inline bool hopperTryMoveItemsT(W &world, Pos pos, const BlockState &state,
     return false;
   if (state.getView("enabled", "true") != "true")
     return false;
-  Traits::unpackContainerLoot(world, pos);
+  Traits::unpackHopperLoot(world, self);
+  if (!Traits::isContainerStillAt(world, pos, self))
+    return false;
 
   bool changed = false;
   if (!Traits::hopperIsEmpty(self)) {
     changed = hopperEjectItemsT<W, Traits>(world, pos, self);
+    if (!Traits::isContainerStillAt(world, pos, self))
+      return false;
   } else {
     Traits::onCachedEmptyCheck(world);
   }
 
   if (!Traits::hopperIsFull(self)) {
     changed |= std::forward<ActionFn>(suckAction)();
+    if (!Traits::isContainerStillAt(world, pos, self))
+      return false;
   } else {
     Traits::onCachedFullCheck(world);
   }
@@ -577,7 +596,7 @@ inline void hopperEntityInsideT(W &world, Pos pos, const BlockState &state,
       Traits::itemEntityStack(*itemEntity).empty()) {
     return;
   }
-  auto *hopper = Traits::hopperAt(world, pos);
+  auto hopper = Traits::hopperAt(world, pos);
   if (!hopper)
     return;
   if (entity.boundingBox().intersects(hopperSuckAabbWorldSim(pos))) {

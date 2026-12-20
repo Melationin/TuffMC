@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <concepts>
 #include <cstdint>
 #include <deque>
 #include <string>
@@ -182,7 +183,13 @@ template <class W> struct AquaticWorldTraits {
   }
 
   static int localBrightnessForFrostedIce(W &w, Pos pos) noexcept {
-    return std::max(blockBrightness(w, pos), std::max(0, 15 - skyDarken(w)));
+    if constexpr (requires {
+                    { w.rawBrightness(pos) } -> std::convertible_to<int>;
+                  }) {
+      return static_cast<int>(w.rawBrightness(pos));
+    } else {
+      return std::max(blockBrightness(w, pos), std::max(0, 15 - skyDarken(w)));
+    }
   }
 
   static bool faceSturdy(W &w, Pos pos, const BlockState &state, Direction dir,
@@ -219,7 +226,8 @@ template <class W> struct AquaticWorldTraits {
 
   static void spawnBabyTurtle(W &, Pos, int) noexcept {}
 
-  static void spawnTadpoles(W &, Pos) noexcept {}
+  static void spawnTadpole(W &, Pos, double /*xOffset*/, double /*zOffset*/,
+                           float /*yaw*/) noexcept {}
 
   static bool hasTag(const W &w, const BlockState &state,
                      BlockTag tag) noexcept {
@@ -1033,7 +1041,17 @@ inline void frogspawnTickT(W &world, Pos pos, const BlockState &) {
   AquaticWorldTraits<W>::destroyBlockWithFluidFallback(world, pos, false);
   AquaticWorldTraits<W>::playSound(world, "minecraft:block.frogspawn.hatch",
                                    pos, 1.0f, 1.0f);
-  AquaticWorldTraits<W>::spawnTadpoles(world, pos);
+  const int tadpoleAmount = 2 + world.random.nextInt(4);
+  for (int i = 1; i <= tadpoleAmount; ++i) {
+    const double xOffset =
+        std::clamp(world.random.nextDouble(), static_cast<double>(0.2f),
+                   0.7999999970197678);
+    const double zOffset =
+        std::clamp(world.random.nextDouble(), static_cast<double>(0.2f),
+                   0.7999999970197678);
+    const float yaw = static_cast<float>(1 + world.random.nextInt(360));
+    AquaticWorldTraits<W>::spawnTadpole(world, pos, xOffset, zOffset, yaw);
+  }
 }
 
 } // namespace tuff::aquatic_sim

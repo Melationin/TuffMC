@@ -95,6 +95,11 @@ template <> struct ContainerWorldTraits<World> {
     return static_cast<bool>(world.containerEntity(pos));
   }
 
+  static bool isContainerStillAt(const World &world, Pos pos,
+                                 const ContainerBlockEntity &h) {
+    return !h.removed && world.containerEntity(pos).get() == &h;
+  }
+
   static std::span<const ItemStack> containerItems(const World &world,
                                                    Pos pos) {
     if (auto entity = world.containerEntity(pos))
@@ -214,11 +219,12 @@ template <> struct ContainerWorldTraits<World> {
     return tagged && *tagged;
   }
 
-  static HopperHandle *hopperAt(World &world, Pos pos) {
-    auto be = world.containerEntity(pos);
-    if (!be || be->type != BlockEntityType::Hopper)
-      return nullptr;
-    return static_cast<HopperBlockEntity *>(be.get());
+  static std::shared_ptr<HopperHandle> hopperAt(World &world, Pos pos) {
+    return hopperEntityAt(world, pos);
+  }
+
+  static void unpackHopperLoot(World &world, HopperHandle &self) {
+    self.unpackLootTable(world, nullptr);
   }
 
   static Pos hopperPos(const HopperHandle &h) noexcept { return h.pos; }
@@ -268,7 +274,7 @@ template <> struct ContainerWorldTraits<World> {
     h.setChanged(world);
   }
   static void wakeHopper(World &world, Pos pos) {
-    if (auto *h = hopperAt(world, pos))
+    if (auto h = hopperAt(world, pos))
       h->wake(world);
   }
   static void wakeHopperHandle(World &world, HopperHandle &h) {
@@ -438,11 +444,8 @@ template <> struct ContainerWorldTraits<World> {
   // -------------------------------------------------------------------------
   using DispenserHandle = DispenserBlockEntity;
 
-  static DispenserHandle *dispenserAt(World &world, Pos pos) {
-    auto be = world.containerEntity(pos);
-    if (!be || !DispenserBlockEntity::matchesType(be->type))
-      return nullptr;
-    return static_cast<DispenserBlockEntity *>(be.get());
+  static std::shared_ptr<DispenserHandle> dispenserAt(World &world, Pos pos) {
+    return dispenserEntityAt(world, pos);
   }
   static int dispenserSize(const DispenserHandle &d) {
     return d.containerSize();
@@ -618,11 +621,8 @@ template <> struct ContainerWorldTraits<World> {
   // -------------------------------------------------------------------------
   using CrafterHandle = CrafterBlockEntity;
 
-  static CrafterHandle *crafterAt(World &world, Pos pos) {
-    auto be = world.containerEntity(pos);
-    if (!be || be->type != BlockEntityType::Crafter)
-      return nullptr;
-    return static_cast<CrafterBlockEntity *>(be.get());
+  static std::shared_ptr<CrafterHandle> crafterAt(World &world, Pos pos) {
+    return crafterEntityAt(world, pos);
   }
   static const ItemStack &crafterGetItem(const CrafterHandle &c, int slot) {
     return c.getItem(slot);
@@ -635,7 +635,7 @@ template <> struct ContainerWorldTraits<World> {
     c.setChanged(world);
   }
   static void setCrafterTriggered(World &world, Pos pos, bool triggered) {
-    if (auto *c = crafterAt(world, pos))
+    if (auto c = crafterAt(world, pos))
       c->triggered = triggered;
   }
   static int crafterCraftingTicksRemaining(const CrafterHandle &c) noexcept {
@@ -706,6 +706,9 @@ template <> struct ContainerWorldTraits<World> {
   static void setFurnaceSlotItem(World &, FurnaceHandle &f, int slot,
                                  const ItemStack &stack) {
     f.setItem(slot, stack);
+  }
+  static void shrinkFurnaceInput(World &, FurnaceHandle &f) {
+    (void)f.removeItem(0, 1);
   }
   static int furnaceMaxStackSize(const FurnaceHandle &f,
                                  const ItemStack &stack) {
