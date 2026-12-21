@@ -12,6 +12,8 @@
 #include "tuff/simulation/entity_spatial_index.hpp"
 #include "tuff/simulation/entity_tick_list.hpp"
 #include "tuff/simulation/explosion_kernel.hpp"
+#include "tuff/simulation/fluid/fluid_flow_core.hpp"
+#include "tuff/simulation/minecart_motion.hpp"
 #include "tuff/simulation/piston_core.hpp"
 #include "tuff/simulation/rail_core.hpp"
 #include "tuff/simulation/shapes_core.hpp"
@@ -499,193 +501,43 @@ struct GridEntity {
     }
   }
 
-  // ---- Minecart old-behavior helpers (verbatim from minecart.cpp) ----
   template <class W> Pos currentBlockPosOrRailBelow(const W &world) const {
-    int xt = static_cast<int>(std::floor(position.x));
-    int yt = static_cast<int>(std::floor(position.y));
-    int zt = static_cast<int>(std::floor(position.z));
-    if (isRailBlock(world.getBlock({xt, yt - 1, zt})))
-      --yt;
-    return {xt, yt, zt};
+    return minecart_sim::railBlockPos(world, position);
   }
 
   template <class W>
   std::optional<Vec3> railPosAt(const W &world, double x, double y,
                                 double z) const {
-    int xt = static_cast<int>(std::floor(x));
-    int yt = static_cast<int>(std::floor(y));
-    int zt = static_cast<int>(std::floor(z));
-    if (isRailBlock(world.getBlock({xt, yt - 1, zt})))
-      --yt;
-    const BlockState state = world.getBlock({xt, yt, zt});
-    if (!isRailBlock(state))
-      return std::nullopt;
-    const RailShape shape = railShapeOf(state);
-    const auto exits = railExits(shape);
-    const Pos exit0 = exits.first, exit1 = exits.second;
-    const double x0 = xt + 0.5 + exit0.x * 0.5;
-    const double y0 = yt + 0.0625 + exit0.y * 0.5;
-    const double z0 = zt + 0.5 + exit0.z * 0.5;
-    const double x1 = xt + 0.5 + exit1.x * 0.5;
-    const double y1 = yt + 0.0625 + exit1.y * 0.5;
-    const double z1 = zt + 0.5 + exit1.z * 0.5;
-    const double xD = x1 - x0;
-    const double yD = (y1 - y0) * 2.0;
-    const double zD = z1 - z0;
-    double progress;
-    if (xD == 0.0)
-      progress = z - zt;
-    else if (zD == 0.0)
-      progress = x - xt;
-    else {
-      const double xx = x - x0, zz = z - z0;
-      progress = (xx * xD + zz * zD) * 2.0;
-    }
-    x = x0 + xD * progress;
-    y = y0 + yD * progress;
-    z = z0 + zD * progress;
-    if (yD < 0.0)
-      y += 1.0;
-    else if (yD > 0.0)
-      y += 0.5;
-    return Vec3{x, y, z};
+    return minecart_sim::railPosAt(world, x, y, z);
   }
 
   template <class W> void comeOffTrack(W &world) {
-    const double max = 0.4;
-    deltaMovement = {std::clamp(deltaMovement.x, -max, max), deltaMovement.y,
-                     std::clamp(deltaMovement.z, -max, max)};
-    if (onGround)
-      deltaMovement = deltaMovement * 0.5;
-    move(world, deltaMovement);
-    if (!onGround)
-      deltaMovement = deltaMovement * 0.95;
+    comeOffTrack(world, fluidHeightFor(world, false) > 0.0);
+  }
+
+  template <class W> void comeOffTrack(W &world, bool wet) {
+    minecart_sim::comeOffTrack(*this, minecart_sim::oldMaxSpeed(wet),
+                               [&](Vec3 v) { move(world, v); });
   }
 
   template <class W> void moveAlongTrack(W &world) {
     const Pos pos = currentBlockPosOrRailBelow(world);
-    const BlockState state = world.getBlock(pos);
-    fallDistance = 0.0;
-    double x = position.x, y = position.y, z = position.z;
-    const auto oldP = railPosAt(world, x, y, z);
-    y = pos.y;
-    bool powerTrack = false, haltTrack = false;
-    if (state.is(Blocks::POWERED_RAIL)) {
-      powerTrack = poweredOf(state);
-      haltTrack = !powerTrack;
-    }
-    const double slideSpeed = 0.0078125;
-    const RailShape shape = railShapeOf(state);
-    switch (shape) {
-    case RailShape::AscendingEast:
-      deltaMovement.x -= slideSpeed;
-      ++y;
-      break;
-    case RailShape::AscendingWest:
-      deltaMovement.x += slideSpeed;
-      ++y;
-      break;
-    case RailShape::AscendingNorth:
-      deltaMovement.z += slideSpeed;
-      ++y;
-      break;
-    case RailShape::AscendingSouth:
-      deltaMovement.z -= slideSpeed;
-      ++y;
-      break;
-    default:
-      break;
-    }
-    Vec3 movement = deltaMovement;
-    const auto exits = railExits(shape);
-    const Pos exit0 = exits.first, exit1 = exits.second;
-    double xD = exit1.x - exit0.x, zD = exit1.z - exit0.z;
-    const double length = std::sqrt(xD * xD + zD * zD);
-    if (movement.x * xD + movement.z * zD < 0.0) {
-      xD = -xD;
-      zD = -zD;
-    }
-    const double pow = std::min(2.0, movement.horizontalDistance());
-    deltaMovement = {pow * xD / length, movement.y, pow * zD / length};
-    if (haltTrack) {
-      const double speedLength = deltaMovement.horizontalDistance();
-      if (speedLength < 0.03)
-        deltaMovement = {};
-      else
-        deltaMovement = deltaMovement.multiply(0.5, 0.0, 0.5);
-    }
-    const double x0 = pos.x + 0.5 + exit0.x * 0.5;
-    const double z0 = pos.z + 0.5 + exit0.z * 0.5;
-    const double x1 = pos.x + 0.5 + exit1.x * 0.5;
-    const double z1 = pos.z + 0.5 + exit1.z * 0.5;
-    xD = x1 - x0;
-    zD = z1 - z0;
-    double progress;
-    if (xD == 0.0)
-      progress = z - pos.z;
-    else if (zD == 0.0)
-      progress = x - pos.x;
-    else {
-      const double xx = x - x0, zz = z - z0;
-      progress = (xx * xD + zz * zD) * 2.0;
-    }
-    x = x0 + xD * progress;
-    z = z0 + zD * progress;
-    setPos(x, y, z);
-    const double max = 0.4;
-    movement = deltaMovement;
-    move(world, {std::clamp(movement.x, -max, max), 0.0,
-                 std::clamp(movement.z, -max, max)});
-    if (exit0.y != 0 &&
-        static_cast<int>(std::floor(position.x)) - pos.x == exit0.x &&
-        static_cast<int>(std::floor(position.z)) - pos.z == exit0.z)
-      setPos(position.x, position.y + exit0.y, position.z);
-    else if (exit1.y != 0 &&
-             static_cast<int>(std::floor(position.x)) - pos.x == exit1.x &&
-             static_cast<int>(std::floor(position.z)) - pos.z == exit1.z)
-      setPos(position.x, position.y + exit1.y, position.z);
-    deltaMovement = deltaMovement.multiply(0.96, 0.0, 0.96);
-    const auto newP = railPosAt(world, position.x, position.y, position.z);
-    if (newP && oldP) {
-      const double speed = (oldP->y - newP->y) * 0.05;
-      const double otherPow = deltaMovement.horizontalDistance();
-      if (otherPow > 0.0)
-        deltaMovement = deltaMovement.multiply((otherPow + speed) / otherPow,
-                                               1.0,
-                                               (otherPow + speed) / otherPow);
-      setPos(position.x, newP->y, position.z);
-    }
-    const int xn = static_cast<int>(std::floor(position.x));
-    const int zn = static_cast<int>(std::floor(position.z));
-    if (xn != pos.x || zn != pos.z) {
-      const double otherPow = deltaMovement.horizontalDistance();
-      deltaMovement = {otherPow * (xn - pos.x), deltaMovement.y,
-                       otherPow * (zn - pos.z)};
-    }
-    if (powerTrack) {
-      const double speedLength = deltaMovement.horizontalDistance();
-      if (speedLength > 0.01)
-        deltaMovement += Vec3{deltaMovement.x / speedLength * 0.06, 0.0,
-                              deltaMovement.z / speedLength * 0.06};
-      else {
-        double dx = deltaMovement.x, dz = deltaMovement.z;
-        if (shape == RailShape::EastWest) {
-          if (isRedstoneConductor(world.getBlock(pos.relative(Direction::West))))
-            dx = 0.02;
-          else if (isRedstoneConductor(
-                       world.getBlock(pos.relative(Direction::East))))
-            dx = -0.02;
-        } else if (shape == RailShape::NorthSouth) {
-          if (isRedstoneConductor(
-                  world.getBlock(pos.relative(Direction::North))))
-            dz = 0.02;
-          else if (isRedstoneConductor(
-                       world.getBlock(pos.relative(Direction::South))))
-            dz = -0.02;
-        }
-        deltaMovement = {dx, deltaMovement.y, dz};
-      }
-    }
+    moveAlongTrack(world, pos, world.getBlock(pos),
+                   fluidHeightFor(world, false) > 0.0);
+  }
+
+  template <class W>
+  void moveAlongTrack(W &world, Pos pos, const BlockState &state, bool wet) {
+    minecart_sim::moveAlongTrack(
+        world, *this, pos, state, wet, 1.0,
+        [&] {
+          return minecart_sim::oldMaxSpeed(fluidHeightFor(world, false) > 0.0);
+        },
+        [&](Vec3 v) {
+          // The cart may have crossed into or out of water during move().
+          return minecart_sim::naturalSlowdown(
+              v, fluidHeightFor(world, false) > 0.0, false, false);
+        });
   }
 
   template <class W> void tickMinecart(W &world) {
@@ -697,13 +549,14 @@ struct GridEntity {
       discard();
       return;
     }
+    const bool wet = fluidHeightFor(world, false) > 0.0;
     if (!noGravity)
-      deltaMovement.y -= 0.04;
+      deltaMovement.y -= minecart_sim::gravity(wet);
     const Pos rpos = currentBlockPosOrRailBelow(world);
     const BlockState state = world.getBlock(rpos);
     onRails = isRailBlock(state);
     if (onRails) {
-      moveAlongTrack(world);
+      moveAlongTrack(world, rpos, state, wet);
       if (state.is(Blocks::ACTIVATOR_RAIL) && poweredOf(state) &&
           hurtTime == 0) {
         hurtDir = -hurtDir;
@@ -711,28 +564,10 @@ struct GridEntity {
         damage = 50.0f;
       }
     } else {
-      comeOffTrack(world);
+      comeOffTrack(world, wet);
     }
     applyEffectsFromBlocks(world);
-    pitch = 0.0f;
-    const double xDiff = oldPosition.x - position.x;
-    const double zDiff = oldPosition.z - position.z;
-    if (xDiff * xDiff + zDiff * zDiff > 0.001) {
-      yaw = static_cast<float>(std::atan2(zDiff, xDiff) * 180.0 /
-                               std::numbers::pi);
-      if (flipped)
-        yaw += 180.0f;
-    }
-    float rotDiff = std::fmod(yaw - oldYaw + 180.0f, 360.0f);
-    if (rotDiff < 0.0f)
-      rotDiff += 360.0f;
-    rotDiff -= 180.0f;
-    if (rotDiff < -170.0f || rotDiff >= 170.0f) {
-      yaw += 180.0f;
-      flipped = !flipped;
-    }
-    yaw = std::fmod(yaw, 360.0f);
-    pitch = std::fmod(pitch, 360.0f);
+    minecart_sim::updateRotation(*this);
     firstTick = false;
   }
 
@@ -901,7 +736,11 @@ struct GridEntity {
     for (int x = minX; x <= maxX; ++x) {
       for (int y = minY; y <= maxY; ++y) {
         for (int z = minZ; z <= maxZ; ++z) {
-          const FluidState fs = fluidStateOf(world.getBlock({x, y, z}));
+          const Pos pos{x, y, z};
+          const BlockState state = world.getBlock(pos);
+          if (!blockStateHasFluid(state.id()))
+            continue;
+          const FluidState fs = fluidStateOf(state);
           if (fs.isEmpty())
             continue;
           const bool matches =
@@ -909,10 +748,11 @@ struct GridEntity {
                      : fs.getType().isSame(Fluids::water());
           if (!matches)
             continue;
-          const double top = static_cast<double>(y) + fs.getOwnHeight();
-          if (top >= box.minY) {
-            maxHeight = std::max(maxHeight, top - box.minY);
-          }
+          const double top = static_cast<double>(y) +
+                             fluid_sim::fluidHeightT(world, pos, fs);
+          // The shrunken box decides contact, not the immersion depth.
+          if (top >= box.minY)
+            maxHeight = std::max(maxHeight, top - boundingBox().minY);
         }
       }
     }

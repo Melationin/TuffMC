@@ -81,11 +81,9 @@ private:
   bool pushAndPickupEntitiesNew(World &world);
   bool pickupEntitiesNew(World &world, const Aabb &hitbox);
   bool pushEntitiesNew(World &world, const Aabb &hitbox);
-  void moveAlongTrack(World &world);
   void comeOffTrack(World &world);
   void pushAndPickupEntities(World &world);
   Pos currentBlockPosOrRailBelow(World &world) const;
-  std::optional<Vec3> railPos(World &world, double x, double y, double z) const;
 };
 
 /// 带物品栏的矿车抽象基类，负责根据容器填充度计算阻力并实现破坏时清空掉落物。

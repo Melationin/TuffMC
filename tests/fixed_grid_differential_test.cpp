@@ -18,11 +18,14 @@
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/item/primed_tnt.hpp"
+#include "tuff/world/entity/vehicle/minecart.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cmath>
+#include <memory>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
@@ -2099,6 +2102,54 @@ void testScenario18ExplosionResistanceParity() {
   expect(resistant, obsidian);
 }
 
+void testScenario19MinecartMotion() {
+  auto check = [](BlockState track, Vec3 start, Vec3 velocity, int ticks,
+                  double firstX, double firstVx, bool enterWater = false) {
+    DualWorldHarness<32, 32> h(0, 32, -16, -16, {{-5, 4, -2}, {6, 8, 2}},
+                               1000000, true, true, true, true, true);
+    for (int x = -5; x <= 6; ++x) {
+      const Pos pos{x, 6, 0};
+      const auto state = enterWater && x >= 0
+                             ? track.with("waterlogged", "true")
+                             : track;
+      h.world.rawSetBlock(pos, state);
+      h.grid.rawSetBlock(pos, state);
+    }
+    auto full = std::make_shared<Minecart>(h.world, start);
+    full->deltaMovement = velocity;
+    h.world.addEntity(full);
+    auto *grid = h.grid.addGridEntity(GridEntity::makeMinecart(start));
+    grid->deltaMovement = velocity;
+    for (int i = 0; i < ticks; ++i) {
+      h.world.tick();
+      h.grid.tick();
+      if (!i) {
+        assert(std::abs(full->position.x - firstX) < 1e-9);
+        assert(std::abs(full->deltaMovement.x - firstVx) < 1e-9);
+      }
+      assert(full->onRails == grid->onRails);
+      assert((full->position - grid->position).lengthSqr() < 1e-16);
+      assert((full->deltaMovement - grid->deltaMovement).lengthSqr() < 1e-16);
+      assert(full->flipped == grid->flipped);
+      assert(std::abs(full->yaw - grid->yaw) < 1e-5f);
+    }
+  };
+  const Vec3 start{-0.5, 6.0625, 0.5};
+  const auto rail = Blocks::RAIL.defaultState().with("shape", "east_west");
+  const auto powered =
+      Blocks::POWERED_RAIL.defaultState().with("shape", "east_west");
+  check(rail, start, {0.5, 0, 0}, 6, -0.1, 0.48);
+  check(rail.with("waterlogged", "true"), start, {0.5, 0, 0}, 6,
+        -0.3, 0.48 * static_cast<double>(0.95f));
+  // The cart starts dry but touches the waterlogged rail after moving.
+  check(rail, {-0.6, 6.0625, 0.5}, {0.3, 0, 0}, 5, -0.3,
+        0.3 * 0.96 * static_cast<double>(0.95f), true);
+  check(powered, start, {0.2, 0, 0}, 4, -0.4, 0.096);
+  check(powered.with("powered", "true"), start, {0.2, 0, 0}, 4,
+        -0.3, 0.252);
+  check(Blocks::WATER.defaultState(), start, {0.5, 0, 0}, 1, -0.3, 0.19);
+}
+
 } // namespace
 
 int main() {
@@ -2120,6 +2171,7 @@ int main() {
   testScenario16CrafterParity();
   testScenario17HopperSuperSmelterParity();
   testScenario18ExplosionResistanceParity();
+  testScenario19MinecartMotion();
   runThroughputDiagnostic();
   std::cout << "fixed_grid_differential_test passed\n";
   return 0;

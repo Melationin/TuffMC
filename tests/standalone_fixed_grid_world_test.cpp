@@ -6,6 +6,7 @@
 #include "tuff/world/block/block.hpp"
 
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -545,6 +546,18 @@ void testWorldEaterPackStandalonePistonRailMinecartTnt() {
   assert(world.gridEntityCount() == 2); // minecart + primed TNT
 }
 
+void testGridFluidHeight() {
+  FixedGridWorld<16, 16> grid(0, 16);
+  auto cart = GridEntity::makeMinecart({2.5, 4.5, 2.5});
+  grid.rawSetBlock({2, 4, 2}, Blocks::WATER.defaultState());
+  const double surface = fluidStateOf(grid.getBlock({2, 4, 2})).getOwnHeight();
+  assert(std::abs(cart.fluidHeightFor(grid, false) - (surface - 0.5)) < 1e-9);
+  grid.rawSetBlock({2, 5, 2}, Blocks::WATER.defaultState());
+  cart.setPos(2.5, 4.2, 2.5);
+  assert(std::abs(cart.fluidHeightFor(grid, false) - 0.8) < 1e-9);
+  assert(cart.fluidHeightFor(grid, true) == 0.0);
+}
+
 void testSimulationPhases() {
   std::string order;
   bool handling = true;
@@ -628,6 +641,7 @@ void testClippedSectionRandomTicks() {
 } // namespace
 
 int main() {
+  testGridFluidHeight();
   testSimulationPhases();
   testClippedSectionRandomTicks();
   testConceptInstantiation();

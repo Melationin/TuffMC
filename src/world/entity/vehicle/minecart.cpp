@@ -1,4 +1,5 @@
 #include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/simulation/minecart_motion.hpp"
 #include "world/entity/internal.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
@@ -376,17 +377,15 @@ void Minecart::push(Entity &entity) {
   }
 }
 Pos Minecart::currentBlockPosOrRailBelow(World &world) const {
+  if (!world.minecartImprovements)
+    return minecart_sim::railBlockPos(world, position);
   int xt = static_cast<int>(std::floor(position.x));
   int yt = static_cast<int>(std::floor(position.y));
   int zt = static_cast<int>(std::floor(position.z));
-  if (world.minecartImprovements) {
-    const double y = position.y - 0.1 - static_cast<double>(1.0e-5f);
-    const int yCheck = static_cast<int>(std::floor(y));
-    if (isRailBlock(world.getBlock({xt, yCheck, zt})))
-      yt = yCheck;
-  } else if (isRailBlock(world.getBlock({xt, yt - 1, zt}))) {
-    --yt;
-  }
+  const double y = position.y - 0.1 - static_cast<double>(1.0e-5f);
+  const int yCheck = static_cast<int>(std::floor(y));
+  if (isRailBlock(world.getBlock({xt, yCheck, zt})))
+    yt = yCheck;
   return {xt, yt, zt};
 }
 double Minecart::maxSpeed(World &world) const {
@@ -397,19 +396,15 @@ double Minecart::maxSpeed(World &world) const {
     return static_cast<double>(maxSpeedRule) * (isInWater(world) ? 0.5 : 1.0) /
            20.0;
   }
-  return isInWater(world) ? 0.2 : 0.4;
+  return minecart_sim::oldMaxSpeed(isInWater(world));
 }
 Vec3 Minecart::naturalSlowdown(World &world, Vec3 movement) {
-  const double factor =
-      isVehicle() ? 0.997 : (world.minecartImprovements ? 0.975 : 0.96);
-  Vec3 result = movement.multiply(factor, 0.0, factor);
-  if (isInWater(world))
-    result = result * static_cast<double>(0.95f);
-  return result;
+  return minecart_sim::naturalSlowdown(movement, isInWater(world), isVehicle(),
+                                       world.minecartImprovements);
 }
 void Minecart::applyMinecartGravity(World &world) {
   if (!isNoGravity())
-    deltaMovement.y -= isInWater(world) ? 0.005 : 0.04;
+    deltaMovement.y -= minecart_sim::gravity(isInWater(world));
 }
 void Minecart::tick(World &world) {
   tickHurtDecay();
@@ -869,217 +864,26 @@ void Minecart::tickOldBehavior(World &world) {
   auto state = world.getBlock(railPos);
   onRails = isRailBlock(state);
   if (onRails) {
-    moveAlongTrack(world);
+    minecart_sim::moveAlongTrack(
+        world, *this, railPos, state, isInWater(world), isVehicle() ? 0.75 : 1.0,
+        [&] { return maxSpeed(world); },
+        [&](Vec3 v) { return naturalSlowdown(world, v); });
     if (state.is(Blocks::ACTIVATOR_RAIL))
       activateMinecart(world, railPos,
                        poweredOf(state));
   } else
     comeOffTrack(world);
   applyEffectsFromBlocks(world);
-  pitch = 0;
-  double xDiff = oldPosition.x - position.x;
-  double zDiff = oldPosition.z - position.z;
-  if (xDiff * xDiff + zDiff * zDiff > 0.001) {
-    yaw = static_cast<float>(std::atan2(zDiff, xDiff) * 180.0 /
-                             std::numbers::pi);
-    if (flipped)
-      yaw += 180.0f;
-  }
-  float rotDiff = wrapDegrees(static_cast<double>(yaw) - oldYaw);
-  if (rotDiff < -170.0f || rotDiff >= 170.0f) {
-    yaw += 180.0f;
-    flipped = !flipped;
-  }
-  yaw = std::fmod(yaw, 360.0f);
-  pitch = std::fmod(pitch, 360.0f);
+  minecart_sim::updateRotation(*this);
   pushAndPickupEntities(world);
 }
 void Minecart::comeOffTrack(World &world) {
-  double max = maxSpeed(world);
-  Vec3 movement = deltaMovement;
-  deltaMovement = {clamp(movement.x, -max, max), movement.y,
-                   clamp(movement.z, -max, max)};
-  if (onGround)
-    deltaMovement = deltaMovement * 0.5;
-  if (world.minecartImprovements) {
-    const Vec3 delta = deltaMovement;
-    const Vec3 toPosition = position + delta;
+  minecart_sim::comeOffTrack(*this, maxSpeed(world), [&](Vec3 delta) {
+    const Vec3 target = position + delta;
     move(world, delta);
-    if (pushAndPickupEntitiesNew(world))
-      move(world, toPosition - position);
-  } else {
-    move(world, deltaMovement);
-  }
-  if (!onGround)
-    deltaMovement = deltaMovement * 0.95;
-}
-void Minecart::moveAlongTrack(World &world) {
-  Pos pos = currentBlockPosOrRailBelow(world);
-  auto state = world.getBlock(pos);
-  fallDistance = 0;
-  double x = position.x, y = position.y, z = position.z;
-  auto oldPos = railPos(world, x, y, z);
-  y = pos.y;
-  bool powerTrack = false, haltTrack = false;
-  if (state.is(Blocks::POWERED_RAIL)) {
-    powerTrack = poweredOf(state);
-    haltTrack = !powerTrack;
-  }
-  double slideSpeed = 0.0078125;
-  if (isInWater(world))
-    slideSpeed *= 0.2;
-  RailShape shape = railShapeOf(state);
-  auto addVelocity = [&](Vec3 v) { deltaMovement += v; };
-  switch (shape) {
-  case RailShape::AscendingEast:
-    addVelocity({-slideSpeed, 0, 0});
-    ++y;
-    break;
-  case RailShape::AscendingWest:
-    addVelocity({slideSpeed, 0, 0});
-    ++y;
-    break;
-  case RailShape::AscendingNorth:
-    addVelocity({0, 0, slideSpeed});
-    ++y;
-    break;
-  case RailShape::AscendingSouth:
-    addVelocity({0, 0, -slideSpeed});
-    ++y;
-    break;
-  default:
-    break;
-  }
-  Vec3 movement = deltaMovement;
-  auto exits = railExits(shape);
-  Pos exit0 = exits.first, exit1 = exits.second;
-  double xD = exit1.x - exit0.x, zD = exit1.z - exit0.z;
-  double length = std::sqrt(xD * xD + zD * zD);
-  double flip = movement.x * xD + movement.z * zD;
-  if (flip < 0) {
-    xD = -xD;
-    zD = -zD;
-  }
-  double pow = std::min(2.0, movement.horizontalDistance());
-  deltaMovement = {pow * xD / length, movement.y, pow * zD / length};
-  if (haltTrack) {
-    double speedLength = deltaMovement.horizontalDistance();
-    if (speedLength < 0.03)
-      deltaMovement = {};
-    else
-      deltaMovement = deltaMovement.multiply(0.5, 0.0, 0.5);
-  }
-  double x0 = pos.x + 0.5 + exit0.x * 0.5;
-  double z0 = pos.z + 0.5 + exit0.z * 0.5;
-  double x1 = pos.x + 0.5 + exit1.x * 0.5;
-  double z1 = pos.z + 0.5 + exit1.z * 0.5;
-  xD = x1 - x0;
-  zD = z1 - z0;
-  double progress;
-  if (xD == 0)
-    progress = z - pos.z;
-  else if (zD == 0)
-    progress = x - pos.x;
-  else {
-    double xx = x - x0, zz = z - z0;
-    progress = (xx * xD + zz * zD) * 2.0;
-  }
-  x = x0 + xD * progress;
-  z = z0 + zD * progress;
-  setPos(x, y, z);
-  double scale = isVehicle() ? 0.75 : 1.0;
-  double max = maxSpeed(world);
-  movement = deltaMovement;
-  move(world, {clamp(scale * movement.x, -max, max), 0.0,
-               clamp(scale * movement.z, -max, max)});
-  if (exit0.y != 0 &&
-      static_cast<int>(std::floor(position.x)) - pos.x == exit0.x &&
-      static_cast<int>(std::floor(position.z)) - pos.z == exit0.z)
-    setPos(position.x, position.y + exit0.y, position.z);
-  else if (exit1.y != 0 &&
-           static_cast<int>(std::floor(position.x)) - pos.x == exit1.x &&
-           static_cast<int>(std::floor(position.z)) - pos.z == exit1.z)
-    setPos(position.x, position.y + exit1.y, position.z);
-  deltaMovement = naturalSlowdown(world, deltaMovement);
-  auto newPos = railPos(world, position.x, position.y, position.z);
-  if (newPos && oldPos) {
-    double speed = (oldPos->y - newPos->y) * 0.05;
-    double otherPow = deltaMovement.horizontalDistance();
-    if (otherPow > 0)
-      deltaMovement =
-          deltaMovement.multiply((otherPow + speed) / otherPow, 1.0,
-                                 (otherPow + speed) / otherPow);
-    setPos(position.x, newPos->y, position.z);
-  }
-  int xn = static_cast<int>(std::floor(position.x));
-  int zn = static_cast<int>(std::floor(position.z));
-  if (xn != pos.x || zn != pos.z) {
-    double otherPow = deltaMovement.horizontalDistance();
-    deltaMovement = {otherPow * (xn - pos.x), deltaMovement.y,
-                     otherPow * (zn - pos.z)};
-  }
-  if (powerTrack) {
-    double speedLength = deltaMovement.horizontalDistance();
-    if (speedLength > 0.01)
-      deltaMovement +=
-          Vec3{deltaMovement.x / speedLength * 0.06, 0,
-               deltaMovement.z / speedLength * 0.06};
-    else {
-      double dx = deltaMovement.x, dz = deltaMovement.z;
-      if (shape == RailShape::EastWest) {
-        if (isRedstoneConductor(world.getBlock(pos.relative(Direction::West))))
-          dx = 0.02;
-        else if (isRedstoneConductor(world.getBlock(pos.relative(Direction::East))))
-          dx = -0.02;
-      } else if (shape == RailShape::NorthSouth) {
-        if (isRedstoneConductor(world.getBlock(pos.relative(Direction::North))))
-          dz = 0.02;
-        else if (isRedstoneConductor(world.getBlock(pos.relative(Direction::South))))
-          dz = -0.02;
-      }
-      deltaMovement = {dx, deltaMovement.y, dz};
-    }
-  }
-}
-std::optional<Vec3> Minecart::railPos(World &world, double x, double y,
-                                      double z) const {
-  int xt = static_cast<int>(std::floor(x));
-  int yt = static_cast<int>(std::floor(y));
-  int zt = static_cast<int>(std::floor(z));
-  if (isRailBlock(world.getBlock({xt, yt - 1, zt})))
-    --yt;
-  auto state = world.getBlock({xt, yt, zt});
-  if (!isRailBlock(state))
-    return std::nullopt;
-  RailShape shape = railShapeOf(state);
-  auto exits = railExits(shape);
-  Pos exit0 = exits.first, exit1 = exits.second;
-  double x0 = xt + 0.5 + exit0.x * 0.5;
-  double y0 = yt + 0.0625 + exit0.y * 0.5;
-  double z0 = zt + 0.5 + exit0.z * 0.5;
-  double x1 = xt + 0.5 + exit1.x * 0.5;
-  double y1 = yt + 0.0625 + exit1.y * 0.5;
-  double z1 = zt + 0.5 + exit1.z * 0.5;
-  double xD = x1 - x0;
-  double yD = (y1 - y0) * 2.0;
-  double zD = z1 - z0;
-  double progress;
-  if (xD == 0)
-    progress = z - zt;
-  else if (zD == 0)
-    progress = x - xt;
-  else {
-    double xx = x - x0, zz = z - z0;
-    progress = (xx * xD + zz * zD) * 2.0;
-  }
-  x = x0 + xD * progress;
-  y = y0 + yD * progress;
-  z = z0 + zD * progress;
-  if (yD < 0)
-    y += 1.0;
-  else if (yD > 0)
-    y += 0.5;
-  return Vec3{x, y, z};
+    if (world.minecartImprovements && pushAndPickupEntitiesNew(world))
+      move(world, target - position);
+  });
 }
 void Minecart::activateMinecart(World &, Pos, bool powered) {
   if (!isRideable())
