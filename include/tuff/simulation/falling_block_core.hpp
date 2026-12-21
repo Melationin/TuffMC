@@ -1,5 +1,6 @@
 #pragma once
 
+#include "tuff/core/pos.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include <string>

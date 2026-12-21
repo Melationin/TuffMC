@@ -182,7 +182,40 @@ inline void forEachSidedPlaceSlot(ContainerKind kind, int size,
   }
 }
 
+template <class Write>
+bool insertIntoSlot(const ItemStack &existing, ItemStack &source, Write write) {
+  if (source.empty() ||
+      (!existing.empty() && !canMergeContainerItems(existing, source)))
+    return false;
+  const int count = existing.empty() ? 0 : existing.count;
+  const ItemStack &base = existing.empty() ? source : existing;
+  const int transfer = std::min(source.count, containerEffectiveMaxStack(base) - count);
+  if (transfer <= 0)
+    return false;
+  ItemStack updated = base;
+  updated.count = count + transfer;
+  write(updated);
+  source.count -= transfer;
+  if (source.count <= 0)
+    source = {};
+  return true;
+}
+
 } // namespace hopper_detail
+
+// Single inventories need no world or hopper handles. Compound views,
+// cooldowns and watcher notifications remain in the host adapter below.
+inline ItemStack insertFromFace(ContainerInventory &dest, ItemStack stack,
+                                Direction face) {
+  if (!stack.empty())
+    hopper_detail::forEachSidedPlaceSlot(dest.kind, dest.size(), face, [&](int slot) {
+      if (slot < dest.size() && canPlaceItemFromFaceSim(dest, slot, stack, face))
+        hopper_detail::insertIntoSlot(dest.getItem(slot), stack,
+            [&](const ItemStack &updated) { dest.setItem(slot, updated); });
+      return !stack.empty();
+    });
+  return stack;
+}
 
 // ---------------------------------------------------------------------------
 // Generic Container-View Transfer Templates
@@ -205,33 +238,10 @@ inline ItemStack tryMoveInItemT(W &world, typename Traits::HopperHandle *source,
 
   const ItemStack &existing = Traits::viewGetItem(dest, slot);
   const bool wasEmptyDest = Traits::viewIsEmpty(dest);
-  bool moved = false;
-
-  if (existing.empty()) {
-    const int transfer =
-        std::min(stack.count, containerEffectiveMaxStack(stack));
-    if (transfer > 0) {
-      ItemStack copy = stack;
-      copy.count = transfer;
-      Traits::viewSetItem(world, dest, slot, copy);
-      stack.count -= transfer;
-      if (stack.count <= 0)
-        stack = {};
-      moved = true;
-    }
-  } else if (canMergeContainerItems(existing, stack)) {
-    const int room = containerEffectiveMaxStack(existing) - existing.count;
-    const int transfer = std::min(stack.count, room);
-    if (transfer > 0) {
-      ItemStack updated = existing;
-      updated.count += transfer;
-      Traits::viewSetItem(world, dest, slot, updated);
-      stack.count -= transfer;
-      if (stack.count <= 0)
-        stack = {};
-      moved = true;
-    }
-  }
+  const bool moved = hopper_detail::insertIntoSlot(
+      existing, stack, [&](const ItemStack &updated) {
+        Traits::viewSetItem(world, dest, slot, updated);
+      });
 
   if (moved) {
     if (wasEmptyDest) {

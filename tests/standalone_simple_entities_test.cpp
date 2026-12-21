@@ -2,6 +2,9 @@
 #include "tuff/core/geometry.hpp"
 #include "tuff/core/pos.hpp"
 #include "tuff/simulation/collision_kernel.hpp"
+#include "tuff/simulation/entity_damage.hpp"
+#include "tuff/simulation/explosion_exposure.hpp"
+#include "tuff/simulation/explosion_kernel.hpp"
 #include "tuff/simulation/entity_spatial_index.hpp"
 #include "tuff/simulation/entity_tick_list.hpp"
 #include "tuff/simulation/entity_tick_pass.hpp"
@@ -301,6 +304,11 @@ struct MiniEntity {
   int brokenCalls = 0;
   std::vector<std::string> events{};
 
+  bool isRemoved() const noexcept { return removed; }
+  double distanceToSqr(Vec3 p) const noexcept {
+    return (position - p).lengthSqr();
+  }
+
   Aabb bounds() const noexcept {
     return Aabb::ofSize(position, width, height);
   }
@@ -405,6 +413,14 @@ public:
     tickList.add(ref.id, &ref);
     spatial.addEntity(ref, entitySectionKey(ref.position));
     return ref;
+  }
+
+  std::vector<MiniEntity *> entitiesIn(const Aabb &box) const {
+    std::vector<MiniEntity *> result;
+    for (const auto &entity : storage)
+      if (entity->bounds().intersects(box))
+        result.push_back(entity.get());
+    return result;
   }
 
   void syncSpatialPosition(MiniEntity &e) {
@@ -789,6 +805,62 @@ void testIndependentItemsAndTnt() {
   assert(initialTntMotion(random).z == -0.02);
   assert(chainedTntFuse(random, 80) == 29);
   assert(approx(tntExplosionCenter({1,2,3}, 0.98).y, 2.06125));
+}
+
+void testIndependentExplosion() {
+  MiniPhysicsWorld world;
+  auto &tnt = world.spawn(std::make_unique<MiniEntity>());
+  tnt.position = {0.5, 64.25, 0.5};
+  world.syncSpatialPosition(tnt);
+  const Vec3 center = tntExplosionCenter(tnt.position, tnt.height);
+  world.setBlock({1, 64, 0}, Blocks::STONE.defaultState());
+  auto drop = [&](double x) -> MiniEntity & {
+    auto item = std::make_unique<MiniEntity>();
+    item->kind = MiniEntity::Kind::Item;
+    item->width = item->height = 0.25;
+    item->position = {x, 64.25, 0.5};
+    return world.spawn(std::move(item));
+  };
+  auto &exposed = drop(-1.5);
+  auto &shielded = drop(2.5);
+  world.discardEntity(drop(0.75));
+  drop(9.0); // Inside the search box but beyond the blast radius.
+
+  const auto stone = world.getBlock({1, 64, 0});
+  const auto resistance = explosion::defaultResistance(
+      stone, explosion::hasFluid(stone));
+  assert(resistance == 6.0f);
+  explosion::Ray ray(center, explosion::explosionSteps().front(), 4.0f, 0.5f);
+  ray.power -= explosion::resistanceLoss(resistance);
+  ray.advance();
+  assert(approx(ray.power, 1.885, 1.0e-5));
+
+  const ItemStack stack(Items::STONE, 1);
+  assert(sim::canDamageItem(stack, sim::matchesExplosionDamage));
+  assert(!sim::canDamageItem(ItemStack(Items::NETHER_STAR, 1),
+                             sim::matchesExplosionDamage));
+  int visits = 0;
+  explosion::visitTargets(world, &tnt, center, 4.0f,
+      [&](MiniEntity *target, double distance, double diameter) {
+        ++visits;
+        const explosion::ExposureSamples samples(target->bounds());
+        const double exposure = samples.visibleFraction([&](Vec3 from) {
+          return explosion::traverseSegment(from, center, [&](int x, int y, int z) {
+            return world.getBlock({x, y, z}).is(Blocks::STONE);
+          });
+        });
+        const auto impact = explosion::entityImpact(distance, exposure, diameter);
+        const int health = sim::itemHealthAfterDamage(5, impact.damage);
+        if (target == &exposed) {
+          assert(exposure == 1.0 && impact.power > 0 && health <= 0);
+          world.discardEntity(*target);
+          drop(-1.0); // A newly spawned drop must miss this blast.
+        } else {
+          assert(target == &shielded);
+          assert(exposure == 0.0 && impact.power == 0 && health == 4);
+        }
+      });
+  assert(visits == 2 && exposed.removed && !shielded.removed);
 }
 
 void testPrimedTntEndToEnd() {
@@ -1183,6 +1255,7 @@ int main() {
   testIndependentMotion();
   testIndependentItemsAndTnt();
   testPureHelpersAndConstants();
+  testIndependentExplosion();
   testPrimedTntEndToEnd();
   testItemEntityEndToEnd();
   testFallingBlockEndToEnd();

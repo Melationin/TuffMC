@@ -5,6 +5,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(TUFF_SIMULATION_ONLY "Build only the standalone simulation libraries and their tests" OFF)
+option(TUFF_KERNELS_ONLY "Build the simulation kernels and tests without either world host" OFF)
+if(TUFF_KERNELS_ONLY)
+  set(TUFF_SIMULATION_ONLY ON)
+endif()
 option(TUFF_USE_PCH "Use precompiled headers to accelerate compilation" ON)
 option(TUFF_FAST_TEST_COMPILE "Compile test driver TUs with -O0 (MSVC /Od) in non-Debug builds while keeping libraries optimized" ON)
 option(TUFF_UNITY_BUILD "Enable CMake Unity Build for core libraries to speed up cold/CI builds" OFF)
@@ -192,12 +196,16 @@ add_library(tuff_kernel_objects OBJECT
   src/world/fluid/fluid.cpp
 )
 add_library(tuff_simulation_kernels STATIC $<TARGET_OBJECTS:tuff_kernel_objects>)
-add_library(tuff_simulation STATIC
-  $<TARGET_OBJECTS:tuff_kernel_objects>
-  src/simulation/fixed_grid_world.cpp
-  src/simulation/fixed_grid_world_64.cpp
-)
-foreach(target IN ITEMS tuff_kernel_objects tuff_simulation_kernels tuff_simulation)
+set(tuff_simulation_targets tuff_kernel_objects tuff_simulation_kernels)
+if(NOT TUFF_KERNELS_ONLY)
+  add_library(tuff_simulation STATIC
+    $<TARGET_OBJECTS:tuff_kernel_objects>
+    src/simulation/fixed_grid_world.cpp
+    src/simulation/fixed_grid_world_64.cpp
+  )
+  list(APPEND tuff_simulation_targets tuff_simulation)
+endif()
+foreach(target IN LISTS tuff_simulation_targets)
   target_include_directories(${target} PUBLIC include PRIVATE src)
   target_link_libraries(${target} PUBLIC tuff_scheduling tuff_item_data)
   set_target_properties(${target} PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
@@ -238,6 +246,9 @@ function(tuff_add_standalone_tests)
       simple_entities custom_host)
     tuff_add_standalone_test(${name} tuff_simulation_kernels)
   endforeach()
+  if(TUFF_KERNELS_ONLY)
+    return()
+  endif()
   foreach(name IN ITEMS
       fixed_grid_world redstone_full building_decor fluid_env
       plant_flora mechanism_sculk container_storage hopper dispenser_dropper
@@ -593,7 +604,7 @@ if(TUFF_BUILD_BENCHMARKS)
   add_executable(tuff_tick_benchmark benchmarks/tick_benchmark.cpp)
   target_link_libraries(tuff_tick_benchmark PRIVATE tuff_core)
   add_executable(tuff_world_eater_grid_benchmark benchmarks/world_eater_grid_benchmark.cpp)
-  target_link_libraries(tuff_world_eater_grid_benchmark PRIVATE tuff_core tuff_allocator)
+  target_link_libraries(tuff_world_eater_grid_benchmark PRIVATE tuff_core tuff_simulation tuff_allocator)
   add_executable(tuff_fluid_perf_benchmark benchmarks/fluid_perf_benchmark.cpp)
   target_link_libraries(tuff_fluid_perf_benchmark PRIVATE tuff_core tuff_allocator)
   add_executable(tuff_block_light_benchmark benchmarks/block_light_benchmark.cpp)

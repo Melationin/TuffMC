@@ -2,6 +2,7 @@
 #include "tuff/simulation/block_entity_tick_pass.hpp"
 #include "tuff/simulation/containers/brewing_core.hpp"
 #include "tuff/simulation/containers/container_inventory.hpp"
+#include "tuff/simulation/containers/hopper_core.hpp"
 #include "tuff/simulation/fluid_env_pack.hpp"
 #include "tuff/world/item/potion_registry.hpp"
 #include "tuff/simulation/scheduled_dispatch.hpp"
@@ -186,6 +187,15 @@ struct Stand : sim::ContainerInventory {
 };
 
 void testContainerTicker() {
+  sim::ContainerInventory chest(sim::ContainerKind::Chest, 2);
+  chest.setItem(0, ItemStack(Items::STONE, 62));
+  const auto left = sim::insertFromFace(chest, ItemStack(Items::STONE, 70),
+                                        Direction::West);
+  assert(left.count == 4 && chest.isInventoryFull());
+  assert(chest.singleComparatorSignal() == 15);
+  assert(chest.removeItem(0, 1).count == 1);
+  assert(!chest.isInventoryFull() && chest.singleComparatorSignal() == 14);
+
   SparseHost host;
   const Pos p{4, 2, 1};
   host.setBlock(p, Blocks::BREWING_STAND.defaultState(), 3);
@@ -197,9 +207,13 @@ void testContainerTicker() {
       return ready;
     });
   };
-  stand->setItem(0, makePotionStack("minecraft:potion", "water"));
-  stand->setItem(3, ItemStack(Items::NETHER_WART, 1));
-  stand->setItem(4, ItemStack(Items::BLAZE_POWDER, 1));
+  const auto water = makePotionStack("minecraft:potion", "water");
+  assert(!sim::insertFromFace(*stand, water, Direction::Up).empty());
+  assert(sim::insertFromFace(*stand, water, Direction::East).empty());
+  assert(sim::insertFromFace(*stand, ItemStack(Items::NETHER_WART),
+                             Direction::Up).empty());
+  assert(sim::insertFromFace(*stand, ItemStack(Items::BLAZE_POWDER),
+                             Direction::North).empty());
   assert(!step(false) && !sim::invalidTicker(entry) && stand->changes == 0);
   assert(step() && stand->fuel == 19 && stand->brewTime == 400);
   assert(host.getBlock(p).getView("has_bottle_0") == "true");
