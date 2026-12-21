@@ -9,7 +9,9 @@
 #include "tuff/simulation/blocks/dripstone_core.hpp"
 #include "tuff/simulation/collision_kernel.hpp"
 #include "tuff/simulation/containers/hopper_core.hpp"
+#include "tuff/simulation/entity_damage.hpp"
 #include "tuff/simulation/entity_spatial_index.hpp"
+#include "tuff/simulation/explosion_exposure.hpp"
 #include "tuff/simulation/entity_tick_list.hpp"
 #include "tuff/simulation/explosion_kernel.hpp"
 #include "tuff/simulation/fluid/fluid_flow_core.hpp"
@@ -245,6 +247,7 @@ struct GridEntity {
   ItemStack itemStack{};
   int pickupDelay = 0;
   int itemAge = 0;
+  int itemHealth = 5;
   bool noPhysics = false;
 
   // Minecart fields
@@ -385,13 +388,6 @@ struct GridEntity {
     if (movement.lengthSqr() == 0.0)
       return movement;
     const Aabb expanded = box.expandTowards(movement);
-    const int minX = static_cast<int>(std::floor(expanded.minX - 1.0e-7)) - 1;
-    const int maxX = static_cast<int>(std::floor(expanded.maxX + 1.0e-7)) + 1;
-    const int minY = static_cast<int>(std::floor(expanded.minY - 1.0e-7)) - 1;
-    const int maxY = static_cast<int>(std::floor(expanded.maxY + 1.0e-7)) + 1;
-    const int minZ = static_cast<int>(std::floor(expanded.minZ - 1.0e-7)) - 1;
-    const int maxZ = static_cast<int>(std::floor(expanded.maxZ + 1.0e-7)) + 1;
-
     std::array<ShapeBox, 32> stackShapes{};
     std::size_t stackCount = 0;
     std::vector<ShapeBox> heapShapes;
@@ -406,31 +402,13 @@ struct GridEntity {
         heapShapes.push_back(wb);
       }
     };
-    for (int x = minX; x <= maxX; ++x) {
-      for (int z = minZ; z <= maxZ; ++z) {
-        for (int y = minY; y <= maxY; ++y) {
-          const Pos bp{x, y, z};
-          const BlockState s = world.getBlock(bp);
-          if (s.isAir())
-            continue;
-          if (s.is(Blocks::MOVING_PISTON)) {
-            const VoxelShape dyn = movingPistonCollisionShapeT(world, bp);
-            for (const ShapeBox &sb : dyn) {
-              const ShapeBox wb = toWorldShapeBox(bp, sb);
-              if (shapeIntersectsAabb(wb, expanded))
-                pushShape(wb);
-            }
-          } else {
-            const VoxelShape &vs = collisionShape(s);
-            for (const ShapeBox &sb : vs) {
-              const ShapeBox wb = toWorldShapeBox(bp, sb);
-              if (shapeIntersectsAabb(wb, expanded))
-                pushShape(wb);
-            }
-          }
-        }
-      }
-    }
+    visitBlockCollisionBoxes(
+        world, expanded, 0.0,
+        [&](double x0, double y0, double z0, double x1, double y1, double z1) {
+          pushShape({x0, y0, z0, x1, y1, z1});
+          return true;
+        },
+        true);
     if (stackCount == 0 && heapShapes.empty())
       return movement;
     const std::span<const ShapeBox> colliders =
@@ -658,29 +636,7 @@ struct GridEntity {
 
   template <class W>
   bool hasBlockCollision(const W &world, const Aabb &box) const {
-    const int minX = static_cast<int>(std::floor(box.minX - 1.0e-7)) - 1;
-    const int maxX = static_cast<int>(std::floor(box.maxX + 1.0e-7)) + 1;
-    const int minY = static_cast<int>(std::floor(box.minY - 1.0e-7)) - 1;
-    const int maxY = static_cast<int>(std::floor(box.maxY + 1.0e-7)) + 1;
-    const int minZ = static_cast<int>(std::floor(box.minZ - 1.0e-7)) - 1;
-    const int maxZ = static_cast<int>(std::floor(box.maxZ + 1.0e-7)) + 1;
-    for (int x = minX; x <= maxX; ++x) {
-      for (int z = minZ; z <= maxZ; ++z) {
-        for (int y = minY; y <= maxY; ++y) {
-          const Pos bp{x, y, z};
-          const BlockState s = world.getBlock(bp);
-          if (s.isAir())
-            continue;
-          const VoxelShape &vs = collisionShape(s);
-          for (const ShapeBox &sb : vs) {
-            const ShapeBox wb = toWorldShapeBox(bp, sb);
-            if (shapeIntersectsAabb(wb, box))
-              return true;
-          }
-        }
-      }
-    }
-    return false;
+    return tuff::hasBlockCollision(world, box, true);
   }
 
   template <class W> void pushOutOfBlocks(const W &world) {
@@ -985,83 +941,62 @@ inline void explodeGridT(W &world, GridEntity *source, Vec3 center,
       (void)world.random.nextFloat();
   }
 
-  // 2. 实体击飞（ServerExplosion.hurtEntities）
-  const double doubleRadius = static_cast<double>(radius) * 2.0;
-  const Aabb area{std::floor(center.x - doubleRadius - 1.0),
-                  std::floor(center.y - doubleRadius - 1.0),
-                  std::floor(center.z - doubleRadius - 1.0),
-                  std::floor(center.x + doubleRadius + 1.0) + 1.0,
-                  std::floor(center.y + doubleRadius + 1.0) + 1.0,
-                  std::floor(center.z + doubleRadius + 1.0) + 1.0};
-  auto hasBlockOcclusion = [&](const Vec3 &from, const Vec3 &to) -> bool {
-    const Vec3 delta = to - from;
-    const double len = delta.length();
-    if (len < 1.0e-7)
-      return false;
-    const int steps = std::max(1, static_cast<int>(std::ceil(len * 4.0)));
-    for (int s = 1; s < steps; ++s) {
-      const double t = static_cast<double>(s) / static_cast<double>(steps);
-      const Vec3 pt = from + delta * t;
-      const Pos bp{static_cast<int>(std::floor(pt.x)),
-                   static_cast<int>(std::floor(pt.y)),
-                   static_cast<int>(std::floor(pt.z))};
-      const BlockState st = world.getBlock(bp);
-      if (st.isAir())
-        continue;
-      const VoxelShape &vs = collisionShape(st);
-      if (vs.empty())
-        continue;
-      for (const ShapeBox &sb : vs) {
-        const ShapeBox a = GridEntity::toWorldShapeBox(bp, sb);
-        if (pt.x >= a.x0 && pt.x <= a.x1 && pt.y >= a.y0 && pt.y <= a.y1 &&
-            pt.z >= a.z0 && pt.z <= a.z1) {
-          return true;
+  // Entity exposure can extend beyond the block destruction radius. Only
+  // skip clipping if the entire sample box lies inside the scanned air box.
+  auto exposureAt = [&](const GridEntity &entity) {
+    const explosion::ExposureSamples samples(entity.boundingBox());
+    const auto &bb = samples.bb;
+    if (allAir && bb.minX > rMinX && bb.minY > rMinY && bb.minZ > rMinZ &&
+        bb.maxX + samples.xOffset < rMaxX + 1.0 && bb.maxY < rMaxY + 1.0 &&
+        bb.maxZ + samples.zOffset < rMaxZ + 1.0)
+      return 1.0;
+    VoxelShape scratch;
+    return samples.visibleFraction([&](Vec3 from) {
+      return explosion::traverseSegment(from, center, [&](int x, int y, int z) {
+        const Pos p{x, y, z};
+        const auto id = world.blockStateIdAt(p);
+        if (id == 0)
+          return false;
+        for (const auto &part : world.collisionShapeAt(p, id, scratch)) {
+          if (rayBox(from, center, GridEntity::toWorldShapeBox(p, part)))
+            return true;
         }
+        return false;
+      });
+    });
+  };
+  auto affect = [&](GridEntity *entity, double dist, double diameter) {
+    const auto impact = explosion::entityImpact(dist, exposureAt(*entity), diameter);
+    auto drop = [&](const ItemStack &stack, int delay) {
+      const Vec3 motion{world.random.nextDouble() * 0.2 - 0.1, 0.2,
+                        world.random.nextDouble() * 0.2 - 0.1};
+      world.spawnItemEntity(entity->position, stack, motion, delay);
+    };
+    if (entity->isMinecart() && sim::applyVehicleDamage(*entity, impact.damage)) {
+      if (world.rules.entityDrops)
+        drop(ItemStack(Items::MINECART), 10);
+      entity->discard();
+    } else if (entity->isItemEntity() &&
+               sim::canDamageItem(entity->itemStack, sim::matchesExplosionDamage)) {
+      entity->itemHealth =
+          sim::itemHealthAfterDamage(entity->itemHealth, impact.damage);
+      if (entity->itemHealth <= 0) {
+        sim::spillDestroyedItem(entity->itemStack, [&](const ItemStack &inner) {
+          drop(inner, 0);
+        });
+        entity->discard();
       }
     }
-    return false;
-  };
-  for (GridEntity *entity : world.entitiesIn(area)) {
-    if (!entity || entity == source || entity->isRemoved())
-      continue;
-    const double dist = std::sqrt(entity->distanceToSqr(center)) / doubleRadius;
-    if (dist > 1.0)
-      continue;
-    const Vec3 origin = (entity->kind == GridEntityKind::PrimedTnt)
+    if (entity->removed) {
+      world.markEntityRemoved();
+      return;
+    }
+    const Vec3 origin = entity->kind == GridEntityKind::PrimedTnt
                             ? entity->position
                             : entity->eyePosition();
-    const Vec3 dir = (origin - center).normalize();
-    double exposure = 1.0;
-    if (!allAir) {
-      const Aabb box = entity->boundingBox();
-      const double stepX = 1.0 / ((box.maxX - box.minX) * 2.0 + 1.0);
-      const double stepY = 1.0 / ((box.maxY - box.minY) * 2.0 + 1.0);
-      const double stepZ = 1.0 / ((box.maxZ - box.minZ) * 2.0 + 1.0);
-      const double offX = (1.0 - std::floor(1.0 / stepX) * stepX) / 2.0;
-      const double offZ = (1.0 - std::floor(1.0 / stepZ) * stepZ) / 2.0;
-      if (stepX >= 0.0 && stepY >= 0.0 && stepZ >= 0.0) {
-        int hits = 0, total = 0;
-        for (double fx = 0.0; fx <= 1.0; fx += stepX) {
-          for (double fy = 0.0; fy <= 1.0; fy += stepY) {
-            for (double fz = 0.0; fz <= 1.0; fz += stepZ) {
-              const Vec3 sample{
-                  box.minX + (box.maxX - box.minX) * fx + offX,
-                  box.minY + (box.maxY - box.minY) * fy,
-                  box.minZ + (box.maxZ - box.minZ) * fz + offZ};
-              if (!hasBlockOcclusion(sample, center))
-                ++hits;
-              ++total;
-            }
-          }
-        }
-        exposure = total > 0 ? static_cast<double>(hits) / total : 0.0;
-      } else {
-        exposure = 0.0;
-      }
-    }
-    const double knockbackPower = (1.0 - dist) * exposure;
-    entity->push(dir * knockbackPower);
-  }
+    entity->push((origin - center).normalize() * impact.power);
+  };
+  explosion::visitTargets(world, source, center, radius, affect);
 
   // 3. 方块破坏与 TNT 连锁引爆（ServerExplosion.interactWithBlocks）
   if (!toBlow.empty()) {

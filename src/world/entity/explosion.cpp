@@ -1,4 +1,5 @@
 #include "tuff/simulation/explosion_kernel.hpp"
+#include "tuff/simulation/explosion_exposure.hpp"
 #include "tuff/world/entity/vehicles.hpp"
 #include "tuff/world/entity/projectile/fireballs.hpp"
 #include "tuff/world/entity/item/primed_tnt.hpp"
@@ -565,13 +566,6 @@ bool clipWithCache(World &world, Vec3 from, Vec3 to,
   const double invX = smallX ? 0.0 : 1.0 / rawX;
   const double invY = smallY ? 0.0 : 1.0 / rawY;
   const double invZ = smallZ ? 0.0 : 1.0 / rawZ;
-  const double fromX = from.x - rawX * 1.0e-7;
-  const double fromY = from.y - rawY * 1.0e-7;
-  const double fromZ = from.z - rawZ * 1.0e-7;
-  const double toX = to.x + rawX * 1.0e-7;
-  const double toY = to.y + rawY * 1.0e-7;
-  const double toZ = to.z + rawZ * 1.0e-7;
-
   const auto hits = [&](int x, int y, int z) -> bool {
     if (grid2b && grid2b->contains(x, y, z)) {
       const std::uint8_t code = grid2b->get(x, y, z);
@@ -604,64 +598,17 @@ bool clipWithCache(World &world, Vec3 from, Vec3 to,
     return hitComplexCell(world, from, to, {x, y, z}, stateId, context);
   };
 
-  int cellX = floorToInt(fromX);
-  int cellY = floorToInt(fromY);
-  int cellZ = floorToInt(fromZ);
-  if (hits(cellX, cellY, cellZ))
-    return true;
-
-  const double dx = toX - fromX;
-  const double dy = toY - fromY;
-  const double dz = toZ - fromZ;
-  const int stepX = dx == 0.0 ? 0 : (dx > 0.0 ? 1 : -1);
-  const int stepY = dy == 0.0 ? 0 : (dy > 0.0 ? 1 : -1);
-  const int stepZ = dz == 0.0 ? 0 : (dz > 0.0 ? 1 : -1);
-  const double deltaX =
-      stepX == 0 ? std::numeric_limits<double>::max() : stepX / dx;
-  const double deltaY =
-      stepY == 0 ? std::numeric_limits<double>::max() : stepY / dy;
-  const double deltaZ =
-      stepZ == 0 ? std::numeric_limits<double>::max() : stepZ / dz;
-  const double fracX = fromX - std::floor(fromX);
-  const double fracY = fromY - std::floor(fromY);
-  const double fracZ = fromZ - std::floor(fromZ);
-  double nextX = deltaX * (stepX > 0 ? 1.0 - fracX : fracX);
-  double nextY = deltaY * (stepY > 0 ? 1.0 - fracY : fracY);
-  double nextZ = deltaZ * (stepZ > 0 ? 1.0 - fracZ : fracZ);
-
-  while (nextX <= 1.0 || nextY <= 1.0 || nextZ <= 1.0) {
-    if (nextX < nextY) {
-      if (nextX < nextZ) {
-        cellX += stepX;
-        nextX += deltaX;
-      } else {
-        cellZ += stepZ;
-        nextZ += deltaZ;
-      }
-    } else if (nextY < nextZ) {
-      cellY += stepY;
-      nextY += deltaY;
-    } else {
-      cellZ += stepZ;
-      nextZ += deltaZ;
-    }
-    if (hits(cellX, cellY, cellZ))
-      return true;
-  }
-  return false;
+  return explosion::traverseSegment(from, to, hits);
 }
 template <int NX, int NY, int NZ>
 double seenPercent(World &world, Vec3 center, Entity &entity,
                    const LocalSectionCache<NX, NY, NZ> &cache,
                    const Explosion2BitCache *grid2b) {
-  Aabb bb = entity.boundingBox();
-  double xs = 1.0 / ((bb.maxX - bb.minX) * 2.0 + 1.0);
-  double ys = 1.0 / ((bb.maxY - bb.minY) * 2.0 + 1.0);
-  double zs = 1.0 / ((bb.maxZ - bb.minZ) * 2.0 + 1.0);
-  double xOffset = (1.0 - std::floor(1.0 / xs) * xs) / 2.0;
-  double zOffset = (1.0 - std::floor(1.0 / zs) * zs) / 2.0;
-  if (xs < 0 || ys < 0 || zs < 0)
-    return 0;
+  const explosion::ExposureSamples samples(entity.boundingBox());
+  if (!samples.valid())
+    return 0.0;
+  const auto &bb = samples.bb;
+  const double xOffset = samples.xOffset, zOffset = samples.zOffset;
   const int bx0 = floorToInt(std::min(center.x, bb.minX + xOffset) - 1.0e-4);
   const int by0 = floorToInt(std::min(center.y, bb.minY) - 1.0e-4);
   const int bz0 = floorToInt(std::min(center.z, bb.minZ + zOffset) - 1.0e-4);
@@ -677,18 +624,9 @@ double seenPercent(World &world, Vec3 center, Entity &entity,
   // contextual blocks (e.g. PowderSnow for leather-boots vs barefoot) match
   // Vanilla exposure while ordinary blocks retain cached static shapes.
   const CollisionContext context = CollisionContext::of(&entity);
-  int hits = 0, count = 0;
-  for (double xx = 0; xx <= 1.0; xx += xs)
-    for (double yy = 0; yy <= 1.0; yy += ys)
-      for (double zz = 0; zz <= 1.0; zz += zs) {
-        Vec3 from{bb.minX + xx * (bb.maxX - bb.minX) + xOffset,
-                  bb.minY + yy * (bb.maxY - bb.minY),
-                  bb.minZ + zz * (bb.maxZ - bb.minZ) + zOffset};
-        if (!clipWithCache(world, from, center, cache, grid2b, context))
-          ++hits;
-        ++count;
-      }
-  return count ? static_cast<double>(hits) / count : 0;
+  return samples.visibleFraction([&](Vec3 from) {
+    return clipWithCache(world, from, center, cache, grid2b, context);
+  });
 }
 struct ExplosionStack {
   Pos pos;
@@ -1100,63 +1038,41 @@ ExplosionResult World::explode(
       stats.candidates += toBlow.size();
     }
     // ServerExplosion.hurtEntities.
-    if (radius >= 1.0e-5f) {
-      const double doubleRadius = radius * 2.0;
-      const double maxDistSqrGuard = doubleRadius * doubleRadius * (1.0 + 1.0e-12);
-      Aabb area{std::floor(center.x - doubleRadius - 1.0),
-                std::floor(center.y - doubleRadius - 1.0),
-                std::floor(center.z - doubleRadius - 1.0),
-                std::floor(center.x + doubleRadius + 1.0) + 1.0,
-                std::floor(center.y + doubleRadius + 1.0) + 1.0,
-                std::floor(center.z + doubleRadius + 1.0) + 1.0};
-      auto candidates = entitiesIn(area);
-      for (Entity *entity : candidates) {
-        if (!entity || entity == source || entity->isRemoved())
-          continue;
-        const double distSqr = entity->distanceToSqr(center);
-        if (distSqr > maxDistSqrGuard)
-          continue;
-        const double dist = std::sqrt(distSqr) / doubleRadius;
-        if (dist > 1.0 ||
-            entity->ignoreExplosion(*this, effectiveInteraction,
-                                    indirectSource)) {
-          continue;
-        }
-        Vec3 origin = dynamic_cast<PrimedTnt *>(entity)
-                          ? entity->position
-                          : entity->eyePosition();
-        Vec3 direction = (origin - center).normalize();
-        double exposure =
-            seenPercent(*this, center, *entity, sectionCache, grid2bPtr);
-        double power = (1.0 - dist) * exposure;
-        float damage =
-            static_cast<float>((power * power + power) / 2.0 * 7.0 * doubleRadius +
-                               1.0);
-        entity->hurtServer(*this, effectiveDamageSource, damage);
-        if (entity->isRemoved())
-          continue;
-        double knockbackPower = (1.0 - dist) * exposure;
-        if (const auto *living = dynamic_cast<const LivingEntity *>(entity)) {
-          const double res = std::clamp(
-              living->attributeValue(AttributeId::ExplosionKnockbackResistance),
-              0.0, 1.0);
-          knockbackPower *= (1.0 - res);
-        }
-        const Vec3 knockback = direction * knockbackPower;
-        entity->push(knockback);
-        if (hasTag(entity->typeName(), EntityTypeTag::RedirectableProjectile)) {
-          if (auto *proj = dynamic_cast<Projectile *>(entity)) {
-            if (effectiveDamageSource.causingEntity != nullptr)
-              proj->setOwner(effectiveDamageSource.causingEntity);
-          }
-        } else if (const auto *sp =
-                       dynamic_cast<const ServerPlayer *>(entity)) {
-          if (!sp->isSpectator() && (!sp->creative || !sp->flying))
-            result.hitPlayers.push_back({sp->id, knockback});
-        }
-        entity->onExplosionHit(*this, source);
+    auto affect = [&](Entity *entity, double dist, double diameter) {
+      if (entity->ignoreExplosion(*this, effectiveInteraction, indirectSource))
+        return;
+      Vec3 origin = dynamic_cast<PrimedTnt *>(entity)
+                        ? entity->position
+                        : entity->eyePosition();
+      Vec3 direction = (origin - center).normalize();
+      double exposure =
+          seenPercent(*this, center, *entity, sectionCache, grid2bPtr);
+      const auto impact = explosion::entityImpact(dist, exposure, diameter);
+      entity->hurtServer(*this, effectiveDamageSource, impact.damage);
+      if (entity->isRemoved())
+        return;
+      double knockbackPower = impact.power;
+      if (const auto *living = dynamic_cast<const LivingEntity *>(entity)) {
+        const double res = std::clamp(
+            living->attributeValue(AttributeId::ExplosionKnockbackResistance),
+            0.0, 1.0);
+        knockbackPower *= (1.0 - res);
       }
-    }
+      const Vec3 knockback = direction * knockbackPower;
+      entity->push(knockback);
+      if (hasTag(entity->typeName(), EntityTypeTag::RedirectableProjectile)) {
+        if (auto *proj = dynamic_cast<Projectile *>(entity)) {
+          if (effectiveDamageSource.causingEntity != nullptr)
+            proj->setOwner(effectiveDamageSource.causingEntity);
+        }
+      } else if (const auto *sp =
+                     dynamic_cast<const ServerPlayer *>(entity)) {
+        if (!sp->isSpectator() && (!sp->creative || !sp->flying))
+          result.hitPlayers.push_back({sp->id, knockback});
+      }
+      entity->onExplosionHit(*this, source);
+    };
+    explosion::visitTargets(*this, source, center, radius, affect);
   }
   // ServerExplosion.interactWithBlocks.
   // Deduplicate first, then shuffle with world.random matching Util.shuffle(toBlow, random).
@@ -1398,12 +1314,7 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
       const double doubleRadius = static_cast<double>(radius) * 2.0;
       const double maxDistSqrGuard =
           doubleRadius * doubleRadius * (1.0 + 1.0e-12);
-      const Aabb area{std::floor(center.x - doubleRadius - 1.0),
-                      std::floor(center.y - doubleRadius - 1.0),
-                      std::floor(center.z - doubleRadius - 1.0),
-                      std::floor(center.x + doubleRadius + 1.0) + 1.0,
-                      std::floor(center.y + doubleRadius + 1.0) + 1.0,
-                      std::floor(center.z + doubleRadius + 1.0) + 1.0};
+      const Aabb area = explosion::entitySearchBox(center, doubleRadius);
       for (Entity *entity : entitiesIn(area)) {
         if (!entity || entity == source || entity->isRemoved() ||
             entity->ignoreExplosion(*this, ExplosionInteraction::Trigger,

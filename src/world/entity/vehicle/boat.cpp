@@ -1,4 +1,5 @@
 #include "world/entity/internal.hpp"
+#include "tuff/simulation/entity_damage.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/world/entity/mob_base.hpp"
@@ -161,10 +162,7 @@ void VehicleEntity::onDestroyDrop(World &world) {
 bool VehicleEntity::hurt(World &world, DamageKind, float amount) {
   if (isRemoved())
     return true;
-  hurtDir = -hurtDir;
-  hurtTime = 10;
-  damage += amount * 10.0f;
-  if (damage > 40.0f) {
+  if (sim::applyVehicleDamage(*this, amount)) {
     ejectPassengers();
     onDestroyDrop(world);
     discard();

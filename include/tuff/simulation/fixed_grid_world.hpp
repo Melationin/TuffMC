@@ -1121,30 +1121,24 @@ public:
     }
   }
 
-  [[nodiscard]] bool noCollision(const Aabb &box) const {
-    const int minX = static_cast<int>(std::floor(box.minX - 1.0e-7)) - 1;
-    const int maxX = static_cast<int>(std::floor(box.maxX + 1.0e-7)) + 1;
-    const int minY = static_cast<int>(std::floor(box.minY - 1.0e-7)) - 1;
-    const int maxY = static_cast<int>(std::floor(box.maxY + 1.0e-7)) + 1;
-    const int minZ = static_cast<int>(std::floor(box.minZ - 1.0e-7)) - 1;
-    const int maxZ = static_cast<int>(std::floor(box.maxZ + 1.0e-7)) + 1;
-    for (int x = minX; x <= maxX; ++x) {
-      for (int z = minZ; z <= maxZ; ++z) {
-        for (int y = minY; y <= maxY; ++y) {
-          const Pos bp{x, y, z};
-          const BlockState s = getBlock(bp);
-          if (s.isAir())
-            continue;
-          const VoxelShape &vs = collisionShape(s);
-          for (const ShapeBox &sb : vs) {
-            const ShapeBox wb = GridEntity::toWorldShapeBox(bp, sb);
-            if (GridEntity::shapeIntersectsAabb(wb, box))
-              return false;
-          }
-        }
-      }
+  // BlockCollisionReader. Static shapes live in the registry. Moving pistons
+  // use the caller's scratch space since their shape can change within a tick.
+  [[nodiscard]] BlockState::Id blockStateIdAt(Pos p) const noexcept {
+    return inBounds(p) ? cells_[cellIndex(p)] : airState().id();
+  }
+
+  [[nodiscard]] const VoxelShape &collisionShapeAt(
+      Pos p, BlockState::Id id, VoxelShape &scratch) const {
+    const auto state = BlockState::fromId(id);
+    if (state.is(Blocks::MOVING_PISTON)) {
+      scratch = movingPistonCollisionShapeT(*this, p);
+      return scratch;
     }
-    return true;
+    return collisionShape(state);
+  }
+
+  [[nodiscard]] bool noCollision(const Aabb &box) const {
+    return !tuff::hasBlockCollision(*this, box, true);
   }
 
   [[nodiscard]] std::size_t gridEntityCount() const noexcept {
@@ -1693,6 +1687,7 @@ public:
     bool doFireTick = true;
     bool waterSourceConversion = true;
     bool lavaSourceConversion = false;
+    bool entityDrops = true;
   } rules;
   GridRandom random;
   std::optional<Direction> pistonNoClip;

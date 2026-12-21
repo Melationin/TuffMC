@@ -3,7 +3,7 @@
 #include "tuff/simulation/simple_entity_kernels.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
-#include "tuff/world/item/bundle.hpp"
+#include "tuff/simulation/entity_damage.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
@@ -191,53 +191,10 @@ bool damageSourceMatchesResistanceEntry(const DamageSource &source,
   return false;
 }
 
-// Matches ItemStack.canBeHurtBy (ItemStack.java:1105-1108) and built-in
-// DataComponents.DAMAGE_RESISTANT defaults (fireResistant items & Items.NETHER_STAR).
 bool itemStackCanBeHurtBy(const ItemStack &stack, const DamageSource &source) {
-  if (stack.empty())
-    return false;
-  if (stack.components) {
-    if (stack.components->isComponentRemoved("minecraft:damage_resistant"))
-      return true;
-    if (const nbt::Tag *dr =
-            stack.components->getExtra(ComponentId::DamageResistant);
-        dr && dr->isCompound()) {
-      if (const nbt::Tag *types = dr->get("types")) {
-        if (types->isString())
-          return !damageSourceMatchesResistanceEntry(source,
-                                                     types->asStringView());
-        if (types->isList()) {
-          for (const nbt::Tag &entry : types->asList()) {
-            if (entry.isString() &&
-                damageSourceMatchesResistanceEntry(source,
-                                                   entry.asStringView()))
-              return false;
-          }
-          return true;
-        }
-      }
-      return true;
-    }
-  }
-  const Item *it = stack.item();
-  if (!it)
-    return true;
-  if (it->fireResistant() &&
-      damageSourceMatchesResistanceEntry(source, "#minecraft:is_fire"))
-    return false;
-  if (it == &Items::NETHER_STAR &&
-      damageSourceMatchesResistanceEntry(source, "#minecraft:is_explosion"))
-    return false;
-  return true;
-}
-
-void onContainerDestroyed(World &world, Vec3 pos,
-                          const std::vector<ItemStack> &contents) {
-  for (const ItemStack &inner : contents) {
-    if (inner.empty())
-      continue;
-    world.addEntity(std::make_shared<ItemEntity>(world, pos, inner));
-  }
+  return sim::canDamageItem(stack, [&](std::string_view entry) {
+    return damageSourceMatchesResistanceEntry(source, entry);
+  });
 }
 
 } // namespace
@@ -282,33 +239,13 @@ bool ItemEntity::hurtServer(World &world, const DamageSource &source,
   if (!itemStackCanBeHurtBy(item, source))
     return false;
   hurtMarked = true;
-  health = static_cast<int>(health - damage);
+  health = sim::itemHealthAfterDamage(health, damage);
   world.gameEvent(GameEventId::EntityDamage, position,
                   GameEventContext::of(source.causingEntity));
   if (health <= 0) {
-    if (item.components) {
-      const bool isBlockItem =
-          item.item() != nullptr && item.item()->primaryBlock() != nullptr;
-      if (const auto *bc = isBundleItem(item)
-                               ? item.components->get<ComponentId::BundleContents>()
-                               : nullptr;
-          bc && !bc->empty()) {
-        std::vector<ItemStack> contents = *bc;
-        ItemComponentData cleared = *item.components;
-        cleared.clear(ComponentId::BundleContents);
-        item = withItemComponents(std::move(item), std::move(cleared));
-        onContainerDestroyed(world, position, contents);
-      } else if (const auto *ci = isBlockItem
-                                      ? item.components->get<ComponentId::Container>()
-                                      : nullptr;
-                 ci && !ci->empty()) {
-        std::vector<ItemStack> contents = *ci;
-        ItemComponentData cleared = *item.components;
-        cleared.clear(ComponentId::Container);
-        item = withItemComponents(std::move(item), std::move(cleared));
-        onContainerDestroyed(world, position, contents);
-      }
-    }
+    sim::spillDestroyedItem(item, [&](const ItemStack &inner) {
+      world.addEntity(std::make_shared<ItemEntity>(world, position, inner));
+    });
     discard();
   }
   return true;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tuff/core/geometry.hpp"
+#include "tuff/world/fluid/fluid.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -51,9 +52,9 @@ inline double airStepEstimate(float radius) noexcept {
   return std::floor((static_cast<double>(radius) * 1.300001) / 0.22500001);
 }
 
-template <class State>
-inline bool hasFluid(const State &state) {
-  return isLiquidBlock(state) || waterloggedOf(state);
+inline bool hasFluid(const BlockState &state) noexcept {
+  // Includes inherent source water in kelp, seagrass and bubble columns.
+  return blockStateHasFluid(state.id());
 }
 
 template <class State>

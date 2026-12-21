@@ -2066,6 +2066,7 @@ void testScenario18ExplosionResistanceParity() {
   const Pos dry{0, 15, 0}, wet{-2, 15, 0};
   const Pos shielded{-3, 15, 0}, exposed{-1, 15, -2};
   const Pos above{-1, 16, 0}, resistant{-1, 15, 1};
+  const Pos aquatic{-1, 14, 0};
   const auto slab = Blocks::OAK_SLAB.defaultState();
   const auto waterlogged = slab.with("waterlogged", "true");
   const auto glass = Blocks::GLASS.defaultState();
@@ -2087,6 +2088,10 @@ void testScenario18ExplosionResistanceParity() {
   place(exposed, glass);
   place(above, glass);
   place(resistant, obsidian);
+  // Kelp carries source water without a waterlogged property.
+  const auto kelp = Blocks::KELP.defaultState();
+  h.world.rawSetBlock(aquatic, kelp);
+  h.grid.rawSetBlock(aquatic, kelp);
 
   // Even the weakest near-axis rays reach exposed glass two cells away.
   // Every ray to the equally distant shielded glass crosses the wet slab.
@@ -2100,6 +2105,7 @@ void testScenario18ExplosionResistanceParity() {
   expect(exposed, air);
   expect(above, air);
   expect(resistant, obsidian);
+  expect(aquatic, kelp);
 }
 
 void testScenario19MinecartMotion() {
@@ -2150,6 +2156,73 @@ void testScenario19MinecartMotion() {
   check(Blocks::WATER.defaultState(), start, {0.5, 0, 0}, 1, -0.3, 0.19);
 }
 
+void testScenario20ExplosionEntityEffects() {
+  using Harness = DualWorldHarness<32, 32>;
+  auto check = [](bool shielded) {
+    Harness h(0, 32, -16, -16, {{-3, 4, -3}, {4, 10, 3}},
+              1000000, true, true, true, true, true);
+    const Vec3 center{0.5, 5.5, 0.5}, pos{0.5, 7.5, 0.5};
+    if (shielded) {
+      // A single carpet is thinner than the former quarter-block probes.
+      const auto carpet = Blocks::WHITE_CARPET.defaultState();
+      h.world.rawSetBlock({0, 6, 0}, carpet);
+      h.grid.rawSetBlock({0, 6, 0}, carpet);
+    }
+    auto item = std::make_shared<ItemEntity>(h.world, pos, itemStack(Items::STONE), Vec3{});
+    auto star = std::make_shared<ItemEntity>(h.world, pos, itemStack(Items::NETHER_STAR), Vec3{});
+    auto cart = std::make_shared<Minecart>(h.world, pos);
+    h.world.addEntity(item);
+    h.world.addEntity(star);
+    h.world.addEntity(cart);
+    auto *gItem = h.grid.spawnItemEntity(pos, itemStack(Items::STONE));
+    auto *gStar = h.grid.spawnItemEntity(pos, itemStack(Items::NETHER_STAR));
+    auto *gCart = h.grid.addGridEntity(GridEntity::makeMinecart(pos));
+    h.world.explode(nullptr, center, 4.0f, false, nullptr, ExplosionInteraction::Tnt);
+    h.grid.explodeGrid(nullptr, center, 4.0f);
+    assert(star->health == 5 && !star->isRemoved());
+    assert(std::abs(star->deltaMovement.y - (shielded ? 0.0 : 0.75)) < 1e-8);
+    assert(!gStar->removed);
+    assert((star->deltaMovement - gStar->deltaMovement).lengthSqr() < 1e-14);
+    assert(item->isRemoved() == !shielded);
+    assert(gItem->removed == item->isRemoved());
+    assert(gItem->itemHealth == item->health);
+    assert(gStar->itemHealth == star->health);
+    assert(cart->isRemoved() == !shielded);
+    assert(gCart->removed == cart->isRemoved());
+    assert(gCart->damage == cart->damage && gCart->hurtTime == cart->hurtTime);
+    assert(gCart->hurtDir == cart->hurtDir);
+    if (shielded) {
+      assert(item->health == 4 && cart->damage == 10.0f);
+      assert(gItem->deltaMovement.lengthSqr() == 0.0);
+    } else {
+      int drops = 0;
+      for (auto *e : h.grid.entitiesIn({-3, 4, -3, 4, 10, 3}))
+        if (e->isItemEntity() && e->itemStack.is(Items::MINECART))
+          ++drops;
+      assert(drops == 1);
+    }
+  };
+  check(true);
+  check(false);
+
+  // A bottom slab blocks only the lower layer of the item's samples.
+  Harness h(0, 32, -16, -16, {{-3, 4, -3}, {4, 10, 3}},
+            1000000, true, true, true, true, true);
+  const Vec3 center{-1.5, 6.5, 0.5}, pos{1.5, 6.45, 0.5};
+  const auto slab = Blocks::OAK_SLAB.defaultState().with("type", "bottom");
+  h.world.rawSetBlock({0, 6, 0}, slab);
+  h.grid.rawSetBlock({0, 6, 0}, slab);
+  const auto stack = itemStack(Items::NETHER_STAR);
+  auto star = std::make_shared<ItemEntity>(h.world, pos, stack, Vec3{});
+  h.world.addEntity(star);
+  auto *gridStar = h.grid.spawnItemEntity(pos, stack);
+  h.world.explode(nullptr, center, 4.0f, false, nullptr, ExplosionInteraction::Tnt);
+  h.grid.explodeGrid(nullptr, center, 4.0f);
+  const double expected = 0.5 * (1 - std::sqrt((pos - center).lengthSqr()) / 8);
+  assert(std::abs(star->deltaMovement.lengthSqr() - expected * expected) < 1e-9);
+  assert((star->deltaMovement - gridStar->deltaMovement).lengthSqr() < 1e-14);
+}
+
 } // namespace
 
 int main() {
@@ -2172,6 +2245,7 @@ int main() {
   testScenario17HopperSuperSmelterParity();
   testScenario18ExplosionResistanceParity();
   testScenario19MinecartMotion();
+  testScenario20ExplosionEntityEffects();
   runThroughputDiagnostic();
   std::cout << "fixed_grid_differential_test passed\n";
   return 0;

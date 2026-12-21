@@ -546,6 +546,78 @@ void testWorldEaterPackStandalonePistonRailMinecartTnt() {
   assert(world.gridEntityCount() == 2); // minecart + primed TNT
 }
 
+static_assert(BlockCollisionReader<FixedGridWorld<16, 16>>);
+
+void testGridExplosionDropsAndResistance() {
+  FixedGridWorld<16, 16> grid(0, 16);
+  const Vec3 center{8.5, 8.5, 8.5}, pos{9.5, 8.5, 8.5};
+  grid.rules.entityDrops = false;
+  auto *cart = grid.addGridEntity(GridEntity::makeMinecart(pos));
+  ItemComponentData removed;
+  removed.markComponentRemoved("minecraft:damage_resistant");
+  auto *star = grid.spawnItemEntity(
+      pos, withItemComponents(ItemStack(Items::NETHER_STAR), std::move(removed)));
+  ItemComponentData resistant;
+  auto shield = nbt::Tag::makeCompound();
+  shield.put("types", nbt::Tag::makeString("#minecraft:is_explosion"));
+  resistant.setExtra("minecraft:damage_resistant", std::move(shield));
+  auto *paper = grid.spawnItemEntity(
+      pos, withItemComponents(ItemStack(Items::PAPER), std::move(resistant)));
+  ItemComponentData box;
+  box.set<ComponentId::Container>(ItemStackList{{}, ItemStack(Items::DIAMOND, 3)});
+  auto *container = grid.spawnItemEntity(
+      pos, withItemComponents(ItemStack(Items::SHULKER_BOX), std::move(box)));
+  ItemComponentData bundle;
+  bundle.set<ComponentId::BundleContents>(ItemStackList{ItemStack(Items::GOLD_INGOT, 2)});
+  auto *bag = grid.spawnItemEntity(
+      pos, withItemComponents(ItemStack(Items::BUNDLE), std::move(bundle)));
+  auto *source = grid.addGridEntity(GridEntity::makePrimedTnt(center, {}, 80));
+  grid.explodeGrid(source, center, 4.0f);
+  assert(!source->removed && source->deltaMovement.lengthSqr() == 0.0);
+  assert(cart->removed && star->removed && container->removed && bag->removed);
+  assert(!paper->removed && paper->itemHealth == 5);
+  assert(paper->deltaMovement.lengthSqr() > 0.0);
+  int diamonds = 0, gold = 0;
+  const auto survivors = grid.entitiesIn({0, 0, 0, 16, 16, 16});
+  assert(survivors.size() == 4);
+  for (const auto *e : survivors) {
+    assert(!e->itemStack.is(Items::MINECART));
+    if (e->itemStack.is(Items::DIAMOND))
+      diamonds += e->itemStack.count;
+    if (e->itemStack.is(Items::GOLD_INGOT))
+      gold += e->itemStack.count;
+  }
+  assert(diamonds == 3 && gold == 2);
+  grid.tick();
+  assert(grid.gridEntityCount() == 4);
+}
+
+void testMovingPistonCollisionQueries() {
+  FixedGridWorld<16, 16> grid(0, 16);
+  const Pos pos{5, 5, 5};
+  grid.rawSetBlock(pos, Blocks::MOVING_PISTON.defaultState());
+  grid.emplacePistonEntity(pos, Blocks::STONE.defaultState(), Direction::East,
+                            true, false);
+  auto piston = grid.pistonEntityAt(pos);
+  piston->progress = 0.5f;
+  const Aabb inside{4.65, 5.1, 5.1, 4.85, 5.9, 5.9};
+  const Aabb outside{5.65, 5.1, 5.1, 5.85, 5.9, 5.9};
+  auto cart = GridEntity::makeMinecart({3.5, 5.1, 5.5});
+  assert(!grid.noCollision(inside));
+  assert(cart.hasBlockCollision(grid, inside));
+  assert(grid.noCollision(outside));
+  const Vec3 travel{1, 0, 0};
+  assert(std::abs(cart.collideMovement(grid, travel).x - 0.51) < 1e-9);
+  grid.pistonNoClip = Direction::East;
+  assert(grid.noCollision(inside));
+  assert(!cart.hasBlockCollision(grid, inside));
+  assert(cart.collideMovement(grid, travel).x == 1.0);
+  grid.pistonNoClip.reset();
+  piston->progress = 1.0f;
+  assert(grid.noCollision(inside));
+  assert(!grid.noCollision(outside));
+}
+
 void testGridFluidHeight() {
   FixedGridWorld<16, 16> grid(0, 16);
   auto cart = GridEntity::makeMinecart({2.5, 4.5, 2.5});
@@ -690,6 +762,8 @@ void testClippedSectionRandomTicks() {
 } // namespace
 
 int main() {
+  testGridExplosionDropsAndResistance();
+  testMovingPistonCollisionQueries();
   testGridFluidHeight();
   testBlockEntityTickPass();
   testSimulationPhases();
