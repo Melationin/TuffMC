@@ -34,8 +34,10 @@ inline void registerStaticIfUnavailable(BlockBehaviourTable<W> &table,
 
 } // namespace detail
 
+// Water and lava hosts do not have to implement the fire, plant or
+// entity APIs used by the full environment pack.
 template <class W>
-inline void registerFluidEnvPack(
+inline void registerLiquidBlocks(
     BlockBehaviourTable<W> &table,
     BehaviourRegistrationMode mode = BehaviourRegistrationMode::AllowOverride) {
   detail::registerStaticIfUnavailable(table, Blocks::AIR);
@@ -56,6 +58,19 @@ inline void registerFluidEnvPack(
     beh.updateShape = &aquatic_sim::liquidUpdateShapeHookT<W>;
     table.registerBlock(Blocks::LAVA, beh, mode);
   }
+  {
+    auto beh = detail::existingOrEmpty(table, Blocks::BUBBLE_COLUMN, mode);
+    beh.updateShape = &aquatic_sim::bubbleColumnUpdateShapeT<W>;
+    beh.tick = &aquatic_sim::bubbleColumnTickT<W>;
+    table.registerBlock(Blocks::BUBBLE_COLUMN, beh, mode);
+  }
+}
+
+template <class W>
+inline void registerFluidEnvPack(
+    BlockBehaviourTable<W> &table,
+    BehaviourRegistrationMode mode = BehaviourRegistrationMode::AllowOverride) {
+  registerLiquidBlocks(table, mode);
 
   // 2. 火焰与灵魂火
   {
@@ -83,12 +98,6 @@ inline void registerFluidEnvPack(
     auto beh = detail::existingOrEmpty(table, Blocks::WET_SPONGE, mode);
     beh.onPlace = &aquatic_sim::wetSpongeOnPlaceT<W>;
     table.registerBlock(Blocks::WET_SPONGE, beh, mode);
-  }
-  {
-    auto beh = detail::existingOrEmpty(table, Blocks::BUBBLE_COLUMN, mode);
-    beh.updateShape = &aquatic_sim::bubbleColumnUpdateShapeT<W>;
-    beh.tick = &aquatic_sim::bubbleColumnTickT<W>;
-    table.registerBlock(Blocks::BUBBLE_COLUMN, beh, mode);
   }
   {
     auto beh = detail::existingOrEmpty(table, Blocks::FROSTED_ICE, mode);

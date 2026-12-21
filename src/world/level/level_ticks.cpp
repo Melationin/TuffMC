@@ -1,4 +1,5 @@
 #include "world/level/internal.hpp"
+#include "tuff/simulation/scheduled_dispatch.hpp"
 #include "tuff/simulation/redstone_core_pack.hpp"
 #include "tuff/world/item/recipe.hpp"
 #include "tuff/world/level/world_observers.hpp"
@@ -241,62 +242,31 @@ void World::tickBlockAt(Pos pos, const Block *expected) {
   if (traceUpdates)
     log.push_back({"scheduled_tick", pos,
                    expected ? expected->name() : std::string{}});
-  const auto s = getBlock(pos);
-  if (s.blockOrNull() != expected)
-    return;
-  if (s.isAir())
-    return;
-  // `ServerLevel.tickBlock` 把 `this.random`（服务端世界随机源）交给方块。
-  // 本引擎的 `World::random` 就是该世界唯一的 `ServerLevel.random` 等价物：
-  // 既有绑定（观察者、红石火把、中继器、比较器、按钮、压力板、绊线、
-  // 红石矿、漏斗/发射器/投掷器、堆肥桶、火、紫颂、铁轨、浮冰、下落方块）
-  // 早已直接读取 `world.random`，因此把同一个对象显式传入不会新增或跳过任何
-  // 随机数消耗——每条既有 tick 路径的 `nextInt`/`nextFloat` 调用序列逐字节不变。
-  s.block().tick(*this, pos, s, random);
+  sim::dispatchBlockTick(*this, pos, expected, [&](const BlockState &state) {
+    state.block().tick(*this, pos, state, random);
+  });
 }
-// ServerLevel.tickFluid: `fluidState.is(type)` is the exact identity test, not
-// the "is a source" test, so a flowing tick must not run source logic and vice
-// versa. Flow behaviour itself is task F-3; until then a due tick only records
-// itself so the queue can be exercised.
+
 void World::tickFluidAt(Pos pos, const Fluid *expected) {
   if (observers().tickMutationObserver)
     observers().tickMutationObserver(pos);
   ++fluidDispatches_;
-  if (!expected)
-    return;
-  const auto state = getBlock(pos);
-  const FluidState fluidState = fluidStateOf(state);
-  // An empty fluid has an empty tick (Fluid.java:61-62). A tick registered for
-  // minecraft:empty -- which the queue accepts, since it is a real identity --
-  // must be consumed without touching the block, otherwise the recompute would
-  // see "no neighbours" and write air over whatever is there.
-  //
-  // Both inert cases are still traced: an entry that reached dispatch and did
-  // nothing must be distinguishable from an entry that never existed, and the
-  // trace is the only place that distinction survives.
-  if (expected->isEmpty() || fluidState.isEmpty()) {
-    if (traceUpdates)
-      log.push_back({fluidState.is(*expected) ? "fluid_tick"
-                                             : "fluid_tick_skipped",
-                     pos, expected->name()});
-    return;
-  }
-  // The queue dispatched an entry; only the identity check decides whether the
-  // fluid's tick logic runs, so trace both outcomes distinctly.
-  if (traceUpdates)
-    log.push_back({fluidState.is(*expected) ? "fluid_tick" : "fluid_tick_skipped",
-                   pos, expected->name()});
-  if (!fluidState.is(*expected))
-    return;
-  // FlowingFluid.tick: recompute a non-source level, then spread.
-  insideFluidTick_ = true;
-  try {
-    fluidTick(*this, pos, state, fluidState);
-  } catch (...) {
-    insideFluidTick_ = false;
-    throw;
-  }
-  insideFluidTick_ = false;
+  sim::dispatchFluidTick(
+      *this, pos, expected,
+      [&](bool match) {
+        if (traceUpdates)
+          log.push_back({match ? "fluid_tick" : "fluid_tick_skipped", pos,
+                         expected->name()});
+      },
+      [&](const BlockState &state, const FluidState &fluid) {
+        struct Restore {
+          bool &flag;
+          bool previous;
+          ~Restore() { flag = previous; }
+        } restore{insideFluidTick_, insideFluidTick_};
+        insideFluidTick_ = true;
+        fluidTick(*this, pos, state, fluid);
+      });
 }
 void World::runEvents() {
   // ServerLevel.runBlockEvents (`ServerLevel.java:461-462,1242-1271`):
@@ -315,10 +285,9 @@ void World::runEvents() {
       [this](const BlockEvent &e) {
         if (traceUpdates)
           log.push_back({"block_event", e.pos, e.block.str()});
-        const auto s = getBlock(e.pos);
-        if (e.block.block() != s.blockOrNull())
-          return false;
-        return s.block().triggerEvent(*this, e.pos, s, e.type, e.data);
+        return sim::dispatchBlockEvent(*this, e, [&](const BlockState &state) {
+          return state.block().triggerEvent(*this, e.pos, state, e.type, e.data);
+        });
       },
       [this](const BlockEvent &e) {
         if (observers().blockEventObserver)

@@ -45,11 +45,23 @@ template <class W> struct FluidWorldTraits {
     }
   }
 
-  static void dropBlockLoot(W &, Pos, const BlockState &) noexcept {}
+  // A sparse simulator may omit observers entirely. Hosts that provide
+  // callbacks receive the same effects without specializing the whole trait.
+  static void dropBlockLoot(W &w, Pos p, const BlockState &state) {
+    if constexpr (requires { w.dropBlockLoot(p, state); })
+      w.dropBlockLoot(p, state);
+  }
 
-  static void levelEvent(W &, int, Pos, int) noexcept {}
+  static void levelEvent(W &w, int event, Pos p, int data) {
+    if constexpr (requires { w.levelEvent(event, p, data); })
+      w.levelEvent(event, p, data);
+  }
 
-  static void playSound(W &, std::string_view, Pos, float, float) noexcept {}
+  static void playSound(W &w, std::string_view id, Pos p, float volume,
+                        float pitch) {
+    if constexpr (requires { w.playSound(id, p, volume, pitch); })
+      w.playSound(id, p, volume, pitch);
+  }
 
   static bool faceSturdy(W &w, Pos pos, const BlockState &state, Direction dir,
                          SupportType type = SupportType::Full) {

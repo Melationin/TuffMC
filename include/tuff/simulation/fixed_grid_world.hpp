@@ -8,7 +8,7 @@
 #include "tuff/generated/tags.hpp"
 #include "tuff/simulation/block_behaviour_table.hpp"
 #include "tuff/simulation/block_entity_tick_pass.hpp"
-#include "tuff/simulation/block_event.hpp"
+#include "tuff/simulation/scheduled_dispatch.hpp"
 #include "tuff/simulation/block_event_queue.hpp"
 #include "tuff/simulation/block_mutation.hpp"
 #include "tuff/simulation/blocks/sculk_core.hpp"
@@ -1399,12 +1399,10 @@ public:
           if (traceUpdates) {
             log.push_back({"block_event", e.pos, e.block.str()});
           }
-          const BlockState s = getBlock(e.pos);
-          if (e.block.block() != s.blockOrNull()) {
-            return false;
-          }
-          return behaviours_.triggerEvent(*this, e.pos, s, e.type, e.data,
-                                          unavailablePolicy_);
+          return sim::dispatchBlockEvent(*this, e, [&](const BlockState &state) {
+            return behaviours_.triggerEvent(*this, e.pos, state, e.type, e.data,
+                                            unavailablePolicy_);
+          });
         },
         [this](const BlockEvent &e) {
           if (blockEventAcceptedObserver) {
@@ -2024,28 +2022,16 @@ private:
   }
 
   void tickFluidAt(Pos pos, const Fluid *expected) {
-    if (!expected) {
-      return;
-    }
-    const BlockState state = getBlock(pos);
-    const FluidState fluidState = fluidStateOf(state);
-    if (expected->isEmpty() || fluidState.isEmpty()) {
-      if (traceUpdates) {
-        log.push_back({fluidState.is(*expected) ? "fluid_tick"
-                                               : "fluid_tick_skipped",
-                       pos, expected->name()});
-      }
-      return;
-    }
-    if (traceUpdates) {
-      log.push_back({fluidState.is(*expected) ? "fluid_tick"
-                                             : "fluid_tick_skipped",
-                     pos, expected->name()});
-    }
-    if (!fluidState.is(*expected)) {
-      return;
-    }
-    fluid_sim::fluidTickT(*this, pos, state, fluidState);
+    sim::dispatchFluidTick(
+        *this, pos, expected,
+        [&](bool match) {
+          if (traceUpdates)
+            log.push_back({match ? "fluid_tick" : "fluid_tick_skipped", pos,
+                           expected->name()});
+        },
+        [&](const BlockState &state, const FluidState &fluid) {
+          fluid_sim::fluidTickT(*this, pos, state, fluid);
+        });
   }
 
   void tickBlockAt(Pos pos, const Block *expected) {
@@ -2053,14 +2039,9 @@ private:
       log.push_back({"scheduled_tick", pos,
                      expected ? expected->name() : std::string{}});
     }
-    const BlockState s = getBlock(pos);
-    if (s.blockOrNull() != expected) {
-      return;
-    }
-    if (s.isAir()) {
-      return;
-    }
-    behaviours_.tick(*this, pos, s, unavailablePolicy_);
+    sim::dispatchBlockTick(*this, pos, expected, [&](const BlockState &state) {
+      behaviours_.tick(*this, pos, state, unavailablePolicy_);
+    });
   }
 
   void detachEntitySpatial(GridEntity &entity) noexcept {

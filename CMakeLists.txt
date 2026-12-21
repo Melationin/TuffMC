@@ -233,7 +233,7 @@ function(tuff_add_standalone_tests)
   tuff_add_standalone_test(scheduling tuff_scheduling)
   foreach(name IN ITEMS
       neighbor_updater block_mutation entity_tick collision entity_spatial
-      simple_entities)
+      simple_entities custom_host)
     tuff_add_standalone_test(${name} tuff_simulation_kernels)
   endforeach()
   foreach(name IN ITEMS
