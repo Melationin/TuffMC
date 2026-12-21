@@ -1510,3 +1510,13 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - `58a25be` 对照 `FallingBlockEntity.tick`，在 `simple_entity_kernels.hpp` 共享物品初速度。网格超时或落地失败时按实体与世界开关生成物品。`standalone_fixed_grid_world_test.cpp` 先复现缺失掉落，修复后检查超时边界、落在下半砖、当刻不提前推进物品及拾取延迟。
 - Linux GCC 13、Release -O1，两次完整构建使用 jemalloc，CTest 均为 191/191。无 assets 的独立构建使用系统分配器，两次均为 18/18。爆炸射线、暴露率和伤害头文件分别独立编译通过。nm 检查独立库与网格测试未发现 `tuff::World::` 符号。
 - 未跑真实 Java 服务端差分或性能基准。网格暂不覆盖完整方块战利品、装备相关碰撞形状、混凝土粉末遇水硬化和完整游戏事件。两种世界允许随机序列不同。详见 `docs/simulation.md`。
+
+### 2026-12-22 · 脱离两种世界实现的模拟内核
+
+- `e1af3d5` 在 CMake 中分离 `tuff_simulation_kernels`。对照 26.1 的 `Entity.move`、`OldMinecartBehavior`、`PrimedTnt`、`ItemEntity` 与 `FallingBlockEntity`，在 `simulation/collision_kernel.hpp`、`entity_motion.hpp`、`minecart_motion.hpp`、`simple_entity_kernels.hpp`、`falling_block_core.hpp` 和 `fluid/entity_fluid.hpp` 共享轴向裁剪、普通矿车移动与推挤、TNT、物品合并、混凝土粉末触水与流体推力等算法。接入完整实体与网格，新增小型物理宿主断言和 `fixed_grid_differential_test.cpp` 场景 21。该次完整 CTest 191/191，独立构建 18/18。
+- `7e9f190` 对照 `ServerLevel.tickBlock/tickFluid` 和流体逻辑，在 `simulation/scheduled_dispatch.hpp`、`fluid_env_pack.hpp`、`fluid/fluid_flow_core.hpp` 与 `src/world/level/level_ticks.cpp` 共享过期计划刻过滤和事件分发。新增 `tests/standalone_custom_host_test.cpp`，用稀疏存储验证水、岩浆、水浸和气泡柱。
+- `8a7c934` 对照 `BrewingStandBlockEntity.serverTick/doBrew`、`ItemStack.typeHolder`，拆分 `world/item/potion_registry.*`、`potion_brewing.*`，在 `simulation/containers`、`block_entity_tick_pass.hpp`、`src/world/level/world_tick.cpp`、`block_updates.cpp` 共享槽位更新、酿造和方块实体调度。独立宿主验证 400 刻酿造、取消、余物、暂停与弱引用过期。
+- `341ca34` 在 `simulation/block_dispatch.hpp`、`blocks/liquid_callbacks.hpp`、`src/world/block/block_behaviours.cpp` 和 `redstone/signal.cpp` 共享七种方块生命周期回调、四种信号查询和流体行为绑定。验证回调顺序、默认值与过期事件。以上三次完整 CTest 均为 192/192。
+- `59dfbcf` 增加 `TUFF_KERNELS_ONLY` 和 `simulation/containers/hopper_core.hpp` 的单容器按面插入，补齐 `falling_block_core.hpp` 的坐标依赖。独立测试覆盖按面插入、溢出及比较器信号，并按 `ServerExplosion` 与 `ExplosionDamageCalculator` 的规则测试爆炸射线、整块遮挡、物品抗性和目标快照。
+- 最终 Linux GCC 13 Release -O1，完整构建使用 jemalloc，CTest 192/192。系统分配器、无服务端资源时，含网格构建 19/19。另在源码副本移除两种世界实现、完整实体基类及原生方块实体，关闭编译缓存后从零构建内核，9/9 通过。14 个相关头文件逐一独立编译通过。Ninja 依赖未引用上述世界头文件，nm 检查四个静态库未发现两种世界或网格实体符号。旧注册与方块修改测试各有一个接受 `World&` 的回调，只使用前置声明。
+- 保留宿主的实体所有权、区块读写、动态形状、游戏事件、战利品与完整游戏行为。允许 RNG 序列不同。未跑 Java 服务端差分或性能基准。接口和构建方法见 `docs/simulation.md`。

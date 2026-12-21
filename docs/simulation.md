@@ -1,18 +1,51 @@
 # 轻量世界与共享 Tick 逻辑
 
-在固定范围内跑红石、活塞、容器或作物实验时，可以直接链接 `tuff_simulation`。它提供连续存储的 `FixedGridWorld<X, Z>`，无需创建 `World`、区块管理器或在线服务端。完整服务端仍使用 `tuff_core` 的 `World`，其中的区块票、存档、光照传播、生物 AI 和网络观察器不能直接换成固定网格。
+共享模拟逻辑位于 `tuff_simulation_kernels`。自定义宿主可以直接链接这个 CMake 目标，使用自己的存储、时间和随机源。它依赖方块和物品数据、几何、流体及调度基础库，无需包含 `world.hpp` 或 `fixed_grid_world.hpp`。完整服务端的 `tuff_core` 和固定网格的 `tuff_simulation` 复用相同的内核对象文件。
 
-## 独立构建
+## 选择构建范围
 
-在仓库根目录运行以下命令。此模式只配置模拟库及其依赖，开启测试后会构建 18 个独立测试。无需提取服务端资源，仍需 C++20、CMake 3.24 及以上、线程库和 zlib。示例选择系统分配器，默认配置使用 jemalloc。
+| 用途 | 配置 | 链接目标 |
+| --- | --- | --- |
+| 自定义存储，只编译共享算法及其依赖 | `TUFF_KERNELS_ONLY=ON` | `tuff_simulation_kernels` |
+| 使用现成的连续数组网格 | `TUFF_SIMULATION_ONLY=ON` | `tuff_simulation` |
+| 完整区块、存档及游戏服务 | 默认配置 | `tuff_core` |
+
+前两种构建都不需要提取服务端资源。需要 C++20、CMake 3.24 及以上、线程库和 zlib。以下命令使用系统分配器，默认配置使用 jemalloc。
 
 ```sh
-cmake -S . -B build-sim -DTUFF_SIMULATION_ONLY=ON -DBUILD_TESTING=ON -DTUFF_ALLOCATOR=system -DCMAKE_BUILD_TYPE=Release
-cmake --build build-sim --config Release --parallel
-ctest --test-dir build-sim -C Release --output-on-failure
+cmake -S . -B build-kernels -DTUFF_KERNELS_ONLY=ON -DBUILD_TESTING=ON -DTUFF_ALLOCATOR=system -DCMAKE_BUILD_TYPE=Release
+cmake --build build-kernels --config Release --parallel
+ctest --test-dir build-kernels -C Release --output-on-failure
 ```
 
-## 让作物参与随机刻
+只构建内核时运行 9 项测试。改用 `-DTUFF_SIMULATION_ONLY=ON` 并另设构建目录，会加入固定网格的 10 项测试。两个选项同时启用时，以 `TUFF_KERNELS_ONLY` 为准。
+
+## 自定义宿主从哪里开始
+
+[稀疏宿主示例](../tests/standalone_custom_host_test.cpp) 使用哈希表存储方块。可以先只接入需要的方块族，再逐项增加服务。下表中的接口都可以单独使用。
+
+| 操作 | 共享入口 | 宿主提供 |
+| --- | --- | --- |
+| 方块碰撞与台阶 | `resolveEntityCollision` | 高度范围、状态 ID、碰撞形状，按需提供实体碰撞箱 |
+| 普通矿车 | `minecart_sim::stepDefault` | 方块读取、矿车状态与移动、浸水查询、阻力及接触回调 |
+| TNT、物品、下落方块 | `stepPrimedTnt`、`stepItemEntity`、`stepFallingBlock` | 对应的步进钩子，包含移动、落地或爆炸等副作用 |
+| 流体 | `fluid_env_sim::registerLiquidBlocks`、`fluid_sim::fluidTickT` | 读写方块、安排计划刻、随机源。可选提供流体规则、掉落与事件回调 |
+| 物品传输 | `sim::insertFromFace` | 单个 `ContainerInventory`、来源方向和物品栈。返回未放入的部分 |
+| 酿造 | `sim::tickBrewingStand` | 槽位、进度、燃料判定、状态写回、余物及事件回调 |
+| 方块实体 | `sim::BlockEntityTicker<Level, Entity>`、`sim::tickBlockEntity` | 实体所有权、存活标记和位置可刻性。调度器仅持有弱引用 |
+| 方块行为 | `BlockBehaviourTable<Level>`、`sim::BlockDispatch` | 按宿主类型注册回调。缺少行为时默认抛错，可显式登记无覆写方块 |
+
+[小型物理宿主](../tests/standalone_simple_entities_test.cpp) 演示如何让实体状态独立于完整实体继承树。没有活塞的宿主可以直接使用静态支撑面查询。若遇到移动活塞，须提供实时形状或活塞数据，否则动态形状查询会抛错。两种宿主允许使用不同的随机序列。
+
+[计划刻与事件](../include/tuff/simulation/scheduled_dispatch.hpp) 在执行前重新读取当前位置。已经替换的方块、源与流动态不匹配的流体不会被执行。方块更新仍分别派发放置、移除、邻居变更、形状、间接形状、计划刻和事件。水、岩浆与气泡柱共用[同一组回调绑定](../include/tuff/simulation/blocks/liquid_callbacks.hpp)。其他方块族可按需接入各自的注册包。完整世界保留含玩家、物品使用、战利品和原生方块实体的绑定。
+
+单槽操作与侧面传输不要求世界对象。跨容器查询、漏斗冷却和监听器仍由宿主适配。酿造内核使用内置的 26.1 配方与药水数据，燃料标签由宿主决定。完整游戏中的药水效果应用仍依赖生物和游戏服务。
+
+## 固定网格示例
+
+`FixedGridWorld<X, Z>` 适合固定范围的红石、活塞、容器或作物实验。区块票、存档、光照传播、生物 AI 和网络观察器仍属于完整服务端。
+
+### 让作物参与随机刻
 
 ```cpp
 #include "tuff/simulation/blocks/crop_random_tick.hpp"
@@ -43,11 +76,11 @@ int main() {
 
 包含 `tuff/simulation/blocks/plant_random_tick.hpp`，将示例中的 `CropRandomTicks{}` 换成 `PlantRandomTicks{}`，就能在同一轮抽样中额外处理甘蔗、仙人掌、竹子、竹笋、海带、洞穴藤蔓、垂泪藤和缠怨藤。竹子与竹笋生长也需要显式亮度。植物通过正常的方块更新生成新段，原有藤蔓尖端会随之转成茎段。普通藤蔓、紫颂花分枝和树苗生成尚未接入。
 
-## 自定义世界能复用哪些部分
+## 共享算法与宿主职责
 
 - [simulation_tick.hpp](../include/tuff/simulation/simulation_tick.hpp) 统一方块计划刻、流体计划刻、区块处理、广播、方块事件、实体和方块实体的顺序。两种计划刻各有 65,536 项预算。宿主负责时间推进、可刻性、异常时恢复标志，以及冻结时的实体筛选。事件完成后清除 `handlingTick`。
 - [block_entity_tick_pass.hpp](../include/tuff/simulation/block_entity_tick_pass.hpp) 按注册顺序合并待处理条目。遍历和末尾观察器中新注册的条目下一刻才执行。清理时先移除失效引用，再释放槽位，包括当刻注册后立即移除的槽位。宿主仍负责决定哪些方块实体可以运行。
-- [minecart_motion.hpp](../include/tuff/simulation/minecart_motion.hpp) 提供默认矿车的轨道定位、斜坡、制动、加速、脱轨和朝向计算。限速在沿轨移动前查询，阻力在移动后按新的浸水状况计算。固定网格只模拟普通空车。乘客、特殊矿车、实验性矿车行为和实体间推挤仍由完整世界处理。
+- [minecart_motion.hpp](../include/tuff/simulation/minecart_motion.hpp) 提供默认矿车的轨道定位、斜坡、制动、加速、脱轨和朝向计算。限速在沿轨移动前查询，阻力在移动后按新的浸水状况计算。固定网格只模拟普通空车。普通矿车相互推挤共用朝向和冲量算法，乘客、特殊矿车和实验性矿车行为仍由完整世界处理。
 - [collision_kernel.hpp](../include/tuff/simulation/collision_kernel.hpp) 通过 `BlockCollisionReader` 读取状态 ID 和碰撞形状。网格的占位检查与实体移动都能看到移动活塞当前进度对应的形状，并遵守活塞推挤时的临时穿透方向。
 - [explosion_kernel.hpp](../include/tuff/simulation/explosion_kernel.hpp) 提供 1,352 条射线的方向、威力、步进和方块与流体抗性，含水台阶和海带中的水都参与计算。[explosion_exposure.hpp](../include/tuff/simulation/explosion_exposure.hpp) 先收集爆炸范围内的实体，再从包围盒采样点逐格检查到爆心的遮挡，计算伤害与击退。宿主负责形状查询、缓存、方块破坏和实体回调。
 - [entity_damage.hpp](../include/tuff/simulation/entity_damage.hpp) 处理载具伤害累积、物品抗性和容器内容物散落。网格中，TNT 可以炸毁普通矿车和掉落物。新生成的物品不再参与同一次爆炸。下界之星默认免疫爆炸伤害，仍会被击退。
@@ -57,8 +90,12 @@ int main() {
 
 `grid.rules.entityDrops` 默认为 `true`，控制普通矿车被毁和下落方块超时或落地失败时的掉落。下落方块还须允许 `dropItem`。这些掉落物带 10 刻拾取延迟，潜影盒或收纳袋物品被炸毁时散出的内容物没有此延迟。两类物品均由宿主生成，初速度使用 [simple_entity_kernels.hpp](../include/tuff/simulation/simple_entity_kernels.hpp) 的同一公式，随机数序列可以不同。
 
-网格尚未接入完整方块战利品表、按装备变化的碰撞形状、生物伤害来源和完整游戏事件。下落方块尚未处理混凝土粉末遇水硬化、传送门和方块实体数据恢复。
+网格尚未接入完整方块战利品表、按装备变化的碰撞形状、生物伤害来源和完整游戏事件。下落方块支持混凝土粉末遇水硬化，包括高速穿过水源。替换、存活及射线命中查询由宿主提供，网格尚未处理传送门和方块实体数据恢复。
 
 ## 验证范围
 
-独立测试覆盖无完整世界的链接和实际行为。`standalone_fixed_grid_world` 检查流体深度、方块实体注册顺序、移动活塞和实体掉落，`standalone_plant_flora` 检查 15 种植物的随机刻。完整构建中的 `fixed_grid_differential` 对照两种 C++ 世界，包括地毯完全遮挡和台阶部分遮挡时的击退。上述测试不能替代真实 Java 26.1 服务端差分。
+`standalone_simple_entities` 使用独立的实体类型和稀疏存储，验证碰撞、矿车、TNT、掉落物与下落方块。爆炸测试检查整块遮挡、物品抗性，以及爆炸时新生成的物品不会被同一次爆炸命中。`standalone_custom_host` 验证流体更新、方块回调、方块实体调度、酿造与按面插入。
+
+仅内核构建仍会包含方块和物品注册表。部分兼容回调的参数保留了 `World&`，编译时只需前置声明，执行自定义宿主的模拟无需创建 `World`。要检查是否引入了实现依赖，可以在独立源码副本中移除两种世界实现后，按上面的命令重新构建并运行测试。
+
+`standalone_fixed_grid_world` 检查流体深度、方块实体注册顺序、移动活塞和实体掉落，`standalone_plant_flora` 检查 15 种植物的随机刻。完整构建中的 `fixed_grid_differential` 对照两种 C++ 世界，包括地毯完全遮挡和台阶部分遮挡时的击退。上述测试不能替代真实 Java 26.1 服务端差分。
