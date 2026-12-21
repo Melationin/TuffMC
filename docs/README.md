@@ -4,6 +4,7 @@
 
 ## 架构与边界
 - [架构总览](architecture.md) — TuffMC C++20 分层防火墙、零虚表对象模型、统一 Codec、`World::tick` 流水线、事件与后台服务
+- [轻量世界与共享 Tick 逻辑](simulation.md) — 独立构建、随机刻示例与可替换范围
 - [兼容性边界与验收基线](compatibility.md) — 26.1 刻顺序、更新语义、验证分级与当前能力边界
 
 ## 核心子系统手册

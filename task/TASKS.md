@@ -1486,3 +1486,11 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 ### 2026-12-21 · fix(explosion): restore float ray decay and preserve callback RNG draws
 
 按 26.1 ServerExplosion.calculateExplodedPositions 逐步扣减 float 威力，移除半径 4 的阈值表。混合射线直接推进世界随机数，保留回调抽样。entity_stage2 使用独立 Java 射线循环生成的种子 3425、967 结果。验证了 GCC 13 的 -O3 -march=native 爆炸路径。以上四项合并后在 Linux 和 jemalloc 下构建，191/191 CTest 通过。未运行完整 Java 服务端差分或性能基准。
+
+### 2026-12-21 · 共享世界模拟逻辑与独立构建
+
+- `4e98d70` 对照 26.1 `ServerExplosion.calculateExplodedPositions`，将射线步进、威力和抗性提取到 `simulation/explosion_kernel.hpp`。完整世界与网格共用计算，修复网格含水台阶抗性，`fixed_grid_differential` 新增负坐标跨区段遮挡对照。
+- `78a1cea` 对照 `ServerLevel.tick` 与 `Level.getBlockRandomPos`，在 `simulation_tick.hpp` 和 `section_random_ticks.hpp` 统一阶段顺序、计划刻预算与位置抽样。网格随机刻显式启用，测试覆盖冻结、空维度、负坐标和不完整区段。
+- `71f5109` 在 `CMakeLists.txt` 增加 `TUFF_SIMULATION_ONLY`。将 `RandomTickAccess` 与草方块蔓延判定移到模拟库，在 `blocks/crop_random_tick.hpp` 共享七种作物行为。对照 `CropBlock`、`CocoaBlock`、`NetherWartBlock` 和 `TorchflowerCropBlock`，验证亮度缺失、成熟和单格宿主。
+- Linux GCC 13、Release -O1。完整构建用 jemalloc，CTest 191/191 通过。无 assets 的独立构建用系统分配器，18/18 通过。编译运行 `docs/simulation.md` 示例，编译依赖无 `world.hpp`。用 nm 检查示例、独立网格和植物测试、模拟静态库，均无 `tuff::World::` 符号。
+- 未运行真实 Java 服务端差分和性能基准。世界间允许不同随机数流。网格暂未接入所有随机刻、完整实体 AI、存档或在线区块服务，详见 `docs/simulation.md`。

@@ -9,7 +9,12 @@
 CMake 将项目划分为严格单向依赖的静态库与可执行目标：
 
 ```text
-tuff_allocator  (OBJECT: jemalloc / system 全局分配器封装)
+tuff_allocator  (OBJECT: jemalloc / system，由可执行目标链接)
+tuff_block_data (方块注册表、状态、光学元数据与 NBT)
+       ▲
+tuff_scheduling + tuff_item_data (调度队列与物品注册表)
+       ▲
+tuff_simulation (共享 Tick 阶段、方块行为模板、碰撞与轻量世界)
        ▲
 tuff_core       (模拟核心：方块、方块实体、流体、区块、光照、世界生成、实体/AI、物品/战利品、GameEvent、命令)
        ▲
@@ -19,6 +24,8 @@ tuff_server     (可执行文件：原生 TCP 服务端，可选 -DTUFF_BUILD_VA
 tuff_cli        (可执行文件：离线回放与诊断工具)
 tuff_client     (可执行文件：Windows 轻量调试客户端，可选 -DTUFF_BUILD_CLIENT=ON)
 ```
+
+只运行固定范围模拟时，可单独构建 [轻量世界与共享 Tick 逻辑](simulation.md)。完整 `World` 和 `FixedGridWorld` 都调用 `sim::SimulationTickPhases`，各自提供存储、可刻范围及事件处理。
 
 **核心不变量**：
 - `tuff_core` **严禁** `#include "tuff/network/*"`；核心只通过 `WorldObservers`（`include/tuff/world/level/world_observers.hpp`）向网络层暴露可选观察回调。
