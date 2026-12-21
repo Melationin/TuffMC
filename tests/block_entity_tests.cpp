@@ -36,6 +36,32 @@ static_assert(!std::is_polymorphic_v<UnknownBlockEntity>);
 
 namespace {
 
+void testDeferredContainerRegistration() {
+  World world;
+  world.loadChunk(0, 0);
+  const Pos pos{4, 64, 4};
+  auto &t = world.blockEntityTickers();
+  world.observers().blockEntityTicker = [&](World &w) {
+    assert(t.tickingUnifiedBlockEntities && t.tickingContainerBlockEntities);
+    assert(w.setBlock(pos, Blocks::HOPPER.defaultState(), 3));
+    assert(t.pendingContainerTickers.size() == 1);
+    assert(w.removeBlock(pos, false));
+    assert(w.setBlock(pos, Blocks::HOPPER.defaultState(), 3));
+    assert(t.pendingContainerTickers.size() == 2);
+  };
+  world.tick();
+  world.observers().blockEntityTicker = {};
+  assert(!t.tickingUnifiedBlockEntities && !t.tickingContainerBlockEntities);
+  assert(t.containerTickers.empty() && t.unifiedBlockEntityTickers.empty());
+  assert(t.pendingUnifiedBlockEntityTickers.size() == 1);
+  assert(t.pendingContainerTickers.size() == 1);
+  assert(t.pendingContainerTickers.front().get() == t.containerTickerSlots.at(pos));
+  world.tick();
+  assert(t.pendingContainerTickers.empty() && t.containerTickers.size() == 1);
+  assert(t.unifiedBlockEntityTickers.size() == 1);
+  assert(t.unifiedBlockEntityTickers.front().container == t.containerTickerSlots.at(pos));
+}
+
 int gGenericTickerCalls = 0;
 
 void testGenericTickerFn(World &, Pos, const BlockState &, BlockEntity &) {
@@ -690,6 +716,7 @@ void testBlockEntityTypeDescHooksAndMetadata() {
 } // namespace
 
 int main(int argc, char **argv) {
+  testDeferredContainerRegistration();
   testDescriptorsAndCast();
   testWorldLifecycleAndFlags256();
   testBlockEntityTypeDescHooksAndMetadata();

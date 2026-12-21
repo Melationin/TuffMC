@@ -1,4 +1,5 @@
 #include "world/level/internal.hpp"
+#include "tuff/simulation/block_entity_tick_pass.hpp"
 #include "tuff/simulation/simulation_tick.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 
@@ -884,123 +885,70 @@ void World::tick(bool runsNormally) {
     auto &tickers = blockEntityTickers();
     mergePendingPistonTickers();
     mergePendingContainerTickers();
-    if (!tickers.pendingGenericBlockEntityTickers_.empty()) {
-      tickers.genericBlockEntityTickers.reserve(
-          tickers.genericBlockEntityTickers.size() +
-          tickers.pendingGenericBlockEntityTickers_.size());
-      for (auto &entry : tickers.pendingGenericBlockEntityTickers_)
-        tickers.genericBlockEntityTickers.push_back(std::move(entry));
-      tickers.pendingGenericBlockEntityTickers_.clear();
-    }
-    if (!tickers.pendingUnifiedBlockEntityTickers.empty()) {
-      tickers.unifiedBlockEntityTickers.reserve(
-          tickers.unifiedBlockEntityTickers.size() +
-          tickers.pendingUnifiedBlockEntityTickers.size());
-      for (auto &entry : tickers.pendingUnifiedBlockEntityTickers)
-        tickers.unifiedBlockEntityTickers.push_back(std::move(entry));
-      tickers.pendingUnifiedBlockEntityTickers.clear();
-    }
-    {
-      struct UnifiedPassGuard {
-        BlockEntityTickManager &t;
-        explicit UnifiedPassGuard(BlockEntityTickManager &mgr) : t(mgr) {
-          t.tickingUnifiedBlockEntities = true;
-          t.tickingPistonBlockEntities = true;
-          t.tickingContainerBlockEntities = true;
-          t.tickingGenericBlockEntities_ = true;
-        }
-        ~UnifiedPassGuard() {
-          t.tickingUnifiedBlockEntities = false;
-          t.tickingPistonBlockEntities = false;
-          t.tickingContainerBlockEntities = false;
-          t.tickingGenericBlockEntities_ = false;
-        }
-      } guard{tickers};
-
-      const std::int64_t now = gameTime();
-      const std::size_t count = tickers.unifiedBlockEntityTickers.size();
-      for (std::size_t i = 0; i < count; ++i) {
-        UnifiedBlockEntityTicker &entry =
-            tickers.unifiedBlockEntityTickers[i];
-        switch (entry.kind) {
-        case BlockEntityTickerKind::Piston:
-          if (entry.piston && !entry.piston->removed)
-            pistonTickSingleSlot(*this, *entry.piston);
-          break;
-        case BlockEntityTickerKind::Container:
-          if (entry.container && !entry.container->removed)
-            tickSingleContainerSlot(*this, *entry.container, now);
-          break;
-        case BlockEntityTickerKind::Generic: {
-          std::shared_ptr<BlockEntity> be = entry.generic.entity.lock();
-          if (!be || be->removed || !entry.generic.tickServer) {
-            entry.generic.entity.reset();
-            break;
-          }
-          if (!isLoaded(entry.generic.pos))
-            break;
-          if (observers_->blockTickPositionReady &&
-              !observers_->blockTickPositionReady(entry.generic.pos))
-            break;
-          entry.generic.tickServer(*this, entry.generic.pos,
-                                   getBlock(entry.generic.pos), *be);
-          if (be->removed)
-            entry.generic.entity.reset();
+    sim::mergePendingTickers(tickers.genericBlockEntityTickers,
+                             tickers.pendingGenericBlockEntityTickers_);
+    const std::int64_t now = gameTime();
+    auto dispatch = [&](UnifiedBlockEntityTicker &entry) {
+      switch (entry.kind) {
+      case BlockEntityTickerKind::Piston:
+        if (entry.piston && !entry.piston->removed)
+          pistonTickSingleSlot(*this, *entry.piston);
+        break;
+      case BlockEntityTickerKind::Container:
+        if (entry.container && !entry.container->removed)
+          tickSingleContainerSlot(*this, *entry.container, now);
+        break;
+      case BlockEntityTickerKind::Generic: {
+        std::shared_ptr<BlockEntity> be = entry.generic.entity.lock();
+        if (!be || be->removed || !entry.generic.tickServer) {
+          entry.generic.entity.reset();
           break;
         }
-        }
+        if (!isLoaded(entry.generic.pos))
+          break;
+        if (observers_->blockTickPositionReady &&
+            !observers_->blockTickPositionReady(entry.generic.pos))
+          break;
+        entry.generic.tickServer(*this, entry.generic.pos,
+                                 getBlock(entry.generic.pos), *be);
+        if (be->removed)
+          entry.generic.entity.reset();
+        break;
       }
+      }
+    };
+    auto after = [&] {
       if (observers_->blockEntityTicker)
         observers_->blockEntityTicker(*this);
-    }
-    // Sweep unified list first so raw PistonTickerSlot* / ContainerTickerSlot*
-    // entries are dropped before sweepPistonTickers / sweepContainerTickers
-    // free the underlying unique_ptr slots.
-    {
-      std::size_t kept = 0;
-      for (std::size_t i = 0; i < tickers.unifiedBlockEntityTickers.size();
-           ++i) {
-        const auto &entry = tickers.unifiedBlockEntityTickers[i];
-        bool dead = false;
-        switch (entry.kind) {
-        case BlockEntityTickerKind::Piston:
-          dead = !entry.piston || entry.piston->removed;
-          break;
-        case BlockEntityTickerKind::Container:
-          dead = !entry.container || entry.container->removed;
-          break;
-        case BlockEntityTickerKind::Generic: {
-          auto be = entry.generic.entity.lock();
-          dead = !be || be->removed || !entry.generic.tickServer;
-          break;
-        }
-        }
-        if (dead)
-          continue;
-        if (kept != i)
-          tickers.unifiedBlockEntityTickers[kept] =
-              std::move(tickers.unifiedBlockEntityTickers[i]);
-        ++kept;
+    };
+    sim::tickBlockEntityPass(tickers, dispatch, after,
+                             tickers.tickingPistonBlockEntities,
+                             tickers.tickingContainerBlockEntities,
+                             tickers.tickingGenericBlockEntities_);
+
+    // Compact the mixed list once before releasing the backing slots.
+    auto deadGeneric = [](const GenericBlockEntityTicker &entry) {
+      const auto be = entry.entity.lock();
+      return !be || be->removed || !entry.tickServer;
+    };
+    auto deadEntry = [&](const UnifiedBlockEntityTicker &entry) {
+      switch (entry.kind) {
+      case BlockEntityTickerKind::Piston:
+        return !entry.piston || entry.piston->removed;
+      case BlockEntityTickerKind::Container:
+        return !entry.container || entry.container->removed;
+      case BlockEntityTickerKind::Generic:
+        return deadGeneric(entry.generic);
       }
-      tickers.unifiedBlockEntityTickers.resize(kept);
-    }
-    sweepPistonTickers();
-    sweepContainerTickers();
-    {
-      std::size_t kept = 0;
-      for (std::size_t i = 0; i < tickers.genericBlockEntityTickers.size();
-           ++i) {
-        auto be = tickers.genericBlockEntityTickers[i].entity.lock();
-        if (!be || be->removed ||
-            !tickers.genericBlockEntityTickers[i].tickServer)
-          continue;
-        if (kept != i)
-          tickers.genericBlockEntityTickers[kept] =
-              std::move(tickers.genericBlockEntityTickers[i]);
-        ++kept;
-      }
-      tickers.genericBlockEntityTickers.resize(kept);
-    }
+      return true;
+    };
+    sim::sweepTickers(tickers.unifiedBlockEntityTickers,
+                      tickers.pendingUnifiedBlockEntityTickers, deadEntry);
+    sim::sweepTickerSlots(tickers.pistonTickers, tickers.pendingPistonTickers);
+    sim::sweepTickerSlots(tickers.containerTickers,
+                          tickers.pendingContainerTickers);
+    sim::sweepTickers(tickers.genericBlockEntityTickers,
+                      tickers.pendingGenericBlockEntityTickers_, deadGeneric);
   };
 
   sim::SimulationTickPhases{

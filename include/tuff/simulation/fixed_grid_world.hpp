@@ -7,6 +7,7 @@
 #include "tuff/core/pos.hpp"
 #include "tuff/generated/tags.hpp"
 #include "tuff/simulation/block_behaviour_table.hpp"
+#include "tuff/simulation/block_entity_tick_pass.hpp"
 #include "tuff/simulation/block_event.hpp"
 #include "tuff/simulation/block_event_queue.hpp"
 #include "tuff/simulation/block_mutation.hpp"
@@ -708,15 +709,7 @@ public:
 
   void mergePendingPistonTickers() {
     auto &tickers = blockEntityTickers_;
-    if (tickers.pendingPistonTickers.empty()) {
-      return;
-    }
-    tickers.pistonTickers.reserve(tickers.pistonTickers.size() +
-                                  tickers.pendingPistonTickers.size());
-    for (auto &slot : tickers.pendingPistonTickers) {
-      tickers.pistonTickers.push_back(std::move(slot));
-    }
-    tickers.pendingPistonTickers.clear();
+    sim::mergePendingTickers(tickers.pistonTickers, tickers.pendingPistonTickers);
   }
 
   void sweepUnifiedTickers() {
@@ -738,15 +731,12 @@ public:
       }
       return true;
     };
-    std::erase_if(tickers.unifiedBlockEntityTickers, isDeadEntry);
-    std::erase_if(tickers.pendingUnifiedBlockEntityTickers, isDeadEntry);
-    auto sweepSlots = [](auto &list) {
-      std::erase_if(list, [](const auto &slot) { return !slot || slot->removed; });
-    };
-    sweepSlots(tickers.pistonTickers);
-    sweepSlots(tickers.hopperTickers);
-    sweepSlots(tickers.crafterTickers);
-    sweepSlots(tickers.furnaceTickers);
+    sim::sweepTickers(tickers.unifiedBlockEntityTickers,
+                      tickers.pendingUnifiedBlockEntityTickers, isDeadEntry);
+    sim::sweepTickerSlots(tickers.pistonTickers, tickers.pendingPistonTickers);
+    sim::sweepTickerSlots(tickers.hopperTickers, tickers.pendingHopperTickers);
+    sim::sweepTickerSlots(tickers.crafterTickers, tickers.pendingCrafterTickers);
+    sim::sweepTickerSlots(tickers.furnaceTickers, tickers.pendingFurnaceTickers);
   }
 
   void sweepPistonTickers() { sweepUnifiedTickers(); }
@@ -769,7 +759,7 @@ public:
 
   void mergePendingHopperTickers() {
     auto &tickers = blockEntityTickers_;
-    mergePosTickers(tickers.hopperTickers, tickers.pendingHopperTickers);
+    sim::mergePendingTickers(tickers.hopperTickers, tickers.pendingHopperTickers);
   }
 
   void registerCrafterTicker(Pos p) {
@@ -790,7 +780,7 @@ public:
 
   void mergePendingCrafterTickers() {
     auto &tickers = blockEntityTickers_;
-    mergePosTickers(tickers.crafterTickers, tickers.pendingCrafterTickers);
+    sim::mergePendingTickers(tickers.crafterTickers, tickers.pendingCrafterTickers);
   }
 
   void registerFurnaceTicker(Pos p) {
@@ -811,7 +801,7 @@ public:
 
   void mergePendingFurnaceTickers() {
     auto &tickers = blockEntityTickers_;
-    mergePosTickers(tickers.furnaceTickers, tickers.pendingFurnaceTickers);
+    sim::mergePendingTickers(tickers.furnaceTickers, tickers.pendingFurnaceTickers);
   }
 
   [[nodiscard]] GridBlockEntityTickerManager &blockEntityTickers() noexcept {
@@ -2118,36 +2108,7 @@ private:
     mergePendingHopperTickers();
     mergePendingCrafterTickers();
     mergePendingFurnaceTickers();
-    if (!tickers.pendingUnifiedBlockEntityTickers.empty()) {
-      tickers.unifiedBlockEntityTickers.reserve(
-          tickers.unifiedBlockEntityTickers.size() +
-          tickers.pendingUnifiedBlockEntityTickers.size());
-      for (auto &entry : tickers.pendingUnifiedBlockEntityTickers)
-        tickers.unifiedBlockEntityTickers.push_back(entry);
-      tickers.pendingUnifiedBlockEntityTickers.clear();
-    }
-    struct UnifiedPassGuard {
-      GridBlockEntityTickerManager &t;
-      explicit UnifiedPassGuard(GridBlockEntityTickerManager &mgr) : t(mgr) {
-        t.tickingUnifiedBlockEntities = true;
-        t.tickingPistonBlockEntities = true;
-        t.tickingHopperBlockEntities = true;
-        t.tickingCrafterBlockEntities = true;
-        t.tickingFurnaceBlockEntities = true;
-      }
-      ~UnifiedPassGuard() noexcept {
-        t.tickingUnifiedBlockEntities = false;
-        t.tickingPistonBlockEntities = false;
-        t.tickingHopperBlockEntities = false;
-        t.tickingCrafterBlockEntities = false;
-        t.tickingFurnaceBlockEntities = false;
-      }
-    } guard{tickers};
-
-    const std::size_t count = tickers.unifiedBlockEntityTickers.size();
-    for (std::size_t i = 0; i < count; ++i) {
-      const GridUnifiedBlockEntityTicker entry =
-          tickers.unifiedBlockEntityTickers[i];
+    auto dispatch = [&](const GridUnifiedBlockEntityTicker &entry) {
       switch (entry.kind) {
       case GridBlockEntityTickerKind::Piston:
         if (entry.piston && !entry.piston->removed)
@@ -2198,8 +2159,12 @@ private:
         }
         break;
       }
-    }
-
+    };
+    sim::tickBlockEntityPass(tickers, dispatch, [] {},
+                             tickers.tickingPistonBlockEntities,
+                             tickers.tickingHopperBlockEntities,
+                             tickers.tickingCrafterBlockEntities,
+                             tickers.tickingFurnaceBlockEntities);
     sweepUnifiedTickers();
   }
 
@@ -2229,17 +2194,6 @@ private:
       slotMap.erase(sit);
       blockEntityTickers_.hasDeadBlockEntityTickers = true;
     }
-  }
-
-  template <typename SlotT>
-  static void mergePosTickers(std::vector<std::unique_ptr<SlotT>> &list,
-                              std::vector<std::unique_ptr<SlotT>> &pending) {
-    if (pending.empty())
-      return;
-    list.reserve(list.size() + pending.size());
-    for (auto &slot : pending)
-      list.push_back(std::move(slot));
-    pending.clear();
   }
 
   int minY_ = -64;

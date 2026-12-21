@@ -558,6 +558,55 @@ void testGridFluidHeight() {
   assert(cart.fluidHeightFor(grid, true) == 0.0);
 }
 
+void testBlockEntityTickPass() {
+  FixedGridWorld<16, 16> grid(0, 16);
+  auto &t = grid.blockEntityTickers();
+  constexpr Pos a{1, 1, 1}, b{2, 1, 1}, c{3, 1, 1};
+  grid.registerHopperTicker(a);
+  grid.registerCrafterTicker(b);
+  int calls = 0;
+  auto dispatch = [&](const GridUnifiedBlockEntityTicker &entry) {
+    assert(t.tickingUnifiedBlockEntities && t.tickingHopperBlockEntities);
+    if (entry.kind == GridBlockEntityTickerKind::Hopper) {
+      assert(entry.hopper->pos == a);
+      grid.unregisterCrafterTicker(b);
+      grid.registerFurnaceTicker(c);
+      grid.unregisterFurnaceTicker(c);
+      ++calls;
+    } else {
+      assert(entry.kind == GridBlockEntityTickerKind::Crafter);
+      assert(entry.crafter->removed);
+    }
+  };
+  sim::tickBlockEntityPass(t, dispatch, [&] {
+    assert(t.tickingCrafterBlockEntities);
+    grid.registerCrafterTicker(b);
+  }, t.tickingHopperBlockEntities, t.tickingCrafterBlockEntities,
+     t.tickingFurnaceBlockEntities);
+  grid.sweepUnifiedTickers();
+  assert(calls == 1 && !t.tickingUnifiedBlockEntities);
+  assert(t.pendingFurnaceTickers.empty() && t.furnaceTickers.empty());
+  assert(t.unifiedBlockEntityTickers.size() == 1);
+  assert(t.pendingUnifiedBlockEntityTickers.size() == 1);
+  assert(t.pendingCrafterTickers.size() == 1);
+  grid.tick();
+  assert(t.unifiedBlockEntityTickers.size() == 2);
+  assert(t.unifiedBlockEntityTickers[0].hopper == t.hopperTickerSlots.at(a));
+  assert(t.unifiedBlockEntityTickers[1].crafter == t.crafterTickerSlots.at(b));
+  assert(t.pendingUnifiedBlockEntityTickers.empty());
+  assert(t.furnaceTickers.empty());
+  bool threw = false;
+  try {
+    sim::tickBlockEntityPass(t, [](const auto &) {
+      throw std::runtime_error("ticker interrupted");
+    }, [] {}, t.tickingHopperBlockEntities, t.tickingCrafterBlockEntities);
+  } catch (const std::runtime_error &) {
+    threw = true;
+  }
+  assert(threw && !t.tickingUnifiedBlockEntities &&
+         !t.tickingHopperBlockEntities && !t.tickingCrafterBlockEntities);
+}
+
 void testSimulationPhases() {
   std::string order;
   bool handling = true;
@@ -642,6 +691,7 @@ void testClippedSectionRandomTicks() {
 
 int main() {
   testGridFluidHeight();
+  testBlockEntityTickPass();
   testSimulationPhases();
   testClippedSectionRandomTicks();
   testConceptInstantiation();

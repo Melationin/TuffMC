@@ -1,4 +1,5 @@
 #include "world/level/internal.hpp"
+#include "tuff/simulation/block_entity_tick_pass.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
@@ -444,36 +445,20 @@ void World::removePistonEntity(Pos pos, bool notify) {
 }
 void World::mergePendingPistonTickers() {
   auto &tickers = blockEntityTickers();
-  if (tickers.pendingPistonTickers.empty())
-    return;
-  tickers.pistonTickers.reserve(tickers.pistonTickers.size() +
-                                tickers.pendingPistonTickers.size());
-  for (auto &slot : tickers.pendingPistonTickers)
-    tickers.pistonTickers.push_back(std::move(slot));
-  tickers.pendingPistonTickers.clear();
+  sim::mergePendingTickers(tickers.pistonTickers, tickers.pendingPistonTickers);
 }
 void World::sweepPistonTickers() {
   // Level.tickBlockEntities' iterator.remove(), as one compaction: surviving
   // tickers keep their relative registration order. Remove dead unified piston
   // references first so no raw PistonTickerSlot* dangles after freeing slots.
   auto &tickers = blockEntityTickers();
-  auto sweepUnifiedPistons = [](std::vector<UnifiedBlockEntityTicker> &list) {
-    std::erase_if(list, [](const UnifiedBlockEntityTicker &entry) {
-      return entry.kind == BlockEntityTickerKind::Piston &&
-             (!entry.piston || entry.piston->removed);
-    });
-  };
-  sweepUnifiedPistons(tickers.unifiedBlockEntityTickers);
-  sweepUnifiedPistons(tickers.pendingUnifiedBlockEntityTickers);
-  std::size_t kept = 0;
-  for (std::size_t i = 0; i < tickers.pistonTickers.size(); ++i) {
-    if (tickers.pistonTickers[i]->removed)
-      continue;
-    if (kept != i)
-      tickers.pistonTickers[kept] = std::move(tickers.pistonTickers[i]);
-    ++kept;
-  }
-  tickers.pistonTickers.resize(kept);
+  sim::sweepTickers(tickers.unifiedBlockEntityTickers,
+                    tickers.pendingUnifiedBlockEntityTickers,
+                    [](const UnifiedBlockEntityTicker &entry) {
+                      return entry.kind == BlockEntityTickerKind::Piston &&
+                             (!entry.piston || entry.piston->removed);
+                    });
+  sim::sweepTickerSlots(tickers.pistonTickers, tickers.pendingPistonTickers);
 }
 
 void World::setContainerEntity(Pos pos,
@@ -604,35 +589,18 @@ std::shared_ptr<ContainerBlockEntity> World::containerEntity(Pos pos) const {
 
 void World::mergePendingContainerTickers() {
   auto &tickers = blockEntityTickers();
-  if (tickers.pendingContainerTickers.empty())
-    return;
-  tickers.containerTickers.reserve(tickers.containerTickers.size() +
-                                   tickers.pendingContainerTickers.size());
-  for (auto &slot : tickers.pendingContainerTickers)
-    tickers.containerTickers.push_back(std::move(slot));
-  tickers.pendingContainerTickers.clear();
+  sim::mergePendingTickers(tickers.containerTickers, tickers.pendingContainerTickers);
 }
 
 void World::sweepContainerTickers() {
   auto &tickers = blockEntityTickers();
-  auto sweepUnifiedContainers =
-      [](std::vector<UnifiedBlockEntityTicker> &list) {
-        std::erase_if(list, [](const UnifiedBlockEntityTicker &entry) {
-          return entry.kind == BlockEntityTickerKind::Container &&
-                 (!entry.container || entry.container->removed);
-        });
-      };
-  sweepUnifiedContainers(tickers.unifiedBlockEntityTickers);
-  sweepUnifiedContainers(tickers.pendingUnifiedBlockEntityTickers);
-  std::size_t kept = 0;
-  for (std::size_t i = 0; i < tickers.containerTickers.size(); ++i) {
-    if (tickers.containerTickers[i]->removed)
-      continue;
-    if (kept != i)
-      tickers.containerTickers[kept] = std::move(tickers.containerTickers[i]);
-    ++kept;
-  }
-  tickers.containerTickers.resize(kept);
+  sim::sweepTickers(tickers.unifiedBlockEntityTickers,
+                    tickers.pendingUnifiedBlockEntityTickers,
+                    [](const UnifiedBlockEntityTicker &entry) {
+                      return entry.kind == BlockEntityTickerKind::Container &&
+                             (!entry.container || entry.container->removed);
+                    });
+  sim::sweepTickerSlots(tickers.containerTickers, tickers.pendingContainerTickers);
 }
 
 void World::watchHopperBlock(Pos pos,
