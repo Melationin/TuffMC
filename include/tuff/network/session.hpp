@@ -260,6 +260,9 @@ public:
   void sendBossEventRaw(const Bytes &framedPacket);
   void sendSyncedPacket(const Bytes &framedPacket);
   void sendSetCamera(int entityId);
+  void setLeaveHandler(std::function<void(Session &)> handler) {
+    options_.onSessionLeave = std::move(handler);
+  }
   void setProgression(SessionProgression *progression) noexcept {
     progression_ = progression;
   }

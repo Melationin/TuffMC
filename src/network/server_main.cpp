@@ -5609,16 +5609,6 @@ int runServer(int argc, char **argv) {
                 return true;
               };
             }
-            if constexpr (requires { opts.onSessionLeave; }) {
-              opts.onSessionLeave = [&](Session &s) {
-                for (auto &conn : connections) {
-                  if (conn && conn->session.get() == &s) {
-                    saveConnectionPlayerDataOnDisconnect(*conn);
-                    break;
-                  }
-                }
-              };
-            }
             if constexpr (requires { opts.onCheckDuplicateUuid; }) {
               opts.onCheckDuplicateUuid = [&](const Uuid &u, Session *self) -> bool {
                 const std::string targetUuid = PlayerListStore::formatUuid(u);
@@ -5657,6 +5647,15 @@ int runServer(int argc, char **argv) {
           }
           connections.push_back(std::make_shared<Connection>(
               std::move(socket), world, data, std::move(sessionOptions)));
+          // Detach runs after removal from connections. Save after closing menus
+          // and before Session releases its player, including during shutdown.
+          connections.back()->session->setLeaveHandler(
+              [owner = std::weak_ptr<Connection>(connections.back()),
+               &saveConnectionPlayerDataOnDisconnect](Session &session) {
+                if (auto conn = owner.lock();
+                    conn && conn->session.get() == &session)
+                  saveConnectionPlayerDataOnDisconnect(*conn);
+              });
           connections.back()->progression.setAdvancementRegistry(
               &serverAdvancements);
           connections.back()->progression.setRecipeCatalog(

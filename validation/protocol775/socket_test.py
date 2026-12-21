@@ -6,6 +6,9 @@ import re
 import socket
 import struct
 import subprocess
+import sys
+import tempfile
+import uuid
 from pathlib import Path
 
 
@@ -83,6 +86,70 @@ def until(s, target, seen=None):
 
 def handshake(s, state, port):
     send(s, 0, vint(775) + string("localhost") + struct.pack(">H", port) + vint(state))
+
+
+def join_play(port, name):
+    c = socket.create_connection(("127.0.0.1", port), timeout=5)
+    try:
+        handshake(c, 2, port)
+        send(c, 0, string(name) + (name.encode() + bytes(16))[:16])
+        ident, login = packet(c)
+        assert ident == 2
+        send(c, 3)
+        assert packet(c) == (14, b"\0")
+        send(c, 7, b"\0")
+        while packet(c)[0] != 3:
+            pass
+        send(c, 3)
+        assert packet(c)[0] == 49
+        until(c, 72)
+        send(c, 0, vint(1))
+        return c, login[:16]
+    except Exception:
+        c.close()
+        raise
+
+
+def check_leave_saves(server):
+    # One player closes the socket. The other stays until the tick limit.
+    # Both must save before their Session releases its ServerPlayer.
+    with tempfile.TemporaryDirectory(prefix="tuff-leave-") as tmp:
+        world = Path(tmp) / "world"
+        args = [str(server), "--no-console", "--ticketed-world", str(world),
+                "--seed", "42", "--no-worldgen", "--preserve-block-state-nbt",
+                "--ticks", "60",
+                "--spawn", "8.5,65,8.5", "--port", "0", "--view-distance", "2"]
+        with subprocess.Popen(args, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True) as process:
+            try:
+                for line in process.stdout:
+                    match = re.search(r"LISTENING 127\.0\.0\.1:(\d+)", line)
+                    if match:
+                        port = int(match[1])
+                        break
+                else:
+                    raise AssertionError("managed world did not start")
+                staying, staying_id = join_play(port, "Staying")
+                with staying:
+                    leaving, leaving_id = join_play(port, "Leaving")
+                    leaving.close()
+                    assert until(staying, 69) == vint(1) + leaving_id
+                    check_player_files(world, leaving_id)
+                    log = process.communicate(timeout=15)[0]
+                    assert process.returncode == 0, log
+                    check_player_files(world, staying_id)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+
+
+def check_player_files(world, player_id):
+    name = str(uuid.UUID(bytes=player_id))
+    for folder, suffix in (("data", ".dat"), ("stats", ".json"),
+                           ("advancements", ".json")):
+        path = world / "players" / folder / (name + suffix)
+        assert path.is_file() and path.stat().st_size > 0, path
 
 
 def run(server):
@@ -225,41 +292,23 @@ def run(server):
 
         # Regression: [dead, alive, dead] simultaneous disconnect must not
         # re-enter connections while std::erase_if holds moved-from nullptr slots.
-        def join_play(name):
-            c = socket.create_connection(("127.0.0.1", port), timeout=5)
-            handshake(c, 2, port)
-            uuid_bytes = (name.encode() + bytes(16))[:16]
-            send(c, 0, string(name) + uuid_bytes)
-            assert packet(c)[0] == 2
-            send(c, 3)
-            assert packet(c) == (14, b"\0")
-            send(c, 7, b"\0")
-            while packet(c)[0] != 3:
-                pass
-            send(c, 3)
-            assert packet(c)[0] == 49
-            return c
-
-        c_a = join_play("DiscA")
-        c_b = join_play("AliveB")
-        c_c = join_play("DiscC")
+        c_a, id_a = join_play(port, "DiscA")
+        c_b, _ = join_play(port, "AliveB")
+        c_c, id_c = join_play(port, "DiscC")
         try:
-            # Close outer two clients simultaneously while keeping middle client alive.
             c_a.close()
             c_c.close()
-            c_b.settimeout(2.0)
+            # Wait for both detach callbacks before probing the survivor.
+            # Player info remove contains a count followed by one UUID.
+            removed = {until(c_b, 69), until(c_b, 69)}
+            assert removed == {vint(1) + id_a, vint(1) + id_c}, removed
             send(c_b, 7, string("tick query"))
-            got_reply = False
-            for _ in range(60):
-                ident, payload = packet(c_b)
-                assert ident != 32, "middle client disconnected unexpectedly"
-                if ident == 44:
-                    send(c_b, 28, payload)
-                elif ident in (111, 112, 127):  # system_chat / status / tick_rate
-                    got_reply = True
+            for _ in range(10):
+                if b"commands.tick.query.rate.running" in until(c_b, 121):
                     break
-            assert process.poll() is None, f"server crashed on staggered disconnect: rc={process.returncode}"
-            assert got_reply or process.poll() is None
+            else:
+                raise AssertionError("middle client did not receive the tick query reply")
+            assert process.poll() is None, "server crashed on staggered disconnect"
         finally:
             for c in (c_a, c_b, c_c):
                 try:
@@ -277,4 +326,7 @@ def run(server):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--server", type=Path, required=True)
-    run(parser.parse_args().server.resolve())
+    server = parser.parse_args().server.resolve()
+    run(server)
+    if sys.platform.startswith("linux"):
+        check_leave_saves(server)

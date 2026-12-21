@@ -1474,3 +1474,7 @@
 ### 2026-12-21 · feat(storage): optionally preserve block state NBT extensions on repack
 
 增量保存支持可选的 storage.preserve_block_state_nbt，默认关闭。配置通过 ServerWorldOptions 和区块保存队列传入 terrain_codec。按状态匹配仍在使用的调色板条目，保留容器扩展字段。已验证配置优先级、调色板重排与收缩、写盘失败重试。该选项无法恢复已丢失的标签。
+
+### 2026-12-21 · fix(server): save departing players after two-phase connection removal
+
+保留两阶段断连清理，通过弱引用定位离线连接，按 PlayerList.remove 的顺序在菜单关闭后、玩家实体释放前保存。Linux TCP 测试检查两名玩家移除后的指令回复，以及断开和到达 tick 上限时的玩家数据、统计、进度文件。修复前复现漏存，修复后通过。
