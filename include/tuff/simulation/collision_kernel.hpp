@@ -157,6 +157,15 @@ template <BlockCollisionReader Reader, class OnHit>
 bool visitBlockCollisionBoxes(const Reader &reader, const Aabb &box,
                               const double shrinkEps, OnHit &&onHit,
                               const bool expandHorizontalShell = false) {
+  // A support query also needs the original cell for overhanging shapes.
+  auto visit = [&](Pos pos, double x0, double y0, double z0,
+                   double x1, double y1, double z1) {
+    if constexpr (std::invocable<OnHit &, double, double, double, double,
+                                 double, double>)
+      return onHit(x0, y0, z0, x1, y1, z1);
+    else
+      return onHit(pos, x0, y0, z0, x1, y1, z1);
+  };
   const int x0 = expandHorizontalShell
                      ? (collisionFloorToInt(box.minX - kCollisionEps) - 1)
                      : collisionFloorToInt(box.minX - kCollisionEps);
@@ -208,7 +217,7 @@ bool visitBlockCollisionBoxes(const Reader &reader, const Aabb &box,
               dy0 < box.maxY - shrinkEps &&
               dz0 + 1.0 > box.minZ + shrinkEps &&
               dz0 < box.maxZ - shrinkEps) {
-            if (!onHit(dx0, dy0, dz0, dx0 + 1.0, dy0 + 1.0, dz0 + 1.0))
+            if (!visit(cellPos, dx0, dy0, dz0, dx0 + 1.0, dy0 + 1.0, dz0 + 1.0))
               return true;
           }
           continue;
@@ -240,7 +249,7 @@ bool visitBlockCollisionBoxes(const Reader &reader, const Aabb &box,
           if (bx1 > box.minX + shrinkEps && bx0 < box.maxX - shrinkEps &&
               by1 > box.minY + shrinkEps && by0 < box.maxY - shrinkEps &&
               bz1 > box.minZ + shrinkEps && bz0 < box.maxZ - shrinkEps) {
-            if (!onHit(bx0, by0, bz0, bx1, by1, bz1))
+            if (!visit(cellPos, bx0, by0, bz0, bx1, by1, bz1))
               return true;
           }
         }
@@ -314,6 +323,69 @@ double collideBlocksOnAxis(const Reader &reader, const int axis,
   return clipped;
 }
 
+// The host supplies efficient block-axis clipping and step candidates.
+// Keep the requested Y for landing detection even when a support cache has
+// already resolved vertical movement to zero.
+template <class BlockAxis, class Steps>
+Vec3 resolveCollisionAxes(const Aabb &box, Vec3 movement, double vertical,
+                          float maxUpStep, bool onGround,
+                          std::span<const ShapeBox> entityColliders,
+                          BlockAxis blockAxis, Steps steps) {
+  auto resolveAxis = [&](int axis, const Aabb &curBox, double dist) -> double {
+    if (dist == 0.0)
+      return 0.0;
+    if (!entityColliders.empty())
+      dist = collideAxis(axis, curBox, entityColliders, dist);
+    if (std::abs(dist) < kCollisionEps)
+      return 0.0;
+    return blockAxis(axis, curBox, dist);
+  };
+
+  Vec3 movementStep{};
+  movementStep.y = (vertical == 0.0) ? 0.0 : resolveAxis(1, box, vertical);
+  if (std::abs(movement.x) < std::abs(movement.z)) {
+    movementStep.z =
+        resolveAxis(2, box.move(0.0, movementStep.y, 0.0), movement.z);
+    movementStep.x = resolveAxis(
+        0, box.move(0.0, movementStep.y, movementStep.z), movement.x);
+  } else {
+    movementStep.x =
+        resolveAxis(0, box.move(0.0, movementStep.y, 0.0), movement.x);
+    movementStep.z = resolveAxis(
+        2, box.move(movementStep.x, movementStep.y, 0.0), movement.z);
+  }
+
+  const bool xCollision = movement.x != movementStep.x;
+  const bool yCollision = movement.y != movementStep.y;
+  const bool zCollision = movement.z != movementStep.z;
+  const bool onGroundAfterCollision = yCollision && movement.y < 0.0;
+  if (maxUpStep > 0.0f && (onGroundAfterCollision || onGround) &&
+      (xCollision || zCollision)) {
+    const Aabb groundedBox =
+        onGroundAfterCollision ? box.move(0.0, movementStep.y, 0.0) : box;
+    Aabb stepUpBox =
+        groundedBox.expandTowards({movement.x, maxUpStep, movement.z});
+    if (!onGroundAfterCollision)
+      stepUpBox = stepUpBox.expandTowards({0.0, -1.0e-5, 0.0});
+    const auto colliders = steps(groundedBox, stepUpBox, movementStep);
+    if (colliders.empty())
+      return movementStep;
+    const auto candidates = collectCandidateStepUpHeights(
+        groundedBox, colliders, maxUpStep, static_cast<float>(movementStep.y));
+    for (float h : candidates) {
+      const Vec3 stepFromGround = collideWithShapes(
+          {movement.x, static_cast<double>(h), movement.z}, groundedBox,
+          colliders);
+      if (stepFromGround.horizontalDistanceSqr() >
+          movementStep.horizontalDistanceSqr()) {
+        const double distToGround = box.minY - groundedBox.minY;
+        return stepFromGround - Vec3{0.0, distToGround, 0.0};
+      }
+    }
+  }
+  return movementStep;
+}
+
 template <BlockCollisionReader Reader>
 Vec3 resolveEntityCollision(const Reader &reader, const Aabb &box,
                             const Vec3 movement, const float maxUpStep,
@@ -348,44 +420,12 @@ Vec3 resolveEntityCollision(const Reader &reader, const Aabb &box,
     }
   }
 
-  auto resolveAxis = [&](int axis, const Aabb &curBox, double dist) -> double {
-    if (dist == 0.0)
-      return 0.0;
-    if (!entityColliders.empty())
-      dist = collideAxis(axis, curBox, entityColliders, dist);
-    if (std::abs(dist) < kCollisionEps)
-      return 0.0;
-    return collideBlocksOnAxis(reader, axis, curBox, dist,
-                               expandHorizontalShell);
+  std::vector<ShapeBox> localColliders;
+  auto blockAxis = [&](int axis, const Aabb &curBox, double dist) {
+    return collideBlocksOnAxis(reader, axis, curBox, dist, expandHorizontalShell);
   };
-
-  Vec3 movementStep{};
-  movementStep.y = (movement.y == 0.0) ? 0.0 : resolveAxis(1, box, movement.y);
-  if (std::abs(movement.x) < std::abs(movement.z)) {
-    movementStep.z =
-        resolveAxis(2, box.move(0.0, movementStep.y, 0.0), movement.z);
-    movementStep.x = resolveAxis(
-        0, box.move(0.0, movementStep.y, movementStep.z), movement.x);
-  } else {
-    movementStep.x =
-        resolveAxis(0, box.move(0.0, movementStep.y, 0.0), movement.x);
-    movementStep.z = resolveAxis(
-        2, box.move(movementStep.x, movementStep.y, 0.0), movement.z);
-  }
-
-  const bool xCollision = movement.x != movementStep.x;
-  const bool yCollision = movement.y != movementStep.y;
-  const bool zCollision = movement.z != movementStep.z;
-  const bool onGroundAfterCollision = yCollision && movement.y < 0.0;
-  if (maxUpStep > 0.0f && (onGroundAfterCollision || onGround) &&
-      (xCollision || zCollision)) {
-    const Aabb groundedBox =
-        onGroundAfterCollision ? box.move(0.0, movementStep.y, 0.0) : box;
-    Aabb stepUpBox =
-        groundedBox.expandTowards({movement.x, maxUpStep, movement.z});
-    if (!onGroundAfterCollision)
-      stepUpBox = stepUpBox.expandTowards({0.0, -1.0e-5, 0.0});
-    std::vector<ShapeBox> localColliders;
+  auto steps = [&](const Aabb &, const Aabb &stepUpBox, Vec3)
+      -> std::span<const ShapeBox> {
     std::vector<ShapeBox> &colliders =
         stepUpScratch ? *stepUpScratch : localColliders;
     collectBlockCollisionBoxes(reader, stepUpBox, colliders,
@@ -394,20 +434,10 @@ Vec3 resolveEntityCollision(const Reader &reader, const Aabb &box,
       colliders.insert(colliders.end(), entityColliders.begin(),
                        entityColliders.end());
     }
-    const auto candidates = collectCandidateStepUpHeights(
-        groundedBox, colliders, maxUpStep, static_cast<float>(movementStep.y));
-    for (float h : candidates) {
-      const Vec3 stepFromGround = collideWithShapes(
-          {movement.x, static_cast<double>(h), movement.z}, groundedBox,
-          colliders);
-      if (stepFromGround.horizontalDistanceSqr() >
-          movementStep.horizontalDistanceSqr()) {
-        const double distToGround = box.minY - groundedBox.minY;
-        return stepFromGround - Vec3{0.0, distToGround, 0.0};
-      }
-    }
-  }
-  return movementStep;
+    return colliders;
+  };
+  return resolveCollisionAxes(box, movement, movement.y, maxUpStep, onGround,
+                              entityColliders, blockAxis, steps);
 }
 
 } // namespace tuff

@@ -6,6 +6,10 @@
 #include "tuff/simulation/entity_tick_list.hpp"
 #include "tuff/simulation/entity_tick_pass.hpp"
 #include "tuff/simulation/simple_entity_kernels.hpp"
+#include "tuff/simulation/falling_block_core.hpp"
+#include "tuff/simulation/fluid/entity_fluid.hpp"
+#include "tuff/simulation/minecart_motion.hpp"
+#include "tuff/world/item/item.hpp"
 #include "tuff/world/block/block.hpp"
 
 #include <algorithm>
@@ -640,12 +644,10 @@ struct MiniPhysicsWorld::WorldTickHooks {
         bool isCancelDrop() const { return self.cancelDrop; }
         bool canPlaceAt(const Pos &pos, const BlockState &current,
                         bool) const {
-          const bool replaceable =
-              current.isAir() || current.is(Blocks::WATER);
-          const BlockState below = w.getBlock(pos.relative(Direction::Down));
-          const bool freeBelow =
-              below.isAir() || below.is(Blocks::WATER);
-          return replaceable && !freeBelow;
+          return falling::canPlace(
+              w, pos, current, false,
+              [](BlockState s) { return s.isAir() || s.is(Blocks::WATER); },
+              [](BlockState s) { return s.is(Blocks::FIRE); }, [] { return true; });
         }
         bool placeLandedBlock(const Pos &pos, const BlockState &) {
           w.setBlock(pos, self.blockState);
@@ -697,6 +699,96 @@ void MiniPhysicsWorld::stepTick() {
     if (e && e->removed && tickList.contains(e->id))
       tickList.remove(e->id);
   }
+}
+
+// A sparse host with no World, grid, storage services or entity hierarchy.
+void testIndependentMotion() {
+  MiniPhysicsWorld world;
+  struct StaticReader {} reader;
+  assert(faceSturdyT(reader, {}, Blocks::STONE.defaultState(), Direction::Up));
+  bool rejected = false;
+  try {
+    (void)collisionShapeT(reader, {}, Blocks::MOVING_PISTON.defaultState());
+  } catch (const std::logic_error &) {
+    rejected = true;
+  }
+  assert(rejected);
+  assert(collisionShapeT(world, {}, Blocks::MOVING_PISTON.defaultState()).empty());
+  struct Cart {
+    Vec3 position{0.5, 5.0625, 0.5}, oldPosition = position;
+    Vec3 deltaMovement{0.2, 0, 0};
+    bool onRails = false, onGround = false, flipped = false;
+    float yaw = 0, oldYaw = 0, pitch = 0;
+    double fallDistance = 1;
+    int effects = 0;
+    bool isNoGravity() const { return false; }
+    void setPos(double x, double y, double z) { position = {x, y, z}; }
+    void move(MiniPhysicsWorld &, Vec3 v) { position += v; }
+    void applyEffectsFromBlocks(MiniPhysicsWorld &) { ++effects; }
+  } cart;
+  const Pos rail{0, 5, 0};
+  world.setBlock(rail, Blocks::ACTIVATOR_RAIL.defaultState()
+                           .with("shape", "east_west").with("powered", "true"));
+  int activations = 0, contacts = 0;
+  auto step = [&] {
+    minecart_sim::stepDefault(
+        world, cart, [] { return false; }, [] { return 0.4; },
+        [](Vec3 v) { return minecart_sim::naturalSlowdown(v, false, false, false); },
+        1.0, [&](Pos p, bool powered) {
+          assert(p == rail && powered && cart.effects == 0);
+          ++activations;
+        }, [&] { assert(cart.effects == ++contacts); });
+  };
+  step();
+  assert(cart.onRails && approx(cart.position.x, 0.7));
+  assert(approx(cart.deltaMovement.x, 0.192) && cart.fallDistance == 0);
+  world.setBlock(rail, Blocks::AIR.defaultState());
+  step();
+  assert(!cart.onRails && contacts == 2 && activations == 1);
+  assert(approx(cart.position.y, 5.0625 - 0.04));
+  Cart other;
+  other.position = cart.position + Vec3{1.0, 0, 0};
+  const auto impulse = minecart_sim::pushImpulse(cart.position, other.position);
+  assert(impulse);
+  cart.deltaMovement = other.deltaMovement = {};
+  cart.yaw = 0;
+  minecart_sim::pushCarts(cart, &other, *impulse, false, false, false,
+      [](Cart &c, double x, double y, double z) { c.deltaMovement += Vec3{x,y,z}; });
+  assert(cart.deltaMovement.x < 0 && cart.deltaMovement.x == -other.deltaMovement.x);
+
+  world.setBlock(rail, Blocks::WATER.defaultState());
+  world.setBlock({1, 5, 0}, Blocks::WATER.defaultState().with("level", "4"));
+  const auto fluids = sim::sampleFluids<true>(world, {0.1,5.2,0.1,0.9,6,0.9});
+  Vec3 motion{};
+  fluids[0].push(motion, 0.014);
+  assert(fluids[0].height > 0.6 && fluids[1].height == 0);
+  assert(approx(motion.x, 0.014));
+  Pos hit{0, 4, 0};
+  assert(falling::waterContact(world, hit, true, 4.0,
+                               [&] { return std::optional{rail}; }));
+  assert(hit == rail);
+  world.setBlock({0, 4, 0}, Blocks::STONE.defaultState());
+  assert((sim::supportingBlock(world, {0.9,4.999999,0,1.1,5,1},
+                               {1.01,5,0.5}) == Pos{0,4,0}));
+}
+
+void testIndependentItemsAndTnt() {
+  ItemStack a(Items::STONE, 3), b(Items::STONE, 3);
+  int da = 1, db = 7, aa = 9, ab = 12;
+  auto merge = [&](bool sameOwner) {
+    return mergeItemStacks(ItemMergeView{a, da, aa}, ItemMergeView{b, db, ab},
+                           sameOwner);
+  };
+  assert(merge(false) == MergeTarget::None && a.count == 3);
+  assert(merge(true) == MergeTarget::Second && a.count == 0 && b.count == 6);
+  assert(db == 7 && ab == 9);
+  struct Random {
+    double nextDouble() { return 0.0; }
+    int nextInt(int bound) { return bound - 1; }
+  } random;
+  assert(initialTntMotion(random).z == -0.02);
+  assert(chainedTntFuse(random, 80) == 29);
+  assert(approx(tntExplosionCenter({1,2,3}, 0.98).y, 2.06125));
 }
 
 void testPrimedTntEndToEnd() {
@@ -1088,6 +1180,8 @@ void testReviewRegressionInstantiationsAndBranches() {
 } // namespace
 
 int main() {
+  testIndependentMotion();
+  testIndependentItemsAndTnt();
   testPureHelpersAndConstants();
   testPrimedTntEndToEnd();
   testItemEntityEndToEnd();

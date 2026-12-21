@@ -16,6 +16,7 @@
 #include <type_traits>
 #include <vector>
 
+
 using namespace tuff;
 
 namespace {
@@ -548,6 +549,75 @@ void testWorldEaterPackStandalonePistonRailMinecartTnt() {
 
 static_assert(BlockCollisionReader<FixedGridWorld<16, 16>>);
 
+void gridCartCases() {
+  FixedGridWorld<16, 16> grid(0, 16);
+  for (int z = 5; z <= 6; ++z) {
+    assert(grid.rawSetBlock({5, 4, z}, Blocks::STONE.defaultState()));
+    assert(grid.rawSetBlock({5, 5, z}, Blocks::POWERED_RAIL.defaultState()));
+  }
+  auto *cart = grid.addGridEntity(GridEntity::makeMinecart({5.5, 5.0625, 5.5}));
+  auto *nearby = grid.addGridEntity(GridEntity::makeMinecart({5.5, 5.0625, 6.5}));
+  nearby->yaw = 0.0f;
+  cart->deltaMovement.z = 0.02;
+  cart->tick(grid);
+  // An unpowered rail stops the cart. A perpendicular neighbour rejects it.
+  assert(cart->onRails && cart->position.z == 5.5);
+  assert(cart->deltaMovement.z == 0.0 && nearby->deltaMovement.z == 0.0);
+
+  nearby->yaw = 90.0f;
+  nearby->noPhysics = true;
+  cart->tick(grid);
+  assert(cart->deltaMovement.z == 0.0 && nearby->deltaMovement.z == 0.0);
+
+  // Tick just one cart to observe the first impulse before the second tick.
+  nearby->noPhysics = false;
+  nearby->deltaMovement = {0.0, 0.125, 0.2};
+  cart->tick(grid);
+  const double impulse = 0.5 * static_cast<double>(0.1f);
+  assert(std::abs(cart->deltaMovement.z - (0.1 - impulse)) < 1e-9);
+  assert(std::abs(nearby->deltaMovement.z - (0.14 + impulse)) < 1e-9);
+  assert(nearby->deltaMovement.y == 0.125);
+}
+
+void gridFallingCases() {
+  const Pos target{8, 5, 8};
+  const BlockState powder("minecraft:white_concrete_powder");
+  const BlockState solid("minecraft:white_concrete");
+  auto registerBlocks = [&](auto &grid) {
+    for (const Block *block : {&Blocks::AIR, &Blocks::STONE, &Blocks::WATER,
+                               &powder.block(), &solid.block()})
+      grid.behaviours().registerNoOverride(*block);
+  };
+  for (bool fast : {false, true}) {
+    for (bool source : {false, true}) {
+      FixedGridWorld<16, 16> grid(0, 16);
+      registerBlocks(grid);
+      grid.rawSetBlock(target, Blocks::WATER.defaultState().with("level", source ? "0" : "3"));
+      auto *entity = grid.addGridEntity(GridEntity::makeFallingBlock(
+          {8.5, fast ? 7.5 : 6.01, 8.5}, powder));
+      entity->deltaMovement.y = fast ? -3.0 : -0.1;
+      grid.tick();
+      if (fast && !source) {
+        assert(grid.getBlock(target).is(Blocks::WATER));
+        assert(grid.gridEntityCount() == 1);
+      } else {
+        assert(grid.getBlock(target) == solid);
+        assert(grid.gridEntityCount() == 0);
+      }
+    }
+  }
+  for (bool adjacent : {false, true}) {
+    FixedGridWorld<16, 16> grid(0, 16);
+    registerBlocks(grid);
+    grid.rawSetBlock({8, 4, 8}, Blocks::STONE.defaultState());
+    if (adjacent)
+      grid.rawSetBlock({9, 5, 8}, Blocks::WATER.defaultState());
+    grid.addGridEntity(GridEntity::makeFallingBlock({8.5, 5.01, 8.5}, powder));
+    grid.tick();
+    assert(grid.getBlock(target) == (adjacent ? solid : powder));
+  }
+}
+
 void testGridFallingBlockDrops() {
   auto check = [](bool timeout, bool entityDrops, bool dropItem) {
     FixedGridWorld<16, 16> grid(0, 16);
@@ -800,6 +870,26 @@ void testClippedSectionRandomTicks() {
 } // namespace
 
 int main() {
+  gridCartCases();
+  gridFallingCases();
+  {
+    FixedGridWorld<16, 16> grid(0, 16);
+    auto e = GridEntity::makePrimedTnt({4.5, 6.0, 4.5}, {});
+    e.move(grid, {0.00001, 0, 0});
+    assert(std::abs(e.position.x - 4.50001) < 1e-12);
+    e.move(grid, {0.4, 0, 0}, true);
+    e.move(grid, {0.4, 0, 0}, true);
+    assert(std::abs(e.position.x - 5.01001) < 1e-12);
+    grid.tick();
+    e.move(grid, {0.4, 0, 0}, true);
+    assert(std::abs(e.position.x - 5.41001) < 1e-12);
+    grid.rawSetBlock({4, 5, 4}, Blocks::STONE.defaultState());
+    e.move(grid, {0, -0.1, 0});
+    assert(e.isSupportedBy({4, 5, 4}));
+    e.noPhysics = true;
+    e.move(grid, {0, -0.25, 0});
+    assert(!e.verticalCollision && e.position.y == 5.75);
+  }
   testGridFallingBlockDrops();
   testGridExplosionDropsAndResistance();
   testMovingPistonCollisionQueries();

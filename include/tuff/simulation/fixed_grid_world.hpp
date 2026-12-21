@@ -1066,8 +1066,7 @@ public:
       return false;
     }
     const Vec3 spawnPos{pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5};
-    const double rot = random.nextDouble() * std::numbers::pi * 2.0;
-    const Vec3 motion{-std::sin(rot) * 0.02, 0.2, -std::cos(rot) * 0.02};
+    const Vec3 motion = initialTntMotion(random);
     addGridEntity(GridEntity::makePrimedTnt(spawnPos, motion, fuse));
     return true;
   }

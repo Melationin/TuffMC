@@ -10,6 +10,8 @@
 #include "tuff/simulation/collision_kernel.hpp"
 #include "tuff/simulation/containers/hopper_core.hpp"
 #include "tuff/simulation/entity_damage.hpp"
+#include "tuff/simulation/entity_motion.hpp"
+#include "tuff/simulation/fluid/entity_fluid.hpp"
 #include "tuff/simulation/entity_spatial_index.hpp"
 #include "tuff/simulation/explosion_exposure.hpp"
 #include "tuff/simulation/entity_tick_list.hpp"
@@ -19,6 +21,7 @@
 #include "tuff/simulation/piston_core.hpp"
 #include "tuff/simulation/rail_core.hpp"
 #include "tuff/simulation/shapes_core.hpp"
+#include "tuff/simulation/falling_block_core.hpp"
 #include "tuff/simulation/simple_entity_kernels.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/fluid/fluid.hpp"
@@ -236,6 +239,10 @@ struct GridEntity {
   bool verticalCollision = false;
   bool verticalCollisionBelow = false;
   bool noGravity = false;
+  bool onGroundNoBlocks = false;
+  bool stuckInWeb = false;
+  std::array<double, 3> pistonDeltas{};
+  std::int64_t pistonTime = -1;
   bool removed = false;
   bool firstTick = true;
   bool onRails = false;
@@ -247,6 +254,7 @@ struct GridEntity {
   ItemStack itemStack{};
   int pickupDelay = 0;
   int itemAge = 0;
+  std::optional<std::array<std::int32_t, 4>> itemOwner;
   int itemHealth = 5;
   bool noPhysics = false;
 
@@ -384,75 +392,90 @@ struct GridEntity {
 
   template <class W>
   Vec3 collideMovement(W &world, const Vec3 &movement) const {
-    const Aabb box = boundingBox();
-    if (movement.lengthSqr() == 0.0)
-      return movement;
-    const Aabb expanded = box.expandTowards(movement);
-    std::array<ShapeBox, 32> stackShapes{};
-    std::size_t stackCount = 0;
-    std::vector<ShapeBox> heapShapes;
-    auto pushShape = [&](const ShapeBox &wb) {
-      if (!heapShapes.empty()) {
-        heapShapes.push_back(wb);
-      } else if (stackCount < stackShapes.size()) {
-        stackShapes[stackCount++] = wb;
-      } else {
-        heapShapes.reserve(64);
-        heapShapes.assign(stackShapes.begin(), stackShapes.end());
-        heapShapes.push_back(wb);
-      }
-    };
-    visitBlockCollisionBoxes(
-        world, expanded, 0.0,
-        [&](double x0, double y0, double z0, double x1, double y1, double z1) {
-          pushShape({x0, y0, z0, x1, y1, z1});
-          return true;
-        },
-        true);
-    if (stackCount == 0 && heapShapes.empty())
-      return movement;
-    const std::span<const ShapeBox> colliders =
-        heapShapes.empty() ? std::span<const ShapeBox>(stackShapes.data(),
-                                                       stackCount)
-                           : std::span<const ShapeBox>(heapShapes.data(),
-                                                       heapShapes.size());
-    return collideWithShapes(movement, box, colliders);
+    return resolveEntityCollision(world, boundingBox(), movement, 0.0f,
+                                  onGround, {}, true);
   }
 
   template <class W>
-  void move(W &world, const Vec3 &requested, bool isPiston = false) {
-    const Vec3 clipped = collideMovement(world, requested);
-    if (clipped.lengthSqr() > 1.0e-7) {
-      setPos(position.x + clipped.x, position.y + clipped.y,
-             position.z + clipped.z);
+  Pos onPos(const W &world, float offset) const {
+    Pos p = mainSupportingBlockPos.value_or(blockPosition());
+    if (mainSupportingBlockPos) {
+      const auto state = world.getBlock(p);
+      const auto &block = state.block();
+      if ((offset <= 0.5f && block.isFence()) || block.isWall() ||
+          block.isFenceGate())
+        return p;
     }
+    p.y = collisionFloorToInt(position.y - offset);
+    return p;
+  }
+
+  template <class W>
+  void move(W &world, Vec3 requested, bool isPiston = false) {
+    if (noPhysics) {
+      setPos(position + requested);
+      horizontalCollision = verticalCollision = verticalCollisionBelow = false;
+      return;
+    }
+    if (isPiston) {
+      requested = sim::pistonMovement(requested, world.gameTime(),
+                                      pistonDeltas, pistonTime);
+      if (requested.lengthSqr() == 0)
+        return;
+    }
+    if (stuckInWeb) {
+      if (!isPiston)
+        requested = requested.multiply(0.25, 0.05, 0.25);
+      stuckInWeb = false;
+      deltaMovement = {};
+    }
+    const Vec3 clipped = collideMovement(world, requested);
+    if (sim::shouldMove(requested, clipped))
+      setPos(position + clipped);
     const bool xCollided = std::abs(requested.x - clipped.x) > 1.0e-5;
     const bool zCollided = std::abs(requested.z - clipped.z) > 1.0e-5;
     horizontalCollision = xCollided || zCollided;
     verticalCollision = requested.y != clipped.y;
-    verticalCollisionBelow = verticalCollision && requested.y < 0.0;
-    onGround = verticalCollisionBelow;
-    if (onGround) {
-      mainSupportingBlockPos =
-          Pos{static_cast<int>(std::floor(position.x)),
-              static_cast<int>(std::floor(position.y - 0.2)),
-              static_cast<int>(std::floor(position.z))};
-    } else {
-      mainSupportingBlockPos.reset();
-    }
-    if (!isPiston) {
-      if (xCollided)
-        deltaMovement.x = 0.0;
-      if (verticalCollision)
+    onGround = verticalCollisionBelow = verticalCollision && requested.y < 0.0;
+    mainSupportingBlockPos = sim::supportAfterMove(
+        onGround, onGroundNoBlocks, boundingBox(), clipped, [&](const Aabb &feet) {
+          return sim::supportingBlock(world, feet, position);
+        });
+    if (onGround)
+      fallDistance = 0.0;
+    else if (clipped.y < 0)
+      fallDistance -= static_cast<float>(clipped.y);
+    if (xCollided)
+      deltaMovement.x = 0.0;
+    if (zCollided)
+      deltaMovement.z = 0.0;
+    if (verticalCollision) {
+      if (world.getBlock(onPos(world, 0.2f)).is(Blocks::SLIME_BLOCK)) {
+        if (deltaMovement.y < 0)
+          deltaMovement.y *= -0.8;
+      } else {
         deltaMovement.y = 0.0;
-      if (zCollided)
-        deltaMovement.z = 0.0;
+      }
+    }
+    const auto feet = world.getBlock(blockPosition());
+    if (!isMinecart() || !isRailBlock(feet)) {
+      const float speed = sim::blockSpeedFactor(feet, [&] {
+        return world.getBlock(onPos(world, isItemEntity() ? 0.999999f : 0.500001f));
+      });
+      deltaMovement.x *= speed;
+      deltaMovement.z *= speed;
     }
   }
 
   template <class W> void applyEffectsFromBlocks(W &world) {
     if constexpr (requires { world.synchronizeEntityAfterMove(*this, position); }) {
       world.synchronizeEntityAfterMove(*this, position);
+    }
+    if (onGround && std::abs(deltaMovement.y) < 0.1 &&
+        world.getBlock(onPos(world, 0.2f)).is(Blocks::SLIME_BLOCK)) {
+      const double slow = 0.4 + std::abs(deltaMovement.y) * 0.2;
+      deltaMovement.x *= slow;
+      deltaMovement.z *= slow;
     }
     const Aabb box = boundingBox().deflate(1.0e-5);
     const int minX = static_cast<int>(std::floor(box.minX));
@@ -466,7 +489,18 @@ struct GridEntity {
         for (int z = minZ; z <= maxZ; ++z) {
           const Pos bp{x, y, z};
           const BlockState s = world.getBlock(bp);
-          if (s.is(Blocks::DETECTOR_RAIL)) {
+          if (s.is(Blocks::COBWEB)) {
+            stuckInWeb = true;
+            fallDistance = 0.0;
+          } else if (s.is(Blocks::BUBBLE_COLUMN)) {
+            const auto above = world.getBlock(bp.relative(Direction::Up));
+            const bool open = collisionShape(above).empty() &&
+                              !blockStateHasFluid(above.id());
+            deltaMovement.y = sim::bubbleVelocity(
+                deltaMovement.y, s.getView("drag") != "false", open);
+            if (!open)
+              fallDistance = 0;
+          } else if (s.is(Blocks::DETECTOR_RAIL)) {
             rail_core::railEntityInsideT(world, bp, s, *this);
           } else if (s.is(Blocks::HOPPER) && isItemEntity() &&
                      !itemStack.empty()) {
@@ -527,26 +561,38 @@ struct GridEntity {
       discard();
       return;
     }
-    const bool wet = fluidHeightFor(world, false) > 0.0;
-    if (!noGravity)
-      deltaMovement.y -= minecart_sim::gravity(wet);
-    const Pos rpos = currentBlockPosOrRailBelow(world);
-    const BlockState state = world.getBlock(rpos);
-    onRails = isRailBlock(state);
-    if (onRails) {
-      moveAlongTrack(world, rpos, state, wet);
-      if (state.is(Blocks::ACTIVATOR_RAIL) && poweredOf(state) &&
-          hurtTime == 0) {
-        hurtDir = -hurtDir;
-        hurtTime = 10;
-        damage = 50.0f;
-      }
-    } else {
-      comeOffTrack(world, wet);
-    }
-    applyEffectsFromBlocks(world);
-    minecart_sim::updateRotation(*this);
+    auto wet = [&] { return fluidHeightFor(world, false) > 0.0; };
+    minecart_sim::stepDefault(
+        world, *this, wet, [&] { return minecart_sim::oldMaxSpeed(wet()); },
+        [&](Vec3 v) {
+          return minecart_sim::naturalSlowdown(v, wet(), false, false);
+        }, 1.0,
+        [&](Pos, bool powered) {
+          if (powered && hurtTime == 0) {
+            hurtDir = -hurtDir;
+            hurtTime = 10;
+            damage = 50.0f;
+          }
+        },
+        [&] { pushNearbyCarts(world); });
     firstTick = false;
+  }
+
+  template <class W> void pushNearbyCarts(W &world) {
+    if (!removed && !noPhysics) {
+      const Aabb hitbox = boundingBox().inflate(0.2f, 0.0, 0.2f);
+      for (GridEntity *other : world.entitiesIn(hitbox)) {
+        if (!other || other == this || other->removed || other->noPhysics ||
+            !other->isMinecart())
+          continue;
+        if (auto impulse = minecart_sim::pushImpulse(other->position, position))
+          minecart_sim::pushCarts(
+              *other, this, *impulse, false, false, false,
+              [](GridEntity &cart, double x, double y, double z) {
+                cart.deltaMovement += Vec3{x, y, z};
+              });
+      }
+    }
   }
 
   template <class W> void tickPrimedTnt(W &world) {
@@ -563,13 +609,11 @@ struct GridEntity {
       void discard() noexcept { self.discard(); }
       void explode() {
         if (w.rules.tntExplodes) {
-          const Vec3 center{self.position.x,
-                            self.position.y + self.height * 0.0625,
-                            self.position.z};
+          const Vec3 center = tntExplosionCenter(self.position, self.height);
           w.explodeGrid(&self, center, self.explosionPower);
         }
       }
-      void updateFluidInteraction() noexcept {}
+      void updateFluidInteraction() { self.updateFluidInteraction(w); }
     };
     Hooks hooks{world, *this};
     stepPrimedTnt(hooks);
@@ -592,7 +636,39 @@ struct GridEntity {
       void applyEffectsFromBlocks() { self.applyEffectsFromBlocks(w); }
       bool isRemoved() const noexcept { return self.removed; }
       Vec3 position() const noexcept { return self.position; }
-      bool checkConcreteWaterContact(Pos &) noexcept { return false; }
+      bool concrete = false;
+      bool checkConcreteWaterContact(Pos &pos) {
+        concrete = w.hasTag(self.blockState, BlockTag::ConcretePowder);
+        return falling::waterContact(w, pos, concrete, self.deltaMovement.lengthSqr(), [&] {
+          const Vec3 from = self.oldPosition, to = self.position;
+          std::optional<Pos> hit;
+          VoxelShape scratch;
+          // COLLIDER + SOURCE_ONLY. Both hits in one cell select the same Pos.
+          explosion::traverseSegment(from, to, [&](int x, int y, int z) {
+            const Pos p{x, y, z};
+            const auto id = w.blockStateIdAt(p);
+            if (!id)
+              return false;
+            for (const auto &part : w.collisionShapeAt(p, id, scratch)) {
+              if (rayBox(from, to, GridEntity::toWorldShapeBox(p, part))) {
+                hit = p;
+                return true;
+              }
+            }
+            const auto fs = fluidStateOf(w.getBlock(p));
+            if (!fs.isEmpty() && fs.isSource()) {
+              const double h = fluid_sim::fluidHeightT(w, p, fs);
+              if (h > 0 && rayBox(from, to, {x * 1.0, y * 1.0, z * 1.0,
+                                            x + 1.0, y + h, z + 1.0})) {
+                hit = p;
+                return true;
+              }
+            }
+            return false;
+          });
+          return hit;
+        });
+      }
       bool isOnGround() const noexcept { return self.onGround; }
       int minY() const noexcept { return w.minY(); }
       int maxY() const noexcept { return w.maxY(); }
@@ -602,24 +678,29 @@ struct GridEntity {
       }
       BlockState getBlock(Pos pos) const { return w.getBlock(pos); }
       bool isCancelDrop() const noexcept { return self.cancelDrop; }
-      bool canPlaceAt(Pos pos, const BlockState &current, bool) const {
-        const bool freeBelow =
-            w.getBlock(pos.relative(Direction::Down)).isAir();
-        const bool replaceable =
-            current.isAir() || current.block().metadata().replaceable;
-        if (freeBelow || !replaceable)
-          return false;
-        if (self.blockState.is(Blocks::POINTED_DRIPSTONE) &&
-            !dripstone_sim::pointedDripstoneCanSurviveT(w, pos,
-                                                        self.blockState)) {
-          return false;
-        }
-        return true;
+      bool canPlaceAt(Pos pos, const BlockState &current, bool wet) const {
+        auto replaceable = [](BlockState state) {
+          return state.isAir() || isLiquidBlock(state) ||
+                 state.block().metadata().replaceable;
+        };
+        auto fire = [&](BlockState s) {
+          return w.hasBlockTag(s, "minecraft:fire").value_or(false);
+        };
+        return falling::canPlace(w, pos, current, wet, replaceable, fire, [&] {
+          return !self.blockState.is(Blocks::POINTED_DRIPSTONE) ||
+              dripstone_sim::pointedDripstoneCanSurviveT(w, pos, self.blockState);
+        });
       }
       bool placeLandedBlock(Pos pos, const BlockState &) {
-        return w.setBlock(pos, self.blockState, 3);
+        return w.setBlock(pos, falling::landedState(self.blockState, w.getBlock(pos)), 3);
       }
-      void onLanded(Pos, const BlockState &) noexcept {}
+      void onLanded(Pos pos, const BlockState &current) {
+        if (concrete && falling::touchesWaterForConcrete(
+                w, pos, current, [](W &world, Pos p, const BlockState &s, Direction d) {
+                  return faceSturdyT(world, p, s, d);
+                }))
+          w.setBlock(pos, falling::solidifiedConcreteState(self.blockState), 3);
+      }
       bool shouldDropItem() const noexcept {
         return self.dropItem && w.rules.entityDrops;
       }
@@ -687,68 +768,32 @@ struct GridEntity {
   }
 
   template <class W>
-  double fluidHeightFor(const W &world, bool isLava) const {
-    const Aabb box = boundingBox().deflate(0.001);
-    const int minX = static_cast<int>(std::floor(box.minX));
-    const int maxX = static_cast<int>(std::ceil(box.maxX)) - 1;
-    const int minY = static_cast<int>(std::floor(box.minY));
-    const int maxY = static_cast<int>(std::ceil(box.maxY)) - 1;
-    const int minZ = static_cast<int>(std::floor(box.minZ));
-    const int maxZ = static_cast<int>(std::ceil(box.maxZ)) - 1;
-    double maxHeight = 0.0;
-    for (int x = minX; x <= maxX; ++x) {
-      for (int y = minY; y <= maxY; ++y) {
-        for (int z = minZ; z <= maxZ; ++z) {
-          const Pos pos{x, y, z};
-          const BlockState state = world.getBlock(pos);
-          if (!blockStateHasFluid(state.id()))
-            continue;
-          const FluidState fs = fluidStateOf(state);
-          if (fs.isEmpty())
-            continue;
-          const bool matches =
-              isLava ? fs.getType().isSame(Fluids::lava())
-                     : fs.getType().isSame(Fluids::water());
-          if (!matches)
-            continue;
-          const double top = static_cast<double>(y) +
-                             fluid_sim::fluidHeightT(world, pos, fs);
-          // The shrunken box decides contact, not the immersion depth.
-          if (top >= box.minY)
-            maxHeight = std::max(maxHeight, top - boundingBox().minY);
-        }
-      }
-    }
-    return maxHeight;
+  double fluidHeightFor(const W &world, bool lava) const {
+    return sim::sampleFluids<false>(world, boundingBox())[lava].height;
+  }
+
+  template <class W> void updateFluidInteraction(W &world) {
+    const auto fluids = sim::sampleFluids<true>(world, boundingBox());
+    if (fluids[0].height > 0)
+      fallDistance = 0;
+    fluids[0].push(deltaMovement, 0.014);
+    fluids[1].push(deltaMovement, world.fastLava() ? 0.007 : 0.0023333333333333335);
   }
 
   template <class W> void tryToMergeItem(W &world, GridEntity &other) {
-    if (other.isItemMergable() &&
-        itemStack.isSameItemSameComponents(other.itemStack) &&
-        itemStack.count + other.itemStack.count <=
-            other.itemStack.maxStackSize()) {
-      GridEntity *to;
-      GridEntity *from;
-      if (other.itemStack.count < itemStack.count) {
-        to = this;
-        from = &other;
-      } else {
-        to = &other;
-        from = this;
-      }
-      const int maxS = to->itemStack.maxStackSize();
-      const int delta =
-          std::min(std::min(maxS, 64) - to->itemStack.count, from->itemStack.count);
-      to->itemStack.count += delta;
-      from->itemStack.count -= delta;
-      to->pickupDelay = std::max(to->pickupDelay, from->pickupDelay);
-      to->itemAge = std::min(to->itemAge, from->itemAge);
-      if (from->itemStack.count <= 0) {
-        from->discard();
-        if constexpr (requires { world.markEntityRemoved(); }) {
-          world.markEntityRemoved();
-        }
-      }
+    if (!other.isItemMergable())
+      return;
+    const auto target = mergeItemStacks(
+        ItemMergeView{itemStack, pickupDelay, itemAge},
+        ItemMergeView{other.itemStack, other.pickupDelay, other.itemAge},
+        itemOwner == other.itemOwner);
+    if (target == MergeTarget::None)
+      return;
+    auto &from = target == MergeTarget::First ? other : *this;
+    if (from.itemStack.count <= 0) {
+      from.discard();
+      if constexpr (requires { world.markEntityRemoved(); })
+        world.markEntityRemoved();
     }
   }
 
@@ -773,8 +818,9 @@ struct GridEntity {
       GridEntity &self;
       bool isItemEmpty() const noexcept { return self.itemStack.empty(); }
       void discard() noexcept { self.discard(); }
-      void baseTick() noexcept {
+      void baseTick() {
         ++self.tickCount;
+        self.updateFluidInteraction(w);
         if (self.position.y < static_cast<double>(w.minY() - 64))
           self.discard();
       }
@@ -809,16 +855,13 @@ struct GridEntity {
       void onPositionMoved(const Vec3 &) noexcept {}
       void applyEffectsFromBlocks() { self.applyEffectsFromBlocks(w); }
       double groundFriction() const {
-        const Pos below{
-            static_cast<int>(std::floor(self.position.x)),
-            static_cast<int>(std::floor(self.position.y - 0.999999)),
-            static_cast<int>(std::floor(self.position.z))};
+        const Pos below = self.onPos(w, 0.999999f);
         return static_cast<double>(blockMetadata(w.getBlock(below)).friction);
       }
       bool isMergable() const noexcept { return self.isItemMergable(); }
       void mergeWithNeighbours() { self.mergeItemWithNeighbours(w); }
       int &age() noexcept { return self.itemAge; }
-      void updateFluidInteraction() noexcept {}
+      void updateFluidInteraction() { self.updateFluidInteraction(w); }
     };
     static_assert(ItemEntityStepHooks<Hooks>);
     stepItemEntity(Hooks{world, *this});
@@ -1013,9 +1056,8 @@ inline void explodeGridT(W &world, GridEntity *source, Vec3 center,
       if (state.is(Blocks::TNT)) {
         world.setBlock(bp, airState(), 3);
         if (world.rules.tntExplodes) {
-          const double rot = world.random.nextDouble() * std::numbers::pi * 2.0;
-          const Vec3 motion{-std::sin(rot) * 0.02, 0.2, -std::cos(rot) * 0.02};
-          const int fuse = world.random.nextInt(80 / 4) + 80 / 8;
+          const Vec3 motion = initialTntMotion(world.random);
+          const int fuse = chainedTntFuse(world.random, 80);
           world.addGridEntity(GridEntity::makePrimedTnt(
               {bp.x + 0.5, static_cast<double>(bp.y), bp.z + 0.5}, motion,
               fuse));

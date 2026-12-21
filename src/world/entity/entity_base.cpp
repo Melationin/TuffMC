@@ -1,4 +1,6 @@
 #include "world/entity/internal.hpp"
+#include "tuff/simulation/entity_motion.hpp"
+#include "tuff/simulation/fluid/entity_fluid.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/chunk/local_section_cache.hpp"
@@ -539,33 +541,8 @@ void Entity::baseTick(World &world) {
   firstTick_ = false;
 }
 Vec3 Entity::limitPistonMovement(World &world, Vec3 movement) {
-  if (movement.lengthSqr() <= 1.0e-7)
-    return movement;
-  std::int64_t time = world.gameTime();
-  if (time != pistonDeltasGameTime_) {
-    pistonDeltas_.fill(0.0);
-    pistonDeltasGameTime_ = time;
-  }
-  auto restrict = [&](int axis, double amount) {
-    double next =
-        std::clamp(amount + pistonDeltas_[axis], -0.51, 0.51);
-    amount = next - pistonDeltas_[axis];
-    pistonDeltas_[axis] = next;
-    return amount;
-  };
-  if (movement.x != 0.0) {
-    double x = restrict(0, movement.x);
-    return std::abs(x) <= 1.0e-5 ? Vec3{} : Vec3{x, 0, 0};
-  }
-  if (movement.y != 0.0) {
-    double y = restrict(1, movement.y);
-    return std::abs(y) <= 1.0e-5 ? Vec3{} : Vec3{0, y, 0};
-  }
-  if (movement.z != 0.0) {
-    double z = restrict(2, movement.z);
-    return std::abs(z) <= 1.0e-5 ? Vec3{} : Vec3{0, 0, z};
-  }
-  return {};
+  return sim::pistonMovement(movement, world.gameTime(), pistonDeltas_,
+                             pistonDeltasGameTime_);
 }
 void Entity::setOnGroundWithMovement(World &world, bool ground, Vec3 movement) {
   setOnGroundWithMovement(world, ground, horizontalCollision, movement);
@@ -578,27 +555,9 @@ void Entity::setOnGroundWithMovement(World &world, bool ground,
 }
 void Entity::checkSupportingBlock(World &world, bool ground,
                                   std::optional<Vec3> movement) {
-  if (ground) {
-    const Aabb box = boundingBox();
-    const Aabb testArea{box.minX, box.minY - 1.0e-6, box.minZ,
-                        box.maxX, box.minY,          box.maxZ};
-    auto supporting = world.findSupportingBlock(*this, testArea);
-    if (supporting.has_value() || onGroundNoBlocks_) {
-      mainSupportingBlockPos = supporting;
-    } else if (movement.has_value()) {
-      const Aabb shifted{testArea.minX - movement->x, testArea.minY,
-                         testArea.minZ - movement->z,
-                         testArea.maxX - movement->x, testArea.maxY,
-                         testArea.maxZ - movement->z};
-      supporting = world.findSupportingBlock(*this, shifted);
-      mainSupportingBlockPos = supporting;
-    }
-    onGroundNoBlocks_ = !supporting.has_value();
-  } else {
-    onGroundNoBlocks_ = false;
-    if (mainSupportingBlockPos.has_value())
-      mainSupportingBlockPos.reset();
-  }
+  mainSupportingBlockPos = sim::supportAfterMove(
+      ground, onGroundNoBlocks_, boundingBox(), movement,
+      [&](const Aabb &feet) { return world.findSupportingBlock(*this, feet); });
 }
 Pos Entity::getOnPos(World &world, float yOffset) const {
   if (mainSupportingBlockPos.has_value()) {
@@ -639,15 +598,9 @@ float Entity::getBlockSpeedFactor(World &world) const {
                  static_cast<int>(std::floor(position.y)),
                  static_cast<int>(std::floor(position.z))};
   const BlockState block = world.getBlock(feet);
-  const float speedFactor = blockMetadata(block).speedFactor;
-  if (!block.is(Blocks::WATER) && !block.is(Blocks::BUBBLE_COLUMN)) {
-    return speedFactor == 1.0f
-               ? blockMetadata(
-                     world.getBlock(getBlockPosBelowThatAffectsMyMovement(world)))
-                     .speedFactor
-               : speedFactor;
-  }
-  return speedFactor;
+  return sim::blockSpeedFactor(block, [&] {
+    return world.getBlock(getBlockPosBelowThatAffectsMyMovement(world));
+  });
 }
 void Entity::makeStuckInBlock(const BlockState &, Vec3 multiplier) {
   resetFallDistance();
@@ -655,14 +608,10 @@ void Entity::makeStuckInBlock(const BlockState &, Vec3 multiplier) {
 }
 void Entity::onAboveBubbleColumn(World &world, bool dragDown, Pos) {
   (void)world;
-  const double yd = dragDown ? std::max(-0.9, deltaMovement.y - 0.03)
-                             : std::min(1.8, deltaMovement.y + 0.1);
-  deltaMovement.y = yd;
+  deltaMovement.y = sim::bubbleVelocity(deltaMovement.y, dragDown, true);
 }
 void Entity::onInsideBubbleColumn(World &, bool dragDown) {
-  const double yd = dragDown ? std::max(-0.3, deltaMovement.y - 0.03)
-                             : std::min(0.7, deltaMovement.y + 0.06);
-  deltaMovement.y = yd;
+  deltaMovement.y = sim::bubbleVelocity(deltaMovement.y, dragDown, false);
   resetFallDistance();
 }
 Vec3 Entity::collide(World &world, Vec3 movement) {
@@ -714,77 +663,29 @@ Vec3 Entity::collide(World &world, Vec3 movement) {
     return {mx, my, mz};
   }
 
-  auto resolveAxis = [&](int axis, const Aabb &curBox, double dist) -> double {
-    if (dist == 0.0)
-      return 0.0;
-    if (!entityColliders.empty())
-      dist = collideAxis(axis, curBox, entityColliders, dist);
-    if (std::abs(dist) < EPS)
-      return 0.0;
+  const float maxStep = maxUpStep();
+  auto blockAxis = [&](int axis, const Aabb &curBox, double dist) {
     return world.collideBlocksOnAxis(axis, curBox, dist, this);
   };
-
-  Vec3 movementStep;
-  movementStep.y = (my == 0.0) ? 0.0 : resolveAxis(1, box, my);
-  if (std::abs(mx) < std::abs(mz)) {
-    movementStep.z = resolveAxis(2, box.move(0.0, movementStep.y, 0.0), mz);
-    movementStep.x =
-        resolveAxis(0, box.move(0.0, movementStep.y, movementStep.z), mx);
-  } else {
-    movementStep.x = resolveAxis(0, box.move(0.0, movementStep.y, 0.0), mx);
-    movementStep.z =
-        resolveAxis(2, box.move(movementStep.x, movementStep.y, 0.0), mz);
-  }
-
-  const bool xCollision = movement.x != movementStep.x;
-  const bool yCollision = movement.y != movementStep.y;
-  const bool zCollision = movement.z != movementStep.z;
-  const bool onGroundAfterCollision = yCollision && movement.y < 0.0;
-  const float maxStep = maxUpStep();
-  if (maxStep > 0.0f && (onGroundAfterCollision || onGround) &&
-      (xCollision || zCollision)) {
-    const Aabb groundedBox =
-        onGroundAfterCollision ? box.move(0.0, movementStep.y, 0.0) : box;
-    // Only use the fast full-wall rejection shortcut when every collided
-    // horizontal axis still has a nonzero resolved component and there are no
-    // entity/piston colliders; otherwise fall back to the exact Java 26.1
-    // candidate step-up search (Entity.java:1099-1119) so entities flush
-    // against a slab step up cleanly.
-    const bool canUseStepUpShortcut =
-        entityColliders.empty() && !world.hasMovingPistons() &&
-        (!xCollision || movementStep.x != 0.0) &&
-        (!zCollision || movementStep.z != 0.0) &&
+  auto steps = [&](const Aabb &groundedBox, const Aabb &stepUpBox,
+                   Vec3 movementStep) -> std::span<const ShapeBox> {
+    const bool canSkip = entityColliders.empty() && !world.hasMovingPistons() &&
+        (movement.x == movementStep.x || movementStep.x != 0.0) &&
+        (movement.z == movementStep.z || movementStep.z != 0.0) &&
         (movementStep.x != 0.0 || movementStep.z != 0.0);
-    if (!canUseStepUpShortcut ||
-        !world.isStepUpFullyBlocked(groundedBox, maxStep, movementStep, this)) {
-      auto &colliders = movementColliders_;
-      Aabb stepUpBox =
-          groundedBox.expandTowards({movement.x, maxStep, movement.z});
-      if (!onGroundAfterCollision)
-        stepUpBox = stepUpBox.expandTowards({0.0, -1.0e-5, 0.0});
-      world.collectCollisionBoxes(stepUpBox, colliders, this);
-      if (entityColliderCount > 0) {
-        colliders.insert(
-            colliders.end(), entityColliders.begin(),
-            entityColliders.begin() +
-                static_cast<std::ptrdiff_t>(entityColliderCount));
-      }
-      world.collectWorldBorderCollisions(this, stepUpBox, colliders);
-      const auto candidates = collectCandidateStepUpHeights(
-          groundedBox, colliders, maxStep, static_cast<float>(movementStep.y));
-      for (float h : candidates) {
-        const Vec3 stepFromGround = collideWithShapes(
-            {movement.x, static_cast<double>(h), movement.z}, groundedBox,
-            colliders);
-        if (stepFromGround.horizontalDistanceSqr() >
-            movementStep.horizontalDistanceSqr()) {
-          const double distToGround = box.minY - groundedBox.minY;
-          return stepFromGround - Vec3{0.0, distToGround, 0.0};
-        }
-      }
-    }
-  }
-  return movementStep;
+    if (canSkip && world.isStepUpFullyBlocked(groundedBox, maxStep,
+                                               movementStep, this))
+      return {};
+    auto &colliders = movementColliders_;
+    world.collectCollisionBoxes(stepUpBox, colliders, this);
+    colliders.insert(colliders.end(), entityColliders.begin(),
+                     entityColliders.begin() +
+                         static_cast<std::ptrdiff_t>(entityColliderCount));
+    world.collectWorldBorderCollisions(this, stepUpBox, colliders);
+    return colliders;
+  };
+  return resolveCollisionAxes(box, movement, my, maxStep, onGround,
+                              entityColliders, blockAxis, steps);
 }
 void Entity::move(World &world, MoverType moverType, Vec3 movement) {
   if (noPhysics) {
@@ -810,7 +711,7 @@ void Entity::move(World &world, MoverType moverType, Vec3 movement) {
   }
   const Vec3 resolved = collide(world, movement);
   const double resolvedLenSqr = resolved.lengthSqr();
-  if (resolvedLenSqr > EPS || (movement - resolved).lengthSqr() < EPS) {
+  if (sim::shouldMove(movement, resolved)) {
     if (fallDistance != 0.0 && resolvedLenSqr >= 1.0) {
       const double resolvedLen = std::sqrt(resolvedLenSqr);
       const double checkDist = std::min(resolvedLen, 8.0);
@@ -986,19 +887,9 @@ void Entity::moveTowardsClosestSpace(World &world, double x, double y,
     deltaMovement = {scaled.x, scaled.y, speed};
 }
 void EntityFluidTracker::applyCurrentTo(Entity &entity, double scale) const {
-  if (currentCount == 0 || accumulatedCurrent.lengthSqr() < 1.0e-5)
-    return;
-  Vec3 impulse = entity.isPlayer()
-                     ? accumulatedCurrent * (1.0 / currentCount)
-                     : accumulatedCurrent.normalize();
-  const Vec3 oldMovement = entity.deltaMovement;
-  impulse = impulse * scale;
-  if (std::abs(oldMovement.x) < 0.003 && std::abs(oldMovement.z) < 0.003 &&
-      impulse.length() < 0.0045000000000000005) {
-    impulse = impulse.normalize() * 0.0045000000000000005;
-  }
-  entity.addDeltaMovement(impulse);
-  ++entity.motionRevision;
+  if (sim::applyFluidCurrent(entity.deltaMovement, accumulatedCurrent,
+                             currentCount, scale, entity.isPlayer()))
+    ++entity.motionRevision;
 }
 void EntityFluidInteraction::applyCurrentTo(bool lava, Entity &entity,
                                             double scale) const {
@@ -1112,13 +1003,8 @@ void EntityFluidInteraction::update(World &world, const Entity &entity,
         eyeY <= fluidTop) {
       tracker.eyesInside = true;
     }
-    tracker.height = std::max(fluidTop - entityY, tracker.height);
-    if (!ignoreCurrent) {
-      Vec3 flow = fluidFlow(world, pos, fs);
-      if (tracker.height < 0.4)
-        flow = flow * tracker.height;
-      tracker.accumulateCurrent(flow);
-    }
+    sim::sampleFluidCell(tracker, fluidTop, entityY, ignoreCurrent,
+                         [&] { return fluidFlow(world, pos, fs); });
   };
 
   if (cx0 == cx1 && cz0 == cz1 && sy0 == sy1) {

@@ -11,6 +11,7 @@
 #include "tuff/world/block/block.hpp"
 
 #include <array>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 
@@ -160,9 +161,20 @@ inline VoxelShape movingPistonCollisionShapeT(W &w, Pos p) {
 
 template <class W>
 inline VoxelShape collisionShapeT(W &w, Pos p, const BlockState &s) {
-  if (s.is(Blocks::MOVING_PISTON))
+  if (!s.is(Blocks::MOVING_PISTON))
+    return collisionShape(s);
+  // Static-only readers do not need a piston entity store. A dynamic host can
+  // expose either native piston data or its ordinary collision query.
+  if constexpr (requires { w.pistonEntityAt(p); w.pistonNoClip; }) {
     return movingPistonCollisionShapeT(w, p);
-  return collisionShape(s);
+  } else if constexpr (requires(VoxelShape &scratch) {
+                         w.collisionShapeAt(p, s.id(), scratch);
+                       }) {
+    VoxelShape scratch;
+    return w.collisionShapeAt(p, s.id(), scratch);
+  } else {
+    throw std::logic_error("moving piston requires a dynamic shape reader");
+  }
 }
 
 template <class W>
@@ -178,7 +190,7 @@ inline bool faceSturdyT(W &w, Pos p, const BlockState &s, Direction d,
   }
   if (!s.is(Blocks::MOVING_PISTON))
     return faceSturdy(s, d, type);
-  return sturdyShape(movingPistonCollisionShapeT(w, p), d, type);
+  return sturdyShape(collisionShapeT(w, p, s), d, type);
 }
 
 template <class W>
@@ -216,7 +228,7 @@ inline BlockState wallUpdateShapeT(W &w, Pos p, const BlockState &s,
   const auto &aboveShape =
       above.is(Blocks::MOVING_PISTON)
           ? (movingCoverage =
-                 movingPistonCollisionShapeT(w, p.relative(Direction::Up)),
+                 collisionShapeT(w, p.relative(Direction::Up), above),
              movingCoverage)
           : collisionShape(above);
   auto coverage = shapes_detail::extractFaceRects(aboveShape, Direction::Down);

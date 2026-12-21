@@ -1,4 +1,5 @@
 #include "tuff/world/entity/projectiles.hpp"
+#include "tuff/simulation/simple_entity_kernels.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/item/primed_tnt.hpp"
 #include "tuff/world/entity/item/falling_block.hpp"
@@ -358,8 +359,7 @@ void tntExplosionHit(World &world, Pos pos, const BlockState &,
     auto primed = std::make_shared<PrimedTnt>(
         world, Vec3{pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5});
     primed->setOwner(owner);
-    const int fuse = primed->fuse;
-    primed->fuse = world.random.nextInt(fuse / 4) + fuse / 8;
+    primed->fuse = chainedTntFuse(world.random, primed->fuse);
     world.addEntity(std::move(primed));
     world.log.push_back({"entity_spawn", pos, "minecraft:tnt"});
   }

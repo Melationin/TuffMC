@@ -2223,9 +2223,67 @@ void testScenario20ExplosionEntityEffects() {
   assert((star->deltaMovement - gridStar->deltaMovement).lengthSqr() < 1e-14);
 }
 
+void testScenario21EntityMovement() {
+  using Harness = DualWorldHarness<32, 32>;
+  auto check = [](bool item, BlockState base, BlockState inside, Vec3 start,
+                  Vec3 speed, int ticks, double minFlow = 0.0) {
+    Harness h(0, 32, -16, -16, {{-4, 3, -4}, {5, 10, 4}},
+              1000000, true, true, true, true, true);
+    for (int x = -3; x <= 4; ++x) {
+      h.world.rawSetBlock({x, 5, 0}, base);
+      h.grid.rawSetBlock({x, 5, 0}, base);
+    }
+    if (!inside.isAir()) {
+      h.world.rawSetBlock({0, 6, 0}, inside);
+      h.grid.rawSetBlock({0, 6, 0}, inside);
+    }
+    if (minFlow > 0) {
+      const auto flow = inside.with("level", "4");
+      h.world.rawSetBlock({1, 6, 0}, flow);
+      h.grid.rawSetBlock({1, 6, 0}, flow);
+    }
+    std::shared_ptr<Entity> full;
+    GridEntity *grid;
+    if (item) {
+      auto stack = itemStack(Items::STONE);
+      full = std::make_shared<ItemEntity>(h.world, start, stack, speed);
+      grid = h.grid.spawnItemEntity(start, stack, speed);
+    } else {
+      full = std::make_shared<PrimedTnt>(h.world, start, speed);
+      grid = h.grid.addGridEntity(GridEntity::makePrimedTnt(start, speed));
+    }
+    h.world.addEntity(full);
+    for (int i = 0; i < ticks; ++i) {
+      h.world.tick();
+      h.grid.tick();
+      if (!i && minFlow > 0)
+        assert(full->deltaMovement.x >= minFlow);
+      assert((full->position - grid->position).lengthSqr() < 1e-14);
+      assert((full->deltaMovement - grid->deltaMovement).lengthSqr() < 1e-14);
+      assert(full->onGround == grid->onGround);
+      assert(full->mainSupportingBlockPos == grid->mainSupportingBlockPos);
+      if (!item)
+        assert(static_cast<PrimedTnt &>(*full).fuse == grid->fuse);
+    }
+  };
+  const auto stone = Blocks::STONE.defaultState(), air = airState();
+  for (bool item : {false, true}) {
+    check(item, stone, Blocks::WATER.defaultState(), {0.5, 6.2, 0.5}, {}, 3, 0.013);
+    check(item, Blocks::SLIME_BLOCK.defaultState(), air,
+          {0.5, 6.2, 0.5}, {0.08, -0.23, 0}, 3);
+    check(item, stone, Blocks::COBWEB.defaultState(),
+          {0.5, 6.6, 0.5}, {0.12, -0.1, 0}, 3);
+    check(item, stone, Blocks::BUBBLE_COLUMN.defaultState().with("drag", "false"),
+          {0.5, 6.2, 0.5}, {}, 2);
+  }
+  check(false, Blocks::SOUL_SAND.defaultState(), air,
+        {0.5, 6, 0.5}, {0.15, -0.14, 0}, 3);
+}
+
 } // namespace
 
 int main() {
+  testScenario21EntityMovement();
   testScenario1RedstoneBlockAndLampDelay();
   testScenario2ObserverChainAcrossChunkBoundary();
   testScenario3FacingObserverClockAndBoundary();

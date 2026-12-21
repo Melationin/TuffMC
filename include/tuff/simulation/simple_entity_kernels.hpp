@@ -10,6 +10,7 @@
 #include "tuff/world/block/block.hpp"
 
 #include <concepts>
+#include <numbers>
 #include <type_traits>
 #include <utility>
 
@@ -44,6 +45,53 @@ inline constexpr bool isItemStackMergable(bool removed, int pickupDelay,
   return !removed && pickupDelay != kInfinitePickupDelay &&
          age != kInfiniteItemAge && age < kItemDespawnAge &&
          count < maxStackSize;
+}
+
+// Spawn and chain reaction use the caller's random source.
+template <class Random>
+Vec3 initialTntMotion(Random &random) {
+  const double angle = random.nextDouble() * std::numbers::pi * 2.0;
+  return {-std::sin(angle) * 0.02, 0.2, -std::cos(angle) * 0.02};
+}
+
+template <class Random>
+int chainedTntFuse(Random &random, int fuse) {
+  return random.nextInt(fuse / 4) + fuse / 8;
+}
+
+inline Vec3 tntExplosionCenter(Vec3 position, double height) {
+  position.y += height * 0.0625;
+  return position;
+}
+
+// Views borrow the host's storage. Only the host can mark synced fields and
+// remove an entity from its spatial index after a successful transfer.
+template <class Stack> struct ItemMergeView {
+  Stack &stack;
+  int &delay;
+  int &age;
+};
+
+enum class MergeTarget { None, First, Second };
+
+template <class Stack>
+MergeTarget mergeItemStacks(ItemMergeView<Stack> first,
+                            ItemMergeView<Stack> second, bool sameOwner) {
+  if (!sameOwner || !first.stack.isSameItemSameComponents(second.stack) ||
+      first.stack.count + second.stack.count > second.stack.maxStackSize())
+    return MergeTarget::None;
+  const bool keepFirst = first.stack.count > second.stack.count;
+  auto to = keepFirst ? first : second;
+  auto from = keepFirst ? second : first;
+  const int moved = std::min(std::min(to.stack.maxStackSize(), 64) -
+                                 to.stack.count, from.stack.count);
+  if (moved <= 0)
+    return MergeTarget::None;
+  to.stack.count += moved;
+  from.stack.count -= moved;
+  to.delay = std::max(to.delay, from.delay);
+  to.age = std::min(to.age, from.age);
+  return keepFirst ? MergeTarget::First : MergeTarget::Second;
 }
 
 template <class Hooks>

@@ -2,6 +2,7 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/core/shapes.hpp"
+#include "tuff/simulation/falling_block_core.hpp"
 #include "tuff/simulation/simple_entity_kernels.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
@@ -16,41 +17,6 @@
 
 namespace tuff {
 namespace {
-
-bool isConcretePowderState(const World &world, const BlockState &state) {
-  return world.hasTag(state, BlockTag::ConcretePowder);
-}
-
-BlockState solidifiedConcreteState(const BlockState &powder) {
-  std::string name = powder.name();
-  const auto suffix = name.rfind("_powder");
-  if (suffix != std::string::npos)
-    name.resize(suffix);
-  return BlockState(name);
-}
-
-bool touchesWaterForConcrete(World &world, Pos pos,
-                             const BlockState &replaced) {
-  // Matches ConcretePowderBlock.shouldSolidify / touchesLiquid
-  // (ConcretePowderBlock.java:50-75).
-  if (entity_internal::isWaterFluidState(fluidStateOf(replaced)))
-    return true;
-  Pos testPos = pos;
-  for (Direction d : {Direction::Down, Direction::Up, Direction::North,
-                      Direction::South, Direction::West, Direction::East}) {
-    BlockState state = world.getBlock(testPos);
-    if (d != Direction::Down ||
-        entity_internal::isWaterFluidState(fluidStateOf(state))) {
-      testPos = pos.relative(d);
-      state = world.getBlock(testPos);
-      if (entity_internal::isWaterFluidState(fluidStateOf(state)) &&
-          !faceSturdy(world, testPos, state, opposite(d))) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
 
 void restoreFallingBlockData(World &world, Pos pos, const BlockState &state,
                              const nbt::Tag &blockData) {
@@ -203,22 +169,15 @@ void FallingBlockEntity::tick(World &world) {
     Vec3 position() const { return self.position; }
 
     bool checkConcreteWaterContact(Pos &pos) {
-      isConcrete = isConcretePowderState(world, self.blockState);
-      bool stuckInWater =
-          isConcrete &&
-          entity_internal::isWaterFluidState(fluidStateOf(world.getBlock(pos)));
-      if (isConcrete && self.deltaMovement.lengthSqr() > 1.0) {
-        // Matches FallingBlockEntity.java:166-173: combined COLLIDER + SOURCE_ONLY clip
-        // so an earlier dry solid collider wins over a later water source.
+      isConcrete = world.hasTag(self.blockState, BlockTag::ConcretePowder);
+      return falling::waterContact(world, pos, isConcrete,
+                                   self.deltaMovement.lengthSqr(), [&]() -> std::optional<Pos> {
         const auto hit =
             world.clipBlockAndSourceFluid(self.oldPosition, self.position, &self);
-        if (hit.hit && entity_internal::isWaterFluidState(
-                           fluidStateOf(world.getBlock(hit.pos)))) {
-          pos = hit.pos;
-          stuckInWater = true;
-        }
-      }
-      return stuckInWater;
+        if (hit.hit)
+          return hit.pos;
+        return std::nullopt;
+      });
     }
 
     bool isOnGround() const { return self.onGround; }
@@ -235,23 +194,16 @@ void FallingBlockEntity::tick(World &world) {
 
     bool canPlaceAt(Pos pos, const BlockState &current,
                     bool stuckInWater) const {
-      const bool mayReplace = isReplaceable(current);
-      const bool wouldContinueFalling =
-          ::tuff::isFree(world,
-                         world.getBlock(pos.relative(Direction::Down))) &&
-          (!isConcrete || !stuckInWater);
-      const bool wouldSurvive =
-          canSurvive(world, pos, self.blockState) && !wouldContinueFalling;
-      return mayReplace && wouldSurvive;
+      return falling::canPlace(
+          world, pos, current, stuckInWater, isReplaceable,
+          [&](BlockState s) {
+            return world.hasBlockTag(s, "minecraft:fire").value_or(false);
+          },
+          [&] { return canSurvive(world, pos, self.blockState); });
     }
 
-    bool placeLandedBlock(Pos pos, const BlockState &current) {
-      (void)current;
-      placedState = self.blockState;
-      if (placedState.getView("waterlogged", "") == "false" &&
-          fluidStateOf(world.getBlock(pos)).is(Fluids::water())) {
-        placedState = placedState.with("waterlogged", "true");
-      }
+    bool placeLandedBlock(Pos pos, const BlockState &) {
+      placedState = falling::landedState(self.blockState, world.getBlock(pos));
       // Matches FallingBlockEntity.tick (FallingBlockEntity.java:197-220):
       // install the falling state first with normal updates, then invoke
       // Fallable.onLand (ConcretePowderBlock.onLand) with the captured
@@ -269,8 +221,11 @@ void FallingBlockEntity::tick(World &world) {
         world.log.push_back({"anvil_land", pos, placedState.name()});
         if (!self.isSilent())
           world.levelEvent(1031, pos, 0);
-      } else if (isConcrete && touchesWaterForConcrete(world, pos, current)) {
-        world.setBlock(pos, solidifiedConcreteState(placedState), 3);
+      } else if (isConcrete && falling::touchesWaterForConcrete(
+                     world, pos, current, [](World &w, Pos p, const BlockState &s, Direction d) {
+                       return faceSturdy(w, p, s, d);
+                     })) {
+        world.setBlock(pos, falling::solidifiedConcreteState(placedState), 3);
       }
       if (self.blockData.has_value())
         restoreFallingBlockData(world, pos, placedState, *self.blockData);

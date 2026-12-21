@@ -326,50 +326,15 @@ Vec3 Minecart::getDismountLocationForPassenger(World &world,
 void Minecart::push(Entity &entity) {
   if (entity.noPhysics || noPhysics || hasPassenger(entity))
     return;
-  double xa = entity.position.x - position.x;
-  double za = entity.position.z - position.z;
-  double dd = xa * xa + za * za;
-  if (dd >= static_cast<double>(1.0e-4f)) {
-    dd = std::sqrt(dd);
-    xa /= dd;
-    za /= dd;
-    double pow = 1.0 / dd;
-    if (pow > 1.0)
-      pow = 1.0;
-    xa *= pow * static_cast<double>(0.1f) * 0.5;
-    za *= pow * static_cast<double>(0.1f) * 0.5;
+  if (const auto impulse = minecart_sim::pushImpulse(position, entity.position)) {
+    const double xa = impulse->x;
+    const double za = impulse->z;
     if (auto *other = dynamic_cast<Minecart *>(&entity)) {
       const bool experimental =
           lastWorld_ != nullptr && lastWorld_->minecartImprovements;
-      const double xo =
-          experimental ? deltaMovement.x : (other->position.x - position.x);
-      const double zo =
-          experimental ? deltaMovement.z : (other->position.z - position.z);
-      const Vec3 dir = normalizeVanilla({xo, 0.0, zo});
-      const Vec3 facing = normalizeVanilla(
-          {std::cos(yaw * std::numbers::pi / 180.0), 0.0,
-           std::sin(yaw * std::numbers::pi / 180.0)});
-      const double dotValue = std::abs(dotVec(dir, facing));
-      if (!(dotValue < static_cast<double>(0.8f)) || experimental) {
-        const Vec3 movement = deltaMovement;
-        const Vec3 entityMovement = other->deltaMovement;
-        if (other->isFurnace() && !isFurnace()) {
-          deltaMovement = movement.multiply(0.2, 1.0, 0.2);
-          push(entityMovement.x - xa, 0.0, entityMovement.z - za);
-          other->deltaMovement = entityMovement.multiply(0.95, 1.0, 0.95);
-        } else if (!other->isFurnace() && isFurnace()) {
-          other->deltaMovement = entityMovement.multiply(0.2, 1.0, 0.2);
-          other->push(movement.x + xa, 0.0, movement.z + za);
-          deltaMovement = movement.multiply(0.95, 1.0, 0.95);
-        } else {
-          const double xdd = (entityMovement.x + movement.x) / 2.0;
-          const double zdd = (entityMovement.z + movement.z) / 2.0;
-          deltaMovement = movement.multiply(0.2, 1.0, 0.2);
-          push(xdd - xa, 0.0, zdd - za);
-          other->deltaMovement = entityMovement.multiply(0.2, 1.0, 0.2);
-          other->push(xdd + xa, 0.0, zdd + za);
-        }
-      }
+      minecart_sim::pushCarts(
+          *this, other, *impulse, experimental, isFurnace(), other->isFurnace(),
+          [](Minecart &cart, double x, double y, double z) { cart.push(x, y, z); });
     } else {
       push(-xa, 0.0, -za);
       entity.push(xa / 4.0, 0.0, za / 4.0);
@@ -859,23 +824,12 @@ void Minecart::tickNewBehavior(World &world) {
   }
 }
 void Minecart::tickOldBehavior(World &world) {
-  applyMinecartGravity(world);
-  Pos railPos = currentBlockPosOrRailBelow(world);
-  auto state = world.getBlock(railPos);
-  onRails = isRailBlock(state);
-  if (onRails) {
-    minecart_sim::moveAlongTrack(
-        world, *this, railPos, state, isInWater(world), isVehicle() ? 0.75 : 1.0,
-        [&] { return maxSpeed(world); },
-        [&](Vec3 v) { return naturalSlowdown(world, v); });
-    if (state.is(Blocks::ACTIVATOR_RAIL))
-      activateMinecart(world, railPos,
-                       poweredOf(state));
-  } else
-    comeOffTrack(world);
-  applyEffectsFromBlocks(world);
-  minecart_sim::updateRotation(*this);
-  pushAndPickupEntities(world);
+  minecart_sim::stepDefault(
+      world, *this, [&] { return isInWater(world); },
+      [&] { return maxSpeed(world); },
+      [&](Vec3 v) { return naturalSlowdown(world, v); }, isVehicle() ? 0.75 : 1.0,
+      [&](Pos pos, bool powered) { activateMinecart(world, pos, powered); },
+      [&] { pushAndPickupEntities(world); });
 }
 void Minecart::comeOffTrack(World &world) {
   minecart_sim::comeOffTrack(*this, maxSpeed(world), [&](Vec3 delta) {

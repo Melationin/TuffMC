@@ -273,32 +273,21 @@ bool ItemEntity::ignoreExplosion(World &world, ExplosionInteraction interaction,
 }
 
 void ItemEntity::tryToMerge(World &world, ItemEntity &other) {
-  if (owner != other.owner)
-    return;
-  if (other.isMergable() && item.isSameItemSameComponents(other.item) &&
-      item.count + other.item.count <= other.item.maxStackSize()) {
-    ItemEntity *to;
-    ItemEntity *from;
-    if (other.item.count < item.count) {
-      to = this;
-      from = &other;
-    } else {
-      to = &other;
-      from = this;
-    }
-    int max = to->item.maxStackSize();
-    int delta = std::min(std::min(max, 64) - to->item.count, from->item.count);
-    to->item.count += delta;
-    from->item.count -= delta;
-    to->pickupDelay = std::max(to->pickupDelay, from->pickupDelay);
-    to->age = std::min(to->age, from->age);
-    to->syncDataFields();
-    if (from->item.count <= 0)
-      from->discard();
-    else
-      from->syncDataFields();
-  }
   (void)world;
+  if (!other.isMergable())
+    return;
+  const auto target = mergeItemStacks(
+      ItemMergeView{item, pickupDelay, age},
+      ItemMergeView{other.item, other.pickupDelay, other.age}, owner == other.owner);
+  if (target == MergeTarget::None)
+    return;
+  auto &to = target == MergeTarget::First ? *this : other;
+  auto &from = target == MergeTarget::First ? other : *this;
+  to.syncDataFields();
+  if (from.item.count <= 0)
+    from.discard();
+  else
+    from.syncDataFields();
 }
 
 void ItemEntity::mergeWithNeighbours(World &world) {

@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <numbers>
 
 namespace tuff {
 
@@ -15,9 +14,7 @@ PrimedTnt::PrimedTnt(World &world, Vec3 pos) : Entity("minecraft:tnt") {
   entityData_.define(kDataBlockStateId, EntityDataSerializer::BlockState,
                      blockState);
   setPos(pos);
-  double rotation = world.random.nextDouble() * std::numbers::pi * 2.0;
-  setDeltaMovement(-std::sin(rotation) * 0.02, 0.2,
-                   -std::cos(rotation) * 0.02);
+  setDeltaMovement(initialTntMotion(world.random));
   oldPosition = position;
 }
 
@@ -94,8 +91,7 @@ void PrimedTnt::tick(World &world) {
         // Entity.getY(0.0625) scales by the TNT's bounding-box height.
         world.explode(
             &self,
-            {self.position.x, self.position.y + self.type().height * 0.0625,
-             self.position.z},
+            tntExplosionCenter(self.position, self.type().height),
             self.explosionPower, false, nullptr, ExplosionInteraction::Tnt,
             self.usedPortal ? &kUsedPortalDamageCalculator : nullptr);
       }

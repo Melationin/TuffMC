@@ -9,6 +9,67 @@
 
 namespace tuff::minecart_sim {
 
+inline std::optional<Vec3> pushImpulse(Vec3 position, Vec3 target) {
+  double xa = target.x - position.x;
+  double za = target.z - position.z;
+  double dd = xa * xa + za * za;
+  if (dd >= static_cast<double>(1.0e-4f)) {
+    dd = std::sqrt(dd);
+    xa /= dd;
+    za /= dd;
+    double pow = 1.0 / dd;
+    if (pow > 1.0)
+      pow = 1.0;
+    xa *= pow * static_cast<double>(0.1f) * 0.5;
+    za *= pow * static_cast<double>(0.1f) * 0.5;
+    return Vec3{xa, 0.0, za};
+  }
+  return std::nullopt;
+}
+
+// AbstractMinecart.push runs on the neighbour, so its yaw gates the collision.
+template <class Cart, class Push>
+void pushCarts(Cart &self, Cart *other, Vec3 impulse, bool experimental,
+               bool furnace, bool otherFurnace, Push push) {
+  const auto normalizeVanilla = [](Vec3 v) {
+    const double len = v.length();
+    return len < static_cast<double>(1.0e-5f) ? Vec3{} : v * (1.0 / len);
+  };
+  const double xa = impulse.x, za = impulse.z;
+  auto &deltaMovement = self.deltaMovement;
+  const auto position = self.position;
+  const auto yaw = self.yaw;
+  const double xo =
+      experimental ? deltaMovement.x : (other->position.x - position.x);
+  const double zo =
+      experimental ? deltaMovement.z : (other->position.z - position.z);
+  const Vec3 dir = normalizeVanilla({xo, 0.0, zo});
+  const Vec3 facing = normalizeVanilla(
+      {std::cos(yaw * std::numbers::pi / 180.0), 0.0,
+       std::sin(yaw * std::numbers::pi / 180.0)});
+  const double dotValue = std::abs(dir.x * facing.x + dir.z * facing.z);
+  if (!(dotValue < static_cast<double>(0.8f)) || experimental) {
+    const Vec3 movement = deltaMovement;
+    const Vec3 entityMovement = other->deltaMovement;
+    if (otherFurnace && !furnace) {
+      deltaMovement = movement.multiply(0.2, 1.0, 0.2);
+      push(self, entityMovement.x - xa, 0.0, entityMovement.z - za);
+      other->deltaMovement = entityMovement.multiply(0.95, 1.0, 0.95);
+    } else if (!otherFurnace && furnace) {
+      other->deltaMovement = entityMovement.multiply(0.2, 1.0, 0.2);
+      push(*other, movement.x + xa, 0.0, movement.z + za);
+      deltaMovement = movement.multiply(0.95, 1.0, 0.95);
+    } else {
+      const double xdd = (entityMovement.x + movement.x) / 2.0;
+      const double zdd = (entityMovement.z + movement.z) / 2.0;
+      deltaMovement = movement.multiply(0.2, 1.0, 0.2);
+      push(self, xdd - xa, 0.0, zdd - za);
+      other->deltaMovement = entityMovement.multiply(0.2, 1.0, 0.2);
+      push(*other, xdd + xa, 0.0, zdd + za);
+    }
+  }
+}
+
 inline constexpr double gravity(bool inWater) noexcept {
   return inWater ? 0.005 : 0.04;
 }
@@ -239,6 +300,32 @@ template <class Cart> void updateRotation(Cart &cart) {
   }
   cart.yaw = std::fmod(cart.yaw, 360.0f);
   cart.pitch = std::fmod(cart.pitch, 360.0f);
+}
+
+// OldMinecartBehavior.tick. The cart owns its state, and the host supplies
+// environmental queries, passenger-specific drag and externally visible effects.
+template <class Level, class Cart, class Wet, class Speed, class Slowdown,
+          class Activate, class Contacts>
+void stepDefault(Level &level, Cart &cart, Wet wet, Speed speed,
+                 Slowdown slowdown, double passengerScale, Activate activate,
+                 Contacts contacts) {
+  const bool inWater = wet();
+  if (!cart.isNoGravity())
+    cart.deltaMovement.y -= gravity(inWater);
+  const Pos pos = railBlockPos(level, cart.position);
+  const auto state = level.getBlock(pos);
+  cart.onRails = isRailBlock(state);
+  if (cart.onRails) {
+    moveAlongTrack(level, cart, pos, state, inWater, passengerScale, speed,
+                   slowdown);
+    if (state.is(Blocks::ACTIVATOR_RAIL))
+      activate(pos, poweredOf(state));
+  } else {
+    comeOffTrack(cart, speed(), [&](Vec3 v) { cart.move(level, v); });
+  }
+  cart.applyEffectsFromBlocks(level);
+  updateRotation(cart);
+  contacts();
 }
 
 } // namespace tuff::minecart_sim

@@ -167,7 +167,10 @@ else()
   target_compile_options(tuff_scheduling PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-add_library(tuff_simulation STATIC
+# Build the shared algorithms without instantiating either world host.
+# Both static archives reuse the same objects, preserving libtuff_simulation
+# for existing callers that link the grid archive directly.
+add_library(tuff_kernel_objects OBJECT
   src/core/geometry.cpp
   src/simulation/block_mutation.cpp
   src/simulation/collision_kernel.cpp
@@ -175,8 +178,6 @@ add_library(tuff_simulation STATIC
   src/simulation/entity_spatial_index.cpp
   src/simulation/entity_tick_pass.cpp
   src/simulation/fire_core.cpp
-  src/simulation/fixed_grid_world.cpp
-  src/simulation/fixed_grid_world_64.cpp
   src/simulation/fluid_flow_core.cpp
   src/simulation/neighbor_updater.cpp
   src/simulation/rail_core.cpp
@@ -188,14 +189,22 @@ add_library(tuff_simulation STATIC
   src/world/block/copper_family.cpp
   src/world/fluid/fluid.cpp
 )
-target_include_directories(tuff_simulation PUBLIC include PRIVATE src)
-target_link_libraries(tuff_simulation PUBLIC tuff_scheduling tuff_item_data)
-set_target_properties(tuff_simulation PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
-if(MSVC)
-  target_compile_options(tuff_simulation PRIVATE /W4 /utf-8)
-else()
-  target_compile_options(tuff_simulation PRIVATE -Wall -Wextra -Wpedantic)
-endif()
+add_library(tuff_simulation_kernels STATIC $<TARGET_OBJECTS:tuff_kernel_objects>)
+add_library(tuff_simulation STATIC
+  $<TARGET_OBJECTS:tuff_kernel_objects>
+  src/simulation/fixed_grid_world.cpp
+  src/simulation/fixed_grid_world_64.cpp
+)
+foreach(target IN ITEMS tuff_kernel_objects tuff_simulation_kernels tuff_simulation)
+  target_include_directories(${target} PUBLIC include PRIVATE src)
+  target_link_libraries(${target} PUBLIC tuff_scheduling tuff_item_data)
+  set_target_properties(${target} PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+  if(MSVC)
+    target_compile_options(${target} PRIVATE /W4 /utf-8)
+  else()
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+endforeach()
 
 # These tests must link without gameplay bindings or a server world. Keep
 # the targets identical in standalone and full builds.
@@ -224,7 +233,11 @@ function(tuff_add_standalone_tests)
   tuff_add_standalone_test(scheduling tuff_scheduling)
   foreach(name IN ITEMS
       neighbor_updater block_mutation entity_tick collision entity_spatial
-      simple_entities fixed_grid_world redstone_full building_decor fluid_env
+      simple_entities)
+    tuff_add_standalone_test(${name} tuff_simulation_kernels)
+  endforeach()
+  foreach(name IN ITEMS
+      fixed_grid_world redstone_full building_decor fluid_env
       plant_flora mechanism_sculk container_storage hopper dispenser_dropper
       crafter_furnace)
     tuff_add_standalone_test(${name} tuff_simulation)
@@ -515,7 +528,7 @@ target_compile_definitions(tuff_core
   PRIVATE
     TUFF_ASSET_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
     TUFF_ASSETS_DIR_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/assets")
-target_link_libraries(tuff_core PUBLIC tuff_simulation tuff_scheduling tuff_item_data tuff_block_data ZLIB::ZLIB Threads::Threads)
+target_link_libraries(tuff_core PUBLIC tuff_simulation_kernels tuff_scheduling tuff_item_data tuff_block_data ZLIB::ZLIB Threads::Threads)
 if(MSVC)
   target_compile_options(tuff_core PRIVATE /W4 /utf-8)
 else()
@@ -974,7 +987,7 @@ if(TUFF_UNITY_BUILD)
     src/world/block/redstone/signal.cpp
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
   )
-  set_target_properties(tuff_simulation tuff_core PROPERTIES
+  set_target_properties(tuff_kernel_objects tuff_simulation tuff_core PROPERTIES
     UNITY_BUILD ON
     UNITY_BUILD_BATCH_SIZE ${TUFF_UNITY_BATCH_SIZE}
   )
