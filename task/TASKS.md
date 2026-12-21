@@ -1502,3 +1502,11 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - `fa204fb` 对照 `SugarCaneBlock`、`CactusBlock`、`GrowingPlantHeadBlock`，将甘蔗、仙人掌、竹子、竹笋、海带和三种藤蔓的随机刻提取到 `simulation/blocks/plant_random_tick.hpp`。独立测试覆盖高度上限、光照、水体、茎段转换和浆果。
 - Linux GCC 13、Release -O1，完整构建使用 jemalloc，CTest 191/191 通过。无 assets 的独立构建使用系统分配器，18/18 通过。三个新增头分别独立编译，植物示例运行通过。示例依赖无 `world.hpp`，nm 检查独立模拟库、网格与植物测试和示例未发现 `tuff::World::` 符号。
 - 网格没有接入乘客、特殊矿车或实验性矿车行为。植物随机刻按需启用，尚未覆盖普通藤蔓、树苗生成与紫颂花分枝。未跑 Java 服务端差分或性能基准。
+
+### 2026-12-22 · 轻量世界碰撞、爆炸与实体掉落
+
+- `ec08246` 对照 26.1 `ServerExplosion`、`ExplosionDamageCalculator` 与 `BlockGetter.traverseBlocks`，在 `simulation/explosion_exposure.hpp` 共享实体候选快照、包围盒采样、逐格射线和伤害计算。`explosion_kernel.hpp` 计入海带携带的水。`fixed_grid_world.hpp` 实现 `BlockCollisionReader`，`grid_entities.hpp` 的占位与移动查询使用移动活塞实时形状。
+- 同一提交在 `simulation/entity_damage.hpp` 提取载具伤害、物品抗性、生命值与内容物散落逻辑，接入 `src/world/entity/explosion.cpp`、`item/item_entity.cpp`、`vehicle/boat.cpp` 与网格。独立测试覆盖穿透方向、免疫组件、矿车掉落开关、潜影盒与收纳袋。双世界测试场景 18、20 检查海带、地毯、下半砖与直接命中。修复前已复现活塞占位、地毯遮挡和海带抗性差异。
+- `58a25be` 对照 `FallingBlockEntity.tick`，在 `simple_entity_kernels.hpp` 共享物品初速度。网格超时或落地失败时按实体与世界开关生成物品。`standalone_fixed_grid_world_test.cpp` 先复现缺失掉落，修复后检查超时边界、落在下半砖、当刻不提前推进物品及拾取延迟。
+- Linux GCC 13、Release -O1，两次完整构建使用 jemalloc，CTest 均为 191/191。无 assets 的独立构建使用系统分配器，两次均为 18/18。爆炸射线、暴露率和伤害头文件分别独立编译通过。nm 检查独立库与网格测试未发现 `tuff::World::` 符号。
+- 未跑真实 Java 服务端差分或性能基准。网格暂不覆盖完整方块战利品、装备相关碰撞形状、混凝土粉末遇水硬化和完整游戏事件。两种世界允许随机序列不同。详见 `docs/simulation.md`。
