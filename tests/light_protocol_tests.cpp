@@ -1189,6 +1189,15 @@ void tickPacingCatchUpAndOverload() {
   const auto t0 = Clock::time_point{};
   TickPacingClock pacing(t0);
 
+  // At startup the monotonic clock can already be well past the cooldown.
+  const auto startup = t0 + hours(2);
+  TickPacingClock cold(startup);
+  cold.onNormalTickStart(startup, kTick);
+  const auto firstSkip = cold.onNormalTickStart(startup + seconds(5), kTick);
+  require(firstSkip.overloaded && firstSkip.behindTicks == 99 &&
+              cold.nextTick() == startup + milliseconds(5050),
+          "first slow tick skips backlog without an artificial startup cooldown");
+
   // Simulate a 10-tick world-eater heartbeat: 1 spike tick of 200ms followed by
   // 9 fast ticks of 25ms (total work = 425ms <= 500ms budget). Vanilla catch-up
   // must run ticks 2..7 back-to-back without sleeping and finish all 10 ticks

@@ -30,7 +30,7 @@ public:
   static constexpr std::int64_t kOverloadedTicksWarningInterval = 100;
 
   explicit TickPacingClock(TimePoint initialNextTick) noexcept
-      : nextTick_(initialNextTick), lastOverloadWarning_(initialNextTick) {}
+      : nextTick_(initialNextTick) {}
 
   TimePoint nextTick() const noexcept { return nextTick_; }
   TimePoint lastOverloadWarning() const noexcept { return lastOverloadWarning_; }
@@ -83,7 +83,8 @@ public:
 
 private:
   TimePoint nextTick_;
-  TimePoint lastOverloadWarning_;
+  // MinecraftServer leaves this at zero until the first skip or sprint.
+  TimePoint lastOverloadWarning_{};
 };
 
 } // namespace tuff::net

@@ -1478,3 +1478,7 @@
 ### 2026-12-21 · fix(server): save departing players after two-phase connection removal
 
 保留两阶段断连清理，通过弱引用定位离线连接，按 PlayerList.remove 的顺序在菜单关闭后、玩家实体释放前保存。Linux TCP 测试检查两名玩家移除后的指令回复，以及断开和到达 tick 上限时的玩家数据、统计、进度文件。修复前复现漏存，修复后通过。
+
+### 2026-12-21 · fix(network): allow overload recovery on the first slow server tick
+
+TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告时间。light_protocol 验证首刻耗时 5 秒时跳过 99 个积压 tick，并覆盖再次过载和 sprint 重置。
