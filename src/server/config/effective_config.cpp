@@ -383,6 +383,8 @@ std::string EffectiveConfig::formatConfigReport(
           memoryAllocator.source, memoryAllocator.origin);
   pushRow(rows, "storage.region_compression", storageRegionCompression.value,
           storageRegionCompression.source, storageRegionCompression.origin);
+  pushRow(rows, "storage.preserve_block_state_nbt", fmtBool(preserveBlockStateNbt.value),
+          preserveBlockStateNbt.source, preserveBlockStateNbt.origin);
   pushRow(rows, "storage.autosave_interval_ticks",
           std::to_string(autosaveIntervalTicks.value),
           autosaveIntervalTicks.source, autosaveIntervalTicks.origin);
@@ -694,6 +696,7 @@ EffectiveConfigResult resolveEffectiveConfig(const EffectiveConfigInput &input) 
     applyTomlInt(t.threadsNetwork, cfg.threadsNetwork);
     applyTomlStr(t.memoryAllocator, cfg.memoryAllocator);
     applyTomlStr(t.storageRegionCompression, cfg.storageRegionCompression);
+    applyTomlBool(t.storagePreserveBlockStateNbt, cfg.preserveBlockStateNbt);
     applyTomlI64(t.storageAutosaveIntervalTicks, cfg.autosaveIntervalTicks);
     applyTomlStr(t.storageFsync, cfg.storageFsync);
     applyTomlBool(t.backupBeforeForceUpgrade, cfg.backupBeforeForceUpgrade);
@@ -895,6 +898,8 @@ EffectiveConfigResult resolveEffectiveConfig(const EffectiveConfigInput &input) 
       !applyTomlEnvEnum("storage", "region_compression",
                         {"inherit", "deflate", "lz4", "none"},
                         cfg.storageRegionCompression) ||
+      !applyTomlEnvBool("storage", "preserve_block_state_nbt",
+                        cfg.preserveBlockStateNbt) ||
       !applyTomlEnvEnum("storage", "fsync",
                         {"always", "on-shutdown", "never"}, cfg.storageFsync) ||
       !applyTomlEnvBool("backup", "before_force_upgrade",

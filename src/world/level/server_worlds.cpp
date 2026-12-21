@@ -572,6 +572,7 @@ ServerWorldSet ServerWorldSet::open(const std::filesystem::path &worldDir,
       if (options.worldgenThreads > 0)
         level->chunkManager->setGenerationThreads(options.worldgenThreads);
       level->chunkManager->setSaveOnlyOnUnload(options.saveOnlyOnUnload);
+      level->chunkManager->setPreserveBlockStateNbt(options.preserveBlockStateNbt);
       if (!level->initialTickets.empty()) {
         std::vector<std::pair<ChunkTicketPos, Ticket>> restore;
         restore.reserve(level->initialTickets.size());

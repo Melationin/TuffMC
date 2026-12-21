@@ -280,6 +280,35 @@ void testSavedTickPatch() {
           "engaged empty list clears while omitted list stays cleared");
 }
 
+void testOptionalBlockStateExtensions() {
+  const auto supported = supportedStates();
+  for (bool preserve : {false, true}) {
+    auto root = chunkTemplate();
+    auto &section = root.value.get("sections")->asList()[0];
+    auto *states = section.get("block_states");
+    add(*states, "extra", string("container"));
+    add(states->get("palette")->asList()[1], "extra", string("retained"));
+    // Collapse to the old palette's second state. Reindexing must preserve
+    // the right extension and remove the obsolete packed data.
+    const std::array<SectionBlockPatchEntry, 1> patches{{
+        {0, BlockPalettedContainer(supported[1].id())},
+    }};
+    const auto result = patchBlockSections(root, patches, preserve);
+    require(result.edited && result.error.empty(), "single state repack");
+    states = section.get("block_states");
+    const auto &palette = states->get("palette")->asList();
+    require(!states->contains("data") && palette.size() == 1 &&
+                palette[0].get("Name")->asStringView() == supported[1].nameView(),
+            "collapsed palette contains the requested state only");
+    require(states->contains("extra") == preserve &&
+                palette[0].contains("extra") == preserve,
+            "block_states and palette extensions follow the option");
+    if (preserve)
+      require(palette[0].get("extra")->asStringView() == "retained",
+              "state extension follows the block through reindexing");
+  }
+}
+
 void testInPlaceBatchEdits() {
   const auto supported = supportedStates();
   const auto bytes = nbt::writeRoot(chunkTemplate());
@@ -1109,6 +1138,7 @@ int main(int argc, char **argv) {
     std::filesystem::remove_all(scratch);
     std::filesystem::create_directories(scratch);
     testNbtBoundaryRoundTrip();
+    testOptionalBlockStateExtensions();
     testInPlaceBatchEdits();
     testSectionPatchBatchValidationAndAtomicity();
     testSavedTickPatch();

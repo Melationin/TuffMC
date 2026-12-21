@@ -224,6 +224,9 @@ allocator = "jemalloc"
 [storage]
 # inherit = 跟随 server.properties 的 region-file-compression；可选 deflate | lz4 | none
 region_compression = "inherit"
+# 开启后，增量保存会保留 block_states 容器和仍在使用的调色板条目上的扩展标签。
+# 按方块状态匹配旧条目会增加保存开销。已经移除的方块状态不会保留。
+preserve_block_state_nbt = false
 # 自动保存周期（单位 tick，6000 = 5 分钟，对齐原版）
 autosave_interval_ticks = 6000
 # 落盘刷写策略：always | on-shutdown | never
@@ -264,6 +267,8 @@ max_tick_time_ms = 0
 # 优雅关服每个等待阶段的超时上限（秒）
 timeout_s = 60
 ```
+
+也可通过 `TUFF_STORAGE_PRESERVE_BLOCK_STATE_NBT=true` 启用上述扩展标签保留功能。该选项只影响从磁盘载入后重新打包的区段，无法恢复之前已丢失的数据。
 
 ### 3.4 `TUFF_*` 环境变量映射表
 

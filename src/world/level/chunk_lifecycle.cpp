@@ -868,6 +868,7 @@ public:
     Command command = Command::save(position, entry.status.epoch,
                                     snapshotVersion, false);
     command.sectionPatches = std::move(payload.sectionPatches);
+    command.preserveBlockStateNbt = payload.preserveBlockStateNbt;
     command.ticks = std::move(payload.ticks);
     command.movingPistons = std::move(payload.movingPistons);
     command.blockEntities = std::move(payload.blockEntities);
@@ -1209,6 +1210,7 @@ private:
     bool directMode = false;
     std::optional<nbt::RootTag> root;
     ChunkSectionPatch sectionPatches;
+    bool preserveBlockStateNbt = false;
     std::optional<ChunkTickSaveData> ticks;
     std::optional<std::vector<terrain::MovingPistonEntity>> movingPistons;
     std::optional<std::vector<nbt::Tag>> blockEntities;
@@ -1931,7 +1933,7 @@ private:
         if (!command.directTerrain && command.sectionPatches &&
             !command.sectionPatches->empty()) {
           terrain::PatchResult patch = terrain::patchBlockSections(
-              workingRoot, *command.sectionPatches);
+              workingRoot, *command.sectionPatches, command.preserveBlockStateNbt);
           if (!patch.edited && !patch.error.empty()) {
             Result result;
             result.kind = ResultKind::SaveDone;

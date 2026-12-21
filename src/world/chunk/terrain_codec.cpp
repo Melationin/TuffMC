@@ -1388,14 +1388,39 @@ bool validatePatchContainerStates(const BlockPalettedContainer &blocks) {
 
 nbt::Tag encodeBlockStatesFromContainer(const BlockPalettedContainer &blocks,
                                         BlockState::Id airStateId,
-                                        bool &outIsUniformAir) {
+                                        bool &outIsUniformAir,
+                                        nbt::Tag *previous) {
   outIsUniformAir = false;
-  nbt::Tag container = nbt::Tag::makeCompound();
+  nbt::Tag container = previous ? std::move(*previous) : nbt::Tag::makeCompound();
+  // Palette indices can change when repacking. Reuse entries by resolved
+  // state, never by index, so extensions cannot migrate to another block.
+  phmap::flat_hash_map<BlockState::Id, nbt::Tag *> oldEntries;
+  if (previous) {
+    container.erase("data"); // A collapsed single-value palette has no data.
+    if (auto *palette = container.get("palette"); palette && palette->isList()) {
+      for (auto &entry : palette->asList()) {
+        BlockState state;
+        std::string_view name;
+        bool known = false, resolved = false;
+        if (parseBlockStateFast(entry, state, name, known, true, &resolved,
+                                nullptr) && resolved)
+          oldEntries.try_emplace(state.id(), &entry);
+      }
+    }
+  }
+  const auto encodeEntry = [&](BlockState::Id id) {
+    if (previous) {
+      auto old = oldEntries.find(id);
+      if (old != oldEntries.end())
+        return std::move(*old->second);
+    }
+    return makePaletteEntry(BlockState::fromId(id));
+  };
   if (blocks.isSingle()) {
     const BlockState::Id sid = blocks.singleValue();
     outIsUniformAir = (sid == airStateId);
     std::vector<nbt::Tag> palette;
-    palette.push_back(makePaletteEntry(BlockState::fromId(sid)));
+    palette.push_back(encodeEntry(sid));
     container.put("palette", nbt::Tag::makeList(10, std::move(palette)));
     return container;
   }
@@ -1412,7 +1437,7 @@ nbt::Tag encodeBlockStatesFromContainer(const BlockPalettedContainer &blocks,
       auto it = paletteIndex.find(sid);
       if (it == paletteIndex.end()) {
         const auto newIdx = static_cast<std::uint16_t>(palette.size());
-        palette.push_back(makePaletteEntry(BlockState::fromId(sid)));
+        palette.push_back(encodeEntry(sid));
         it = paletteIndex.emplace(sid, newIdx).first;
       }
       lastMappedIdx = it->second;
@@ -1494,7 +1519,8 @@ EditResult setBlockStateImpl(const std::vector<Section> &sections,
 } // namespace
 
 PatchResult patchBlockSections(nbt::RootTag &root,
-                               std::span<const SectionBlockPatchEntry> patches) {
+                               std::span<const SectionBlockPatchEntry> patches,
+                               bool preserveBlockStateNbt) {
   PatchResult result;
   if (patches.empty())
     return result;
@@ -1543,9 +1569,11 @@ PatchResult patchBlockSections(nbt::RootTag &root,
     const SectionBlockPatchEntry &entry = patches[idx];
     const auto secY = static_cast<std::int8_t>(entry.sectionY);
     bool isUniformAir = false;
-    nbt::Tag blockStatesTag = encodeBlockStatesFromContainer(
-        entry.blocks, airState.id(), isUniformAir);
     nbt::Tag *sec = sectionAt(root, secY);
+    nbt::Tag *previous =
+        preserveBlockStateNbt && sec ? sec->get("block_states") : nullptr;
+    nbt::Tag blockStatesTag = encodeBlockStatesFromContainer(
+        entry.blocks, airState.id(), isUniformAir, previous);
     if (!sec) {
       if (isUniformAir)
         continue;

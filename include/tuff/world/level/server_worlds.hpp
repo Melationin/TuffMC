@@ -57,6 +57,7 @@ struct ServerWorldOptions {
   bool saveOnlyOnUnload = false;
   // 为 true 时保持严格只读，不在打开世界时触发 `level.dat_old` 写回修复。
   bool readOnly = false;
+  bool preserveBlockStateNbt = false;
 };
 
 // 统一持有共享的服务端元数据（level.dat 中的 Time、GameRules、WorldClocks）以及多维度 26.1 世界目录下的所有活跃 DimensionLevel。

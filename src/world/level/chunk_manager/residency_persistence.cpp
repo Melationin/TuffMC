@@ -1291,6 +1291,7 @@ bool WorldChunkManager::scheduleSave(const ChunkTicketPos &position,
 
   ChunkLifecycleController::ChunkSavePayload payload;
   payload.writeTerrain = needTerrainSave;
+  payload.preserveBlockStateNbt = preserveBlockStateNbt_;
   std::uint64_t maskToSave = 0;
   std::vector<int> overflowToSave;
 

@@ -7256,7 +7256,9 @@ void testDiskChunkMultiSectionDirtyPatchAndUnknownTagsRetry() {
                                std::string biomeName, std::string secMarker) {
     nbt::Tag blockEntry = nbt::Tag::makeCompound();
     add(blockEntry, "Name", string(std::move(blockName)));
+    add(blockEntry, "entry_marker", string("original"));
     nbt::Tag states = nbt::Tag::makeCompound();
+    add(states, "container_marker", string("keep"));
     add(states, "palette", list(10, {std::move(blockEntry)}));
 
     nbt::Tag biomes = nbt::Tag::makeCompound();
@@ -7279,6 +7281,7 @@ void testDiskChunkMultiSectionDirtyPatchAndUnknownTagsRetry() {
   World world(-64, 320);
   {
     WorldChunkManager manager(world, store, 2, 10, knownEmptyEntityData);
+    manager.setPreserveBlockStateNbt(true);
     AutosaveLimits limits;
     limits.cooldown = std::chrono::milliseconds(0);
     limits.failureBackoff = std::chrono::milliseconds(0);
@@ -7360,6 +7363,16 @@ void testDiskChunkMultiSectionDirtyPatchAndUnknownTagsRetry() {
       if (!yTag || !yTag->isByte())
         continue;
       const int sy = static_cast<int>(yTag->asNumber());
+      if (sy == 0 || sy == 1) {
+        const auto *states = sec.get("block_states");
+        require(states && states->get("container_marker") &&
+                    states->get("container_marker")->asStringView() == "keep",
+                "retry preserves block_states extensions");
+        const auto &palette = states->get("palette")->asList();
+        require(palette.size() == 2 && palette[0].get("entry_marker") &&
+                    !palette[1].get("entry_marker"),
+                "only the original state keeps its palette extension");
+      }
       if (sy == 0) {
         const nbt::Tag *marker = sec.get("custom_section_marker");
         const nbt::Tag *biomes = sec.get("biomes");

@@ -111,6 +111,8 @@ struct EffectiveConfig {
                                        "builtin:26.1"};
   Setting<std::string> storageRegionCompression{
       "inherit", ConfigSource::BuiltinDefault, "builtin:26.1"};
+  Setting<bool> preserveBlockStateNbt{false, ConfigSource::BuiltinDefault,
+                                     "builtin:TuffMC"};
   Setting<std::int64_t> autosaveIntervalTicks{
       6000, ConfigSource::BuiltinDefault, "builtin:26.1"};
   Setting<std::string> storageFsync{"on-shutdown", ConfigSource::BuiltinDefault,

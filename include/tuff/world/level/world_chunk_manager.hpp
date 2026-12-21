@@ -260,6 +260,9 @@ public:
     saveOnlyOnUnload_ = enabled;
   }
   bool saveOnlyOnUnload() const noexcept { return saveOnlyOnUnload_; }
+  void setPreserveBlockStateNbt(bool enabled) noexcept {
+    preserveBlockStateNbt_ = enabled;
+  }
   void setAutoSaveEnabled(bool enabled) noexcept { autoSaveEnabled_ = enabled; }
   bool autoSaveEnabled() const noexcept { return autoSaveEnabled_; }
   // 显式强制保存全部脏受管区块及脱载脏 POI（对齐 26.1 ChunkMap.saveAllChunks，
@@ -449,6 +452,7 @@ private:
   bool keepCentersSyncedWithScheduler_ = false;
   std::atomic<int> generationThreads_{0};
   bool saveOnlyOnUnload_ = false;
+  bool preserveBlockStateNbt_ = false;
   bool autoSaveEnabled_ = true;
   bool unpackingSavedTicks_ = false;
   phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> dirtyOffTerrainPois_;

@@ -67,6 +67,7 @@
 | `--sync-worldgen-light` / `--async-worldgen-light` | 切换世界生成与光照对接模式（默认异步） |
 | `--light-workers <1>` | 光照后台线程数（目前每维度固定 `1`） |
 | `--wait-light-before-send` | 等光照就绪后再向客户端发送区块 |
+| `--preserve-block-state-nbt` | 在 `--ticketed-world` 增量保存时保留 `block_states` 及仍在使用的调色板条目上的扩展标签，默认关闭 |
 | `--eager-autosave` | 关闭 `saveOnlyOnUnload`，启用周期自动保存 |
 | `--region-compression deflate\|lz4\|none` | 设置 region 压缩格式 |
 | `--data-pack <path>` | 加载额外数据包目录（可多次传入） |

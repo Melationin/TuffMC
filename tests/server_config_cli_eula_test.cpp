@@ -204,6 +204,9 @@ void testTomlLiteAndValidation(const std::filesystem::path &dir) {
   const auto tmplRes = parseTuffToml(tmpl, "tuff.toml");
   require(tmplRes.ok, "default tuff.toml template parses cleanly: " + tmplRes.error);
   require(tmplRes.warnings.empty(), "default tuff.toml has zero warnings");
+  require(tmplRes.config.storagePreserveBlockStateNbt &&
+              !*tmplRes.config.storagePreserveBlockStateNbt->asBool(),
+          "block state extension preservation is opt-in");
   require(tmplRes.config.configVersion && *tmplRes.config.configVersion->asInt() == 1,
           "default config_version == 1");
   require(tmplRes.config.threadsWorldgen && *tmplRes.config.threadsWorldgen->asInt() == 0,
@@ -305,7 +308,9 @@ void testEffectiveConfigPrecedence() {
       "worldgen = 3\n"
       "light = 2\n"
       "[compat]\n"
-      "safe_mode = false\n";
+      "safe_mode = false\n"
+      "[storage]\n"
+      "preserve_block_state_nbt = true\n";
   const auto tomlRes = parseTuffToml(tomlText, "tuff.toml");
   require(tomlRes.ok, "toml parse ok for precedence test");
 
@@ -365,6 +370,16 @@ void testEffectiveConfigPrecedence() {
               cfg.eulaAccepted.source == ConfigSource::Env &&
               cfg.eulaAccepted.origin == "TUFF_EULA",
           "eula resolved from TUFF_EULA");
+
+  require(cfg.preserveBlockStateNbt.value &&
+              cfg.preserveBlockStateNbt.source == ConfigSource::TuffToml,
+          "storage.preserve_block_state_nbt is read from TOML");
+  env["TUFF_STORAGE_PRESERVE_BLOCK_STATE_NBT"] = "false";
+  input.envOverrides = env;
+  const auto overridden = resolveEffectiveConfig(input);
+  require(overridden.ok && !overridden.config.preserveBlockStateNbt.value &&
+              overridden.config.preserveBlockStateNbt.source == ConfigSource::Env,
+          "environment overrides block state preservation");
 
   // Toml > Builtin
   require(cfg.threadsLight.value == 2 &&

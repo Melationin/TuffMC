@@ -140,7 +140,8 @@ struct SectionBlockPatchEntry {
 // 用按区段拍下的 `BlockPalettedContainer` 快照原地替换模板中对应区段的 `block_states`，
 // 保留区段内的 `biomes`、`BlockLight`、`SkyLight` 与未知标签，以及根级未知标签。
 PatchResult patchBlockSections(nbt::RootTag &root,
-                               std::span<const SectionBlockPatchEntry> patches);
+                               std::span<const SectionBlockPatchEntry> patches,
+                               bool preserveBlockStateNbt = false);
 
 // 只读存盘前校验：复用与 patchBlockSections / decode 完全相同的 DataVersion/FULL、区段调色板、
 // 位打包存储及已支持状态规则；既不分配已解码区段载荷，也不会放宽支持范围。

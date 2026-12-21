@@ -60,6 +60,7 @@ struct TuffTomlConfig {
 
   // [storage]
   std::optional<TomlEntry> storageRegionCompression;
+  std::optional<TomlEntry> storagePreserveBlockStateNbt;
   std::optional<TomlEntry> storageAutosaveIntervalTicks;
   std::optional<TomlEntry> storageFsync;
 

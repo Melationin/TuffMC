@@ -1509,6 +1509,7 @@ int runServer(int argc, char **argv) {
     bool worldgenDisabled = false;
     bool lightingDisabled = false;
     bool saveOnlyOnUnload = false;
+    bool preserveBlockStateNbt = false;
     std::string requestedDimension;
     std::vector<std::filesystem::path> blockTagPacks;
     int port = 25565, maxTicks = 0, forceMargin = 2;
@@ -1636,6 +1637,7 @@ int runServer(int argc, char **argv) {
         return 2;
       }
       effectiveConfig = cfgRes.config;
+      preserveBlockStateNbt = effectiveConfig->preserveBlockStateNbt.value;
 
       // Setup structured logger (aligns with §6.1).
       tuff::server::LoggerOptions logOpts;
@@ -1879,7 +1881,7 @@ int runServer(int argc, char **argv) {
                "[--simulation-distance 10] [--command-permission-level 0] "
                "[--data-pack path ...] [--worldgen directory | --no-worldgen] "
                "[--worldgen-threads N] "
-               "[--no-light] [--eager-autosave] "
+               "[--no-light] [--eager-autosave] [--preserve-block-state-nbt] "
                "[--wait-light-before-send] [--online-mode|--no-online-mode] [--compression-threshold N] [--region-compression deflate|lz4|none]\n"
                "Offline --world/--schematic modes do not save. "
                "--ticketed-world opens the overworld region and session.lock "
@@ -1905,6 +1907,10 @@ int runServer(int argc, char **argv) {
       }
       if (arg == "--no-light") {
         lightingDisabled = true;
+        continue;
+      }
+      if (arg == "--preserve-block-state-nbt") {
+        preserveBlockStateNbt = true;
         continue;
       }
       if (arg == "--eager-autosave") {
@@ -2286,6 +2292,7 @@ int runServer(int argc, char **argv) {
       worldOpts.worldgenDirectory = worldgenDirectory;
       worldOpts.worldgenThreads = worldgenThreads;
       worldOpts.saveOnlyOnUnload = saveOnlyOnUnload;
+      worldOpts.preserveBlockStateNbt = preserveBlockStateNbt;
       worldOpts.readOnly = readOnlyMode;
       {
         ScopedSafeModeWorldOpen safeModeGuard(safeMode);

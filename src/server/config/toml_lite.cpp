@@ -265,6 +265,7 @@ const std::vector<SchemaField> &tuffTomlSchema() {
       {"threads", "network", ExpectedType::Int64},
       {"memory", "allocator", ExpectedType::String},
       {"storage", "region_compression", ExpectedType::String},
+      {"storage", "preserve_block_state_nbt", ExpectedType::Bool},
       {"storage", "autosave_interval_ticks", ExpectedType::Int64},
       {"storage", "fsync", ExpectedType::String},
       {"backup", "before_force_upgrade", ExpectedType::Bool},
@@ -546,6 +547,7 @@ std::string defaultTuffTomlTemplate() {
          "\n"
          "[storage]\n"
          "region_compression = \"inherit\"  # inherit=跟随 server.properties 的 region-file-compression；deflate|lz4|none\n"
+         "preserve_block_state_nbt = false\n"
          "autosave_interval_ticks = 6000  # 与原版自动保存间隔一致\n"
          "fsync = \"on-shutdown\"           # always | on-shutdown | never\n"
          "\n"
@@ -720,6 +722,8 @@ TuffTomlLoadResult parseTuffToml(std::string_view text,
             return out;
           }
           out.config.storageRegionCompression = entry;
+        } else if (key == "preserve_block_state_nbt") {
+          out.config.storagePreserveBlockStateNbt = entry;
         } else if (key == "autosave_interval_ticks") {
           if (*entry.asInt() < 0) {
             rangeFail("must be >= 0");

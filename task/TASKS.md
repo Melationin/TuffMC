@@ -1470,3 +1470,7 @@
 - **明确没做**：酿造台完整酿造状态机、非容器/特殊存储方块实体（留声机、雕纹书架、饰纹陶罐、告示牌文本、信标、刷怪笼等）、战利品表展开、`RecipeRegistry` 本身与容器矿车（`ContainerEntity`）仍保留在 `tuff_core`；底层网络线协议 `tuff_wire` 尚未拆出。
 - **兼容性边界**：属于 **26.1 源码对照 + C++ 全量回归测试（191/191 CTest）+ `World` / `FixedGridWorld` 17 场景双后端差分**；未运行真实 Minecraft Java 26.1 服务端在线差分。
 - **Commit**：见本次提交 hash。
+
+### 2026-12-21 · feat(storage): optionally preserve block state NBT extensions on repack
+
+增量保存支持可选的 storage.preserve_block_state_nbt，默认关闭。配置通过 ServerWorldOptions 和区块保存队列传入 terrain_codec。按状态匹配仍在使用的调色板条目，保留容器扩展字段。已验证配置优先级、调色板重排与收缩、写盘失败重试。该选项无法恢复已丢失的标签。

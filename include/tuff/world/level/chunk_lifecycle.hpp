@@ -385,6 +385,7 @@ public:
     std::shared_ptr<const DirectChunkTerrainSnapshot> directTerrain;
     // 为 false 时表示本次仅刷写附属存储（例如仅 POI 票据变更），跳过地形重编码与写盘。
     bool writeTerrain = true;
+    bool preserveBlockStateNbt = false;
   };
 
   // `snapshotVersion` 精确标识本次请求所对应的快照版本（未必等于当前最新脏版本号）。
