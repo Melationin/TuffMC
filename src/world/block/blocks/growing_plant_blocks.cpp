@@ -8,6 +8,7 @@
 #include "tuff/core/shapes.hpp"
 #include "tuff/simulation/blocks/aquatic_core.hpp"
 #include "tuff/simulation/blocks/growing_plant_core.hpp"
+#include "tuff/simulation/blocks/plant_random_tick.hpp"
 #include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
@@ -607,165 +608,6 @@ RandomTickResult vineRandomTick(RandomTickAccess &level, Pos pos,
   return RandomTickResult::Applied;
 }
 
-RandomTickResult growingPlantHeadRandomTick(RandomTickAccess &level, Pos pos,
-                                            const BlockState &state,
-                                            Random &random, Direction growthDir,
-                                            double probability,
-                                            bool caveVines) {
-  const int age = detail::parseIntView(state.getView("age"), 25);
-  if (age >= 25 || random.nextDouble() >= probability)
-    return RandomTickResult::Applied;
-  const Pos growthPos = pos.relative(growthDir);
-  const BlockState target = level.getBlock(growthPos);
-  const bool canGrow =
-      state.is(Blocks::KELP) ? target.is(Blocks::WATER) : target.isAir();
-  if (!canGrow)
-    return RandomTickResult::Applied;
-  BlockState next = state.with("age", detail::intDigitView(age + 1));
-  if (caveVines)
-    next = next.with("berries", random.nextFloat() < 0.11f ? "true" : "false");
-  level.setBlockAndUpdate(growthPos, next);
-  return RandomTickResult::Applied;
-}
-
-template <class Level>
-void growBambooStalk(Level &level, Pos pos, const BlockState &state,
-                     Random &random, int height) {
-  const BlockState below = level.getBlock(pos.relative(Direction::Down));
-  const Pos twoBelowPos{pos.x, pos.y - 2, pos.z};
-  const BlockState twoBelow = level.getBlock(twoBelowPos);
-  std::string_view leaves = "none";
-  if (height >= 1) {
-    if (!below.is(Blocks::BAMBOO) || below.getView("leaves") == "none") {
-      leaves = "small";
-    } else if (below.is(Blocks::BAMBOO) && below.getView("leaves") != "none") {
-      leaves = "large";
-      if (twoBelow.is(Blocks::BAMBOO)) {
-        level.setBlock(pos.relative(Direction::Down),
-                       below.with("leaves", "small"), 3);
-        level.setBlock(twoBelowPos, twoBelow.with("leaves", "none"), 3);
-      }
-    }
-  }
-  const std::string_view age =
-      (state.getView("age") != "1" && !twoBelow.is(Blocks::BAMBOO)) ? "0" : "1";
-  const std::string_view stage =
-      ((height < 11 || random.nextFloat() >= 0.25f) && height != 15) ? "0"
-                                                                     : "1";
-  level.setBlock(pos.relative(Direction::Up),
-                 Blocks::BAMBOO.defaultState()
-                     .with("age", age)
-                     .with("leaves", leaves)
-                     .with("stage", stage),
-                 3);
-}
-
-RandomTickResult bambooStalkRandomTick(RandomTickAccess &level, Pos pos,
-                                       const BlockState &state,
-                                       Random &random) {
-  if (state.getView("stage") != "0")
-    return RandomTickResult::Applied;
-  if (random.nextInt(3) != 0)
-    return RandomTickResult::Applied;
-  const Pos above = pos.relative(Direction::Up);
-  if (!level.getBlock(above).isAir())
-    return RandomTickResult::Applied;
-  const auto brightness = level.maxLocalRawBrightness(above);
-  if (!brightness)
-    return RandomTickResult::Unsupported;
-  if (*brightness < 9)
-    return RandomTickResult::Applied;
-  int heightBelow = 0;
-  while (heightBelow < 16 &&
-         level.getBlock({pos.x, pos.y - (heightBelow + 1), pos.z})
-             .is(Blocks::BAMBOO)) {
-    ++heightBelow;
-  }
-  const int height = heightBelow + 1;
-  if (height >= 16)
-    return RandomTickResult::Applied;
-  growBambooStalk(level, pos, state, random, height);
-  return RandomTickResult::Applied;
-}
-
-RandomTickResult bambooSaplingRandomTick(RandomTickAccess &level, Pos pos,
-                                         const BlockState &, Random &random) {
-  if (random.nextInt(3) != 0)
-    return RandomTickResult::Applied;
-  const Pos above = pos.relative(Direction::Up);
-  if (!level.getBlock(above).isAir())
-    return RandomTickResult::Applied;
-  const auto brightness = level.maxLocalRawBrightness(above);
-  if (!brightness)
-    return RandomTickResult::Unsupported;
-  if (*brightness >= 9) {
-    level.setBlock(above, Blocks::BAMBOO.defaultState().with("leaves", "small"),
-                   3);
-  }
-  return RandomTickResult::Applied;
-}
-
-RandomTickResult sugarCaneRandomTick(RandomTickAccess &level, Pos pos,
-                                     const BlockState &state, Random &) {
-  const Pos above = pos.relative(Direction::Up);
-  if (!level.getBlock(above).isAir())
-    return RandomTickResult::Applied;
-  int height = 1;
-  while (level.getBlock({pos.x, pos.y - height, pos.z}).is(Blocks::SUGAR_CANE))
-    ++height;
-  if (height >= 3)
-    return RandomTickResult::Applied;
-  const int age = detail::parseIntView(state.getView("age"), 0);
-  if (age == 15) {
-    level.setBlockAndUpdate(above, Blocks::SUGAR_CANE.defaultState());
-    level.setBlock(pos, state.with("age", "0"), 260);
-  } else {
-    level.setBlock(pos, state.with("age", detail::intDigitView(age + 1)), 260);
-  }
-  return RandomTickResult::Applied;
-}
-
-bool cactusCanSurviveRandom(RandomTickAccess &level, Pos pos) {
-  for (Direction d : detail::kHorizontalDirections) {
-    const Pos nPos = pos.relative(d);
-    const BlockState n = level.getBlock(nPos);
-    if (blocksMotion(n) ||
-        fluidHasTag(fluidStateOf(n).getType(), FluidTag::Lava))
-      return false;
-  }
-  const BlockState below = level.getBlock(pos.relative(Direction::Down));
-  const auto supports = level.hasBlockTag(below, "minecraft:supports_cactus");
-  const bool validBelow = below.is(Blocks::CACTUS) || (supports && *supports);
-  return validBelow &&
-         !isLiquidBlock(level.getBlock(pos.relative(Direction::Up)));
-}
-
-RandomTickResult cactusRandomTick(RandomTickAccess &level, Pos pos,
-                                  const BlockState &state, Random &random) {
-  const Pos above = pos.relative(Direction::Up);
-  if (!level.getBlock(above).isAir())
-    return RandomTickResult::Applied;
-  int height = 1;
-  const int age = detail::parseIntView(state.getView("age"), 0);
-  while (level.getBlock({pos.x, pos.y - height, pos.z}).is(Blocks::CACTUS)) {
-    if (++height == 3 && age == 15)
-      return RandomTickResult::Applied;
-  }
-  if (age == 8 && cactusCanSurviveRandom(level, above)) {
-    const double flowerChance = height >= 3 ? 0.25 : 0.1;
-    if (random.nextDouble() <= flowerChance)
-      level.setBlockAndUpdate(above, Blocks::CACTUS_FLOWER.defaultState());
-  } else if (age == 15 && height < 3) {
-    level.setBlockAndUpdate(above, Blocks::CACTUS.defaultState());
-    const BlockState zeroed = state.with("age", "0");
-    level.setBlock(pos, zeroed, 260);
-    level.neighborChanged(above, Blocks::CACTUS.name());
-  }
-  if (age < 15)
-    level.setBlock(pos, state.with("age", detail::intDigitView(age + 1)), 260);
-  return RandomTickResult::Applied;
-}
-
 bool chorusAllNeighborsEmpty(const RandomTickAccess &level, Pos pos,
                              std::optional<Direction> ignore) {
   for (Direction dir : detail::kHorizontalDirections) {
@@ -943,7 +785,7 @@ bool bambooStalkBonemeal(World &world, Pos pos, const BlockState &) {
         !detail::isInsideWorldY(world, growthPos.y)) {
       break;
     }
-    growBambooStalk(world, topPos, topState, world.random, totalHeight);
+    plant_sim::growBambooStalk(world, topPos, topState, world.random, totalHeight);
     ++heightAbove;
     ++totalHeight;
     grewAny = true;
@@ -1179,65 +1021,12 @@ void bindGrowingPlantBehaviours(Block &block, BlockBehaviours &b) {
 }
 
 void bindGrowingPlantRandomTick(Block &block, BlockBehaviours &b) {
-  static constexpr std::array<BlockBehavioursEntry, 10> kEntries{{
-      {&Blocks::VINE,
-       [](Block &, BlockBehaviours &beh) { beh.randomTick = &vineRandomTick; }},
-      {&Blocks::KELP,
-       [](Block &, BlockBehaviours &beh) {
-         beh.randomTick = [](RandomTickAccess &l, Pos p, const BlockState &s,
-                             Random &r) {
-           return growingPlantHeadRandomTick(l, p, s, r, Direction::Up, 0.14,
-                                             false);
-         };
-       }},
-      {&Blocks::CAVE_VINES,
-       [](Block &, BlockBehaviours &beh) {
-         beh.randomTick = [](RandomTickAccess &l, Pos p, const BlockState &s,
-                             Random &r) {
-           return growingPlantHeadRandomTick(l, p, s, r, Direction::Down, 0.1,
-                                             true);
-         };
-       }},
-      {&Blocks::WEEPING_VINES,
-       [](Block &, BlockBehaviours &beh) {
-         beh.randomTick = [](RandomTickAccess &l, Pos p, const BlockState &s,
-                             Random &r) {
-           return growingPlantHeadRandomTick(l, p, s, r, Direction::Down, 0.1,
-                                             false);
-         };
-       }},
-      {&Blocks::TWISTING_VINES,
-       [](Block &, BlockBehaviours &beh) {
-         beh.randomTick = [](RandomTickAccess &l, Pos p, const BlockState &s,
-                             Random &r) {
-           return growingPlantHeadRandomTick(l, p, s, r, Direction::Up, 0.1,
-                                             false);
-         };
-       }},
-      {&Blocks::BAMBOO,
-       [](Block &, BlockBehaviours &beh) {
-         beh.randomTick = &bambooStalkRandomTick;
-       }},
-      {&Blocks::BAMBOO_SAPLING,
-       [](Block &, BlockBehaviours &beh) {
-         beh.randomTick = &bambooSaplingRandomTick;
-       }},
-      {&Blocks::SUGAR_CANE,
-       [](Block &, BlockBehaviours &beh) {
-         beh.randomTick = &sugarCaneRandomTick;
-       }},
-      {&Blocks::CACTUS,
-       [](Block &, BlockBehaviours &beh) {
-         beh.randomTick = &cactusRandomTick;
-       }},
-      {&Blocks::CHORUS_FLOWER,
-       [](Block &, BlockBehaviours &beh) {
-         beh.randomTick = &chorusFlowerRandomTick;
-       }},
-  }};
-  static const auto kMap =
-      buildBinderMap(std::span<const BlockBehavioursEntry>(kEntries));
-  (void)bindFromMap(kMap, block, b);
+  if (auto tick = plant_sim::growingPlantTicker<RandomTickAccess, Random>(block))
+    b.randomTick = tick;
+  else if (&block == &Blocks::VINE)
+    b.randomTick = &vineRandomTick;
+  else if (&block == &Blocks::CHORUS_FLOWER)
+    b.randomTick = &chorusFlowerRandomTick;
 }
 
 void bindGrowingPlantInteractions(Block &block, BlockInteractionBehaviours &i) {

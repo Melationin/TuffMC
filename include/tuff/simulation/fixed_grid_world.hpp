@@ -201,6 +201,10 @@ public:
     return executeSetBlock(hooks, p, state, flags, limit);
   }
 
+  bool setBlockAndUpdate(Pos p, BlockState state) {
+    return setBlock(p, state, BlockUpdateFlags::kAll);
+  }
+
   [[nodiscard]] bool isHandlingTick() const noexcept { return handlingTick_; }
 
   [[nodiscard]] bool hasTag(const BlockState &s, BlockTag tag) const noexcept {

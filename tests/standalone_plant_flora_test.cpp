@@ -5,6 +5,7 @@
 #include "tuff/simulation/blocks/growing_plant_core.hpp"
 #include "tuff/simulation/blocks/leaves_and_eyeblossom_core.hpp"
 #include "tuff/simulation/blocks/plant_and_flora_core.hpp"
+#include "tuff/simulation/blocks/plant_random_tick.hpp"
 #include "tuff/simulation/fixed_grid_world.hpp"
 #include "tuff/simulation/plant_flora_pack.hpp"
 #include "tuff/simulation/random_tick_access.hpp"
@@ -326,6 +327,68 @@ void testStandaloneRandomTickAccess() {
   assert(result == RandomTickResult::Applied && host.cell.getView("age") == "1");
 }
 
+void testGrowingPlantRandomTicks() {
+  const Pos p{7, 11, 12}, above{7, 12, 12}, below{7, 10, 12};
+  auto tickPlant = [](Grid &grid, int seed = 4192) {
+    grid.random.setSeed(seed);
+    sim::SectionRandomTicks samples{1, 0};
+    grid.tickWithRandomTicks(samples, plant_sim::PlantRandomTicks{});
+  };
+  for (const Block *plant : {&Blocks::SUGAR_CANE, &Blocks::CACTUS}) {
+    Grid grid(0, 16);
+    initGrid(grid);
+    grid.rawSetBlock(below, Blocks::SAND.defaultState());
+    if (plant == &Blocks::SUGAR_CANE)
+      grid.rawSetBlock({8, 10, 12}, Blocks::WATER.defaultState());
+    grid.rawSetBlock(p, plant->defaultState().with("age", "15"));
+    tickPlant(grid);
+    assert(grid.getBlock(above).is(*plant));
+    assert(grid.getBlock(p).getView("age") == "0");
+    grid.rawSetBlock(above, airState());
+    grid.rawSetBlock(below, plant->defaultState());
+    grid.rawSetBlock({7, 9, 12}, plant->defaultState());
+    grid.rawSetBlock(p, plant->defaultState().with("age", "15"));
+    tickPlant(grid);
+    assert(grid.getBlock(above).isAir());
+    assert(grid.getBlock(p).getView("age") == "15");
+  }
+  for (const Block *plant : {&Blocks::BAMBOO, &Blocks::BAMBOO_SAPLING}) {
+    Grid grid(0, 16);
+    initGrid(grid);
+    grid.rawSetBlock(below, Blocks::DIRT.defaultState());
+    grid.rawSetBlock(p, plant->defaultState());
+    grid.setDefaultRawBrightness(8);
+    tickPlant(grid, 0);
+    assert(grid.getBlock(above).isAir());
+    grid.setDefaultRawBrightness(9);
+    tickPlant(grid, 0);
+    assert(grid.getBlock(p).is(Blocks::BAMBOO));
+    assert(grid.getBlock(above).is(Blocks::BAMBOO));
+    assert(grid.getBlock(above).getView("leaves") == "small");
+  }
+  using namespace plant_sim;
+  for (auto spec : {&kKelpSpec, &kCaveVinesSpec, &kTwistingVinesSpec,
+                    &kWeepingVinesSpec}) {
+    Grid grid(0, 16);
+    initGrid(grid);
+    const Pos target = p.relative(spec->growthDir);
+    grid.rawSetBlock(p.relative(opposite(spec->growthDir)),
+                     Blocks::STONE.defaultState());
+    grid.rawSetBlock(p, spec->head->defaultState().with("age", "24"));
+    if (spec == &kKelpSpec) {
+      tickPlant(grid);
+      assert(grid.getBlock(target).isAir());
+      grid.rawSetBlock(target, Blocks::WATER.defaultState());
+    }
+    tickPlant(grid);
+    assert(grid.getBlock(p).is(*spec->body));
+    assert(grid.getBlock(target).is(*spec->head));
+    assert(grid.getBlock(target).getView("age") == "25");
+    if (spec->hasBerries)
+      assert(grid.getBlock(target).getView("berries") == "true");
+  }
+}
+
 void testCropRandomTicks() {
   Grid grid(0, 16);
   initGrid(grid);
@@ -378,6 +441,7 @@ void testCropRandomTicks() {
 
 int main() {
   testStandaloneRandomTickAccess();
+  testGrowingPlantRandomTicks();
   testCropRandomTicks();
   testCropsStemsFarmlandDirtPathCocoa();
   testGrowingPlantsAndCascades();
