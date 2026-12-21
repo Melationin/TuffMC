@@ -7,6 +7,7 @@
 
 #include "tuff/core/shapes.hpp"
 #include "tuff/simulation/blocks/crop_and_stem_core.hpp"
+#include "tuff/simulation/blocks/crop_random_tick.hpp"
 #include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/mob/illagers.hpp"
 #include "tuff/world/item/item.hpp"
@@ -333,16 +334,6 @@ void dirtPathTick(World &world, Pos pos, const BlockState &state, Random &) {
 // ---------------------------------------------------------------------------
 // randomTick 回调
 // ---------------------------------------------------------------------------
-RandomTickResult cocoaRandomTick(RandomTickAccess &level, Pos pos,
-                                 const BlockState &state, Random &random) {
-  if (random.nextInt(5) != 0)
-    return RandomTickResult::Applied;
-  const int age = detail::parseIntView(state.getView("age"), 2);
-  if (age < 2)
-    level.setBlock(pos, state.with("age", detail::intDigitView(age + 1)), 2);
-  return RandomTickResult::Applied;
-}
-
 RandomTickResult sweetBerryBushRandomTick(RandomTickAccess &level, Pos pos,
                                           const BlockState &state,
                                           Random &random) {
@@ -358,14 +349,6 @@ RandomTickResult sweetBerryBushRandomTick(RandomTickAccess &level, Pos pos,
     level.setBlock(pos, grown, 2);
     level.gameEvent(GameEventId::BlockChange, pos, GameEventContext::of(grown));
   }
-  return RandomTickResult::Applied;
-}
-
-RandomTickResult netherWartRandomTick(RandomTickAccess &level, Pos pos,
-                                      const BlockState &state, Random &random) {
-  const int age = detail::parseIntView(state.getView("age"), 3);
-  if (age < 3 && random.nextInt(10) == 0)
-    level.setBlock(pos, state.with("age", detail::intDigitView(age + 1)), 2);
   return RandomTickResult::Applied;
 }
 
@@ -419,78 +402,10 @@ RandomTickResult farmlandRandomTick(RandomTickAccess &level, Pos pos,
   return RandomTickResult::Applied;
 }
 
-template <class Level>
-float cropGrowthSpeed(Level &level, Pos pos, const Block &crop) {
-  float speed = 1.0f;
-  const Pos below = pos.relative(Direction::Down);
-  for (int xx = -1; xx <= 1; ++xx) {
-    for (int zz = -1; zz <= 1; ++zz) {
-      float blockSpeed = 0.0f;
-      const BlockState s =
-          level.getBlock({below.x + xx, below.y, below.z + zz});
-      const auto grows = level.hasBlockTag(s, "minecraft:grows_crops");
-      if (grows && *grows) {
-        blockSpeed = 1.0f;
-        if (detail::parseIntView(s.getView("moisture"), 0) > 0)
-          blockSpeed = 3.0f;
-      }
-      if (xx != 0 || zz != 0)
-        blockSpeed /= 4.0f;
-      speed += blockSpeed;
-    }
-  }
-  const Pos north = pos.relative(Direction::North);
-  const Pos south = pos.relative(Direction::South);
-  const Pos west = pos.relative(Direction::West);
-  const Pos east = pos.relative(Direction::East);
-  const bool horiz =
-      level.getBlock(west).is(crop) || level.getBlock(east).is(crop);
-  const bool vert =
-      level.getBlock(north).is(crop) || level.getBlock(south).is(crop);
-  if (horiz && vert) {
-    speed /= 2.0f;
-  } else {
-    const bool diag =
-        level.getBlock(west.relative(Direction::North)).is(crop) ||
-        level.getBlock(east.relative(Direction::North)).is(crop) ||
-        level.getBlock(east.relative(Direction::South)).is(crop) ||
-        level.getBlock(west.relative(Direction::South)).is(crop);
-    if (diag)
-      speed /= 2.0f;
-  }
-  return speed;
-}
-
-RandomTickResult cropRandomTick(RandomTickAccess &level, Pos pos,
-                                const BlockState &state, Random &random,
-                                int maxAge, bool threeTickMod,
-                                const Block *torchflowerDone = nullptr) {
-  if (threeTickMod && random.nextInt(3) == 0)
-    return RandomTickResult::Applied;
-  const auto brightness = level.maxLocalRawBrightness(pos);
-  if (!brightness)
-    return RandomTickResult::Unsupported;
-  if (*brightness < 9)
-    return RandomTickResult::Applied;
-  const int age = detail::parseIntView(state.getView("age"), maxAge);
-  if (age >= maxAge)
-    return RandomTickResult::Applied;
-  const float speed = cropGrowthSpeed(level, pos, state.block());
-  if (random.nextInt(static_cast<int>(25.0f / speed) + 1) == 0) {
-    const int nextAge = age + 1;
-    const BlockState nextState =
-        (torchflowerDone && nextAge == maxAge)
-            ? torchflowerDone->defaultState()
-            : state.with("age", detail::intDigitView(nextAge));
-    level.setBlock(pos, nextState, 2);
-  }
-  return RandomTickResult::Applied;
-}
-
 RandomTickResult pitcherCropRandomTick(RandomTickAccess &level, Pos pos,
                                        const BlockState &state,
                                        Random &random) {
-  const float speed = cropGrowthSpeed(level, pos, Blocks::PITCHER_CROP);
+  const float speed = plant_sim::cropGrowthSpeed(level, pos, Blocks::PITCHER_CROP);
   if (random.nextInt(static_cast<int>(25.0f / speed) + 1) != 0)
     return RandomTickResult::Applied;
   const int age = detail::parseIntView(state.getView("age"), 4);
@@ -529,7 +444,7 @@ template <class Level>
 void stemGrowStep(Level &level, Pos pos, const BlockState &state,
                   Random &random, const Block &fruit, const Block &attachedStem,
                   std::string_view fruitSupportTag) {
-  const float speed = cropGrowthSpeed(level, pos, state.block());
+  const float speed = plant_sim::cropGrowthSpeed(level, pos, state.block());
   if (random.nextInt(static_cast<int>(25.0f / speed) + 1) != 0)
     return;
   const int age = detail::parseIntView(state.getView("age"), 0);
@@ -806,7 +721,7 @@ void bindCropAndStemRandomTick(Block &block, BlockBehaviours &b) {
   static constexpr std::array<BlockBehavioursEntry, 12> kEntries{{
       {&Blocks::COCOA,
        [](Block &, BlockBehaviours &beh) {
-         beh.randomTick = &cocoaRandomTick;
+         beh.randomTick = &plant_sim::cocoaRandomTick;
        }},
       {&Blocks::SWEET_BERRY_BUSH,
        [](Block &, BlockBehaviours &beh) {
@@ -814,7 +729,7 @@ void bindCropAndStemRandomTick(Block &block, BlockBehaviours &b) {
        }},
       {&Blocks::NETHER_WART,
        [](Block &, BlockBehaviours &beh) {
-         beh.randomTick = &netherWartRandomTick;
+         beh.randomTick = &plant_sim::netherWartRandomTick;
        }},
       {&Blocks::FARMLAND,
        [](Block &, BlockBehaviours &beh) {
@@ -822,38 +737,23 @@ void bindCropAndStemRandomTick(Block &block, BlockBehaviours &b) {
        }},
       {&Blocks::WHEAT,
        [](Block &, BlockBehaviours &beh) {
-         beh.randomTick = [](RandomTickAccess &l, Pos p, const BlockState &s,
-                             Random &r) {
-           return cropRandomTick(l, p, s, r, 7, false);
-         };
+         beh.randomTick = &plant_sim::cropRandomTick<7>;
        }},
       {&Blocks::CARROTS,
        [](Block &, BlockBehaviours &beh) {
-         beh.randomTick = [](RandomTickAccess &l, Pos p, const BlockState &s,
-                             Random &r) {
-           return cropRandomTick(l, p, s, r, 7, false);
-         };
+         beh.randomTick = &plant_sim::cropRandomTick<7>;
        }},
       {&Blocks::POTATOES,
        [](Block &, BlockBehaviours &beh) {
-         beh.randomTick = [](RandomTickAccess &l, Pos p, const BlockState &s,
-                             Random &r) {
-           return cropRandomTick(l, p, s, r, 7, false);
-         };
+         beh.randomTick = &plant_sim::cropRandomTick<7>;
        }},
       {&Blocks::BEETROOTS,
        [](Block &, BlockBehaviours &beh) {
-         beh.randomTick = [](RandomTickAccess &l, Pos p, const BlockState &s,
-                             Random &r) {
-           return cropRandomTick(l, p, s, r, 3, true);
-         };
+         beh.randomTick = &plant_sim::cropRandomTick<3, true>;
        }},
       {&Blocks::TORCHFLOWER_CROP,
        [](Block &, BlockBehaviours &beh) {
-         beh.randomTick = [](RandomTickAccess &l, Pos p, const BlockState &s,
-                             Random &r) {
-           return cropRandomTick(l, p, s, r, 2, true, &Blocks::TORCHFLOWER);
-         };
+         beh.randomTick = &plant_sim::cropRandomTick<2, true, &Blocks::TORCHFLOWER>;
        }},
       {&Blocks::PITCHER_CROP,
        [](Block &, BlockBehaviours &beh) {

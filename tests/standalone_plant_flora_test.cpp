@@ -1,11 +1,13 @@
 #include "tuff/core/allocator.hpp"
 #include "tuff/core/pos.hpp"
 #include "tuff/simulation/blocks/crop_and_stem_core.hpp"
+#include "tuff/simulation/blocks/crop_random_tick.hpp"
 #include "tuff/simulation/blocks/growing_plant_core.hpp"
 #include "tuff/simulation/blocks/leaves_and_eyeblossom_core.hpp"
 #include "tuff/simulation/blocks/plant_and_flora_core.hpp"
 #include "tuff/simulation/fixed_grid_world.hpp"
 #include "tuff/simulation/plant_flora_pack.hpp"
+#include "tuff/simulation/random_tick_access.hpp"
 #include "tuff/world/block/block.hpp"
 
 #include <cassert>
@@ -281,9 +283,102 @@ void testEyeblossomNightOpenAndCascade() {
   assert(grid.getBlock({1, 10, 0}).is(Blocks::CLOSED_EYEBLOSSOM));
 }
 
+// Exercise RandomTickAccess and its default grass queries without World,
+// a chunk store, or a link to tuff_core.
+struct SingleCellAccess final : RandomTickAccess {
+  BlockState cell = Blocks::AIR.defaultState();
+  std::optional<int> attenuation;
+  BlockState getBlock(Pos) const override { return cell; }
+  std::optional<bool> isFullFluid(Pos) const override { return false; }
+  std::optional<bool> isWaterFluid(Pos) const override { return false; }
+  std::optional<int> lightBlockIntoUp(BlockState, Pos) const override {
+    return attenuation;
+  }
+  std::optional<int> maxLocalRawBrightness(Pos) const override {
+    return std::nullopt;
+  }
+  std::optional<bool> isSnowySetting(Pos) const override {
+    return cell.is(Blocks::SNOW);
+  }
+  void setBlockAndUpdate(Pos, BlockState state) override { cell = state; }
+  void setBlock(Pos, BlockState state, int) override { cell = state; }
+  std::optional<bool> growSaplingTree(Pos, BlockState, Random &) override {
+    return std::nullopt;
+  }
+};
+
+void testStandaloneRandomTickAccess() {
+  using Result = RandomTickAccess::SpreadTargetResult;
+  SingleCellAccess host;
+  const auto grass = Blocks::GRASS_BLOCK.defaultState();
+  assert(host.canSpreadGrassTarget(grass, {}) == Result::Unsupported);
+  host.attenuation = 15;
+  assert(host.canSpreadGrassTarget(grass, {}) == Result::CannotSpread);
+  host.setBlockAndUpdate({}, Blocks::SNOW.defaultState().with("layers", "1"));
+  assert(host.canSpreadGrassTarget(grass, {}) == Result::SpreadSnowy);
+  host.setBlockAndUpdate({}, Blocks::AIR.defaultState());
+  host.attenuation = 0;
+  assert(host.canSpreadGrassTarget(grass, {}) == Result::SpreadClear);
+  host.setBlockAndUpdate({}, Blocks::NETHER_WART.defaultState());
+  GridRandom random(0);
+  RandomTickAccess &access = host;
+  const auto result = plant_sim::netherWartRandomTick(access, {}, host.cell, random);
+  assert(result == RandomTickResult::Applied && host.cell.getView("age") == "1");
+}
+
+void testCropRandomTicks() {
+  Grid grid(0, 16);
+  initGrid(grid);
+  constexpr Pos pos{7, 11, 12};
+  const Pos below = pos.relative(Direction::Down);
+  grid.rawSetBlock(below, Blocks::FARMLAND.defaultState().with("moisture", "7"));
+  grid.rawSetBlock(pos, Blocks::WHEAT.defaultState().with("age", "6"));
+  auto tickCrop = [&](int seed) {
+    grid.random.setSeed(seed);
+    sim::SectionRandomTicks samples{1, 0}; // First probe hits pos.
+    grid.tickWithRandomTicks(samples, plant_sim::CropRandomTicks{});
+    assert(!grid.isHandlingTick());
+  };
+  grid.tick();
+  assert(grid.getBlock(pos).getView("age") == "6");
+  bool missingLight = false;
+  try {
+    tickCrop(9);
+  } catch (const std::logic_error &) {
+    missingLight = true;
+  }
+  assert(missingLight && !grid.isHandlingTick());
+  grid.setDefaultRawBrightness(8);
+  tickCrop(9);
+  assert(grid.getBlock(pos).getView("age") == "6");
+  grid.setDefaultRawBrightness(9);
+  for (const Block *crop : {&Blocks::WHEAT, &Blocks::CARROTS, &Blocks::POTATOES}) {
+    grid.rawSetBlock(pos, crop->defaultState().with("age", "6"));
+    assert(plant_sim::cropGrowthSpeed(grid, pos, *crop) == 4.0f);
+    tickCrop(9); // First nextInt(7) succeeds on a single hydrated farmland.
+    assert(grid.getBlock(pos) == crop->defaultState().with("age", "7"));
+  }
+  grid.rawSetBlock(pos, Blocks::BEETROOTS.defaultState().with("age", "2"));
+  tickCrop(34);
+  assert(grid.getBlock(pos).getView("age") == "3");
+  grid.rawSetBlock(pos, Blocks::TORCHFLOWER_CROP.defaultState().with("age", "1"));
+  tickCrop(34);
+  assert(grid.getBlock(pos).is(Blocks::TORCHFLOWER));
+  grid.rawSetBlock(below, Blocks::SOUL_SAND.defaultState());
+  grid.rawSetBlock(pos, Blocks::NETHER_WART.defaultState().with("age", "2"));
+  tickCrop(0);
+  assert(grid.getBlock(pos).getView("age") == "3");
+  grid.rawSetBlock(pos.relative(Direction::North), Blocks::JUNGLE_LOG.defaultState());
+  grid.rawSetBlock(pos, Blocks::COCOA.defaultState().with("facing", "north"));
+  tickCrop(0);
+  assert(grid.getBlock(pos).getView("age") == "1");
+}
+
 } // namespace
 
 int main() {
+  testStandaloneRandomTickAccess();
+  testCropRandomTicks();
   testCropsStemsFarmlandDirtPathCocoa();
   testGrowingPlantsAndCascades();
   testPlantsFloraDoubleSnowyMushroomLichenMoss();
