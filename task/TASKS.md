@@ -1494,3 +1494,11 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - `71f5109` 在 `CMakeLists.txt` 增加 `TUFF_SIMULATION_ONLY`。将 `RandomTickAccess` 与草方块蔓延判定移到模拟库，在 `blocks/crop_random_tick.hpp` 共享七种作物行为。对照 `CropBlock`、`CocoaBlock`、`NetherWartBlock` 和 `TorchflowerCropBlock`，验证亮度缺失、成熟和单格宿主。
 - Linux GCC 13、Release -O1。完整构建用 jemalloc，CTest 191/191 通过。无 assets 的独立构建用系统分配器，18/18 通过。编译运行 `docs/simulation.md` 示例，编译依赖无 `world.hpp`。用 nm 检查示例、独立网格和植物测试、模拟静态库，均无 `tuff::World::` 符号。
 - 未运行真实 Java 服务端差分和性能基准。世界间允许不同随机数流。网格暂未接入所有随机刻、完整实体 AI、存档或在线区块服务，详见 `docs/simulation.md`。
+
+### 2026-12-22 · 矿车物理、方块实体调度与植物随机刻解耦
+
+- `24e7d04` 参考 26.1 `OldMinecartBehavior` 与 `AbstractMinecart`，在 `simulation/minecart_motion.hpp` 共享默认轨道运动、脱轨、重力和阻力。修正网格实体浸没深度、上下层流体高度和矿车驶入含水轨后的减速。`fixed_grid_differential` 场景 19 与独立网格测试先复现位置、速度、浸没深度差异，修复后通过。
+- `4cfc93a` 对照 `Level.tickBlockEntities`，通过 `simulation/block_entity_tick_pass.hpp` 统一待处理列表合并、遍历与清理。先清理混合列表的引用，再回收活跃和待处理槽位。完整世界每轮统一清理只扫描一次混合列表。测试覆盖同刻移除重建、下一刻注册顺序和异常恢复。
+- `fa204fb` 对照 `SugarCaneBlock`、`CactusBlock`、`GrowingPlantHeadBlock`，将甘蔗、仙人掌、竹子、竹笋、海带和三种藤蔓的随机刻提取到 `simulation/blocks/plant_random_tick.hpp`。独立测试覆盖高度上限、光照、水体、茎段转换和浆果。
+- Linux GCC 13、Release -O1，完整构建使用 jemalloc，CTest 191/191 通过。无 assets 的独立构建使用系统分配器，18/18 通过。三个新增头分别独立编译，植物示例运行通过。示例依赖无 `world.hpp`，nm 检查独立模拟库、网格与植物测试和示例未发现 `tuff::World::` 符号。
+- 网格没有接入乘客、特殊矿车或实验性矿车行为。植物随机刻按需启用，尚未覆盖普通藤蔓、树苗生成与紫颂花分枝。未跑 Java 服务端差分或性能基准。
