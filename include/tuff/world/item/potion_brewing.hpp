@@ -11,7 +11,7 @@
 namespace tuff {
 
 /// 原版 26.1 药水酿造配方与容器转换规则查询。
-struct PotionBrewing {
+struct BrewingRecipes {
   static constexpr int kBrewingTimeTicks = 400;
   static constexpr int kFuelUses = 20;
 
@@ -19,7 +19,6 @@ struct PotionBrewing {
   static bool isContainerIngredient(const ItemStack &ingredient);
   static bool isPotionIngredient(const ItemStack &ingredient);
   static bool isIngredient(const ItemStack &ingredient);
-  static bool isBrewingFuel(const ItemStack &stack);
 
   static bool hasContainerMix(const ItemStack &source,
                               const ItemStack &ingredient);
@@ -27,6 +26,11 @@ struct PotionBrewing {
                            const ItemStack &ingredient);
   static bool hasMix(const ItemStack &source, const ItemStack &ingredient);
   static ItemStack mix(const ItemStack &ingredient, const ItemStack &source);
+};
+
+// Fuel is a gameplay tag. Standalone hosts supply their own fuel predicate.
+struct PotionBrewing : BrewingRecipes {
+  static bool isBrewingFuel(const ItemStack &stack);
 };
 
 } // namespace tuff

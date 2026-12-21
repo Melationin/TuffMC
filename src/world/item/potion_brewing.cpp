@@ -1,5 +1,5 @@
 #include "tuff/world/item/potion_brewing.hpp"
-#include "tuff/world/item/potion.hpp"
+#include "tuff/world/item/potion_registry.hpp"
 
 #include <array>
 #include <string>
@@ -168,7 +168,7 @@ std::string normalizedPotionId(const ItemStack &stack) {
 
 } // namespace
 
-bool PotionBrewing::isContainer(const ItemStack &stack) {
+bool BrewingRecipes::isContainer(const ItemStack &stack) {
   if (stack.empty())
     return false;
   for (std::string_view id : kPotionContainers) {
@@ -178,7 +178,7 @@ bool PotionBrewing::isContainer(const ItemStack &stack) {
   return false;
 }
 
-bool PotionBrewing::isContainerIngredient(const ItemStack &ingredient) {
+bool BrewingRecipes::isContainerIngredient(const ItemStack &ingredient) {
   if (ingredient.empty())
     return false;
   for (const ContainerMix &mix : kContainerMixes) {
@@ -188,7 +188,7 @@ bool PotionBrewing::isContainerIngredient(const ItemStack &ingredient) {
   return false;
 }
 
-bool PotionBrewing::isPotionIngredient(const ItemStack &ingredient) {
+bool BrewingRecipes::isPotionIngredient(const ItemStack &ingredient) {
   if (ingredient.empty())
     return false;
   for (const PotionMix &mix : kPotionMixes) {
@@ -198,18 +198,11 @@ bool PotionBrewing::isPotionIngredient(const ItemStack &ingredient) {
   return false;
 }
 
-bool PotionBrewing::isIngredient(const ItemStack &ingredient) {
+bool BrewingRecipes::isIngredient(const ItemStack &ingredient) {
   return isContainerIngredient(ingredient) || isPotionIngredient(ingredient);
 }
 
-bool PotionBrewing::isBrewingFuel(const ItemStack &stack) {
-  if (stack.empty())
-    return false;
-  const Item *it = stack.item();
-  return it && it->hasTag("minecraft:brewing_fuel");
-}
-
-bool PotionBrewing::hasContainerMix(const ItemStack &source,
+bool BrewingRecipes::hasContainerMix(const ItemStack &source,
                                     const ItemStack &ingredient) {
   if (source.empty() || ingredient.empty())
     return false;
@@ -220,7 +213,7 @@ bool PotionBrewing::hasContainerMix(const ItemStack &source,
   return false;
 }
 
-bool PotionBrewing::hasPotionMix(const ItemStack &source,
+bool BrewingRecipes::hasPotionMix(const ItemStack &source,
                                  const ItemStack &ingredient) {
   const std::string potionId = normalizedPotionId(source);
   if (potionId.empty() || ingredient.empty())
@@ -232,7 +225,7 @@ bool PotionBrewing::hasPotionMix(const ItemStack &source,
   return false;
 }
 
-bool PotionBrewing::hasMix(const ItemStack &source,
+bool BrewingRecipes::hasMix(const ItemStack &source,
                            const ItemStack &ingredient) {
   if (!isContainer(source))
     return false;
@@ -240,7 +233,7 @@ bool PotionBrewing::hasMix(const ItemStack &source,
          hasPotionMix(source, ingredient);
 }
 
-ItemStack PotionBrewing::mix(const ItemStack &ingredient,
+ItemStack BrewingRecipes::mix(const ItemStack &ingredient,
                              const ItemStack &source) {
   if (source.empty())
     return source;

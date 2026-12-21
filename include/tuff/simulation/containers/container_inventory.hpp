@@ -68,6 +68,12 @@ computeCompoundComparatorSignal(std::span<const ItemStack> first,
 [[nodiscard]] Direction chestConnectedDir(const BlockState &state) noexcept;
 [[nodiscard]] Pos chestConnectedPos(Pos pos, const BlockState &state) noexcept;
 
+// Mutation primitives operate on a borrowed slot. The host owns dirty flags,
+// disabled slots, recipe invalidation and notifications.
+void assignContainerSlot(ItemStack &slot, const ItemStack &value, int limit);
+ItemStack takeFromContainerSlot(ItemStack &slot, int amount);
+ItemStack takeContainerSlot(ItemStack &slot);
+
 struct ContainerInventory {
   ContainerKind kind = ContainerKind::Unknown;
   std::vector<ItemStack> items;

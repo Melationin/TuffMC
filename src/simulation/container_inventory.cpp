@@ -1,4 +1,5 @@
 #include "tuff/simulation/containers/container_inventory.hpp"
+#include "tuff/world/item/potion_brewing.hpp"
 
 #include <algorithm>
 #include <array>
@@ -36,58 +37,6 @@ constexpr Direction horizontalCounterClockWise(Direction d) noexcept {
   default:
     return d;
   }
-}
-
-constexpr std::array<std::string_view, 3> kBrewingContainers = {
-    "minecraft:potion",
-    "minecraft:splash_potion",
-    "minecraft:lingering_potion",
-};
-
-constexpr std::array<std::string_view, 21> kBrewingIngredients = {
-    "minecraft:gunpowder",
-    "minecraft:dragon_breath",
-    "minecraft:glowstone_dust",
-    "minecraft:redstone",
-    "minecraft:nether_wart",
-    "minecraft:breeze_rod",
-    "minecraft:slime_block",
-    "minecraft:stone",
-    "minecraft:cobweb",
-    "minecraft:golden_carrot",
-    "minecraft:fermented_spider_eye",
-    "minecraft:magma_cream",
-    "minecraft:rabbit_foot",
-    "minecraft:turtle_helmet",
-    "minecraft:sugar",
-    "minecraft:pufferfish",
-    "minecraft:glistering_melon_slice",
-    "minecraft:spider_eye",
-    "minecraft:ghast_tear",
-    "minecraft:blaze_powder",
-    "minecraft:phantom_membrane",
-};
-
-bool isBrewingContainerItem(const ItemStack &stack) noexcept {
-  if (stack.empty())
-    return false;
-  const std::string_view id = stack.id();
-  for (std::string_view candidate : kBrewingContainers) {
-    if (id == candidate)
-      return true;
-  }
-  return false;
-}
-
-bool isBrewingIngredientItem(const ItemStack &stack) noexcept {
-  if (stack.empty())
-    return false;
-  const std::string_view id = stack.id();
-  for (std::string_view candidate : kBrewingIngredients) {
-    if (id == candidate)
-      return true;
-  }
-  return false;
 }
 
 bool isBrewingFuelItem(const ItemStack &stack) noexcept {
@@ -236,11 +185,11 @@ bool containerCanPlaceItemBasic(ContainerKind kind, int slot,
                                 const ItemStack &stack) noexcept {
   if (kind == ContainerKind::BrewingStand) {
     if (slot == 3)
-      return isBrewingIngredientItem(stack);
+      return BrewingRecipes::isIngredient(stack);
     if (slot == 4)
       return isBrewingFuelItem(stack);
     if (slot >= 0 && slot <= 2)
-      return isBrewingContainerItem(stack) || stack.is(Items::GLASS_BOTTLE);
+      return BrewingRecipes::isContainer(stack) || stack.is(Items::GLASS_BOTTLE);
     return false;
   }
   if (isFurnaceKind(kind)) {
@@ -330,21 +279,42 @@ const ItemStack &ContainerInventory::getItem(int slot) const noexcept {
   return items[static_cast<std::size_t>(slot)];
 }
 
+void assignContainerSlot(ItemStack &slot, const ItemStack &value, int limit) {
+  if (value.empty()) {
+    slot = {};
+    return;
+  }
+  slot = value;
+  slot.count = std::min(slot.count, limit);
+}
+
+ItemStack takeFromContainerSlot(ItemStack &slot, int amount) {
+  if (slot.empty() || amount <= 0)
+    return {};
+  ItemStack result = slot;
+  result.count = std::min(slot.count, amount);
+  slot.count -= result.count;
+  if (slot.count <= 0)
+    slot = {};
+  return result;
+}
+
+ItemStack takeContainerSlot(ItemStack &slot) {
+  if (slot.empty())
+    return {};
+  return std::exchange(slot, ItemStack{});
+}
+
 void ContainerInventory::setItem(int slot, const ItemStack &stack) {
   if (slot < 0 || slot >= size())
     return;
-  if (stack.empty()) {
-    items[static_cast<std::size_t>(slot)] = {};
-  } else {
+  if (!stack.empty()) {
     if (kind == ContainerKind::Crafter && slot >= 0 && slot < 9) {
       disabledSlotMask &= static_cast<std::uint16_t>(~(1u << slot));
     }
-    ItemStack clamped = stack;
-    const int maxS = maxStackSize(clamped);
-    if (clamped.count > maxS)
-      clamped.count = maxS;
-    items[static_cast<std::size_t>(slot)] = std::move(clamped);
   }
+  assignContainerSlot(items[static_cast<std::size_t>(slot)], stack,
+                      maxStackSize(stack));
   markMutated();
 }
 
@@ -359,29 +329,19 @@ void ContainerInventory::restoreLoadedItem(int slot, ItemStack stack) {
 ItemStack ContainerInventory::removeItem(int slot, int amount) {
   if (slot < 0 || slot >= size() || amount <= 0)
     return {};
-  ItemStack &slotStack = items[static_cast<std::size_t>(slot)];
-  if (slotStack.empty())
-    return {};
-  const int take = std::min(amount, slotStack.count);
-  ItemStack result = slotStack;
-  result.count = take;
-  slotStack.count -= take;
-  if (slotStack.count <= 0)
-    slotStack = {};
-  markMutated();
+  auto result = takeFromContainerSlot(items[static_cast<std::size_t>(slot)], amount);
+  if (!result.empty())
+    markMutated();
   return result;
 }
 
 ItemStack ContainerInventory::removeItemNoUpdate(int slot) {
   if (slot < 0 || slot >= size())
     return {};
-  ItemStack &slotStack = items[static_cast<std::size_t>(slot)];
-  if (slotStack.empty())
-    return {};
-  ItemStack out = std::move(slotStack);
-  slotStack = {};
-  markMutated();
-  return out;
+  auto result = takeContainerSlot(items[static_cast<std::size_t>(slot)]);
+  if (!result.empty())
+    markMutated();
+  return result;
 }
 
 void ContainerInventory::markMutated() noexcept {

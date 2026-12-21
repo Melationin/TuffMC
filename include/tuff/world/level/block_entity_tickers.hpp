@@ -2,6 +2,7 @@
 // 方块实体刻与容器/活塞/漏斗监听器状态：从 `engine.hpp` 拆出，
 // 使 `World` 以不透明指针持有，仅在真正调度/读写方块实体刻的编译单元包含。
 #include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/simulation/block_entity_tick_pass.hpp"
 #include "tuff/world/level/engine_types.hpp"
 #include <cstddef>
 #include <memory>
@@ -9,11 +10,7 @@
 
 namespace tuff {
 
-struct GenericBlockEntityTicker {
-  std::weak_ptr<BlockEntity> entity;
-  Pos pos{};
-  BlockEntityTypeDesc::TickServerFn tickServer = nullptr;
-};
+using GenericBlockEntityTicker = sim::BlockEntityTicker<World, BlockEntity>;
 
 enum class BlockEntityTickerKind : std::uint8_t { Piston, Container, Generic };
 

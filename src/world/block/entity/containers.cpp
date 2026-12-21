@@ -6,6 +6,7 @@
 #include "world/block/entity/container_world_traits.hpp"
 #include "tuff/simulation/blocks/mechanism_misc_core.hpp"
 #include "tuff/simulation/containers/container_inventory.hpp"
+#include "tuff/simulation/containers/brewing_core.hpp"
 #include "tuff/simulation/containers/crafter_core.hpp"
 #include "tuff/simulation/containers/dispenser_core.hpp"
 #include "tuff/simulation/containers/furnace_core.hpp"
@@ -912,20 +913,15 @@ void ContainerBlockEntity::setItem(int slot, const ItemStack &stack) {
       AbstractFurnaceBlockEntity::matchesType(type) && slot == 0;
   const bool sameFurnaceInput =
       furnaceSlot0 && !stack.empty() && items[0].isSameItemSameComponents(stack);
-  if (stack.empty()) {
-    items[static_cast<std::size_t>(slot)] = {};
-  } else {
+  if (!stack.empty()) {
     if (type == BlockEntityType::Crafter && slot >= 0 && slot < 9) {
       auto *crafter = static_cast<CrafterBlockEntity *>(this);
       if (crafter->disabledSlots[static_cast<std::size_t>(slot)])
         crafter->disabledSlots[static_cast<std::size_t>(slot)] = false;
     }
-    ItemStack clamped = stack;
-    const int maxS = maxStackSize(clamped);
-    if (clamped.count > maxS)
-      clamped.count = maxS;
-    items[static_cast<std::size_t>(slot)] = std::move(clamped);
   }
+  sim::assignContainerSlot(items[static_cast<std::size_t>(slot)], stack,
+                           maxStackSize(stack));
   if (furnaceSlot0 && !sameFurnaceInput) {
     auto *furnace = static_cast<AbstractFurnaceBlockEntity *>(this);
     const CookingRecipe *recipe =
@@ -948,29 +944,19 @@ void ContainerBlockEntity::restoreLoadedItem(int slot, ItemStack stack) {
 ItemStack ContainerBlockEntity::removeItem(int slot, int amount) {
   if (slot < 0 || slot >= containerSize() || amount <= 0)
     return {};
-  ItemStack &slotStack = items[static_cast<std::size_t>(slot)];
-  if (slotStack.empty())
-    return {};
-  const int take = std::min(amount, slotStack.count);
-  ItemStack result = slotStack;
-  result.count = take;
-  slotStack.count -= take;
-  if (slotStack.count <= 0)
-    slotStack = {};
-  markMutated();
+  auto result = sim::takeFromContainerSlot(items[static_cast<std::size_t>(slot)], amount);
+  if (!result.empty())
+    markMutated();
   return result;
 }
 
 ItemStack ContainerBlockEntity::removeItemNoUpdate(int slot) {
   if (slot < 0 || slot >= containerSize())
     return {};
-  ItemStack &slotStack = items[static_cast<std::size_t>(slot)];
-  if (slotStack.empty())
-    return {};
-  ItemStack out = std::move(slotStack);
-  slotStack = {};
-  markMutated();
-  return out;
+  auto result = sim::takeContainerSlot(items[static_cast<std::size_t>(slot)]);
+  if (!result.empty())
+    markMutated();
+  return result;
 }
 
 void ContainerBlockEntity::markMutated() {
@@ -1372,81 +1358,14 @@ void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
     auto stand = blockEntityCast<BrewingStandBlockEntity>(slot.entity);
     if (!stand)
       return;
-    ItemStack fuelStack = stand->getItem(4);
-    if (stand->fuel <= 0 && PotionBrewing::isBrewingFuel(fuelStack)) {
-      stand->fuel = PotionBrewing::kFuelUses;
-      --fuelStack.count;
-      stand->setItem(4, fuelStack.count > 0 ? fuelStack : ItemStack{});
-      stand->setChanged(world);
-    }
-
-    ItemStack ingredient = stand->getItem(3);
-    const bool brewable = [&] {
-      if (ingredient.empty() || !PotionBrewing::isIngredient(ingredient))
-        return false;
-      for (int dest = 0; dest < 3; ++dest) {
-        const ItemStack &bottle = stand->getItem(dest);
-        if (!bottle.empty() && PotionBrewing::hasMix(bottle, ingredient))
-          return true;
-      }
-      return false;
-    }();
-
-    const bool isBrewing = stand->brewTime > 0;
-    if (isBrewing) {
-      --stand->brewTime;
-      if (stand->brewTime == 0 && brewable) {
-        for (int dest = 0; dest < 3; ++dest) {
-          const ItemStack &bottle = stand->getItem(dest);
-          if (!bottle.empty())
-            stand->setItem(dest, PotionBrewing::mix(ingredient, bottle));
-        }
-        --ingredient.count;
-        if (ingredient.count <= 0)
-          ingredient = {};
-        const Item *ingItem = ingredient.empty() ? nullptr : ingredient.item();
-        if (ingItem && !ingItem->craftingRemainderItem().empty()) {
-          ItemStack remainder =
-              itemStack(std::string(ingItem->craftingRemainderItem()), 1);
-          if (!remainder.empty()) {
-            if (ingredient.empty()) {
-              ingredient = std::move(remainder);
-            } else {
-              world.spawnItemAt({pos.x + 0.5, pos.y + 0.5, pos.z + 0.5},
-                                std::move(remainder));
-            }
-          }
-        }
-        stand->setItem(3, ingredient);
-        world.levelEvent(LevelEvents::SOUND_BREWING_STAND_BREW, pos, 0);
-      } else if (!brewable || ingredient.id() != stand->brewingIngredient) {
-        stand->brewTime = 0;
-      }
-      stand->setChanged(world);
-    } else if (brewable && stand->fuel > 0) {
-      --stand->fuel;
-      stand->brewTime = PotionBrewing::kBrewingTimeTicks;
-      stand->brewingIngredient = std::string(ingredient.id());
-      stand->setChanged(world);
-    }
-
-    const std::array<bool, 3> bottleBits{
-        !stand->getItem(0).empty(),
-        !stand->getItem(1).empty(),
-        !stand->getItem(2).empty(),
-    };
-    if (!stand->potionCountInitialized ||
-        bottleBits != stand->lastPotionCount) {
-      stand->potionCountInitialized = true;
-      stand->lastPotionCount = bottleBits;
-      BlockState updated = state;
-      for (int b = 0; b < 3; ++b) {
-        updated = updated.with("has_bottle_" + std::to_string(b),
-                               bottleBits[b] ? "true" : "false");
-      }
-      if (updated != state)
-        world.setBlock(pos, updated, 2);
-    }
+    sim::tickBrewingStand(
+        *stand, state, PotionBrewing::isBrewingFuel,
+        [&] { stand->setChanged(world); },
+        [&](ItemStack remainder) {
+          world.spawnItemAt({pos.x + 0.5, pos.y + 0.5, pos.z + 0.5}, remainder);
+        },
+        [&] { world.levelEvent(LevelEvents::SOUND_BREWING_STAND_BREW, pos, 0); },
+        [&](BlockState updated) { world.setBlock(pos, updated, 2); });
     return;
   }
   if (state.is(Blocks::FURNACE) || state.is(Blocks::BLAST_FURNACE) ||

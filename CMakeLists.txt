@@ -137,6 +137,8 @@ else()
 endif()
 
 add_library(tuff_item_data STATIC
+  src/world/item/potion_registry.cpp
+  src/world/item/potion_brewing.cpp
   src/world/item/items.cpp
   src/world/item/items_registry.cpp
 )
@@ -267,7 +269,6 @@ add_library(tuff_core
   src/world/item/item_special_use.cpp
   src/world/item/enchantment.cpp
   src/world/item/potion.cpp
-  src/world/item/potion_brewing.cpp
   src/world/item/recipe.cpp
   src/world/block/random_tick.cpp
   src/world/fluid/fluid_flow.cpp

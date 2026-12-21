@@ -1,5 +1,9 @@
 // No World, FixedGridWorld or game entity headers. Link only the kernels.
+#include "tuff/simulation/block_entity_tick_pass.hpp"
+#include "tuff/simulation/containers/brewing_core.hpp"
+#include "tuff/simulation/containers/container_inventory.hpp"
 #include "tuff/simulation/fluid_env_pack.hpp"
+#include "tuff/world/item/potion_registry.hpp"
 #include "tuff/simulation/scheduled_dispatch.hpp"
 
 #include <cassert>
@@ -89,8 +93,68 @@ void testLiquidDispatch() {
   host.rules.waterSourceConversion = false;
   assert(!next().isSource());
 }
+struct Stand : sim::ContainerInventory {
+  Stand() : ContainerInventory(sim::ContainerKind::BrewingStand) {}
+  bool removed = false, potionCountInitialized = false;
+  int fuel = 0, brewTime = 0, changes = 0, completions = 0;
+  std::array<bool, 3> lastPotionCount{};
+  std::string brewingIngredient;
+  std::vector<ItemStack> dropped;
+
+  static void tick(SparseHost &host, Pos p, const BlockState &state, Stand &stand) {
+    sim::tickBrewingStand(
+        stand, state, [](const ItemStack &s) { return s.is(Items::BLAZE_POWDER); },
+        [&] { ++stand.changes; },
+        [&](ItemStack stack) { stand.dropped.push_back(std::move(stack)); },
+        [&] { ++stand.completions; },
+        [&](BlockState updated) { host.setBlock(p, updated, 2); });
+  }
+};
+
+void testContainerTicker() {
+  SparseHost host;
+  const Pos p{4, 2, 1};
+  host.setBlock(p, Blocks::BREWING_STAND.defaultState(), 3);
+  auto stand = std::make_shared<Stand>();
+  sim::BlockEntityTicker<SparseHost, Stand> entry{stand, p, Stand::tick};
+  auto step = [&](bool ready = true) {
+    return sim::tickBlockEntity(host, entry, [&](Pos at) {
+      assert(at == p);
+      return ready;
+    });
+  };
+  stand->setItem(0, makePotionStack("minecraft:potion", "water"));
+  stand->setItem(3, ItemStack(Items::NETHER_WART, 1));
+  stand->setItem(4, ItemStack(Items::BLAZE_POWDER, 1));
+  assert(!step(false) && !sim::invalidTicker(entry) && stand->changes == 0);
+  assert(step() && stand->fuel == 19 && stand->brewTime == 400);
+  assert(host.getBlock(p).getView("has_bottle_0") == "true");
+  for (int i = 0; i < 399; ++i)
+    assert(step());
+  assert(stand->brewTime == 1 && !stand->getItem(3).empty());
+  assert(step() && stand->completions == 1 && stand->getItem(3).empty());
+  assert(stand->getItem(0).isSameItemSameComponents(
+      makePotionStack("minecraft:potion", "awkward")));
+  stand->setItem(3, ItemStack(Items::SUGAR, 100));
+  assert(stand->getItem(3).count == 64 && step() && stand->brewTime == 400);
+  assert(stand->removeItem(3, 2).count == 2);
+  assert(stand->removeItemNoUpdate(3).count == 62);
+  assert(step() && stand->brewTime == 0 && stand->completions == 1);
+  stand->setItem(0, makePotionStack("minecraft:splash_potion", "water"));
+  stand->setItem(3, ItemStack(Items::DRAGON_BREATH, 2));
+  assert(step() && stand->brewTime == 400);
+  stand->brewTime = 1;
+  assert(step() && stand->getItem(0).is(Items::LINGERING_POTION));
+  assert(stand->dropped.size() == 1 && stand->dropped[0].is(Items::GLASS_BOTTLE));
+  stand->removed = true;
+  assert(!step() && entry.entity.expired());
+  entry.entity = stand;
+  stand.reset();
+  assert(!step() && sim::invalidTicker(entry));
+}
 } // namespace
 
 int main() {
+  testContainerTicker();
   testLiquidDispatch();
 }

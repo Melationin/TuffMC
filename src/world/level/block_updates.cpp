@@ -338,14 +338,8 @@ void World::notifyBlockEntityUpdate(Pos pos) {
 
 void World::tickGenericBlockEntities() {
   auto &tickers = blockEntityTickers();
-  if (!tickers.pendingGenericBlockEntityTickers_.empty()) {
-    tickers.genericBlockEntityTickers.reserve(
-        tickers.genericBlockEntityTickers.size() +
-        tickers.pendingGenericBlockEntityTickers_.size());
-    for (auto &entry : tickers.pendingGenericBlockEntityTickers_)
-      tickers.genericBlockEntityTickers.push_back(std::move(entry));
-    tickers.pendingGenericBlockEntityTickers_.clear();
-  }
+  sim::mergePendingTickers(tickers.genericBlockEntityTickers,
+                           tickers.pendingGenericBlockEntityTickers_);
   if (tickers.genericBlockEntityTickers.empty())
     return;
   struct PassGuard {
@@ -357,29 +351,14 @@ void World::tickGenericBlockEntities() {
   const std::size_t count = tickers.genericBlockEntityTickers.size();
   for (std::size_t i = 0; i < count; ++i) {
     GenericBlockEntityTicker &entry = tickers.genericBlockEntityTickers[i];
-    std::shared_ptr<BlockEntity> be = entry.entity.lock();
-    if (!be || be->removed || !entry.tickServer) {
-      entry.entity.reset();
-      continue;
-    }
-    if (!isLoaded(entry.pos))
-      continue;
-    if (observers().blockTickPositionReady && !observers().blockTickPositionReady(entry.pos))
-      continue;
-    entry.tickServer(*this, entry.pos, getBlock(entry.pos), *be);
-    if (be->removed)
-      entry.entity.reset();
+    sim::tickBlockEntity(*this, entry, [&](Pos pos) {
+      return isLoaded(pos) && (!observers().blockTickPositionReady ||
+                               observers().blockTickPositionReady(pos));
+    });
   }
-  std::size_t kept = 0;
-  for (std::size_t i = 0; i < tickers.genericBlockEntityTickers.size(); ++i) {
-    if (tickers.genericBlockEntityTickers[i].entity.expired())
-      continue;
-    if (kept != i)
-      tickers.genericBlockEntityTickers[kept] =
-          std::move(tickers.genericBlockEntityTickers[i]);
-    ++kept;
-  }
-  tickers.genericBlockEntityTickers.resize(kept);
+  std::erase_if(tickers.genericBlockEntityTickers, [](const auto &entry) {
+    return entry.entity.expired();
+  });
 }
 
 std::size_t World::pistonEntityCount() const noexcept {

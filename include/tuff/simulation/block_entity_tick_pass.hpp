@@ -1,10 +1,50 @@
 #pragma once
 
+#include "tuff/core/pos.hpp"
+
+#include <algorithm>
 #include <cstddef>
+#include <memory>
 #include <utility>
 #include <vector>
 
+namespace tuff {
+class BlockState;
+}
+
 namespace tuff::sim {
+
+// Stable handles do not own their target. The tick keeps it alive until the
+// callback returns, including when the host unloads the slot reentrantly.
+template <class Level, class Entity> struct BlockEntityTicker {
+  using Tick = void (*)(Level &, Pos, const BlockState &, Entity &);
+  std::weak_ptr<Entity> entity;
+  Pos pos{};
+  Tick tickServer = nullptr;
+};
+
+template <class Level, class Entity>
+bool invalidTicker(const BlockEntityTicker<Level, Entity> &entry) {
+  const auto target = entry.entity.lock();
+  return !target || target->removed || !entry.tickServer;
+}
+
+template <class Level, class Entity, class Ready>
+bool tickBlockEntity(Level &level, BlockEntityTicker<Level, Entity> &entry,
+                     Ready ready) {
+  auto target = entry.entity.lock();
+  if (!target || target->removed || !entry.tickServer) {
+    entry.entity.reset();
+    return false;
+  }
+  if (!ready(entry.pos))
+    return false;
+  entry.tickServer(level, entry.pos, level.getBlock(entry.pos), *target);
+  if (target->removed)
+    entry.entity.reset();
+  return true;
+}
+
 
 // Level.tickBlockEntities: append deferred registrations in insertion order.
 // Entries can own slots or refer to slots in a separate owning list.

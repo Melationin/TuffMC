@@ -898,23 +898,12 @@ void World::tick(bool runsNormally) {
         if (entry.container && !entry.container->removed)
           tickSingleContainerSlot(*this, *entry.container, now);
         break;
-      case BlockEntityTickerKind::Generic: {
-        std::shared_ptr<BlockEntity> be = entry.generic.entity.lock();
-        if (!be || be->removed || !entry.generic.tickServer) {
-          entry.generic.entity.reset();
-          break;
-        }
-        if (!isLoaded(entry.generic.pos))
-          break;
-        if (observers_->blockTickPositionReady &&
-            !observers_->blockTickPositionReady(entry.generic.pos))
-          break;
-        entry.generic.tickServer(*this, entry.generic.pos,
-                                 getBlock(entry.generic.pos), *be);
-        if (be->removed)
-          entry.generic.entity.reset();
+      case BlockEntityTickerKind::Generic:
+        sim::tickBlockEntity(*this, entry.generic, [&](Pos pos) {
+          return isLoaded(pos) && (!observers_->blockTickPositionReady ||
+                                   observers_->blockTickPositionReady(pos));
+        });
         break;
-      }
       }
     };
     auto after = [&] {
@@ -928,8 +917,7 @@ void World::tick(bool runsNormally) {
 
     // Compact the mixed list once before releasing the backing slots.
     auto deadGeneric = [](const GenericBlockEntityTicker &entry) {
-      const auto be = entry.entity.lock();
-      return !be || be->removed || !entry.tickServer;
+      return sim::invalidTicker(entry);
     };
     auto deadEntry = [&](const UnifiedBlockEntityTicker &entry) {
       switch (entry.kind) {
