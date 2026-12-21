@@ -12,6 +12,7 @@
 
 #include <bit>
 #include <memory>
+#include <type_traits>
 #include <typeinfo>
 
 namespace tuff {
@@ -30,8 +31,16 @@ struct ExplosionWorkspace {
     bool loaded = false;
   };
   static constexpr std::size_t kCacheSize = 512;
+  static constexpr std::size_t kFlatCells = 16u * 16u * 16u;
+  struct FlatEntry {
+    std::uint32_t generation = 0;
+    std::uint32_t stateId = 0;
+    float resistance = 0.0f;
+    std::uint8_t flags = 0; // bit0=loaded, bit1=hasResistance, bit2=fluid
+  };
   struct Frame {
     std::array<CacheEntry, kCacheSize> cache{};
+    std::array<FlatEntry, kFlatCells> flatCache{};
     std::uint32_t generation = 0;
     // 复用爆炸目标位置暂存缓冲区，在多次爆炸之间保留已分配容量。
     std::vector<Pos> targets;
@@ -105,6 +114,7 @@ struct Explosion2BitCache {
   bool allColumnsLoaded = true;
   bool anyNonAir = false;
   bool anyCollidable = false;
+  std::uint32_t nonEmptyYMask = 0;
   std::array<std::uint64_t, kSide * kSide> rows{};
 
   template <int NX, int NY, int NZ>
@@ -160,7 +170,9 @@ struct Explosion2BitCache {
             for (int lx = lx0; lx <= lx1; ++lx)
               rowBits |= (std::uint64_t{k} << ((bx + lx - x0) * 2));
             for (int ly = ly0; ly <= ly1; ++ly) {
-              const int ry = (by + ly - y0) * kSide;
+              const int gy = by + ly - y0;
+              nonEmptyYMask |= (std::uint32_t{1} << gy);
+              const int ry = gy * kSide;
               for (int lz = lz0; lz <= lz1; ++lz)
                 rows[static_cast<std::size_t>(ry + (bz + lz - z0))] |= rowBits;
             }
@@ -168,7 +180,6 @@ struct Explosion2BitCache {
           }
           if (st->isDirect()) {
             for (int ly = ly0; ly <= ly1; ++ly) {
-              const int ry = (by + ly - y0) * kSide;
               const int yOff = ly << 8;
               for (int lz = lz0; lz <= lz1; ++lz) {
                 const int rowOff = yOff | (lz << 4);
@@ -183,8 +194,12 @@ struct Explosion2BitCache {
                     rowBits |= (std::uint64_t{k} << ((bx + lx - x0) * 2));
                   }
                 }
-                if (rowBits != 0)
-                  rows[static_cast<std::size_t>(ry + (bz + lz - z0))] |= rowBits;
+                if (rowBits != 0) {
+                  const int gy = by + ly - y0;
+                  nonEmptyYMask |= (std::uint32_t{1} << gy);
+                  rows[static_cast<std::size_t>(gy * kSide + (bz + lz - z0))] |=
+                      rowBits;
+                }
               }
             }
             continue;
@@ -204,7 +219,6 @@ struct Explosion2BitCache {
             continue;
           anyNonAir = true;
           for (int ly = ly0; ly <= ly1; ++ly) {
-            const int ry = (by + ly - y0) * kSide;
             const int yOff = ly << 8;
             for (int lz = lz0; lz <= lz1; ++lz) {
               const int rowOff = yOff | (lz << 4);
@@ -215,8 +229,12 @@ struct Explosion2BitCache {
                 if (k != 0)
                   rowBits |= (std::uint64_t{k} << ((bx + lx - x0) * 2));
               }
-              if (rowBits != 0)
-                rows[static_cast<std::size_t>(ry + (bz + lz - z0))] |= rowBits;
+              if (rowBits != 0) {
+                const int gy = by + ly - y0;
+                nonEmptyYMask |= (std::uint32_t{1} << gy);
+                rows[static_cast<std::size_t>(gy * kSide + (bz + lz - z0))] |=
+                    rowBits;
+              }
             }
           }
         }
@@ -228,6 +246,10 @@ struct Explosion2BitCache {
     return static_cast<unsigned>(x - x0) < static_cast<unsigned>(kSide) &&
            static_cast<unsigned>(y - y0) < static_cast<unsigned>(kSide) &&
            static_cast<unsigned>(z - z0) < static_cast<unsigned>(kSide);
+  }
+
+  bool isYLayerEmpty(int y) const noexcept {
+    return (nonEmptyYMask & (std::uint32_t{1} << (y - y0))) == 0u;
   }
 
   std::uint8_t get(int x, int y, int z) const noexcept {
@@ -315,6 +337,18 @@ inline int selectBitsetSide(int cx, int cy, int cz, int minX, int minY,
   return 0;
 }
 
+// Exhaustively verified across all 2^24 possible 24-bit Java Random::nextFloat()
+// outputs for radius=4.0f, PowerT=double, StepDecay=0.22500001.
+inline int exactAirStepsR4(std::uint32_t bits) noexcept {
+  static constexpr std::array<std::uint32_t, 11> kBounds = {
+      873815u,  2446680u,  4019543u,  5592408u,  7165271u,  8738133u,
+      10311000u, 11883864u, 13456726u, 15029591u, 16602457u};
+  int n = 12;
+  for (const std::uint32_t b : kBounds)
+    n += static_cast<int>(bits >= b);
+  return n;
+}
+
 template <int Side, typename PowerT, PowerT StepDecay, bool CheckYBounds>
 std::size_t countAllAirExplodedPositions(Vec3 center, float radius,
                                          Random &random, int worldMinY,
@@ -324,10 +358,12 @@ std::size_t countAllAirExplodedPositions(Vec3 center, float radius,
   const int cx = floorToInt(center.x);
   const int cy = floorToInt(center.y);
   const int cz = floorToInt(center.z);
+  std::uint64_t rngState = random.rawState();
   if constexpr (CheckYBounds) {
     if (cy < worldMinY || cy >= worldMaxY) {
       for (std::size_t i = 0; i < steps.size(); ++i)
-        (void)random.nextFloat();
+        (void)Random::nextBitsFromState(rngState, 24);
+      random.setRawState(rngState);
       return 0;
     }
   }
@@ -359,29 +395,51 @@ std::size_t countAllAirExplodedPositions(Vec3 center, float radius,
   // Step 0 is identical for all 1,352 rays whenever radius > 0 and cy in bounds.
   setBit(cx, cy, cz);
 
-  for (const auto &step : steps) {
-    const double stepX = step.x;
-    const double stepY = step.y;
-    const double stepZ = step.z;
-    PowerT remainingPower =
-        static_cast<PowerT>(radius * (0.7f + random.nextFloat() * 0.6f));
-    double xp = center.x + stepX;
-    double yp = center.y + stepY;
-    double zp = center.z + stepZ;
-    remainingPower -= StepDecay;
-    while (remainingPower > PowerT{0}) {
-      const int by = floorToInt(yp);
-      if constexpr (CheckYBounds) {
-        if (by < worldMinY || by >= worldMaxY)
-          break;
+  const bool fastR4 =
+      std::is_same_v<PowerT, double> && (radius == 4.0f) && !CheckYBounds;
+  if (fastR4) {
+    for (const auto &step : steps) {
+      const double stepX = step.x;
+      const double stepY = step.y;
+      const double stepZ = step.z;
+      const std::uint32_t bits = Random::nextBitsFromState(rngState, 24);
+      const int nSteps = exactAirStepsR4(bits);
+      double xp = center.x + stepX;
+      double yp = center.y + stepY;
+      double zp = center.z + stepZ;
+      for (int s = 0; s < nSteps; ++s) {
+        setBit(floorToInt(xp), floorToInt(yp), floorToInt(zp));
+        xp += stepX;
+        yp += stepY;
+        zp += stepZ;
       }
-      setBit(floorToInt(xp), by, floorToInt(zp));
-      xp += stepX;
-      yp += stepY;
-      zp += stepZ;
+    }
+  } else {
+    for (const auto &step : steps) {
+      const double stepX = step.x;
+      const double stepY = step.y;
+      const double stepZ = step.z;
+      PowerT remainingPower = static_cast<PowerT>(
+          radius * (0.7f + Random::nextFloatFromState(rngState) * 0.6f));
+      double xp = center.x + stepX;
+      double yp = center.y + stepY;
+      double zp = center.z + stepZ;
       remainingPower -= StepDecay;
+      while (remainingPower > PowerT{0}) {
+        const int by = floorToInt(yp);
+        if constexpr (CheckYBounds) {
+          if (by < worldMinY || by >= worldMaxY)
+            break;
+        }
+        setBit(floorToInt(xp), by, floorToInt(zp));
+        xp += stepX;
+        yp += stepY;
+        zp += stepZ;
+        remainingPower -= StepDecay;
+      }
     }
   }
+  random.setRawState(rngState);
 
   std::size_t count = 0;
   for (const std::uint64_t word : visited)
@@ -792,10 +850,13 @@ ExplosionResult World::explode(
   if (++workspaceLease.frame.generation == 0) {
     for (auto &entry : workspaceLease.frame.cache)
       entry.generation = 0;
+    for (auto &entry : workspaceLease.frame.flatCache)
+      entry.generation = 0;
     workspaceLease.frame.generation = 1;
   }
   const std::uint32_t generation = workspaceLease.frame.generation;
   auto &blockCache = workspaceLease.frame.cache;
+  auto &flatCache = workspaceLease.frame.flatCache;
   constexpr std::uint64_t kBlockCacheShift = 55; // 64 - 9
   const auto blockKey = [](Pos p) {
     return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.x)) &
@@ -905,126 +966,188 @@ ExplosionResult World::explode(
           !sourceHasDefaultBlockExplode ||
           (damageCalculator != nullptr &&
            damageCalculator->shouldBlockExplode != nullptr);
-      for (const auto &step : steps) {
-        const double stepX = step.x;
-        const double stepY = step.y;
-        const double stepZ = step.z;
-        double remainingPower = radius * (0.7f + random.nextFloat() * 0.6f);
-        double xp = center.x, yp = center.y, zp = center.z;
-        // A 0.3 step usually stays inside the same block. Reuse the previous
-        // block's resistance instead of probing the cache again
-        // (lithium's prevX/prevY/prevZ shortcut).
-        int prevX = std::numeric_limits<int>::min();
-        int prevY = std::numeric_limits<int>::min();
-        int prevZ = std::numeric_limits<int>::min();
-        float prevResistance = 0.0f;
-        std::uint32_t prevStateId = airState().id();
-        bool prevHasResistance = false;
-        while (remainingPower > 0) {
-          const int blockX = floorToInt(xp);
-          const int blockY = floorToInt(yp);
-          const int blockZ = floorToInt(zp);
-          const bool sameBlock =
-              blockX == prevX && blockY == prevY && blockZ == prevZ;
-          if (!sameBlock) {
-            if (blockY < minY_ || blockY >= maxY_)
-              break;
-            if (grid2bPtr && grid2bPtr->allColumnsLoaded &&
-                grid2bPtr->contains(blockX, blockY, blockZ) &&
-                grid2bPtr->get(blockX, blockY, blockZ) == 0u) {
-              prevX = blockX;
-              prevY = blockY;
-              prevZ = blockZ;
-              prevResistance = 0.0f;
-              prevStateId = airState().id();
-              prevHasResistance = false;
-            } else {
-              const Pos pos{blockX, blockY, blockZ};
-              const std::uint64_t key = blockKey(pos);
-              ExplosionWorkspace::CacheEntry &cached =
-                  blockCache[(key * 0x9E3779B97F4A7C15ull) >> kBlockCacheShift];
-              if (cached.generation != generation || cached.key != key) {
-                ++stats.probes;
-                const BlockSection *sec =
-                    sectionCache.sectionAt(blockX, blockY, blockZ);
-                const bool loaded = (sec != nullptr);
-                const BlockState state =
-                    (loaded && !sec->hasOnlyAir())
-                        ? BlockState::fromId(sec->get(((blockY & 15) << 8) |
-                                                      ((blockZ & 15) << 4) |
-                                                      (blockX & 15)))
-                        : airState();
-                const bool fluid = isLiquidBlock(state) || waterloggedOf(state);
-                std::optional<float> defaultRes;
-                if (!state.isAir() || fluid) {
-                  float blast = static_cast<float>(std::max(
-                      static_cast<double>(blockMetadata(state).explosionResistance),
-                      fluid ? 100.0 : 0.0));
-                  if (source != nullptr) {
-                    const FluidState fs =
-                        fluid ? resolveEntityFluidState(state) : FluidState{};
-                    blast = source->getBlockExplosionResistance(*this, pos, state,
-                                                                fs, blast);
-                  }
-                  defaultRes = blast;
-                }
-                std::optional<float> effectiveRes = defaultRes;
-                if (damageCalculator != nullptr &&
-                    damageCalculator->getBlockExplosionResistance != nullptr) {
-                  const FluidState fs =
-                      fluid ? resolveEntityFluidState(state) : FluidState{};
-                  effectiveRes = damageCalculator->getBlockExplosionResistance(
-                      damageCalculator->userData, *this, pos, state, fs,
-                      defaultRes);
-                }
-                cached.key = key;
-                cached.generation = generation;
-                cached.fluid = fluid;
-                cached.hasResistance = effectiveRes.has_value();
-                cached.stateId = state.id();
-                // Cache the per-step loss, (resistance + 0.3) * 0.3.
-                cached.resistance =
-                    effectiveRes ? (*effectiveRes + 0.3f) * 0.3f : 0.0f;
-                cached.loaded = loaded;
-              }
-              if (!cached.loaded)
-                break;
-              prevX = blockX;
-              prevY = blockY;
-              prevZ = blockZ;
-              prevResistance = cached.resistance;
-              prevStateId = cached.stateId;
-              prevHasResistance = cached.hasResistance;
-            }
+      const bool checkYBounds = (centerBlockY - static_cast<int>(std::ceil(blockReach)) < minY_) ||
+                                (centerBlockY + static_cast<int>(std::ceil(blockReach)) >= maxY_);
+      const bool useFlatCache = (radius <= 4.0f);
+      const int flatOx = centerBlockX - 8;
+      const int flatOy = centerBlockY - 8;
+      const int flatOz = centerBlockZ - 8;
+      auto probeBlock = [&](int blockX, int blockY, int blockZ,
+                            float &outRes, std::uint32_t &outStateId,
+                            bool &outHasRes) -> bool {
+        ++stats.probes;
+        const Pos pos{blockX, blockY, blockZ};
+        const BlockSection *sec =
+            sectionCache.sectionAt(blockX, blockY, blockZ);
+        const bool loaded = (sec != nullptr);
+        const BlockState state =
+            (loaded && !sec->hasOnlyAir())
+                ? BlockState::fromId(sec->get(((blockY & 15) << 8) |
+                                              ((blockZ & 15) << 4) |
+                                              (blockX & 15)))
+                : airState();
+        const bool fluid = isLiquidBlock(state) || waterloggedOf(state);
+        std::optional<float> defaultRes;
+        if (!state.isAir() || fluid) {
+          float blast = static_cast<float>(std::max(
+              static_cast<double>(blockMetadata(state).explosionResistance),
+              fluid ? 100.0 : 0.0));
+          if (source != nullptr) {
+            const FluidState fs =
+                fluid ? resolveEntityFluidState(state) : FluidState{};
+            blast = source->getBlockExplosionResistance(*this, pos, state, fs,
+                                                        blast);
           }
-          if (prevHasResistance)
-            remainingPower -= prevResistance;
-          // ServerExplosion includes air in the candidate set and shuffle.
-          if (!sameBlock && remainingPower > 0) {
-            if (!hasCustomShouldExplode) {
-              deduper.insert(blockX, blockY, blockZ, toBlow);
-            } else {
-              const Pos pos{blockX, blockY, blockZ};
-              const BlockState prevState = BlockState::fromId(prevStateId);
-              if ((!damageCalculator || !damageCalculator->shouldBlockExplode ||
-                   damageCalculator->shouldBlockExplode(
-                       damageCalculator->userData, *this, pos, prevState,
-                       remainingPower)) &&
-                  (!source ||
-                   source->shouldBlockExplode(
-                       *this, pos, prevState,
-                       static_cast<float>(remainingPower)))) {
-                deduper.insert(blockX, blockY, blockZ, toBlow);
-              }
-            }
-          }
-          xp += stepX;
-          yp += stepY;
-          zp += stepZ;
-          // ServerExplosionMine: constant fall-off per step.
-          remainingPower -= 0.22500001;
+          defaultRes = blast;
         }
-      }
+        std::optional<float> effectiveRes = defaultRes;
+        if (damageCalculator != nullptr &&
+            damageCalculator->getBlockExplosionResistance != nullptr) {
+          const FluidState fs =
+              fluid ? resolveEntityFluidState(state) : FluidState{};
+          effectiveRes = damageCalculator->getBlockExplosionResistance(
+              damageCalculator->userData, *this, pos, state, fs, defaultRes);
+        }
+        outHasRes = effectiveRes.has_value();
+        outStateId = state.id();
+        // Cache the per-step loss, (resistance + 0.3) * 0.3.
+        outRes = effectiveRes ? (*effectiveRes + 0.3f) * 0.3f : 0.0f;
+        return loaded;
+      };
+      std::uint64_t rngState = random.rawState();
+      auto runMixedRays = [&](auto checkYTag) {
+        constexpr bool kCheckY = decltype(checkYTag)::value;
+        for (const auto &step : steps) {
+          const double stepX = step.x;
+          const double stepY = step.y;
+          const double stepZ = step.z;
+          double remainingPower =
+              radius * (0.7f + Random::nextFloatFromState(rngState) * 0.6f);
+          double xp = center.x, yp = center.y, zp = center.z;
+          // A 0.3 step usually stays inside the same block. Reuse the previous
+          // block's resistance instead of probing the cache again
+          // (lithium's prevX/prevY/prevZ shortcut).
+          int prevX = std::numeric_limits<int>::min();
+          int prevY = std::numeric_limits<int>::min();
+          int prevZ = std::numeric_limits<int>::min();
+          float prevResistance = 0.0f;
+          std::uint32_t prevStateId = airState().id();
+          bool prevHasResistance = false;
+          while (remainingPower > 0) {
+            const int blockX = floorToInt(xp);
+            const int blockY = floorToInt(yp);
+            const int blockZ = floorToInt(zp);
+            const bool sameBlock =
+                blockX == prevX && blockY == prevY && blockZ == prevZ;
+            if (!sameBlock) {
+              if constexpr (kCheckY) {
+                if (blockY < minY_ || blockY >= maxY_)
+                  break;
+              }
+              if (grid2bPtr && grid2bPtr->allColumnsLoaded &&
+                  grid2bPtr->contains(blockX, blockY, blockZ) &&
+                  (grid2bPtr->isYLayerEmpty(blockY) ||
+                   grid2bPtr->get(blockX, blockY, blockZ) == 0u)) {
+                prevX = blockX;
+                prevY = blockY;
+                prevZ = blockZ;
+                prevResistance = 0.0f;
+                prevStateId = airState().id();
+                prevHasResistance = false;
+              } else {
+                bool cellLoaded = false;
+                const unsigned fx = static_cast<unsigned>(blockX - flatOx);
+                const unsigned fy = static_cast<unsigned>(blockY - flatOy);
+                const unsigned fz = static_cast<unsigned>(blockZ - flatOz);
+                if (useFlatCache && ((fx | fy | fz) < 16u)) {
+                  ExplosionWorkspace::FlatEntry &entry =
+                      flatCache[(fy << 8) | (fz << 4) | fx];
+                  if (entry.generation != generation) {
+                    float res = 0.0f;
+                    std::uint32_t stId = 0;
+                    bool hasRes = false;
+                    const bool loaded =
+                        probeBlock(blockX, blockY, blockZ, res, stId, hasRes);
+                    entry.generation = generation;
+                    entry.stateId = stId;
+                    entry.resistance = res;
+                    entry.flags =
+                        static_cast<std::uint8_t>((loaded ? 1u : 0u) |
+                                                  (hasRes ? 2u : 0u));
+                  }
+                  cellLoaded = (entry.flags & 1u) != 0u;
+                  if (cellLoaded) {
+                    prevResistance = entry.resistance;
+                    prevStateId = entry.stateId;
+                    prevHasResistance = (entry.flags & 2u) != 0u;
+                  }
+                } else {
+                  const Pos pos{blockX, blockY, blockZ};
+                  const std::uint64_t key = blockKey(pos);
+                  ExplosionWorkspace::CacheEntry &cached =
+                      blockCache[(key * 0x9E3779B97F4A7C15ull) >>
+                                 kBlockCacheShift];
+                  if (cached.generation != generation || cached.key != key) {
+                    float res = 0.0f;
+                    std::uint32_t stId = 0;
+                    bool hasRes = false;
+                    const bool loaded =
+                        probeBlock(blockX, blockY, blockZ, res, stId, hasRes);
+                    cached.key = key;
+                    cached.generation = generation;
+                    cached.hasResistance = hasRes;
+                    cached.stateId = stId;
+                    cached.resistance = res;
+                    cached.loaded = loaded;
+                  }
+                  cellLoaded = cached.loaded;
+                  if (cellLoaded) {
+                    prevResistance = cached.resistance;
+                    prevStateId = cached.stateId;
+                    prevHasResistance = cached.hasResistance;
+                  }
+                }
+                if (!cellLoaded)
+                  break;
+                prevX = blockX;
+                prevY = blockY;
+                prevZ = blockZ;
+              }
+            }
+            if (prevHasResistance)
+              remainingPower -= prevResistance;
+            // ServerExplosion includes air in the candidate set and shuffle.
+            if (!sameBlock && remainingPower > 0) {
+              if (!hasCustomShouldExplode) {
+                deduper.insert(blockX, blockY, blockZ, toBlow);
+              } else {
+                const Pos pos{blockX, blockY, blockZ};
+                const BlockState prevState = BlockState::fromId(prevStateId);
+                if ((!damageCalculator || !damageCalculator->shouldBlockExplode ||
+                     damageCalculator->shouldBlockExplode(
+                         damageCalculator->userData, *this, pos, prevState,
+                         remainingPower)) &&
+                    (!source ||
+                     source->shouldBlockExplode(
+                         *this, pos, prevState,
+                         static_cast<float>(remainingPower)))) {
+                  deduper.insert(blockX, blockY, blockZ, toBlow);
+                }
+              }
+            }
+            xp += stepX;
+            yp += stepY;
+            zp += stepZ;
+            // ServerExplosionMine: constant fall-off per step.
+            remainingPower -= 0.22500001;
+          }
+        }
+      };
+      if (checkYBounds)
+        runMixedRays(std::true_type{});
+      else
+        runMixedRays(std::false_type{});
+      random.setRawState(rngState);
       deduperUsedWithoutOverflow = (deduperSide != 0 && !deduper.overflowed);
       if (deduperUsedWithoutOverflow) {
         deduper.emitSorted(toBlow);

@@ -5,11 +5,6 @@
 #include <cstdint>
 
 namespace tuff {
-
-std::uint32_t Random::next(int bits) {
-  state_ = (state_ * 0x5deece66dULL + 0xbULL) & ((1ULL << 48) - 1);
-  return static_cast<std::uint32_t>(state_ >> (48 - bits));
-}
 int Random::nextInt() { return static_cast<std::int32_t>(next(32)); }
 int Random::nextInt(int bound) {
   if (bound <= 0)
@@ -34,7 +29,6 @@ std::int64_t Random::nextLong() {
       (static_cast<std::uint64_t>(high) << 32) +
       static_cast<std::uint64_t>(static_cast<std::int64_t>(low)));
 }
-float Random::nextFloat() { return next(24) / static_cast<float>(1 << 24); }
 double Random::nextDouble() {
   const std::uint64_t hi = next(26);
   const std::uint64_t lo = next(27);

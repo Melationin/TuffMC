@@ -69,15 +69,32 @@ public:
   int nextInt();
   int nextInt(int bound);
   std::int64_t nextLong();
-  float nextFloat();
+  inline float nextFloat() noexcept {
+    return next(24) / static_cast<float>(1 << 24);
+  }
   double nextDouble();
   double nextDouble(double min, double max) {
     return min + nextDouble() * (max - min);
   }
   double nextGaussian();
+  inline std::uint64_t rawState() const noexcept { return state_; }
+  inline void setRawState(std::uint64_t state) noexcept {
+    state_ = state & ((1ULL << 48) - 1);
+  }
+  // 供爆炸射线等热路径将 48-bit Java LCG 种子保存在局部变量/寄存器中批量推进。
+  static inline std::uint32_t nextBitsFromState(std::uint64_t &state,
+                                                int bits) noexcept {
+    state = (state * 0x5deece66dULL + 0xbULL) & ((1ULL << 48) - 1);
+    return static_cast<std::uint32_t>(state >> (48 - bits));
+  }
+  static inline float nextFloatFromState(std::uint64_t &state) noexcept {
+    return nextBitsFromState(state, 24) / static_cast<float>(1 << 24);
+  }
 
 private:
-  std::uint32_t next(int bits);
+  inline std::uint32_t next(int bits) noexcept {
+    return nextBitsFromState(state_, bits);
+  }
   std::uint64_t state_ = 0;
   double nextNextGaussian_ = 0.0;
   bool haveNextNextGaussian_ = false;
