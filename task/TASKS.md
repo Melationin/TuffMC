@@ -1482,3 +1482,7 @@
 ### 2026-12-21 · fix(network): allow overload recovery on the first slow server tick
 
 TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告时间。light_protocol 验证首刻耗时 5 秒时跳过 99 个积压 tick，并覆盖再次过载和 sprint 重置。
+
+### 2026-12-21 · fix(explosion): restore float ray decay and preserve callback RNG draws
+
+按 26.1 ServerExplosion.calculateExplodedPositions 逐步扣减 float 威力，移除半径 4 的阈值表。混合射线直接推进世界随机数，保留回调抽样。entity_stage2 使用独立 Java 射线循环生成的种子 3425、967 结果。验证了 GCC 13 的 -O3 -march=native 爆炸路径。以上四项合并后在 Linux 和 jemalloc 下构建，191/191 CTest 通过。未运行完整 Java 服务端差分或性能基准。

@@ -309,15 +309,23 @@ bool isBoxAllLoadedAir(const LocalSectionCache<NX, NY, NZ> &cache, int x0,
   return true;
 }
 
-template <typename PowerT, PowerT StepDecay>
+// ServerExplosion.java:137-155 rounds the random product before adding
+// 0.7F. Keep that rounding even when the compiler can contract to an FMA.
+inline float initialRayPower(float radius, float sample) noexcept {
+  const volatile float variation = sample * 0.6f;
+  return radius * (0.7f + variation);
+}
+
+constexpr float kRayDecay = 0.22500001f;
+
 double computeMaxAirDisp(float radius) noexcept {
-  PowerT maxP = static_cast<PowerT>(radius) * static_cast<PowerT>(1.300001f);
+  float maxP = radius * 1.300001f;
   int maxStepIdx = 0;
-  while (maxP - StepDecay > PowerT{0}) {
-    maxP -= StepDecay;
+  while (maxP - kRayDecay > 0.0f) {
+    maxP -= kRayDecay;
     ++maxStepIdx;
   }
-  return static_cast<double>(maxStepIdx) * 0.3 + 1.0e-3;
+  return static_cast<double>(maxStepIdx) * 0.3f + 1.0e-3;
 }
 
 inline int selectBitsetSide(int cx, int cy, int cz, int minX, int minY,
@@ -337,19 +345,7 @@ inline int selectBitsetSide(int cx, int cy, int cz, int minX, int minY,
   return 0;
 }
 
-// Exhaustively verified across all 2^24 possible 24-bit Java Random::nextFloat()
-// outputs for radius=4.0f, PowerT=double, StepDecay=0.22500001.
-inline int exactAirStepsR4(std::uint32_t bits) noexcept {
-  static constexpr std::array<std::uint32_t, 11> kBounds = {
-      873815u,  2446680u,  4019543u,  5592408u,  7165271u,  8738133u,
-      10311000u, 11883864u, 13456726u, 15029591u, 16602457u};
-  int n = 12;
-  for (const std::uint32_t b : kBounds)
-    n += static_cast<int>(bits >= b);
-  return n;
-}
-
-template <int Side, typename PowerT, PowerT StepDecay, bool CheckYBounds>
+template <int Side, bool CheckYBounds>
 std::size_t countAllAirExplodedPositions(Vec3 center, float radius,
                                          Random &random, int worldMinY,
                                          int worldMaxY) {
@@ -395,48 +391,27 @@ std::size_t countAllAirExplodedPositions(Vec3 center, float radius,
   // Step 0 is identical for all 1,352 rays whenever radius > 0 and cy in bounds.
   setBit(cx, cy, cz);
 
-  const bool fastR4 =
-      std::is_same_v<PowerT, double> && (radius == 4.0f) && !CheckYBounds;
-  if (fastR4) {
-    for (const auto &step : steps) {
-      const double stepX = step.x;
-      const double stepY = step.y;
-      const double stepZ = step.z;
-      const std::uint32_t bits = Random::nextBitsFromState(rngState, 24);
-      const int nSteps = exactAirStepsR4(bits);
-      double xp = center.x + stepX;
-      double yp = center.y + stepY;
-      double zp = center.z + stepZ;
-      for (int s = 0; s < nSteps; ++s) {
-        setBit(floorToInt(xp), floorToInt(yp), floorToInt(zp));
-        xp += stepX;
-        yp += stepY;
-        zp += stepZ;
+  for (const auto &step : steps) {
+    const double stepX = step.x;
+    const double stepY = step.y;
+    const double stepZ = step.z;
+    float remainingPower =
+        initialRayPower(radius, Random::nextFloatFromState(rngState));
+    double xp = center.x + stepX;
+    double yp = center.y + stepY;
+    double zp = center.z + stepZ;
+    remainingPower -= kRayDecay;
+    while (remainingPower > 0.0f) {
+      const int by = floorToInt(yp);
+      if constexpr (CheckYBounds) {
+        if (by < worldMinY || by >= worldMaxY)
+          break;
       }
-    }
-  } else {
-    for (const auto &step : steps) {
-      const double stepX = step.x;
-      const double stepY = step.y;
-      const double stepZ = step.z;
-      PowerT remainingPower = static_cast<PowerT>(
-          radius * (0.7f + Random::nextFloatFromState(rngState) * 0.6f));
-      double xp = center.x + stepX;
-      double yp = center.y + stepY;
-      double zp = center.z + stepZ;
-      remainingPower -= StepDecay;
-      while (remainingPower > PowerT{0}) {
-        const int by = floorToInt(yp);
-        if constexpr (CheckYBounds) {
-          if (by < worldMinY || by >= worldMaxY)
-            break;
-        }
-        setBit(floorToInt(xp), by, floorToInt(zp));
-        xp += stepX;
-        yp += stepY;
-        zp += stepZ;
-        remainingPower -= StepDecay;
-      }
+      setBit(floorToInt(xp), by, floorToInt(zp));
+      xp += stepX;
+      yp += stepY;
+      zp += stepZ;
+      remainingPower -= kRayDecay;
     }
   }
   random.setRawState(rngState);
@@ -447,27 +422,26 @@ std::size_t countAllAirExplodedPositions(Vec3 center, float radius,
   return count;
 }
 
-template <typename PowerT, PowerT StepDecay>
 std::size_t countAllAirExplodedDispatch(int side, bool checkYBounds, Vec3 center,
                                         float radius, Random &random,
                                         int worldMinY, int worldMaxY) {
   if (!checkYBounds) {
     if (side == 16)
-      return countAllAirExplodedPositions<16, PowerT, StepDecay, false>(
+      return countAllAirExplodedPositions<16, false>(
           center, radius, random, worldMinY, worldMaxY);
     if (side == 24)
-      return countAllAirExplodedPositions<24, PowerT, StepDecay, false>(
+      return countAllAirExplodedPositions<24, false>(
           center, radius, random, worldMinY, worldMaxY);
-    return countAllAirExplodedPositions<32, PowerT, StepDecay, false>(
+    return countAllAirExplodedPositions<32, false>(
         center, radius, random, worldMinY, worldMaxY);
   }
   if (side == 16)
-    return countAllAirExplodedPositions<16, PowerT, StepDecay, true>(
+    return countAllAirExplodedPositions<16, true>(
         center, radius, random, worldMinY, worldMaxY);
   if (side == 24)
-    return countAllAirExplodedPositions<24, PowerT, StepDecay, true>(
+    return countAllAirExplodedPositions<24, true>(
         center, radius, random, worldMinY, worldMaxY);
-  return countAllAirExplodedPositions<32, PowerT, StepDecay, true>(
+  return countAllAirExplodedPositions<32, true>(
       center, radius, random, worldMinY, worldMaxY);
 }
 
@@ -903,7 +877,7 @@ ExplosionResult World::explode(
     bool allAirNeedsYBounds = false;
     if (radius > 0.0f && !disableExplosionGrid && !fire &&
         damageCalculator == nullptr && sourceHasDefaultBlockExplode) {
-      const double maxAirDisp = computeMaxAirDisp<double, 0.22500001>(radius);
+      const double maxAirDisp = computeMaxAirDisp(radius);
       const int reachMinX = floorToInt(center.x - maxAirDisp);
       const int reachMaxX = floorToInt(center.x + maxAirDisp);
       const int reachMinY = floorToInt(center.y - maxAirDisp);
@@ -926,7 +900,7 @@ ExplosionResult World::explode(
       grid2b.build(sectionCache, center, minY_, maxY_);
       if (allAirBitsetSide != 0 && grid2b.allColumnsLoaded &&
           !grid2b.anyNonAir) {
-        const double maxAirDisp = computeMaxAirDisp<double, 0.22500001>(radius);
+        const double maxAirDisp = computeMaxAirDisp(radius);
         const int reachMinX = floorToInt(center.x - maxAirDisp);
         const int reachMaxX = floorToInt(center.x + maxAirDisp);
         const int reachMinY = floorToInt(center.y - maxAirDisp);
@@ -951,7 +925,7 @@ ExplosionResult World::explode(
         for (std::size_t i = 0; i < steps.size(); ++i)
           (void)random.nextFloat();
       } else {
-        allAirUniqueCount = countAllAirExplodedDispatch<double, 0.22500001>(
+        allAirUniqueCount = countAllAirExplodedDispatch(
             allAirBitsetSide, allAirNeedsYBounds, center, radius, random, minY_,
             maxY_);
       }
@@ -1014,15 +988,14 @@ ExplosionResult World::explode(
         outRes = effectiveRes ? (*effectiveRes + 0.3f) * 0.3f : 0.0f;
         return loaded;
       };
-      std::uint64_t rngState = random.rawState();
       auto runMixedRays = [&](auto checkYTag) {
         constexpr bool kCheckY = decltype(checkYTag)::value;
         for (const auto &step : steps) {
           const double stepX = step.x;
           const double stepY = step.y;
           const double stepZ = step.z;
-          double remainingPower =
-              radius * (0.7f + Random::nextFloatFromState(rngState) * 0.6f);
+          // Resistance and destruction hooks can draw from the same RNG.
+          float remainingPower = initialRayPower(radius, random.nextFloat());
           double xp = center.x, yp = center.y, zp = center.z;
           // A 0.3 step usually stays inside the same block. Reuse the previous
           // block's resistance instead of probing the cache again
@@ -1128,9 +1101,8 @@ ExplosionResult World::explode(
                          damageCalculator->userData, *this, pos, prevState,
                          remainingPower)) &&
                     (!source ||
-                     source->shouldBlockExplode(
-                         *this, pos, prevState,
-                         static_cast<float>(remainingPower)))) {
+                     source->shouldBlockExplode(*this, pos, prevState,
+                                                remainingPower))) {
                   deduper.insert(blockX, blockY, blockZ, toBlow);
                 }
               }
@@ -1138,8 +1110,7 @@ ExplosionResult World::explode(
             xp += stepX;
             yp += stepY;
             zp += stepZ;
-            // ServerExplosionMine: constant fall-off per step.
-            remainingPower -= 0.22500001;
+            remainingPower -= kRayDecay;
           }
         }
       };
@@ -1147,7 +1118,6 @@ ExplosionResult World::explode(
         runMixedRays(std::true_type{});
       else
         runMixedRays(std::false_type{});
-      random.setRawState(rngState);
       deduperUsedWithoutOverflow = (deduperSide != 0 && !deduper.overflowed);
       if (deduperUsedWithoutOverflow) {
         deduper.emitSorted(toBlow);
@@ -1333,7 +1303,7 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
     bool allAirInReach = false;
     bool allAirNeedsYBounds = false;
     if (radius > 0.0f && !disableExplosionGrid) {
-      const double maxAirDisp = computeMaxAirDisp<float, 0.22500001f>(radius);
+      const double maxAirDisp = computeMaxAirDisp(radius);
       const int reachMinX = floorToInt(center.x - maxAirDisp);
       const int reachMaxX = floorToInt(center.x + maxAirDisp);
       const int reachMinY = floorToInt(center.y - maxAirDisp);
@@ -1355,7 +1325,7 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
       grid2b.build(sectionCache, center, minY_, maxY_);
       if (allAirBitsetSide != 0 && grid2b.allColumnsLoaded &&
           !grid2b.anyNonAir) {
-        const double maxAirDisp = computeMaxAirDisp<float, 0.22500001f>(radius);
+        const double maxAirDisp = computeMaxAirDisp(radius);
         const int reachMinX = floorToInt(center.x - maxAirDisp);
         const int reachMaxX = floorToInt(center.x + maxAirDisp);
         const int reachMinY = floorToInt(center.y - maxAirDisp);
@@ -1382,7 +1352,7 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
         for (std::size_t i = 0; i < steps.size(); ++i)
           (void)random.nextFloat();
       } else {
-        allAirUniqueCount = countAllAirExplodedDispatch<float, 0.22500001f>(
+        allAirUniqueCount = countAllAirExplodedDispatch(
             allAirBitsetSide, allAirNeedsYBounds, center, radius, random, minY_,
             maxY_);
       }
@@ -1395,7 +1365,7 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
       deduper.init(centerBlockX, centerBlockY, centerBlockZ, deduperSide);
       constexpr float kImmuneResistanceLoss = (3600000.0f + 0.3f) * 0.3f;
       for (const auto &step : steps) {
-        float remainingPower = radius * (0.7f + random.nextFloat() * 0.6f);
+        float remainingPower = initialRayPower(radius, random.nextFloat());
         double xp = center.x;
         double yp = center.y;
         double zp = center.z;
@@ -1445,7 +1415,7 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
           xp += step.x;
           yp += step.y;
           zp += step.z;
-          remainingPower -= 0.22500001f;
+          remainingPower -= kRayDecay;
         }
       }
       deduperUsedWithoutOverflow = (deduperSide != 0 && !deduper.overflowed);

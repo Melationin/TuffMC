@@ -2749,6 +2749,38 @@ nbt::Tag::makeFloat(0.5f));
   }
 }
 
+void testExplosionCallbackSharesWorldRandom() {
+  World world;
+  world.loadChunk(0, 0);
+  world.random.setSeed(42);
+  Random expected;
+  expected.setSeed(42);
+  expected.nextFloat();
+  struct Probe {
+    Random &rng;
+    std::uint64_t firstState;
+    bool called = false;
+  } probe{world.random, expected.rawState()};
+  ExplosionDamageCalculator calc;
+  calc.userData = &probe;
+  calc.shouldBlockExplode = [](void *data, const World &, Pos,
+                               const BlockState &, float) {
+    auto &p = *static_cast<Probe *>(data);
+    if (!p.called) {
+      p.called = true;
+      assert(p.rng.rawState() == p.firstState);
+      p.rng.nextFloat();
+    }
+    return true;
+  };
+  // Keep mode consumes one draw per ray and no block shuffle.
+  world.explode(nullptr, {8.5, 64.5, 8.5}, 4.0f, false, nullptr,
+                ExplosionInteraction::None, &calc);
+  for (int i = 0; i < 1352; ++i)
+    expected.nextFloat();
+  assert(probe.called && world.random.rawState() == expected.rawState());
+}
+
 void testExplosionFastPathAndDeduperBitExactParity() {
   // Custom default damage calculator forces the general ray-march path even
   // when disableExplosionGrid == false, verifying 100% bit-exact World::random
@@ -2777,8 +2809,11 @@ void testExplosionFastPathAndDeduperBitExactParity() {
     bool withTntSource;
     ExplosionInteraction interaction;
     std::uint64_t seed;
+    std::optional<int> expectedNextInt = std::nullopt;
   };
   const AllAirCase allAirCases[] = {
+      {{8.5, 64.5, 8.5}, 4.0f, false, ExplosionInteraction::Tnt, 3425, -1346215463},
+      {{8.5, 64.5, 8.5}, 4.0f, false, ExplosionInteraction::Tnt, 967, 884606448},
       {{8.0, 64.0, 8.0}, 0.5f, false, ExplosionInteraction::Block, 3},
       {{8.5, 64.5, 8.5}, 4.0f, true, ExplosionInteraction::Tnt, 0x12345678ull},
       {{-12.37, 64.91, -45.03}, 4.0f, true, ExplosionInteraction::Tnt, 99991},
@@ -2814,6 +2849,12 @@ void testExplosionFastPathAndDeduperBitExactParity() {
 
     assert(rFast.blockCount == 0 && rOff.blockCount == 0 &&
            rCalc.blockCount == 0);
+    // Java 26.1 float ray loop + shuffle visits 1105 / 1130 distinct
+    // positions. Pin these independently of C++ fast vs. fallback parity.
+    if (c.expectedNextInt) {
+      Random check = fastWorld.random;
+      assert(check.nextInt() == *c.expectedNextInt);
+    }
     const std::int64_t rngFast = fastWorld.random.nextLong();
     const std::int64_t rngOff = slowGridOffWorld.random.nextLong();
     const std::int64_t rngCalc = slowCalcWorld.random.nextLong();
@@ -2906,6 +2947,7 @@ int main() {
   testTrackBP1P2PhysicsProjectileVehicleParity();
   testBatch1Worker4TrackBReauditParity();
   testBatch2Worker1ProjectileReauditParity();
+  testExplosionCallbackSharesWorldRandom();
   testExplosionFastPathAndDeduperBitExactParity();
   return 0;
 }

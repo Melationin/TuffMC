@@ -41,14 +41,15 @@ inline const std::array<Vec3, 1352> &explosionSteps() {
         for (int z = 0; z < 16; ++z) {
           if (x != 0 && x != 15 && y != 0 && y != 15 && z != 0 && z != 15)
             continue;
-          double dx = x / 15.0 * 2.0 - 1.0;
-          double dy = y / 15.0 * 2.0 - 1.0;
-          double dz = z / 15.0 * 2.0 - 1.0;
+          // ServerExplosion computes the components as floats before widening.
+          double dx = x / 15.0f * 2.0f - 1.0f;
+          double dy = y / 15.0f * 2.0f - 1.0f;
+          double dz = z / 15.0f * 2.0f - 1.0f;
           const double length = std::sqrt(dx * dx + dy * dy + dz * dz);
           dx /= length;
           dy /= length;
           dz /= length;
-          result[index++] = {dx * 0.3, dy * 0.3, dz * 0.3};
+          result[index++] = {dx * 0.3f, dy * 0.3f, dz * 0.3f};
         }
     return result;
   }();
