@@ -1,4 +1,5 @@
 #include "world/level/internal.hpp"
+#include "tuff/simulation/section_random_ticks.hpp"
 #include "tuff/world/block/block_eyeblossom.hpp"
 
 #include "tuff/world/entity/living_entity.hpp"
@@ -539,11 +540,7 @@ World::sectionRandomTickMinisectionsForTest(int chunkX, int sectionY,
 }
 
 int World::nextRandomBlockIndex() {
-  // Level.getBlockRandomPos LCG packed directly into YZX cell index [0..4095].
-  randValue_ = randValue_ * 3u + 1013904223u;
-  const std::uint32_t r = randValue_ >> 2;
-  return static_cast<int>((r & 15u) | ((r >> 8) & 0xf00u) |
-                          ((r >> 4) & 0xf0u));
+  return sim::nextRandomBlockIndex(randValue_);
 }
 
 [[gnu::noinline]] void World::tickDenseRandomTickSection(

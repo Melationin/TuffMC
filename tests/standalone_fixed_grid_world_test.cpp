@@ -545,9 +545,91 @@ void testWorldEaterPackStandalonePistonRailMinecartTnt() {
   assert(world.gridEntityCount() == 2); // minecart + primed TNT
 }
 
+void testSimulationPhases() {
+  std::string order;
+  bool handling = true;
+  bool ready = true;
+  sim::SimulationTickPhases phases{
+      .blocks = [&](int budget) {
+        assert(handling && budget == 65536);
+        order += 'B';
+      },
+      .fluids = [&](int budget) {
+        assert(handling && budget == 65536);
+        order += 'F';
+      },
+      .chunks = [&] { order += 'C'; },
+      .broadcast = [&] {
+        assert(handling);
+        order += 'S';
+      },
+      .events = [&] {
+        assert(handling);
+        order += 'E';
+      },
+      .entitiesReady = [&] {
+        assert(!handling);
+        order += '?';
+        return ready;
+      },
+      .entities = [&] { order += 'M'; },
+      .blockEntities = [&] { order += 'T'; },
+  };
+  phases.run(true, handling);
+  assert(order == "BFCSE?MT");
+  handling = true;
+  order.clear();
+  phases.run(false, handling);
+  assert(order == "S?M");
+  handling = true;
+  ready = false;
+  order.clear();
+  phases.run(true, handling);
+  assert(order == "BFCSE?");
+}
+
+void testClippedSectionRandomTicks() {
+  using Grid = FixedGridWorld<16, 16>;
+  Grid grid(-8, 8, -12, -15);
+  BlockSimulationBehaviours<Grid> stone{};
+  stone.tick = [](Grid &g, Pos p, const BlockState &) {
+    g.rawSetBlock(p, Blocks::DIRT.defaultState());
+  };
+  BlockSimulationBehaviours<Grid> dirt{};
+  dirt.triggerEvent = [](Grid &g, Pos p, const BlockState &, int, int) {
+    assert(g.isHandlingTick());
+    g.rawSetBlock(p, Blocks::STONE.defaultState());
+    return true;
+  };
+  grid.behaviours().registerBlock(Blocks::STONE, stone);
+  grid.behaviours().registerBlock(Blocks::DIRT, dirt);
+  grid.finalizeBehaviours();
+  // Level.getBlockRandomPos, seed 0, first offsets (7, 11, 12).
+  constexpr Pos first{-9, -5, -4};
+  grid.rawSetBlock(first, Blocks::STONE.defaultState());
+  grid.scheduleTick(first, Blocks::STONE, 1);
+  sim::SectionRandomTicks samples{1, 0};
+  int calls = 0;
+  auto probe = [&](Grid &g, Pos p, const BlockState &state) {
+    assert(g.isHandlingTick() && g.gameTime() == 1);
+    assert(p == first && state.is(Blocks::DIRT));
+    g.blockEvent(p, Blocks::DIRT, 0, 0);
+    ++calls;
+  };
+  grid.tickWithRandomTicks(samples, probe);
+  assert(calls == 1 && !grid.isHandlingTick());
+  assert(grid.getBlock(first).is(Blocks::STONE));
+  assert(samples.state == 1301164336u); // Eight intersected sections.
+  samples.speed = 0;
+  grid.tickWithRandomTicks(samples, probe);
+  assert(grid.gameTime() == 2 && calls == 1 && samples.state == 1301164336u);
+}
+
 } // namespace
 
 int main() {
+  testSimulationPhases();
+  testClippedSectionRandomTicks();
   testConceptInstantiation();
   testLargeGridBoundsAndNegativeOrigin();
   testRedstoneLampSemantics();

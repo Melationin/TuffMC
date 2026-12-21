@@ -1,4 +1,5 @@
 #include "world/level/internal.hpp"
+#include "tuff/simulation/simulation_tick.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 
 #include "tuff/world/level/datapack_state.hpp"
@@ -753,27 +754,16 @@ void World::tick(bool runsNormally) {
     if (!scheduledFunctions.empty()) {
       drainScheduledQueue(scheduledFunctions, nullptr);
     }
-    // ServerLevel.tick: blockTicks.tick(gameTime, 65536, this::tickBlock).
-    // LevelTicks collects the due ticks first, then runs them; ticks scheduled
-    // during execution stay pending for the next tick.
-    auto tickReady = [this](Pos headPos) -> TickReadyStatus {
-      if (!isChunkLoaded(headPos.x >> 4, headPos.z >> 4))
-        return TickReadyStatus::NotLoaded;
-      if (observers().blockTickPositionReady &&
-          !observers().blockTickPositionReady(headPos))
-        return TickReadyStatus::Deferred;
-      return TickReadyStatus::Ready;
-    };
-    tickQueue_->tick(time_, 65536, tickReady,
-                     [this](Pos pos, const Block *block) {
-                       tickBlockAt(pos, block);
-                     });
-    // ServerLevel.tick: fluidTicks.tick(gameTime, 65536, this::tickFluid) runs
-    // right after blockTicks and before ChunkSource.tick, with its own budget.
-    fluidTickQueue_->tick(time_, 65536, tickReady,
-                          [this](Pos pos, const Fluid *fluid) {
-                            tickFluidAt(pos, fluid);
-                          });
+  }
+  auto tickReady = [this](Pos headPos) -> TickReadyStatus {
+    if (!isChunkLoaded(headPos.x >> 4, headPos.z >> 4))
+      return TickReadyStatus::NotLoaded;
+    if (observers().blockTickPositionReady &&
+        !observers().blockTickPositionReady(headPos))
+      return TickReadyStatus::Deferred;
+    return TickReadyStatus::Ready;
+  };
+  auto tickChunksPhase = [&] {
     if (raids_) {
       if (observers_ && observers_->bossBarObserver && raids_->nextId() > 1) {
         struct RaidBarSnap {
@@ -843,42 +833,43 @@ void World::tick(bool runsNormally) {
     diagnostics().randomTickStats.lastTickNs = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(rtEnd - rtStart)
             .count());
-  }
-  // ServerChunkCache.tick broadcasts ChunkHolder's dirty block positions
-  // even while frozen (`ServerChunkCache.java:353`), so player block edits and
-  // tracking updates still replicate while the world tick rate is frozen.
-  if (lightService_)
-    lightService_->drainPublished();
-  if (observers_->blockUpdatesBroadcastObserver)
-    observers_->blockUpdatesBroadcastObserver();
-  // ServerChunkCache.tick: ChunkMap.tick/ServerEntity.sendChanges follows
-  // chunk broadcasts and precedes block events and this tick's entity motion.
-  if (observers_->entityTrackingBroadcastObserver)
-    observers_->entityTrackingBroadcastObserver();
-  if (runsNormally)
-    runEvents();
-  handlingTick_ = false;
-  handlingTickGuard.active = false;
-  // ServerLevel.java:400-409: track emptyTime when empty-dimension pause is enabled,
-  // players have joined, or chunk-manager ticket tracking is active.
-  const bool trackEmptyTime =
-      emptyTimePauseEnabled || hadPlayersForEmptyTime_ ||
-      (observers_ && observers_->hasActiveTickets);
-  if (trackEmptyTime) {
-    const bool hasPlayers = !playerGrid_.empty();
-    const bool hasActiveTickets =
-        observers_ && observers_->hasActiveTickets &&
-        observers_->hasActiveTickets();
-    if (hasPlayers || hasActiveTickets)
-      resetEmptyTime();
-    if (runsNormally)
-      ++emptyTime_;
-  }
-  const bool emptyPaused = trackEmptyTime && emptyTime_ >= 300;
-  // ServerLevel.tick: dragonFight (runsNormally), entities (filtered by !isEntityFrozen when frozen),
-  // then block entities (only when runsNormally), all gated by emptyTime < 300.
-  playerGrid_.refreshAll();
-  if (!emptyPaused) {
+  };
+  auto broadcast = [&] {
+    // ServerChunkCache.tick broadcasts ChunkHolder's dirty block positions
+    // even while frozen (`ServerChunkCache.java:353`), so player block edits and
+    // tracking updates still replicate while the world tick rate is frozen.
+    if (lightService_)
+      lightService_->drainPublished();
+    if (observers_->blockUpdatesBroadcastObserver)
+      observers_->blockUpdatesBroadcastObserver();
+    // ServerChunkCache.tick: ChunkMap.tick/ServerEntity.sendChanges follows
+    // chunk broadcasts and precedes block events and this tick's entity motion.
+    if (observers_->entityTrackingBroadcastObserver)
+      observers_->entityTrackingBroadcastObserver();
+  };
+  auto entitiesReady = [&] {
+    // ServerLevel.java:400-409: track emptyTime when empty-dimension pause is enabled,
+    // players have joined, or chunk-manager ticket tracking is active.
+    const bool trackEmptyTime =
+        emptyTimePauseEnabled || hadPlayersForEmptyTime_ ||
+        (observers_ && observers_->hasActiveTickets);
+    if (trackEmptyTime) {
+      const bool hasPlayers = !playerGrid_.empty();
+      const bool hasActiveTickets =
+          observers_ && observers_->hasActiveTickets &&
+          observers_->hasActiveTickets();
+      if (hasPlayers || hasActiveTickets)
+        resetEmptyTime();
+      if (runsNormally)
+        ++emptyTime_;
+    }
+    const bool emptyPaused = trackEmptyTime && emptyTime_ >= 300;
+    // ServerLevel.tick: dragonFight (runsNormally), entities (filtered by !isEntityFrozen when frozen),
+    // then block entities (only when runsNormally), all gated by emptyTime < 300.
+    playerGrid_.refreshAll();
+    return !emptyPaused;
+  };
+  auto tickEntityPhase = [&] {
     if (runsNormally && dragonFight_)
       dragonFight_->tick(*this);
     // Matches 26.1 ServerLevel.tickNonPassenger / LivingEntity.baseTick:
@@ -886,131 +877,150 @@ void World::tick(bool runsNormally) {
     // during Entity::move (no post-tick pull-back clamp), and OutOfBorder damage is
     // applied exclusively to players inside LivingEntity::baseTick.
     tickEntities();
-    if (runsNormally) {
-      if (traceUpdates)
-        log.push_back({"block_entities", {}, ""});
-      auto &tickers = blockEntityTickers();
-      mergePendingPistonTickers();
-      mergePendingContainerTickers();
-      if (!tickers.pendingGenericBlockEntityTickers_.empty()) {
-        tickers.genericBlockEntityTickers.reserve(
-            tickers.genericBlockEntityTickers.size() +
-            tickers.pendingGenericBlockEntityTickers_.size());
-        for (auto &entry : tickers.pendingGenericBlockEntityTickers_)
-          tickers.genericBlockEntityTickers.push_back(std::move(entry));
-        tickers.pendingGenericBlockEntityTickers_.clear();
-      }
-      if (!tickers.pendingUnifiedBlockEntityTickers.empty()) {
-        tickers.unifiedBlockEntityTickers.reserve(
-            tickers.unifiedBlockEntityTickers.size() +
-            tickers.pendingUnifiedBlockEntityTickers.size());
-        for (auto &entry : tickers.pendingUnifiedBlockEntityTickers)
-          tickers.unifiedBlockEntityTickers.push_back(std::move(entry));
-        tickers.pendingUnifiedBlockEntityTickers.clear();
-      }
-      {
-        struct UnifiedPassGuard {
-          BlockEntityTickManager &t;
-          explicit UnifiedPassGuard(BlockEntityTickManager &mgr) : t(mgr) {
-            t.tickingUnifiedBlockEntities = true;
-            t.tickingPistonBlockEntities = true;
-            t.tickingContainerBlockEntities = true;
-            t.tickingGenericBlockEntities_ = true;
-          }
-          ~UnifiedPassGuard() {
-            t.tickingUnifiedBlockEntities = false;
-            t.tickingPistonBlockEntities = false;
-            t.tickingContainerBlockEntities = false;
-            t.tickingGenericBlockEntities_ = false;
-          }
-        } guard{tickers};
-
-        const std::int64_t now = gameTime();
-        const std::size_t count = tickers.unifiedBlockEntityTickers.size();
-        for (std::size_t i = 0; i < count; ++i) {
-          UnifiedBlockEntityTicker &entry =
-              tickers.unifiedBlockEntityTickers[i];
-          switch (entry.kind) {
-          case BlockEntityTickerKind::Piston:
-            if (entry.piston && !entry.piston->removed)
-              pistonTickSingleSlot(*this, *entry.piston);
-            break;
-          case BlockEntityTickerKind::Container:
-            if (entry.container && !entry.container->removed)
-              tickSingleContainerSlot(*this, *entry.container, now);
-            break;
-          case BlockEntityTickerKind::Generic: {
-            std::shared_ptr<BlockEntity> be = entry.generic.entity.lock();
-            if (!be || be->removed || !entry.generic.tickServer) {
-              entry.generic.entity.reset();
-              break;
-            }
-            if (!isLoaded(entry.generic.pos))
-              break;
-            if (observers_->blockTickPositionReady &&
-                !observers_->blockTickPositionReady(entry.generic.pos))
-              break;
-            entry.generic.tickServer(*this, entry.generic.pos,
-                                     getBlock(entry.generic.pos), *be);
-            if (be->removed)
-              entry.generic.entity.reset();
-            break;
-          }
-          }
-        }
-        if (observers_->blockEntityTicker)
-          observers_->blockEntityTicker(*this);
-      }
-      // Sweep unified list first so raw PistonTickerSlot* / ContainerTickerSlot*
-      // entries are dropped before sweepPistonTickers / sweepContainerTickers
-      // free the underlying unique_ptr slots.
-      {
-        std::size_t kept = 0;
-        for (std::size_t i = 0; i < tickers.unifiedBlockEntityTickers.size();
-             ++i) {
-          const auto &entry = tickers.unifiedBlockEntityTickers[i];
-          bool dead = false;
-          switch (entry.kind) {
-          case BlockEntityTickerKind::Piston:
-            dead = !entry.piston || entry.piston->removed;
-            break;
-          case BlockEntityTickerKind::Container:
-            dead = !entry.container || entry.container->removed;
-            break;
-          case BlockEntityTickerKind::Generic: {
-            auto be = entry.generic.entity.lock();
-            dead = !be || be->removed || !entry.generic.tickServer;
-            break;
-          }
-          }
-          if (dead)
-            continue;
-          if (kept != i)
-            tickers.unifiedBlockEntityTickers[kept] =
-                std::move(tickers.unifiedBlockEntityTickers[i]);
-          ++kept;
-        }
-        tickers.unifiedBlockEntityTickers.resize(kept);
-      }
-      sweepPistonTickers();
-      sweepContainerTickers();
-      {
-        std::size_t kept = 0;
-        for (std::size_t i = 0; i < tickers.genericBlockEntityTickers.size();
-             ++i) {
-          auto be = tickers.genericBlockEntityTickers[i].entity.lock();
-          if (!be || be->removed ||
-              !tickers.genericBlockEntityTickers[i].tickServer)
-            continue;
-          if (kept != i)
-            tickers.genericBlockEntityTickers[kept] =
-                std::move(tickers.genericBlockEntityTickers[i]);
-          ++kept;
-        }
-        tickers.genericBlockEntityTickers.resize(kept);
-      }
+  };
+  auto tickBlockEntityPhase = [&] {
+    if (traceUpdates)
+      log.push_back({"block_entities", {}, ""});
+    auto &tickers = blockEntityTickers();
+    mergePendingPistonTickers();
+    mergePendingContainerTickers();
+    if (!tickers.pendingGenericBlockEntityTickers_.empty()) {
+      tickers.genericBlockEntityTickers.reserve(
+          tickers.genericBlockEntityTickers.size() +
+          tickers.pendingGenericBlockEntityTickers_.size());
+      for (auto &entry : tickers.pendingGenericBlockEntityTickers_)
+        tickers.genericBlockEntityTickers.push_back(std::move(entry));
+      tickers.pendingGenericBlockEntityTickers_.clear();
     }
-  }
+    if (!tickers.pendingUnifiedBlockEntityTickers.empty()) {
+      tickers.unifiedBlockEntityTickers.reserve(
+          tickers.unifiedBlockEntityTickers.size() +
+          tickers.pendingUnifiedBlockEntityTickers.size());
+      for (auto &entry : tickers.pendingUnifiedBlockEntityTickers)
+        tickers.unifiedBlockEntityTickers.push_back(std::move(entry));
+      tickers.pendingUnifiedBlockEntityTickers.clear();
+    }
+    {
+      struct UnifiedPassGuard {
+        BlockEntityTickManager &t;
+        explicit UnifiedPassGuard(BlockEntityTickManager &mgr) : t(mgr) {
+          t.tickingUnifiedBlockEntities = true;
+          t.tickingPistonBlockEntities = true;
+          t.tickingContainerBlockEntities = true;
+          t.tickingGenericBlockEntities_ = true;
+        }
+        ~UnifiedPassGuard() {
+          t.tickingUnifiedBlockEntities = false;
+          t.tickingPistonBlockEntities = false;
+          t.tickingContainerBlockEntities = false;
+          t.tickingGenericBlockEntities_ = false;
+        }
+      } guard{tickers};
+
+      const std::int64_t now = gameTime();
+      const std::size_t count = tickers.unifiedBlockEntityTickers.size();
+      for (std::size_t i = 0; i < count; ++i) {
+        UnifiedBlockEntityTicker &entry =
+            tickers.unifiedBlockEntityTickers[i];
+        switch (entry.kind) {
+        case BlockEntityTickerKind::Piston:
+          if (entry.piston && !entry.piston->removed)
+            pistonTickSingleSlot(*this, *entry.piston);
+          break;
+        case BlockEntityTickerKind::Container:
+          if (entry.container && !entry.container->removed)
+            tickSingleContainerSlot(*this, *entry.container, now);
+          break;
+        case BlockEntityTickerKind::Generic: {
+          std::shared_ptr<BlockEntity> be = entry.generic.entity.lock();
+          if (!be || be->removed || !entry.generic.tickServer) {
+            entry.generic.entity.reset();
+            break;
+          }
+          if (!isLoaded(entry.generic.pos))
+            break;
+          if (observers_->blockTickPositionReady &&
+              !observers_->blockTickPositionReady(entry.generic.pos))
+            break;
+          entry.generic.tickServer(*this, entry.generic.pos,
+                                   getBlock(entry.generic.pos), *be);
+          if (be->removed)
+            entry.generic.entity.reset();
+          break;
+        }
+        }
+      }
+      if (observers_->blockEntityTicker)
+        observers_->blockEntityTicker(*this);
+    }
+    // Sweep unified list first so raw PistonTickerSlot* / ContainerTickerSlot*
+    // entries are dropped before sweepPistonTickers / sweepContainerTickers
+    // free the underlying unique_ptr slots.
+    {
+      std::size_t kept = 0;
+      for (std::size_t i = 0; i < tickers.unifiedBlockEntityTickers.size();
+           ++i) {
+        const auto &entry = tickers.unifiedBlockEntityTickers[i];
+        bool dead = false;
+        switch (entry.kind) {
+        case BlockEntityTickerKind::Piston:
+          dead = !entry.piston || entry.piston->removed;
+          break;
+        case BlockEntityTickerKind::Container:
+          dead = !entry.container || entry.container->removed;
+          break;
+        case BlockEntityTickerKind::Generic: {
+          auto be = entry.generic.entity.lock();
+          dead = !be || be->removed || !entry.generic.tickServer;
+          break;
+        }
+        }
+        if (dead)
+          continue;
+        if (kept != i)
+          tickers.unifiedBlockEntityTickers[kept] =
+              std::move(tickers.unifiedBlockEntityTickers[i]);
+        ++kept;
+      }
+      tickers.unifiedBlockEntityTickers.resize(kept);
+    }
+    sweepPistonTickers();
+    sweepContainerTickers();
+    {
+      std::size_t kept = 0;
+      for (std::size_t i = 0; i < tickers.genericBlockEntityTickers.size();
+           ++i) {
+        auto be = tickers.genericBlockEntityTickers[i].entity.lock();
+        if (!be || be->removed ||
+            !tickers.genericBlockEntityTickers[i].tickServer)
+          continue;
+        if (kept != i)
+          tickers.genericBlockEntityTickers[kept] =
+              std::move(tickers.genericBlockEntityTickers[i]);
+        ++kept;
+      }
+      tickers.genericBlockEntityTickers.resize(kept);
+    }
+  };
+
+  sim::SimulationTickPhases{
+      .blocks = [&](int budget) {
+        tickQueue_->tick(time_, budget, tickReady, [this](Pos p, const Block *b) {
+          tickBlockAt(p, b);
+        });
+      },
+      .fluids = [&](int budget) {
+        fluidTickQueue_->tick(time_, budget, tickReady,
+                              [this](Pos p, const Fluid *f) { tickFluidAt(p, f); });
+      },
+      .chunks = tickChunksPhase,
+      .broadcast = broadcast,
+      .events = [this] { runEvents(); },
+      .entitiesReady = entitiesReady,
+      .entities = tickEntityPhase,
+      .blockEntities = tickBlockEntityPhase,
+  }.run(runsNormally, handlingTick_);
+  handlingTickGuard.active = false;
   if (runsNormally && cleanup_ && cleanup_->autoAdvance && cleanup_->manager) {
     const double elapsedMs =
         std::chrono::duration<double, std::milli>(

@@ -23,6 +23,8 @@
 #include "tuff/simulation/redstone/common.hpp"
 #include "tuff/simulation/redstone/controls_core.hpp"
 #include "tuff/simulation/scheduled_tick.hpp"
+#include "tuff/simulation/section_random_ticks.hpp"
+#include "tuff/simulation/simulation_tick.hpp"
 #include "tuff/simulation/tick_queue.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/fluid/fluid.hpp"
@@ -1417,7 +1419,17 @@ public:
         });
   }
 
-  void tick() {
+  void tick() { tickImpl([] {}); }
+
+  // TODO: add more standalone handlers for blocks and fluids. Only the
+  // explicitly supplied behaviour runs, once per in-bounds non-air probe.
+  template <class Handler>
+  void tickWithRandomTicks(sim::SectionRandomTicks &ticks, Handler &&handler) {
+    tickImpl([&] { ticks.sample(*this, handler); });
+  }
+
+private:
+  template <class ChunkPhase> void tickImpl(ChunkPhase chunks) {
     if (ticking_) {
       throw std::logic_error("nested FixedGridWorld::tick");
     }
@@ -1446,17 +1458,25 @@ public:
       return inBounds(headPos) ? TickReadyStatus::Ready
                                : TickReadyStatus::NotLoaded;
     };
-    blockTicks_.tick(
-        time_, 65536, readyPred,
-        [this](Pos pos, const Block *expected) { tickBlockAt(pos, expected); });
-    fluidTicks_.tick(
-        time_, 65536, readyPred,
-        [this](Pos pos, const Fluid *expected) { tickFluidAt(pos, expected); });
-    runEvents();
-    handlingTick_ = false;
-    tickGridEntities();
-    tickGridBlockEntities();
+    sim::SimulationTickPhases{
+        .blocks = [&](int budget) {
+          blockTicks_.tick(time_, budget, readyPred,
+                           [this](Pos p, const Block *b) { tickBlockAt(p, b); });
+        },
+        .fluids = [&](int budget) {
+          fluidTicks_.tick(time_, budget, readyPred,
+                           [this](Pos p, const Fluid *f) { tickFluidAt(p, f); });
+        },
+        .chunks = chunks,
+        .broadcast = [] {},
+        .events = [this] { runEvents(); },
+        .entitiesReady = [] { return true; },
+        .entities = [this] { tickGridEntities(); },
+        .blockEntities = [this] { tickGridBlockEntities(); },
+    }.run(true, handlingTick_);
   }
+
+public:
 
   [[nodiscard]] std::int64_t gameTime() const noexcept { return time_; }
   void setGameTime(std::int64_t value) noexcept { time_ = value; }
@@ -1650,6 +1670,10 @@ public:
       return *defaultRawBrightness_;
     }
     return std::max(blockBrightness(pos), std::max(0, 15 - skyDarken_));
+  }
+  // Random tick handlers must distinguish missing light from full sunlight.
+  [[nodiscard]] std::optional<int> maxLocalRawBrightness(Pos) const noexcept {
+    return defaultRawBrightness_;
   }
   void setDefaultRawBrightness(int value) noexcept {
     defaultRawBrightness_ = value;
