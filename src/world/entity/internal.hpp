@@ -1,5 +1,5 @@
 #pragma once
-// 实体子系统内部辅助工具：封装流体判断、UUID 生成、爆炸射线步长、AABB/体素碰撞、
+// 实体子系统内部辅助工具：封装流体判断、UUID 生成、AABB/体素碰撞、
 // 支撑判定及区块区段空间索引等共用实现细节，避免在多个实体实现文件间重复代码。
 #include "tuff/world/entity/entity_base.hpp"
 #include "tuff/simulation/collision_kernel.hpp"
@@ -29,32 +29,6 @@ inline bool isWaterFluidState(const FluidState &fs) {
 
 constexpr double EPS = kCollisionEps;
 static_assert(EPS == kCollisionEps);
-// 预计算原版爆炸射线遍历的 1352 个固定步进向量（16x16x16 立方体外壳各格点归一化后乘以 0.3），
-// 存在原因：避免每次爆炸重复做 1352 次开方归一化，同时锁定原版射线顺序。
-inline const std::array<Vec3, 1352> &explosionSteps() {
-  static const auto steps = [] {
-    std::array<Vec3, 1352> result;
-    std::size_t index = 0;
-    // 保持原版外壳格点遍历顺序与精确的归一化计算次序，确保爆炸破坏范围与原版一致。
-    for (int x = 0; x < 16; ++x)
-      for (int y = 0; y < 16; ++y)
-        for (int z = 0; z < 16; ++z) {
-          if (x != 0 && x != 15 && y != 0 && y != 15 && z != 0 && z != 15)
-            continue;
-          // ServerExplosion computes the components as floats before widening.
-          double dx = x / 15.0f * 2.0f - 1.0f;
-          double dy = y / 15.0f * 2.0f - 1.0f;
-          double dz = z / 15.0f * 2.0f - 1.0f;
-          const double length = std::sqrt(dx * dx + dy * dy + dz * dz);
-          dx /= length;
-          dy /= length;
-          dz /= length;
-          result[index++] = {dx * 0.3f, dy * 0.3f, dz * 0.3f};
-        }
-    return result;
-  }();
-  return steps;
-}
 // 对应原版 Mth.floor：通过截断与负小数修正实现向下取整，避免在爆炸射线高频循环中
 // 调用 libm 的 floor（坐标始终远小于 int 溢出范围）。
 inline int floorToInt(double value) {

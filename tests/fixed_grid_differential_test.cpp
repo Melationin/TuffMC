@@ -2053,6 +2053,52 @@ void testScenario17HopperSuperSmelterParity() {
   assert(h.grid.getBlock(wirePos).getView("power") == "1");
 }
 
+void testScenario18ExplosionResistanceParity() {
+  DualWorldHarness<32, 32> h(0, 32, -16, -16, {{-3, 15, -2}, {1, 16, 1}},
+                             1000000, true, true, true, true, true);
+  h.world.setSeed(12345);
+  h.grid.random.setSeed(12345);
+
+  const Vec3 center{-0.5, 15.5, 0.5};
+  const Pos dry{0, 15, 0}, wet{-2, 15, 0};
+  const Pos shielded{-3, 15, 0}, exposed{-1, 15, -2};
+  const Pos above{-1, 16, 0}, resistant{-1, 15, 1};
+  const auto slab = Blocks::OAK_SLAB.defaultState();
+  const auto waterlogged = slab.with("waterlogged", "true");
+  const auto glass = Blocks::GLASS.defaultState();
+  const auto obsidian = Blocks::OBSIDIAN.defaultState();
+  const auto air = Blocks::AIR.defaultState();
+
+  auto expect = [&](Pos pos, BlockState state) {
+    assert(h.world.getBlock(pos) == state);
+    assert(h.grid.getBlock(pos) == state);
+  };
+  auto place = [&](Pos pos, BlockState state) {
+    h.world.setBlock(pos, state, BlockUpdateFlags::kAll);
+    h.grid.setBlock(pos, state, BlockUpdateFlags::kAll);
+    expect(pos, state);
+  };
+  place(dry, slab);
+  place(wet, waterlogged);
+  place(shielded, glass);
+  place(exposed, glass);
+  place(above, glass);
+  place(resistant, obsidian);
+
+  // Even the weakest near-axis rays reach exposed glass two cells away.
+  // Every ray to the equally distant shielded glass crosses the wet slab.
+  h.world.explode(nullptr, center, 4.0f, false, nullptr, ExplosionInteraction::Tnt);
+  h.grid.explodeGrid(nullptr, center, 4.0f);
+
+  // Compare final states only: destruction order can differ between hosts.
+  expect(dry, air);
+  expect(wet, waterlogged);
+  expect(shielded, glass);
+  expect(exposed, air);
+  expect(above, air);
+  expect(resistant, obsidian);
+}
+
 } // namespace
 
 int main() {
@@ -2073,6 +2119,7 @@ int main() {
   testScenario15DispenserBucketTntQcAndShulkerParity();
   testScenario16CrafterParity();
   testScenario17HopperSuperSmelterParity();
+  testScenario18ExplosionResistanceParity();
   runThroughputDiagnostic();
   std::cout << "fixed_grid_differential_test passed\n";
   return 0;

@@ -1,3 +1,4 @@
+#include "tuff/simulation/explosion_kernel.hpp"
 #include "tuff/world/entity/vehicles.hpp"
 #include "tuff/world/entity/projectile/fireballs.hpp"
 #include "tuff/world/entity/item/primed_tnt.hpp"
@@ -309,14 +310,8 @@ bool isBoxAllLoadedAir(const LocalSectionCache<NX, NY, NZ> &cache, int x0,
   return true;
 }
 
-// ServerExplosion.java:137-155 rounds the random product before adding
-// 0.7F. Keep that rounding even when the compiler can contract to an FMA.
-inline float initialRayPower(float radius, float sample) noexcept {
-  const volatile float variation = sample * 0.6f;
-  return radius * (0.7f + variation);
-}
-
-constexpr float kRayDecay = 0.22500001f;
+using explosion::explosionSteps;
+using explosion::kRayDecay;
 
 double computeMaxAirDisp(float radius) noexcept {
   float maxP = radius * 1.300001f;
@@ -392,26 +387,17 @@ std::size_t countAllAirExplodedPositions(Vec3 center, float radius,
   setBit(cx, cy, cz);
 
   for (const auto &step : steps) {
-    const double stepX = step.x;
-    const double stepY = step.y;
-    const double stepZ = step.z;
-    float remainingPower =
-        initialRayPower(radius, Random::nextFloatFromState(rngState));
-    double xp = center.x + stepX;
-    double yp = center.y + stepY;
-    double zp = center.z + stepZ;
-    remainingPower -= kRayDecay;
-    while (remainingPower > 0.0f) {
-      const int by = floorToInt(yp);
+    explosion::Ray ray(center, step, radius,
+                       Random::nextFloatFromState(rngState));
+    ray.advance();
+    while (ray.power > 0.0f) {
+      const int by = floorToInt(ray.position.y);
       if constexpr (CheckYBounds) {
         if (by < worldMinY || by >= worldMaxY)
           break;
       }
-      setBit(floorToInt(xp), by, floorToInt(zp));
-      xp += stepX;
-      yp += stepY;
-      zp += stepZ;
-      remainingPower -= kRayDecay;
+      setBit(floorToInt(ray.position.x), by, floorToInt(ray.position.z));
+      ray.advance();
     }
   }
   random.setRawState(rngState);
@@ -845,9 +831,7 @@ ExplosionResult World::explode(
   Explosion2BitCache grid2b;
   const double blockReach =
       radius > 0.0f
-          ? (std::floor((static_cast<double>(radius) * 1.300001) / 0.22500001) +
-             2.0) *
-                0.3
+          ? (explosion::airStepEstimate(radius) + 2.0) * 0.3
           : 0.0;
   // 2-bit 网格以 center ± kSide/2 独立展开，区段窗口必须同时覆盖网格与射线/实体
   // 可达范围；否则网格边缘几列会静默回退到 loadedSectionAt 的哈希查找，破坏窗口
@@ -960,12 +944,10 @@ ExplosionResult World::explode(
                                               ((blockZ & 15) << 4) |
                                               (blockX & 15)))
                 : airState();
-        const bool fluid = isLiquidBlock(state) || waterloggedOf(state);
+        const bool fluid = explosion::hasFluid(state);
         std::optional<float> defaultRes;
         if (!state.isAir() || fluid) {
-          float blast = static_cast<float>(std::max(
-              static_cast<double>(blockMetadata(state).explosionResistance),
-              fluid ? 100.0 : 0.0));
+          float blast = explosion::defaultResistance(state, fluid);
           if (source != nullptr) {
             const FluidState fs =
                 fluid ? resolveEntityFluidState(state) : FluidState{};
@@ -985,18 +967,14 @@ ExplosionResult World::explode(
         outHasRes = effectiveRes.has_value();
         outStateId = state.id();
         // Cache the per-step loss, (resistance + 0.3) * 0.3.
-        outRes = effectiveRes ? (*effectiveRes + 0.3f) * 0.3f : 0.0f;
+        outRes = effectiveRes ? explosion::resistanceLoss(*effectiveRes) : 0.0f;
         return loaded;
       };
       auto runMixedRays = [&](auto checkYTag) {
         constexpr bool kCheckY = decltype(checkYTag)::value;
         for (const auto &step : steps) {
-          const double stepX = step.x;
-          const double stepY = step.y;
-          const double stepZ = step.z;
           // Resistance and destruction hooks can draw from the same RNG.
-          float remainingPower = initialRayPower(radius, random.nextFloat());
-          double xp = center.x, yp = center.y, zp = center.z;
+          explosion::Ray ray(center, step, radius, random.nextFloat());
           // A 0.3 step usually stays inside the same block. Reuse the previous
           // block's resistance instead of probing the cache again
           // (lithium's prevX/prevY/prevZ shortcut).
@@ -1006,10 +984,10 @@ ExplosionResult World::explode(
           float prevResistance = 0.0f;
           std::uint32_t prevStateId = airState().id();
           bool prevHasResistance = false;
-          while (remainingPower > 0) {
-            const int blockX = floorToInt(xp);
-            const int blockY = floorToInt(yp);
-            const int blockZ = floorToInt(zp);
+          while (ray.power > 0) {
+            const int blockX = floorToInt(ray.position.x);
+            const int blockY = floorToInt(ray.position.y);
+            const int blockZ = floorToInt(ray.position.z);
             const bool sameBlock =
                 blockX == prevX && blockY == prevY && blockZ == prevZ;
             if (!sameBlock) {
@@ -1088,9 +1066,9 @@ ExplosionResult World::explode(
               }
             }
             if (prevHasResistance)
-              remainingPower -= prevResistance;
+              ray.power -= prevResistance;
             // ServerExplosion includes air in the candidate set and shuffle.
-            if (!sameBlock && remainingPower > 0) {
+            if (!sameBlock && ray.power > 0) {
               if (!hasCustomShouldExplode) {
                 deduper.insert(blockX, blockY, blockZ, toBlow);
               } else {
@@ -1099,18 +1077,15 @@ ExplosionResult World::explode(
                 if ((!damageCalculator || !damageCalculator->shouldBlockExplode ||
                      damageCalculator->shouldBlockExplode(
                          damageCalculator->userData, *this, pos, prevState,
-                         remainingPower)) &&
+                         ray.power)) &&
                     (!source ||
                      source->shouldBlockExplode(*this, pos, prevState,
-                                                remainingPower))) {
+                                                ray.power))) {
                   deduper.insert(blockX, blockY, blockZ, toBlow);
                 }
               }
             }
-            xp += stepX;
-            yp += stepY;
-            zp += stepZ;
-            remainingPower -= kRayDecay;
+            ray.advance();
           }
         }
       };
@@ -1276,9 +1251,7 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
 
   const double blockReach =
       radius > 0.0f
-          ? (std::floor((static_cast<double>(radius) * 1.300001) / 0.22500001) +
-             2.0) *
-                0.3
+          ? (explosion::airStepEstimate(radius) + 2.0) * 0.3
           : 0.0;
   const double gridHalf =
       static_cast<double>(Explosion2BitCache::kSide) / 2.0;
@@ -1363,20 +1336,18 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
               ? 16
               : ((!disableExplosionGrid && radius <= 8.0f) ? 32 : 0);
       deduper.init(centerBlockX, centerBlockY, centerBlockZ, deduperSide);
-      constexpr float kImmuneResistanceLoss = (3600000.0f + 0.3f) * 0.3f;
+      constexpr float kImmuneResistanceLoss =
+          explosion::resistanceLoss(3600000.0f);
       for (const auto &step : steps) {
-        float remainingPower = initialRayPower(radius, random.nextFloat());
-        double xp = center.x;
-        double yp = center.y;
-        double zp = center.z;
+        explosion::Ray ray(center, step, radius, random.nextFloat());
         int prevX = std::numeric_limits<int>::min();
         int prevY = std::numeric_limits<int>::min();
         int prevZ = std::numeric_limits<int>::min();
         bool prevImmune = false;
-        while (remainingPower > 0.0f) {
-          const int blockX = floorToInt(xp);
-          const int blockY = floorToInt(yp);
-          const int blockZ = floorToInt(zp);
+        while (ray.power > 0.0f) {
+          const int blockX = floorToInt(ray.position.x);
+          const int blockY = floorToInt(ray.position.y);
+          const int blockZ = floorToInt(ray.position.z);
           const bool sameBlock =
               blockX == prevX && blockY == prevY && blockZ == prevZ;
           if (!sameBlock) {
@@ -1409,13 +1380,10 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
             }
           }
           if (prevImmune)
-            remainingPower -= kImmuneResistanceLoss;
-          if (!sameBlock && remainingPower > 0.0f)
+            ray.power -= kImmuneResistanceLoss;
+          if (!sameBlock && ray.power > 0.0f)
             deduper.insert(blockX, blockY, blockZ, toBlow);
-          xp += step.x;
-          yp += step.y;
-          zp += step.z;
-          remainingPower -= kRayDecay;
+          ray.advance();
         }
       }
       deduperUsedWithoutOverflow = (deduperSide != 0 && !deduper.overflowed);

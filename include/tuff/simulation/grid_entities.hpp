@@ -11,6 +11,7 @@
 #include "tuff/simulation/containers/hopper_core.hpp"
 #include "tuff/simulation/entity_spatial_index.hpp"
 #include "tuff/simulation/entity_tick_list.hpp"
+#include "tuff/simulation/explosion_kernel.hpp"
 #include "tuff/simulation/piston_core.hpp"
 #include "tuff/simulation/rail_core.hpp"
 #include "tuff/simulation/shapes_core.hpp"
@@ -1094,9 +1095,7 @@ inline void explodeGridT(W &world, GridEntity *source, Vec3 center,
     return;
 
   // 1. 全空气快速路径：若最大射线可达包围盒内全部是空气且在网格内，跳过 1352 条射线。
-  const int maxSteps = static_cast<int>(
-      std::floor((static_cast<double>(radius) * 1.300001) / 0.22500001));
-  const double maxDisp = static_cast<double>(maxSteps + 1) * 0.3;
+  const double maxDisp = (explosion::airStepEstimate(radius) + 1.0) * 0.3;
   const int rMinX = static_cast<int>(std::floor(center.x - maxDisp));
   const int rMaxX = static_cast<int>(std::floor(center.x + maxDisp));
   const int rMinY = static_cast<int>(std::floor(center.y - maxDisp));
@@ -1119,48 +1118,30 @@ inline void explodeGridT(W &world, GridEntity *source, Vec3 center,
   std::vector<Pos> toBlow;
   if (!allAir) {
     toBlow.reserve(128);
-    for (int j = 0; j < 16; ++j) {
-      for (int k = 0; k < 16; ++k) {
-        for (int l = 0; l < 16; ++l) {
-          if (j != 0 && j != 15 && k != 0 && k != 15 && l != 0 && l != 15)
-            continue;
-          double d0 = static_cast<double>(j) / 15.0 * 2.0 - 1.0;
-          double d1 = static_cast<double>(k) / 15.0 * 2.0 - 1.0;
-          double d2 = static_cast<double>(l) / 15.0 * 2.0 - 1.0;
-          const double len = std::sqrt(d0 * d0 + d1 * d1 + d2 * d2);
-          d0 /= len;
-          d1 /= len;
-          d2 /= len;
-          float f = radius * (0.7f + world.random.nextFloat() * 0.6f);
-          double x = center.x;
-          double y = center.y;
-          double z = center.z;
-          while (f > 0.0f) {
-            const Pos bp{static_cast<int>(std::floor(x)),
-                         static_cast<int>(std::floor(y)),
-                         static_cast<int>(std::floor(z))};
-            if (!world.inBounds(bp))
-              break;
-            const BlockState state = world.getBlock(bp);
-            if (!state.isAir()) {
-              const float res = blockMetadata(state).explosionResistance;
-              f -= (res + 0.3f) * 0.3f;
-              if (f > 0.0f)
-                toBlow.push_back(bp);
-            }
-            x += d0 * 0.3;
-            y += d1 * 0.3;
-            z += d2 * 0.3;
-            f -= 0.22500001f;
-          }
+    for (const auto &step : explosion::explosionSteps()) {
+      explosion::Ray ray(center, step, radius, world.random.nextFloat());
+      while (ray.power > 0.0f) {
+        const Pos bp{static_cast<int>(std::floor(ray.position.x)),
+                     static_cast<int>(std::floor(ray.position.y)),
+                     static_cast<int>(std::floor(ray.position.z))};
+        if (!world.inBounds(bp))
+          break;
+        const BlockState state = world.getBlock(bp);
+        if (!state.isAir()) {
+          const float resistance =
+              explosion::defaultResistance(state, explosion::hasFluid(state));
+          ray.power -= explosion::resistanceLoss(resistance);
+          if (ray.power > 0.0f)
+            toBlow.push_back(bp);
         }
+        ray.advance();
       }
     }
     std::sort(toBlow.begin(), toBlow.end());
     toBlow.erase(std::unique(toBlow.begin(), toBlow.end()), toBlow.end());
   } else {
     // 即使全空气，仍推进与射线数等价的随机数流（1352 次 nextFloat）以保持 RNG 同步。
-    for (int i = 0; i < 1352; ++i)
+    for (std::size_t i = 0; i < explosion::kRayCount; ++i)
       (void)world.random.nextFloat();
   }
 
