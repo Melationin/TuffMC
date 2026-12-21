@@ -25,6 +25,12 @@ inline constexpr int kFallingBlockMaxTime = 600;
 
 int simpleEntityKernelsVersion() noexcept;
 
+template <class Random>
+inline Vec3 initialItemMotion(Random &random) {
+  return {random.nextDouble() * 0.2 - 0.1, 0.2,
+          random.nextDouble() * 0.2 - 0.1};
+}
+
 inline constexpr void applyItemFluidMovement(Vec3 &deltaMovement,
                                              double multiplier) noexcept {
   deltaMovement.x *= multiplier;

@@ -548,6 +548,44 @@ void testWorldEaterPackStandalonePistonRailMinecartTnt() {
 
 static_assert(BlockCollisionReader<FixedGridWorld<16, 16>>);
 
+void testGridFallingBlockDrops() {
+  auto check = [](bool timeout, bool entityDrops, bool dropItem) {
+    FixedGridWorld<16, 16> grid(0, 16);
+    grid.rules.entityDrops = entityDrops;
+    if (!timeout) {
+      // A bottom slab stops the block inside a non-replaceable cell.
+      grid.rawSetBlock({8, 4, 8},
+                       Blocks::OAK_SLAB.defaultState().with("type", "bottom"));
+    }
+    const Vec3 start{8.5, timeout ? 8.0 : 4.51, 8.5};
+    auto *sand = grid.addGridEntity(
+        GridEntity::makeFallingBlock(start, Blocks::SAND.defaultState()));
+    sand->dropItem = dropItem;
+    if (timeout)
+      sand->fallTime = kFallingBlockMaxTime - 1;
+    grid.tick();
+    if (timeout) {
+      assert(grid.gridEntityCount() == 1 && !sand->removed);
+      grid.tick();
+    } else {
+      assert(grid.getBlock({8, 4, 8}).is(Blocks::OAK_SLAB));
+    }
+    const auto survivors = grid.entitiesIn({0, 0, 0, 16, 16, 16});
+    assert(survivors.size() == (entityDrops && dropItem ? 1u : 0u));
+    if (entityDrops && dropItem) {
+      const auto *drop = survivors.front();
+      assert(drop->isItemEntity() && drop->itemStack.is(Items::SAND));
+      assert(drop->itemStack.count == 1 && drop->pickupDelay == 10);
+      assert(drop->itemAge == 0 && drop->deltaMovement.y == 0.2);
+    }
+  };
+  for (bool timeout : {false, true}) {
+    check(timeout, true, true);
+    check(timeout, false, true);
+    check(timeout, true, false);
+  }
+}
+
 void testGridExplosionDropsAndResistance() {
   FixedGridWorld<16, 16> grid(0, 16);
   const Vec3 center{8.5, 8.5, 8.5}, pos{9.5, 8.5, 8.5};
@@ -762,6 +800,7 @@ void testClippedSectionRandomTicks() {
 } // namespace
 
 int main() {
+  testGridFallingBlockDrops();
   testGridExplosionDropsAndResistance();
   testMovingPistonCollisionQueries();
   testGridFluidHeight();

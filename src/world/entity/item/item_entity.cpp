@@ -17,8 +17,7 @@ namespace tuff {
 
 ItemEntity::ItemEntity(World &world, Vec3 pos, ItemStack stack)
     : ItemEntity(world, pos, std::move(stack),
-                 Vec3{world.random.nextDouble() * 0.2 - 0.1, 0.2,
-                      world.random.nextDouble() * 0.2 - 0.1}) {}
+                 initialItemMotion(world.random)) {}
 
 ItemEntity::ItemEntity(World &world, Vec3 pos, ItemStack stack, Vec3 motion,
                        RestoreFromStorageTag)

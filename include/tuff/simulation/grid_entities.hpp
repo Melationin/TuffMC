@@ -596,7 +596,10 @@ struct GridEntity {
       bool isOnGround() const noexcept { return self.onGround; }
       int minY() const noexcept { return w.minY(); }
       int maxY() const noexcept { return w.maxY(); }
-      void dropIfAllowed() noexcept {}
+      void dropIfAllowed() {
+        if (shouldDropItem())
+          dropItemNow();
+      }
       BlockState getBlock(Pos pos) const { return w.getBlock(pos); }
       bool isCancelDrop() const noexcept { return self.cancelDrop; }
       bool canPlaceAt(Pos pos, const BlockState &current, bool) const {
@@ -617,9 +620,13 @@ struct GridEntity {
         return w.setBlock(pos, self.blockState, 3);
       }
       void onLanded(Pos, const BlockState &) noexcept {}
-      bool shouldDropItem() const noexcept { return self.dropItem; }
+      bool shouldDropItem() const noexcept {
+        return self.dropItem && w.rules.entityDrops;
+      }
       void onBrokenAfterFall(Pos) noexcept {}
-      void dropItemNow() noexcept {}
+      void dropItemNow() {
+        w.spawnItemAt(self.position, ItemStack(itemForBlockState(self.blockState), 1));
+      }
       void onCancelDropBeforeDiscard(Pos) noexcept {}
     };
     Hooks hooks{world, *this};
@@ -967,14 +974,9 @@ inline void explodeGridT(W &world, GridEntity *source, Vec3 center,
   };
   auto affect = [&](GridEntity *entity, double dist, double diameter) {
     const auto impact = explosion::entityImpact(dist, exposureAt(*entity), diameter);
-    auto drop = [&](const ItemStack &stack, int delay) {
-      const Vec3 motion{world.random.nextDouble() * 0.2 - 0.1, 0.2,
-                        world.random.nextDouble() * 0.2 - 0.1};
-      world.spawnItemEntity(entity->position, stack, motion, delay);
-    };
     if (entity->isMinecart() && sim::applyVehicleDamage(*entity, impact.damage)) {
       if (world.rules.entityDrops)
-        drop(ItemStack(Items::MINECART), 10);
+        world.spawnItemAt(entity->position, ItemStack(Items::MINECART));
       entity->discard();
     } else if (entity->isItemEntity() &&
                sim::canDamageItem(entity->itemStack, sim::matchesExplosionDamage)) {
@@ -982,7 +984,7 @@ inline void explodeGridT(W &world, GridEntity *source, Vec3 center,
           sim::itemHealthAfterDamage(entity->itemHealth, impact.damage);
       if (entity->itemHealth <= 0) {
         sim::spillDestroyedItem(entity->itemStack, [&](const ItemStack &inner) {
-          drop(inner, 0);
+          world.spawnItemAt(entity->position, inner, false);
         });
         entity->discard();
       }

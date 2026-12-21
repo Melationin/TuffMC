@@ -1107,6 +1107,13 @@ public:
         GridEntity::makeItem(pos, std::move(stack), vel, pickupDelay));
   }
 
+  void spawnItemAt(Vec3 pos, const ItemStack &stack,
+                   bool defaultPickupDelay = true) {
+    if (!stack.empty())
+      spawnItemEntity(pos, stack, initialItemMotion(random),
+                      defaultPickupDelay ? 10 : 0);
+  }
+
   void dropItemStackScattered(Pos pos, ItemStack stack) {
     sim::dropItemStackScatteredT<FixedGridWorld>(*this, pos, std::move(stack));
   }
