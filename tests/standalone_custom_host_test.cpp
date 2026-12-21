@@ -23,6 +23,7 @@ struct SparseHost {
     bool lavaSourceConversion = false;
   } rules;
   int fluidTicks = 0, blockTicks = 0, fizz = 0, drops = 0;
+  std::vector<int> order;
   BlockState getBlock(Pos p) const {
     auto it = cells.find(p);
     return it == cells.end() ? Blocks::AIR.defaultState() : it->second;
@@ -41,6 +42,79 @@ struct SparseHost {
   }
   void dropBlockLoot(Pos, BlockState) { ++drops; }
 };
+
+void testBlockDispatch() {
+  SparseHost host;
+  BlockBehaviourTable<SparseHost> table;
+  BlockSimulationBehaviours<SparseHost> entry;
+  entry.onPlace = [](SparseHost &w, Pos, const BlockState &,
+                     const BlockState &old, bool moved) {
+    assert(!moved && old.isAir());
+    w.order.push_back(1);
+  };
+  entry.updateShape = [](SparseHost &w, Pos, const BlockState &s, Direction,
+                         Pos, const BlockState &captured) {
+    assert(captured.is(Blocks::STONE));
+    w.order.push_back(2);
+    return s.with("lit", "true");
+  };
+  entry.updateIndirectNeighbourShapes = [](SparseHost &w, Pos,
+      const BlockState &, int flags, int depth) {
+    assert(flags == 3 && depth == 7);
+    w.order.push_back(3);
+  };
+  entry.neighborChanged = [](SparseHost &w, Pos, const BlockState &,
+                             const BlockRef &source, bool moved) {
+    assert(source.block() == &Blocks::STONE && moved);
+    w.order.push_back(4);
+  };
+  entry.tick = [](SparseHost &w, Pos, const BlockState &s) {
+    assert(s.getView("lit") == "true");
+    w.order.push_back(5);
+  };
+  entry.triggerEvent = [](SparseHost &w, Pos, const BlockState &, int a, int b) {
+    assert(a == 2 && b == 3);
+    w.order.push_back(6);
+    return true;
+  };
+  entry.affectNeighborsAfterRemoval = [](SparseHost &w, Pos, const BlockState &, bool) {
+    w.order.push_back(7);
+  };
+  entry.isSignalSource = [](const SparseHost &, const BlockState &) { return true; };
+  entry.getSignal = [](const SparseHost &, Pos, const BlockState &, Direction) { return 8; };
+  entry.getDirectSignal = [](const SparseHost &, Pos, const BlockState &, Direction) { return 9; };
+  entry.getAnalogOutputSignal = [](SparseHost &, Pos, const BlockState &, Direction) { return 10; };
+  const auto &block = Blocks::REDSTONE_LAMP;
+  table.registerBlock(block, entry);
+  table.registerNoOverride(Blocks::STONE);
+  table.finalize();
+  const Pos p{1, 1, 1};
+  const auto stone = Blocks::STONE.defaultState();
+  const auto face = Direction::North;
+  const auto original = block.defaultState();
+  host.setBlock(p, original, 3);
+  table.onPlace(host, p, original, Blocks::AIR.defaultState(), false);
+  const auto lit = table.updateShape(host, p, original, face, p.relative(face), stone);
+  host.setBlock(p, lit, 3);
+  table.updateIndirectNeighbourShapes(host, p, lit, 3, 7);
+  table.neighborChanged(host, p, lit, Blocks::STONE, true);
+  assert(table.isSignalSource(host, lit));
+  assert(table.getSignal(host, p, lit, face) == 8);
+  assert(table.getDirectSignal(host, p, lit, face) == 9);
+  assert(table.getAnalogOutputSignal(host, p, lit, face) == 10);
+  auto tick = [&](BlockState s) { table.tick(host, p, s); };
+  auto event = [&](BlockState s) { return table.triggerEvent(host, p, s, 2, 3); };
+  const BlockEvent queued{p, block, 2, 3};
+  assert(sim::dispatchBlockTick(host, p, &block, tick));
+  assert(sim::dispatchBlockEvent(host, queued, event));
+  host.setBlock(p, stone, 3);
+  table.affectNeighborsAfterRemoval(host, p, lit, false);
+  assert(!sim::dispatchBlockTick(host, p, &block, tick));
+  assert(!sim::dispatchBlockEvent(host, queued, event));
+  assert(!event(stone) && table.getSignal(host, p, stone, face) == 0);
+  assert(table.updateShape(host, p, stone, face, p.relative(face), lit) == stone);
+  assert((host.order == std::vector<int>{1, 2, 3, 4, 5, 6, 7}));
+}
 
 void testLiquidDispatch() {
   SparseHost host;
@@ -157,4 +231,5 @@ void testContainerTicker() {
 int main() {
   testContainerTicker();
   testLiquidDispatch();
+  testBlockDispatch();
 }

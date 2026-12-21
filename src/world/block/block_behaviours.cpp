@@ -1,3 +1,4 @@
+#include "tuff/simulation/block_dispatch.hpp"
 #include "tuff/world/block/block.hpp"
 #include "world/gameplay_bindings.hpp"
 #include "tuff/world/block/block_drops.hpp"
@@ -81,49 +82,44 @@ void bindBlockBehaviours(Block &block) {
 
 void Block::onPlace(World &world, Pos pos, const BlockState &state,
                     const BlockState &oldState, bool movedByPiston) const {
-  if (behaviours_.onPlace)
-    behaviours_.onPlace(world, pos, state, oldState, movedByPiston);
+  sim::BlockDispatch{behaviours_, world}.onPlace(pos, state, oldState, movedByPiston);
 }
 
 void Block::affectNeighborsAfterRemoval(World &world, Pos pos,
                                         const BlockState &state,
                                         bool movedByPiston) const {
-  if (behaviours_.affectNeighborsAfterRemoval)
-    behaviours_.affectNeighborsAfterRemoval(world, pos, state, movedByPiston);
+  sim::BlockDispatch{behaviours_, world}.affectNeighborsAfterRemoval(
+      pos, state, movedByPiston);
 }
 
 void Block::neighborChanged(World &world, Pos pos, const BlockState &state,
                             const BlockRef &source, bool movedByPiston) const {
-  if (behaviours_.neighborChanged)
-    behaviours_.neighborChanged(world, pos, state, source, movedByPiston);
+  sim::BlockDispatch{behaviours_, world}.neighborChanged(
+      pos, state, source, movedByPiston);
 }
 
 BlockState Block::updateShape(World &world, Pos pos, const BlockState &state,
                               Direction direction, Pos neighborPos,
                               const BlockState &neighbor) const {
-  if (behaviours_.updateShape)
-    return behaviours_.updateShape(world, pos, state, direction, neighborPos,
-                                   neighbor);
-  return state;
+  return sim::BlockDispatch{behaviours_, world}.updateShape(
+      pos, state, direction, neighborPos, neighbor);
 }
 
 void Block::updateIndirectNeighbourShapes(World &world, Pos pos,
                                           const BlockState &state, int flags,
                                           int limit) const {
-  if (behaviours_.updateIndirectNeighbourShapes)
-    behaviours_.updateIndirectNeighbourShapes(world, pos, state, flags, limit);
+  sim::BlockDispatch{behaviours_, world}.updateIndirectNeighbourShapes(
+      pos, state, flags, limit);
 }
 
 void Block::tick(World &world, Pos pos, const BlockState &state,
                 Random &random) const {
-  if (behaviours_.tick)
-    behaviours_.tick(world, pos, state, random);
+  sim::BlockDispatch{behaviours_, world}.tick(pos, state, random);
 }
 
 bool Block::triggerEvent(World &world, Pos pos, const BlockState &state,
                          int type, int data) const {
-  return behaviours_.triggerEvent &&
-         behaviours_.triggerEvent(world, pos, state, type, data);
+  return sim::BlockDispatch{behaviours_, world}.triggerEvent(pos, state, type, data);
 }
 
 BlockState Block::rotate(const BlockState &state, Rotation rotation) const {

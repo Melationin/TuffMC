@@ -1193,40 +1193,6 @@ bool bubbleColumnCanSurvive(World &world, Pos pos, const BlockState &state) {
   return aquatic_sim::bubbleColumnCanSurviveT(world, pos, state);
 }
 
-BlockState bubbleColumnUpdateShape(World &world, Pos pos, const BlockState &state,
-                                   Direction direction, Pos neighborPos,
-                                   const BlockState &neighbor) {
-  return aquatic_sim::bubbleColumnUpdateShapeT(world, pos, state, direction,
-                                               neighborPos, neighbor);
-}
-
-void waterOnPlaceWithBubble(World &world, Pos pos, const BlockState &state,
-                            const BlockState &oldState, bool movedByPiston) {
-  aquatic_sim::waterOnPlaceWithBubbleT(world, pos, state, oldState,
-                                       movedByPiston);
-}
-
-void waterNeighborChangedWithBubble(World &world, Pos pos,
-                                    const BlockState &state,
-                                    const BlockRef &source,
-                                    bool movedByPiston) {
-  aquatic_sim::waterNeighborChangedWithBubbleT(world, pos, state, source,
-                                               movedByPiston);
-}
-
-BlockState waterUpdateShapeWithBubble(World &world, Pos pos,
-                                      const BlockState &state,
-                                      Direction direction, Pos neighborPos,
-                                      const BlockState &neighbor) {
-  return aquatic_sim::waterUpdateShapeWithBubbleT(world, pos, state, direction,
-                                                  neighborPos, neighbor);
-}
-
-void waterTickWithBubble(World &world, Pos pos, const BlockState &state,
-                         Random &) {
-  aquatic_sim::waterTickWithBubbleT(world, pos, state);
-}
-
 bool toolHasEnchantmentTag(const ItemStack &tool, std::string_view tag) {
   const auto *ench = tool.components
                          ? tool.components->get<ComponentId::Enchantments>()
@@ -2181,17 +2147,6 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
       {&Blocks::WATER_CAULDRON,
        [](Block &, BlockBehaviours &beh) {
          beh.tick = &cauldronTick;
-       }},
-      {&Blocks::BUBBLE_COLUMN,
-       [](Block &, BlockBehaviours &beh) {
-         beh.updateShape = &bubbleColumnUpdateShape;
-       }},
-      {&Blocks::WATER,
-       [](Block &, BlockBehaviours &beh) {
-         beh.onPlace = &waterOnPlaceWithBubble;
-         beh.neighborChanged = &waterNeighborChangedWithBubble;
-         beh.updateShape = &waterUpdateShapeWithBubble;
-         beh.tick = &waterTickWithBubble;
        }},
       {&Blocks::SNOW,
        [](Block &, BlockBehaviours &beh) {

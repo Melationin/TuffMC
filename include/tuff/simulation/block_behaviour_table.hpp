@@ -3,6 +3,7 @@
 // 将核心方块模拟回调按 `Block::index()` 存储在宿主侧平铺表中，明确区分
 // `Unavailable`（未接入支持）、`NoOverride`（已支持且使用原版无覆写默认行为）
 // 与 `Implemented`（已实现自定义行为回调）。
+#include "tuff/simulation/block_dispatch.hpp"
 #include "tuff/core/pos.hpp"
 #include "tuff/world/block/block.hpp"
 
@@ -229,20 +230,15 @@ public:
       bool movedByPiston,
       UnavailableBehaviourPolicy policy = UnavailableBehaviourPolicy::Throw) const {
     const auto &entry = resolveForDispatch(state.block(), policy);
-    if (entry.support == BehaviourSupport::Implemented &&
-        entry.onPlace != nullptr) {
-      entry.onPlace(world, pos, state, oldState, movedByPiston);
-    }
+    sim::BlockDispatch{entry, world}.onPlace(pos, state, oldState, movedByPiston);
   }
 
   void affectNeighborsAfterRemoval(
       W &world, Pos pos, const BlockState &state, bool movedByPiston,
       UnavailableBehaviourPolicy policy = UnavailableBehaviourPolicy::Throw) const {
     const auto &entry = resolveForDispatch(state.block(), policy);
-    if (entry.support == BehaviourSupport::Implemented &&
-        entry.affectNeighborsAfterRemoval != nullptr) {
-      entry.affectNeighborsAfterRemoval(world, pos, state, movedByPiston);
-    }
+    sim::BlockDispatch{entry, world}.affectNeighborsAfterRemoval(
+        pos, state, movedByPiston);
   }
 
   void neighborChanged(
@@ -250,10 +246,8 @@ public:
       bool movedByPiston,
       UnavailableBehaviourPolicy policy = UnavailableBehaviourPolicy::Throw) const {
     const auto &entry = resolveForDispatch(state.block(), policy);
-    if (entry.support == BehaviourSupport::Implemented &&
-        entry.neighborChanged != nullptr) {
-      entry.neighborChanged(world, pos, state, source, movedByPiston);
-    }
+    sim::BlockDispatch{entry, world}.neighborChanged(
+        pos, state, source, movedByPiston);
   }
 
   [[nodiscard]] BlockState updateShape(
@@ -261,69 +255,51 @@ public:
       Pos neighborPos, const BlockState &neighbor,
       UnavailableBehaviourPolicy policy = UnavailableBehaviourPolicy::Throw) const {
     const auto &entry = resolveForDispatch(state.block(), policy);
-    if (entry.support == BehaviourSupport::Implemented &&
-        entry.updateShape != nullptr) {
-      return entry.updateShape(world, pos, state, direction, neighborPos,
-                               neighbor);
-    }
-    return state;
+    return sim::BlockDispatch{entry, world}.updateShape(
+        pos, state, direction, neighborPos, neighbor);
   }
 
   void updateIndirectNeighbourShapes(
       W &world, Pos pos, const BlockState &state, int flags, int limit,
       UnavailableBehaviourPolicy policy = UnavailableBehaviourPolicy::Throw) const {
     const auto &entry = resolveForDispatch(state.block(), policy);
-    if (entry.support == BehaviourSupport::Implemented &&
-        entry.updateIndirectNeighbourShapes != nullptr) {
-      entry.updateIndirectNeighbourShapes(world, pos, state, flags, limit);
-    }
+    sim::BlockDispatch{entry, world}.updateIndirectNeighbourShapes(
+        pos, state, flags, limit);
   }
 
   void tick(
       W &world, Pos pos, const BlockState &state,
       UnavailableBehaviourPolicy policy = UnavailableBehaviourPolicy::Throw) const {
     const auto &entry = resolveForDispatch(state.block(), policy);
-    if (entry.support == BehaviourSupport::Implemented && entry.tick != nullptr) {
-      entry.tick(world, pos, state);
-    }
+    sim::BlockDispatch{entry, world}.tick(pos, state);
   }
 
   [[nodiscard]] bool triggerEvent(
       W &world, Pos pos, const BlockState &state, int type, int data,
       UnavailableBehaviourPolicy policy = UnavailableBehaviourPolicy::Throw) const {
     const auto &entry = resolveForDispatch(state.block(), policy);
-    return entry.support == BehaviourSupport::Implemented &&
-           entry.triggerEvent != nullptr &&
-           entry.triggerEvent(world, pos, state, type, data);
+    return sim::BlockDispatch{entry, world}.triggerEvent(pos, state, type, data);
   }
 
   [[nodiscard]] bool isSignalSource(
       const W &world, const BlockState &state,
       UnavailableBehaviourPolicy policy = UnavailableBehaviourPolicy::Throw) const {
     const auto &entry = resolveForDispatch(state.block(), policy);
-    return entry.support == BehaviourSupport::Implemented &&
-           entry.isSignalSource != nullptr &&
-           entry.isSignalSource(world, state);
+    return sim::BlockDispatch{entry, world}.isSignalSource(state);
   }
 
   [[nodiscard]] int getSignal(
       const W &world, Pos pos, const BlockState &state, Direction direction,
       UnavailableBehaviourPolicy policy = UnavailableBehaviourPolicy::Throw) const {
     const auto &entry = resolveForDispatch(state.block(), policy);
-    return (entry.support == BehaviourSupport::Implemented &&
-            entry.getSignal != nullptr)
-               ? entry.getSignal(world, pos, state, direction)
-               : 0;
+    return sim::BlockDispatch{entry, world}.getSignal(pos, state, direction);
   }
 
   [[nodiscard]] int getDirectSignal(
       const W &world, Pos pos, const BlockState &state, Direction direction,
       UnavailableBehaviourPolicy policy = UnavailableBehaviourPolicy::Throw) const {
     const auto &entry = resolveForDispatch(state.block(), policy);
-    return (entry.support == BehaviourSupport::Implemented &&
-            entry.getDirectSignal != nullptr)
-               ? entry.getDirectSignal(world, pos, state, direction)
-               : 0;
+    return sim::BlockDispatch{entry, world}.getDirectSignal(pos, state, direction);
   }
 
   [[nodiscard]] bool hasAnalogOutputSignal(const Block &block) const noexcept {
@@ -336,10 +312,8 @@ public:
       W &world, Pos pos, const BlockState &state, Direction direction,
       UnavailableBehaviourPolicy policy = UnavailableBehaviourPolicy::Throw) const {
     const auto &entry = resolveForDispatch(state.block(), policy);
-    return (entry.support == BehaviourSupport::Implemented &&
-            entry.getAnalogOutputSignal != nullptr)
-               ? entry.getAnalogOutputSignal(world, pos, state, direction)
-               : 0;
+    return sim::BlockDispatch{entry, world}.getAnalogOutputSignal(
+        pos, state, direction);
   }
 
 private:

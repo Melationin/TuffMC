@@ -1,3 +1,4 @@
+#include "tuff/simulation/block_dispatch.hpp"
 #include "tuff/world/entity/vehicle/minecart.hpp"
 #include "world/block/redstone/internal.hpp"
 #include "world/gameplay_bindings.hpp"
@@ -321,30 +322,25 @@ void bindRedstoneBehaviours(Block &block) {
 } // namespace detail
 
 bool Block::isSignalSource(const World &world, const BlockState &state) const {
-  return signalBehaviours_.isSignalSource &&
-         signalBehaviours_.isSignalSource(world, state);
+  return sim::BlockDispatch{signalBehaviours_, world}.isSignalSource(state);
 }
 
 int Block::getSignal(const World &world, Pos pos, const BlockState &state,
                      Direction direction) const {
-  return signalBehaviours_.getSignal
-             ? signalBehaviours_.getSignal(world, pos, state, direction)
-             : 0;
+  return sim::BlockDispatch{signalBehaviours_, world}.getSignal(
+      pos, state, direction);
 }
 
 int Block::getDirectSignal(const World &world, Pos pos, const BlockState &state,
                            Direction direction) const {
-  return signalBehaviours_.getDirectSignal
-             ? signalBehaviours_.getDirectSignal(world, pos, state, direction)
-             : 0;
+  return sim::BlockDispatch{signalBehaviours_, world}.getDirectSignal(
+      pos, state, direction);
 }
 
 int Block::getAnalogOutputSignal(World &world, Pos pos, const BlockState &state,
                                  Direction direction) const {
-  return signalBehaviours_.getAnalogOutputSignal
-             ? signalBehaviours_.getAnalogOutputSignal(world, pos, state,
-                                                       direction)
-             : 0;
+  return sim::BlockDispatch{signalBehaviours_, world}.getAnalogOutputSignal(
+      pos, state, direction);
 }
 
 bool isDiodeBlock(const BlockState &state) {

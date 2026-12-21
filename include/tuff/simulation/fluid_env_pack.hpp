@@ -4,7 +4,7 @@
 // 滴水叶/蛙卵、滴水石锥与紫水晶簇等 B3 方块及其相关环境方块注册到
 // `BlockBehaviourTable<W>`。
 #include "tuff/simulation/block_behaviour_table.hpp"
-#include "tuff/simulation/blocks/aquatic_core.hpp"
+#include "tuff/simulation/blocks/liquid_callbacks.hpp"
 #include "tuff/simulation/blocks/dripstone_core.hpp"
 #include "tuff/simulation/blocks/fire_core.hpp"
 #include "tuff/world/block/block.hpp"
@@ -42,27 +42,10 @@ inline void registerLiquidBlocks(
     BehaviourRegistrationMode mode = BehaviourRegistrationMode::AllowOverride) {
   detail::registerStaticIfUnavailable(table, Blocks::AIR);
 
-  // 1. 流体方块（WATER 含气泡柱调度，LAVA 为通用流体逻辑）
-  {
-    auto beh = detail::existingOrEmpty(table, Blocks::WATER, mode);
-    beh.onPlace = &aquatic_sim::waterOnPlaceWithBubbleT<W>;
-    beh.neighborChanged = &aquatic_sim::waterNeighborChangedWithBubbleT<W>;
-    beh.updateShape = &aquatic_sim::waterUpdateShapeWithBubbleT<W>;
-    beh.tick = &aquatic_sim::waterTickWithBubbleT<W>;
-    table.registerBlock(Blocks::WATER, beh, mode);
-  }
-  {
-    auto beh = detail::existingOrEmpty(table, Blocks::LAVA, mode);
-    beh.onPlace = &aquatic_sim::liquidOnPlaceHookT<W>;
-    beh.neighborChanged = &aquatic_sim::liquidNeighborChangedHookT<W>;
-    beh.updateShape = &aquatic_sim::liquidUpdateShapeHookT<W>;
-    table.registerBlock(Blocks::LAVA, beh, mode);
-  }
-  {
-    auto beh = detail::existingOrEmpty(table, Blocks::BUBBLE_COLUMN, mode);
-    beh.updateShape = &aquatic_sim::bubbleColumnUpdateShapeT<W>;
-    beh.tick = &aquatic_sim::bubbleColumnTickT<W>;
-    table.registerBlock(Blocks::BUBBLE_COLUMN, beh, mode);
+  for (const Block *block : {&Blocks::WATER, &Blocks::LAVA, &Blocks::BUBBLE_COLUMN}) {
+    auto entry = detail::existingOrEmpty(table, *block, mode);
+    aquatic_sim::bindLiquidCallbacks<W>(*block, entry);
+    table.registerBlock(*block, entry, mode);
   }
 }
 

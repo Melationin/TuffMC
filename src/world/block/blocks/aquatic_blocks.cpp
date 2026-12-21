@@ -5,7 +5,7 @@
 #include "world/block/blocks/block_families_internal.hpp"
 #include "world/block/blocks/fluid_env_world_traits.hpp"
 #include "tuff/core/shapes.hpp"
-#include "tuff/simulation/blocks/aquatic_core.hpp"
+#include "tuff/simulation/blocks/liquid_callbacks.hpp"
 #include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/entity/mob/monster.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
@@ -19,25 +19,6 @@
 
 namespace tuff {
 namespace {
-
-// ---- LiquidBlock hooks ----
-void liquidOnPlaceHook(World &world, Pos p, const BlockState &state,
-                       const BlockState &oldState, bool movedByPiston) {
-  aquatic_sim::liquidOnPlaceHookT(world, p, state, oldState, movedByPiston);
-}
-
-void liquidNeighborChangedHook(World &world, Pos p, const BlockState &state,
-                               const BlockRef &source, bool movedByPiston) {
-  aquatic_sim::liquidNeighborChangedHookT(world, p, state, source,
-                                          movedByPiston);
-}
-
-BlockState liquidUpdateShapeHook(World &world, Pos p, const BlockState &state,
-                                 Direction dir, Pos neighborPos,
-                                 const BlockState &neighbor) {
-  return aquatic_sim::liquidUpdateShapeHookT(world, p, state, dir, neighborPos,
-                                             neighbor);
-}
 
 // ---- FrostedIceBlock ----
 void frostedIceOnPlace(World &world, Pos p, const BlockState &state,
@@ -172,12 +153,6 @@ BlockState coralPlantTypeUpdateShape(World &world, Pos pos,
                                      const BlockState &neighbor) {
   return aquatic_sim::coralPlantTypeUpdateShapeT(world, pos, state, direction,
                                                  neighborPos, neighbor);
-}
-
-// ---- BubbleColumnBlock ----
-void bubbleColumnTick(World &world, Pos pos, const BlockState &state,
-                      Random &) {
-  aquatic_sim::bubbleColumnTickT(world, pos, state);
 }
 
 // ---- BigDripleaf / BigDripleafStem / SmallDripleaf ----
@@ -626,10 +601,6 @@ void bindAquaticBlockBehaviours(Block &block, BlockBehaviours &b) {
          beh.tick = &frostedIceTick;
          beh.neighborChanged = &frostedIceNeighborChanged;
        }},
-      {&Blocks::BUBBLE_COLUMN,
-       [](Block &, BlockBehaviours &beh) {
-         beh.tick = &bubbleColumnTick;
-       }},
       {&Blocks::BIG_DRIPLEAF,
        [](Block &, BlockBehaviours &beh) {
          beh.tick = &bigDripleafTick;
@@ -660,13 +631,8 @@ void bindAquaticBlockBehaviours(Block &block, BlockBehaviours &b) {
   });
   static const auto kMap =
       buildBinderMap(std::span<const BlockBehavioursEntry>(kEntries));
-  if (!bindFromMap(kMap, block, b)) {
-    if (block.isLiquid()) {
-      b.onPlace = &liquidOnPlaceHook;
-      b.neighborChanged = &liquidNeighborChangedHook;
-      b.updateShape = &liquidUpdateShapeHook;
-    }
-  }
+  if (!bindFromMap(kMap, block, b))
+    aquatic_sim::bindLiquidCallbacks<World, Random &>(block, b);
 
   if (isCoralBlockBlock(block)) {
     b.tick = &coralBlockTick;
