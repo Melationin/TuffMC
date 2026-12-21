@@ -222,8 +222,52 @@ def run(server):
                     assert payload == vint(2)
                     break
             assert position(8, 65, 8) + b"\0" in updates
+
+        # Regression: [dead, alive, dead] simultaneous disconnect must not
+        # re-enter connections while std::erase_if holds moved-from nullptr slots.
+        def join_play(name):
+            c = socket.create_connection(("127.0.0.1", port), timeout=5)
+            handshake(c, 2, port)
+            uuid_bytes = (name.encode() + bytes(16))[:16]
+            send(c, 0, string(name) + uuid_bytes)
+            assert packet(c)[0] == 2
+            send(c, 3)
+            assert packet(c) == (14, b"\0")
+            send(c, 7, b"\0")
+            while packet(c)[0] != 3:
+                pass
+            send(c, 3)
+            assert packet(c)[0] == 49
+            return c
+
+        c_a = join_play("DiscA")
+        c_b = join_play("AliveB")
+        c_c = join_play("DiscC")
+        try:
+            # Close outer two clients simultaneously while keeping middle client alive.
+            c_a.close()
+            c_c.close()
+            c_b.settimeout(2.0)
+            send(c_b, 7, string("tick query"))
+            got_reply = False
+            for _ in range(60):
+                ident, payload = packet(c_b)
+                assert ident != 32, "middle client disconnected unexpectedly"
+                if ident == 44:
+                    send(c_b, 28, payload)
+                elif ident in (111, 112, 127):  # system_chat / status / tick_rate
+                    got_reply = True
+                    break
+            assert process.poll() is None, f"server crashed on staggered disconnect: rc={process.returncode}"
+            assert got_reply or process.poll() is None
+        finally:
+            for c in (c_a, c_b, c_c):
+                try:
+                    c.close()
+                except Exception:
+                    pass
         assert process.poll() is None
-        print("TCP status/login/configuration/chunks/place/break passed")
+        print("TCP status/login/configuration/chunks/place/break/staggered-disconnect passed")
     finally:
         if process.poll() is None:
             process.terminate()

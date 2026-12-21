@@ -1,4 +1,8 @@
 #include "tuff/core/allocator.hpp"
+#include <cstdlib>
+#if defined(TUFF_USE_JEMALLOC) && !defined(_WIN32)
+#include <sys/types.h>
+#endif
 #ifdef TUFF_COUNT_ALLOCATIONS
 #include <atomic>
 namespace {
@@ -9,6 +13,41 @@ tuff::memory::AllocationCounts tuff::memory::allocationCounts() noexcept {
           requestedBytes.load(std::memory_order_relaxed)};
 }
 #endif
+
+void tuff::memory::configureServerAllocator(std::int64_t dirtyDecayMs,
+                                            std::int64_t muzzyDecayMs) noexcept {
+#if defined(TUFF_USE_JEMALLOC) && !defined(_WIN32)
+  // Respect explicit operator tuning via jemalloc environment variables.
+  if (std::getenv("MALLOC_CONF") != nullptr ||
+      std::getenv("JE_MALLOC_CONF") != nullptr) {
+    return;
+  }
+  if (dirtyDecayMs >= -1) {
+    ssize_t decay = static_cast<ssize_t>(dirtyDecayMs);
+    (void)je_mallctl("arenas.dirty_decay_ms", nullptr, nullptr, &decay,
+                     sizeof(decay));
+#ifdef MALLCTL_ARENAS_ALL
+    (void)je_mallctl("arena.4096.dirty_decay_ms", nullptr, nullptr, &decay,
+                     sizeof(decay));
+#endif
+  }
+  if (muzzyDecayMs >= -1) {
+    ssize_t decay = static_cast<ssize_t>(muzzyDecayMs);
+    (void)je_mallctl("arenas.muzzy_decay_ms", nullptr, nullptr, &decay,
+                     sizeof(decay));
+#ifdef MALLCTL_ARENAS_ALL
+    (void)je_mallctl("arena.4096.muzzy_decay_ms", nullptr, nullptr, &decay,
+                     sizeof(decay));
+#endif
+  }
+  bool enableBg = true;
+  (void)je_mallctl("background_thread", nullptr, nullptr, &enableBg,
+                   sizeof(enableBg));
+#else
+  (void)dirtyDecayMs;
+  (void)muzzyDecayMs;
+#endif
+}
 
 namespace {
 void *checked(std::size_t n, std::size_t a = alignof(std::max_align_t)) {

@@ -2,6 +2,7 @@
 // 内存分配抽象层：为 `src/allocator.cpp` 中重载的全局 `operator new`/`delete`
 // 提供统一的底层分配开关（支持 `jemalloc` 与系统分配器切换，以及可选的分配计数插桩）。
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <new>
 #ifdef TUFF_USE_JEMALLOC
@@ -31,6 +32,12 @@ inline constexpr const char *backend() noexcept {
   return "system";
 #endif
 }
+// 为长生命周期多线程服务端进程配置底层分配器的后台页回收策略：
+// 启用 jemalloc background_thread 并缩短 dirty/muzzy decay（默认 2000ms），
+// 避免休眠工作线程所属 arena 的已释放脏页在区块卸载后长期滞留 VmRSS；
+// 若用户已显式设置 MALLOC_CONF / JE_MALLOC_CONF 则不覆盖。
+void configureServerAllocator(std::int64_t dirtyDecayMs = 2000,
+                              std::int64_t muzzyDecayMs = 2000) noexcept;
 // 统一底层对齐分配入口：保证至少 1 字节分配与指针级对齐，并屏蔽
 // `jemalloc`、Windows CRT（`_aligned_malloc`）与 POSIX（`posix_memalign`）的接口差异。
 inline void *

@@ -28,6 +28,7 @@
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/chunk/litematic.hpp"
 #include "tuff/world/chunk/region.hpp"
+#include "tuff/core/allocator.hpp"
 #include "tuff/core/asset_locator.hpp"
 #include "tuff/network/session.hpp"
 #include "tuff/network/tick_pacing.hpp"
@@ -1482,6 +1483,7 @@ public:
 } // namespace
 int runServer(int argc, char **argv) {
   try {
+    tuff::memory::configureServerAllocator();
     const auto serverStartTime = std::chrono::steady_clock::now();
     const auto dialectResult = tuff::server::cli::classifyCliDialect(argc, argv);
     if (!dialectResult.ok) {
@@ -3011,10 +3013,10 @@ int runServer(int argc, char **argv) {
       std::vector<std::shared_ptr<Connection>> &list;
       decltype(detachConnection) &detach;
       ~ConnectionsDetachGuard() {
-        for (auto &c : list)
+        auto remaining = std::exchange(list, {});
+        for (auto &c : remaining)
           if (c)
             detach(*c);
-        list.clear();
       }
     } connectionsGuard{connections, detachConnection};
     const auto flushConnection = [&](const std::shared_ptr<Connection> &c) {
@@ -5791,15 +5793,24 @@ int runServer(int argc, char **argv) {
           if (isConnectionActive(*c))
             flushConnection(c);
       }
+      // Two-phase removal: never invoke detachConnection() inside std::erase_if(),
+      // because detachFromWorld() fires world observers (e.g. entityRemovedObserver)
+      // that iterate `connections` while std::remove_if has left moved-from nullptr
+      // slots in the vector.
+      std::vector<std::shared_ptr<Connection>> toDetach;
       std::erase_if(connections, [&](const auto &c) {
+        if (!c)
+          return true;
         const bool remove =
             c->transport->dead.load(std::memory_order_acquire) ||
             (c->transport->closing.load(std::memory_order_acquire) &&
              c->transport->flushed.load(std::memory_order_acquire));
         if (remove)
-          detachConnection(*c);
+          toDetach.push_back(c);
         return remove;
       });
+      for (auto &c : toDetach)
+        detachConnection(*c);
       auto now = std::chrono::steady_clock::now();
       const auto syncTickState = [&]() {
         const bool stateChanged = tickRate.stateRevision() != tickStateRevision;
@@ -6114,10 +6125,12 @@ int runServer(int argc, char **argv) {
         }
       }
     }
-    for (auto &c : connections)
-      if (c)
-        detachConnection(*c);
-    connections.clear();
+    {
+      auto remaining = std::exchange(connections, {});
+      for (auto &c : remaining)
+        if (c)
+          detachConnection(*c);
+    }
     retryPendingDisconnectSaves();
     if (worldSet && !readOnlyMode) {
       if (!prewarmTickets.empty() && primaryTicketedLevel &&
