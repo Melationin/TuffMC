@@ -1535,3 +1535,11 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - `tests/standalone_transfers_test.cpp` 断言稀疏来源拒收与重试、多个槽位合并后的余量和通知。`tests/block_entity_registry_tests.cpp` 断言负坐标边界的实体重建、重复确保和缺失区块。WSL2 GCC 13 Release -O1，完整 CTest 194/194，独立模拟 21/21，移除两种世界实现的内核 11/11。
 - GCC 13.3 -O3、jemalloc、逻辑 CPU 2 和 6，各 10 轮随机顺序配对。相对 `aac61ff`，网格堵塞漏斗耗时中位变化 -28.92% / -28.34%，活跃漏斗 -3.22% / -4.17%，完整 World 批量方块实体生命周期 -4.26% / -7.08%。相对解耦前 `1f604ef`，三项分别为 -20.72% / -20.21%、+1.65% / +0.27%、-0.53% / -0.14%。后两项的 95% 重采样区间均跨零。
 - 800×800 世吞两种宿主各 6 轮 1000 刻，未见稳定回退，各自 4 个指纹与解耦前一致。完整 World 的休眠漏斗另测每核 14 轮，相对解耦前 +1.48% / +1.41%，仅 CPU 2 区间不跨零。相对本次修复前两核方向不同，额外 256 个休眠刻的 Callgrind 指令数相同。未跑真实 Java 服务端差分，计时未覆盖光照、网络和存档。
+
+### 2026-12-22 · P1 活塞和方块行为注册
+
+- `dfcd754` 对照 Java 26.1 的 PistonBaseBlock、PistonHeadBlock、PistonMovingBlockEntity、PistonStructureResolver、BaseRailBlock、DetectorRailBlock、RedStoneWireBlock、红石火把、二极管、按钮和压力板的事件、计划刻与信号回调。保持 Tick Loop 由各宿主安排，未改阶段顺序。
+- `simulation/piston_core.hpp` 和 `grid_entities.hpp` 共享独立移动记录。新增按记录推进和实体适配接口，完成及提前移除前保存落位参数，恢复嵌套移动与异常后的碰撞方向。保留宿主处理边界、声音、掉落和游戏事件。普通方块读取元数据，扩展状态保留 hardness 和 has_block_entity 的字符串覆盖。
+- 新增 `simulation/blocks/{piston,rail}_callbacks.hpp`、`simulation/redstone/circuit_callbacks.hpp`。由 `world_eater_pack.hpp`、`redstone_full_pack.hpp` 和原生 `block/blocks`、`block/entity/piston.cpp`、`block/rail.cpp`、`block/redstone/signal.cpp` 共用绑定。移除 `level/internal.hpp` 的重复判断。保留原生矿车模拟量、玩家交互及其余方块族专属绑定。接口说明见 `docs/simulation.md`。
+- CMake 新增 `standalone_piston_test.cpp`，扩展 `standalone_redstone_full_test.cpp`。WSL2 GCC 13 Release -O1，完整 CTest 195/195，独立模拟 22/22，物理移除两种世界、网格实体、原生实体基类和原生方块实体目录的内核 12/12。四个内核头文件独立语法编译通过。新增稀疏宿主测试翻译单元启用 ASan/UBSan 后通过，链接库为常规构建。未做真实 Java 服务端差分。
+- GCC 13.3 -O3、jemalloc，800×800 世吞与 `b08c34c` 比较。初版网格复测慢 4.60% 和 6.05%，省掉原版状态的两次字符串查找后，最终两核各 8 轮配对变化 −0.20% / −0.14%，完整 World 8 轮 −5.67%。95% 重采样区间均跨零，不能断言提速。两种宿主各自在第 250、500、750、1000 刻的指纹与基线一致，未含光照、网络及持久化。
