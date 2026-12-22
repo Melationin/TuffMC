@@ -1550,3 +1550,10 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - `include/tuff/simulation/entity_motion.hpp` 共用移动状态更新，新增 `entity_queries.hpp` 提供按区段、标志、多类型筛选和扫掠与重叠查询。回调后重新读取活动位与类型位图，规避回调插入新类型使指针失效。接入 `grid_entities.hpp`、`fixed_grid_world.hpp`、`src/world/entity/{entity_base.cpp,internal.hpp,world_entities.cpp}`，更新 `docs/simulation.md`。
 - `tests/standalone_entity_spatial_test.cpp` 和 `tests/standalone_simple_entities_test.cpp` 验证跨字插入与移除、提前终止、碰撞边界、移动回调顺序和稀疏宿主。WSL2 GCC 13 Release -O1，完整 CTest 195/195，独立模拟 22/22，移除两种世界实现、网格实体与原生实体基类的内核 12/12。两个内核头独立语法编译通过。两个测试翻译单元启用 ASan/UBSan 后通过，链接库为普通构建。
 - 相对 `af8e56f`，GCC 13.3 -O3、jemalloc，800×800 世吞每组 8 对 1000 刻，完整 World 耗时配对中位变化 +0.26%（95% 重采样区间 −2.12% 至 +5.62%），网格 −8.34%（−9.76% 至 +1.37%）。两组区间均跨零。两宿主各自在 250、500、750、1000 刻的指纹与基线一致。未含光照、存档、网络或真实 Java 服务端差分。
+
+### 2026-12-22 · 实体移动后的空间索引同步
+
+- `aa47124` 对照 Java 26.1 的 Entity.setPosRaw 和 PersistentEntitySectionManager.Callback.onMove/updateStatus。在 `include/tuff/simulation/entity_tracking.hpp` 共享同区段刷新与跨区段迁移。槽位失效时先校验实体身份，在原区段重新找回索引，不覆盖其他实体。目标区段沿用宿主的可见性。
+- `src/world/entity/entity_base.cpp`、`entity_section_manager.cpp`、`include/tuff/simulation/fixed_grid_world.hpp` 和独立稀疏宿主接入，网格复用未配置区块默认 Ticking 的行为。说明见 `docs/simulation.md`。区块计数、刻名单、区段变化通知与 Tick Loop 仍由宿主管理。实体基类、推挤及计分板规则仍依赖完整世界。
+- `tests/standalone_simple_entities_test.cpp` 验证同区段移动、失效槽位、遍历中迁入隐藏区块、跨负坐标区段、空区段回收、顺序和类型计数。WSL2 GCC 13 Release -O1，完整 CTest 195/195，独立模拟 22/22，去掉两种世界实现和原生实体基类的内核 12/12。新头独立语法编译通过，独立宿主测试翻译单元启用 ASan/UBSan 后通过，链接库为普通构建。
+- 两轮累计相对 `af8e56f`，GCC 13.3 -O3、jemalloc、逻辑 CPU 2，800×800 世吞每组 8 对 1000 刻。完整 World 耗时配对中位变化 −0.45%（95% 重采样区间 −6.10% 至 +0.88%），网格 −3.56%（−5.56% 至 −2.29%）。两宿主各自的四个指纹与基线一致。未测光照、网络、存档和真实 Java 服务端差分，结论仅限本场景。
