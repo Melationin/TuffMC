@@ -18,7 +18,7 @@ cmake --build build-kernels --config Release --parallel
 ctest --test-dir build-kernels -C Release --output-on-failure
 ```
 
-只构建内核时运行 9 项测试。改用 `-DTUFF_SIMULATION_ONLY=ON` 并另设构建目录，会加入固定网格的 10 项测试。两个选项同时启用时，以 `TUFF_KERNELS_ONLY` 为准。
+只构建内核时运行 11 项测试。改用 `-DTUFF_SIMULATION_ONLY=ON` 并另设构建目录，会加入固定网格的 10 项测试。两个选项同时启用时，以 `TUFF_KERNELS_ONLY` 为准。
 
 ## 自定义宿主从哪里开始
 
@@ -31,6 +31,7 @@ ctest --test-dir build-kernels -C Release --output-on-failure
 | TNT、物品、下落方块 | `stepPrimedTnt`、`stepItemEntity`、`stepFallingBlock` | 对应的步进钩子，包含移动、落地或爆炸等副作用 |
 | 流体 | `fluid_env_sim::registerLiquidBlocks`、`fluid_sim::fluidTickT` | 读写方块、安排计划刻、随机源。可选提供流体规则、掉落与事件回调 |
 | 物品传输 | `sim::insertFromFace` | 单个 `ContainerInventory`、来源方向和物品栈。返回未放入的部分 |
+| 跨容器漏斗 | `sim::tickInventoryHopper` | 容器位置查询、状态、冷却记录和变更通知 |
 | 酿造 | `sim::tickBrewingStand` | 槽位、进度、燃料判定、状态写回、余物及事件回调 |
 | 方块实体 | `sim::BlockEntityTicker<Level, Entity>`、`sim::tickBlockEntity` | 实体所有权、存活标记和位置可刻性。调度器仅持有弱引用 |
 | 方块行为 | `BlockBehaviourTable<Level>`、`sim::BlockDispatch` | 按宿主类型注册回调。缺少行为时默认抛错，可显式登记无覆写方块 |
@@ -39,7 +40,29 @@ ctest --test-dir build-kernels -C Release --output-on-failure
 
 [计划刻与事件](../include/tuff/simulation/scheduled_dispatch.hpp) 在执行前重新读取当前位置。已经替换的方块、源与流动态不匹配的流体不会被执行。方块更新仍分别派发放置、移除、邻居变更、形状、间接形状、计划刻和事件。水、岩浆与气泡柱共用[同一组回调绑定](../include/tuff/simulation/blocks/liquid_callbacks.hpp)。其他方块族可按需接入各自的注册包。完整世界保留含玩家、物品使用、战利品和原生方块实体的绑定。
 
-单槽操作与侧面传输不要求世界对象。跨容器查询、漏斗冷却和监听器仍由宿主适配。酿造内核使用内置的 26.1 配方与药水数据，燃料标签由宿主决定。完整游戏中的药水效果应用仍依赖生物和游戏服务。
+### 方块行为注册
+
+完整方块和外部行为表共用 [BlockUpdateCallbacks 和 BlockSignalCallbacks](../include/tuff/simulation/block_callbacks.hpp)，分别提供七个更新回调和四个信号查询。原生计划刻携带 `Random &`，独立表允许宿主管理随机源。回调字段由公共基类提供，新代码应先默认构造记录，再按字段赋值。
+
+- [红石核心绑定](../include/tuff/simulation/redstone_core_pack.hpp) 同时处理红石块、红石灯和观察者的更新及信号。[属性输出绑定](../include/tuff/simulation/redstone/state_output.hpp) 处理炼药锅、堆肥桶、蛋糕、蜂巢、重生锚、铜灯等比较器输出。空炼药锅仍有输出回调，返回值为零。
+- 注册包用 `callbacksForRegistration(block, mode)` 取得待编辑副本。在 `AllowOverride` 下，仅覆盖本次赋值的槽位。直接调用 `registerBlock` 仍会替换整条记录。`Strict` 模式拒绝重复注册已实现的行为。
+- 原生方块保留内嵌表，其他宿主可使用独立表。两者共用回调定义和分发规则。部分方块族仍各自选择回调，玩家交互、战利品等原生绑定需要完整游戏服务。
+
+### 方块实体生命周期
+
+[生命周期函数](../include/tuff/simulation/block_entity_lifecycle.hpp) 接受宿主提供的类型描述、实体句柄和位置表。[最小宿主测试](../tests/standalone_lifecycle_test.cpp) 演示了两种实体类型和独立的 Tick 队列。
+
+- 加载时先调用 `onLoaded`，随后发布实体、注册 Tick 并调用 `onAttach`。正常放置还会发出变更通知。同类型替换保留可重新绑定的专用 Tick 槽位。已移除实体的通用 Tick 会失效。
+- 显式移除先从位置表移除，再调用 `onDetach` 并注销 Tick。方块替换先注销 Tick，再执行原方块移除副作用。批量卸载分两遍，所有实体都已标记移除并完成 Tick 注销后才开始调用 `onDetach`。
+- 宿主决定哪些实体需要自动创建、何时能读取方块、如何分配和清理 Tick 槽位。完整服务端的类型描述、存档、菜单和特定方块实体回调仍在原生层。
+
+### 跨容器传输
+
+[容器宿主示例](../tests/standalone_transfers_test.cpp) 通过 `sim::tickInventoryHopper(host, state, hopper, now)` 推进一刻。默认[适配器](../include/tuff/simulation/containers/inventory_transfers.hpp) 使用 `isLoaded`、`getBlock`、`containerAt`、`containerSharedAt` 和 `setContainerChanged`。容器记录持有 `ContainerInventory`、坐标、移除标记及漏斗状态。需要重置烧炼进度等副作用时，宿主可以提供 `setContainerSlotInternal`。
+
+内核先推送，再重新查找上方容器并吸取。支持双箱顺序、按面筛选、空漏斗接收时的 7 或 8 刻冷却、自定义长冷却及失败回滚。接收方在变更通知中被移除后，已经完成的传输仍会通知来源，随后停止扫描。宿主应在回调期间保留实体的有效句柄。单槽操作与按面插入也可单独调用。
+
+容器专用入口只处理已解析的方块容器。需要堆肥桶、地面物品或实体容器时，使用 `hopperPushItemsTickT` 并提供对应宿主能力。完整服务端还负责战利品解包和休眠监听器。酿造内核使用内置的 26.1 配方与药水数据，燃料标签由宿主决定。完整游戏中的药水效果应用仍依赖生物和游戏服务。
 
 ## 固定网格示例
 

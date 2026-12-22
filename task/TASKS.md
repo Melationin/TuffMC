@@ -1520,3 +1520,11 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - `59dfbcf` 增加 `TUFF_KERNELS_ONLY` 和 `simulation/containers/hopper_core.hpp` 的单容器按面插入，补齐 `falling_block_core.hpp` 的坐标依赖。独立测试覆盖按面插入、溢出及比较器信号，并按 `ServerExplosion` 与 `ExplosionDamageCalculator` 的规则测试爆炸射线、整块遮挡、物品抗性和目标快照。
 - 最终 Linux GCC 13 Release -O1，完整构建使用 jemalloc，CTest 192/192。系统分配器、无服务端资源时，含网格构建 19/19。另在源码副本移除两种世界实现、完整实体基类及原生方块实体，关闭编译缓存后从零构建内核，9/9 通过。14 个相关头文件逐一独立编译通过。Ninja 依赖未引用上述世界头文件，nm 检查四个静态库未发现两种世界或网格实体符号。旧注册与方块修改测试各有一个接受 `World&` 的回调，只使用前置声明。
 - 保留宿主的实体所有权、区块读写、动态形状、游戏事件、战利品与完整游戏行为。允许 RNG 序列不同。未跑 Java 服务端差分或性能基准。接口和构建方法见 `docs/simulation.md`。
+
+### 2026-12-22 · P0 方块回调、方块实体生命周期与漏斗传输
+
+- `8c57c0f` 在 `simulation/block_callbacks.hpp` 与 `world/block/block.hpp` 共用七个更新回调和四个信号回调。注册包经 `block_behaviour_table.hpp` 保留既有槽位。对照 26.1 `ObserverBlock.tick/updateShape`，在 `redstone_core_pack.hpp`、`redstone/state_output.hpp` 与 `src/world/block/redstone/signal.cpp` 共享红石核心和属性比较器绑定。`standalone_custom_host_test.cpp` 检查观察者脉冲、方向、附加随机源、叠加注册和零输出回调。
+- `86f8ddd` 参考 `LevelChunk.setBlockEntity/removeBlockEntity/clearAllBlockEntities`，将 `src/world/level/block_updates.cpp` 的加载、放置、状态更新、替换、Tick 注册和卸载顺序抽到 `simulation/block_entity_lifecycle.hpp`，保留现有宿主专用槽位和移除副作用顺序。`standalone_lifecycle_test.cpp` 使用自定义节点和类型描述，检查同类型替换、跨类型注销、弱引用失效、移除顺序和两阶段卸载。
+- `d4964ba` 对照 `HopperBlockEntity.tryMoveItems/tryTakeInItemFromSlot/tryMoveInItem` 和 `PotionBrewing`，在 `simulation/containers/hopper_core.hpp`、`inventory_transfers.hpp`、`fixed_grid_world.hpp` 与 `src/world/block/entity/container_world_traits.hpp` 共享跨容器推拉、双箱、冷却和通知。独立测试 `standalone_transfers_test.cpp` 在修复前复现接收漏斗被回调移除后继续扣减下一槽的问题。修复后验证来源通知、停止扫描、传输失败回滚、熔炉出料顺序和酿造台接受石头、拒收泥土。
+- 最终代码使用 Linux GCC 13 Release -O1，完整 CTest 194/194，独立模拟 21/21，删除两种世界实现及原生实体和方块实体后的纯内核 11/11。四个新头文件逐一独立编译通过。Ninja 依赖和 nm 检查未发现完整世界或网格实现依赖。新增生命周期、传输测试的翻译单元另以 ASan 和 UBSan 编译并运行通过，链接普通内核库。
+- 原生存储、类型注册、菜单、休眠监听、战利品和具体玩法回调仍由宿主提供。共享注册覆盖的方块族及容器专用入口限制见 `docs/simulation.md`。未跑 Java 服务端差分或性能基准。
