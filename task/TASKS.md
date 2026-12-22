@@ -1528,3 +1528,10 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - `d4964ba` 对照 `HopperBlockEntity.tryMoveItems/tryTakeInItemFromSlot/tryMoveInItem` 和 `PotionBrewing`，在 `simulation/containers/hopper_core.hpp`、`inventory_transfers.hpp`、`fixed_grid_world.hpp` 与 `src/world/block/entity/container_world_traits.hpp` 共享跨容器推拉、双箱、冷却和通知。独立测试 `standalone_transfers_test.cpp` 在修复前复现接收漏斗被回调移除后继续扣减下一槽的问题。修复后验证来源通知、停止扫描、传输失败回滚、熔炉出料顺序和酿造台接受石头、拒收泥土。
 - 最终代码使用 Linux GCC 13 Release -O1，完整 CTest 194/194，独立模拟 21/21，删除两种世界实现及原生实体和方块实体后的纯内核 11/11。四个新头文件逐一独立编译通过。Ninja 依赖和 nm 检查未发现完整世界或网格实现依赖。新增生命周期、传输测试的翻译单元另以 ASan 和 UBSan 编译并运行通过，链接普通内核库。
 - 原生存储、类型注册、菜单、休眠监听、战利品和具体玩法回调仍由宿主提供。共享注册覆盖的方块族及容器专用入口限制见 `docs/simulation.md`。未跑 Java 服务端差分或性能基准。
+
+### 2026-12-22 · P0 后漏斗与方块实体性能复核
+
+- `40ed6e4` 对照 Java 26.1 `HopperBlockEntity.tryTakeInItemFromSlot/addItem/tryMoveInItem` 和 `LevelChunk.addAndRegisterBlockEntity/setBlockEntity`。在 `include/tuff/simulation/containers/hopper_core.hpp` 跳过空来源槽并让目标槽共用剩余物品栈。在 `src/world/level/block_updates.cpp` 复用自动创建实体前已查到的区块，保留共享安装、回滚与通知顺序。说明见 `docs/simulation.md`。
+- `tests/standalone_transfers_test.cpp` 断言稀疏来源拒收与重试、多个槽位合并后的余量和通知。`tests/block_entity_registry_tests.cpp` 断言负坐标边界的实体重建、重复确保和缺失区块。WSL2 GCC 13 Release -O1，完整 CTest 194/194，独立模拟 21/21，移除两种世界实现的内核 11/11。
+- GCC 13.3 -O3、jemalloc、逻辑 CPU 2 和 6，各 10 轮随机顺序配对。相对 `aac61ff`，网格堵塞漏斗耗时中位变化 -28.92% / -28.34%，活跃漏斗 -3.22% / -4.17%，完整 World 批量方块实体生命周期 -4.26% / -7.08%。相对解耦前 `1f604ef`，三项分别为 -20.72% / -20.21%、+1.65% / +0.27%、-0.53% / -0.14%。后两项的 95% 重采样区间均跨零。
+- 800×800 世吞两种宿主各 6 轮 1000 刻，未见稳定回退，各自 4 个指纹与解耦前一致。完整 World 的休眠漏斗另测每核 14 轮，相对解耦前 +1.48% / +1.41%，仅 CPU 2 区间不跨零。相对本次修复前两核方向不同，额外 256 个休眠刻的 Callgrind 指令数相同。未跑真实 Java 服务端差分，计时未覆盖光照、网络和存档。
