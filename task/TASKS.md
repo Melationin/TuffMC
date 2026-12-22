@@ -1564,3 +1564,10 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - `src/world/entity/world_entities.cpp` 自行搜索区段、缓存包围盒及水平坐标，完整 64 位普通目标直接连续遍历。内核只依赖标准库，接受世界提供的搜索回调。宿主负责攀爬与队伍查询、特殊碰撞、随机数、伤害结算、对象生存期和 Tick Loop。未改通用实体继承树、AI、载具专属物理或原有双精度冲量近似。说明见 `docs/simulation.md`。
 - `CMakeLists.txt` 新增 `tests/standalone_entity_push_test.cpp`，线性搜索宿主无空间索引，覆盖可见性、乘客、受伤后移动与重新骑乘、递归调用及超过 32 个目标。`tests/living_entity_tests.cpp` 新增完整世界的密集区段与末尾部分位图回归。WSL2 GCC 13 Release -O1，完整 CTest 196/196，独立模拟 23/23，移除两种世界实现的内核 13/13。只复制新头和测试到独立目录，-O3 严格警告和 ASan/UBSan 两种构建均通过。
 - 相对 `9ebea07`，GCC 13.3 -O3、jemalloc，逻辑 CPU 2 和 6 各 12 对。初版 900 苦力怕整刻慢 5.49%，调整水平轴过滤和连续遍历后，最终 96 刻配对耗时中位变化 −5.46% / −6.13%。192 实体各 1500 轮纯推挤 −11.46% / −11.49%，拥挤上限 24 时 −15.49% / −15.04%。两种探针均核对速度与运动版本校验值，后者每次 73,082 次伤害回调一致。探针只统计伤害请求，苦力怕场景关闭拥挤伤害，仅核对最终存活数。未做 Java 服务端差分。
+
+### 2026-12-22 · 实体基础状态、基础刻和骑乘树
+
+- `e39f419` 对照 Java 26.1 的 Entity.baseTick、rideTick、positionRider、startRiding、removeVehicle、addPassenger、removePassenger、ejectPassengers、getRootVehicle、hasIndirectPassenger 和 setRemoved。保留 Tuff 原有拴绳处理时机、宿主的 Tick Loop 与乘客刻调度。
+- 新增 `include/tuff/simulation/{entity_body,entity_base_tick,entity_riding}.hpp`。共享运动状态、环境状态更新、一次性移除、双向骑乘关系、玩家优先、逆序弹出、下车冷却和换乘后的座位定位。使用父链检查间接乘客和成环。轻量宿主可使用稳定地址，销毁前须解除关系。完整实体使用弱引用，拒绝没有共享所有者的端点，避免留下无效座位。
+- `include/tuff/world/entity/entity_base.hpp` 和 `src/world/entity/entity_base.cpp` 接入三组件。原生 Entity 仍依赖完整世界处理方块、特殊载具、事件、拴绳、安全下车、网络、存档等。搜索加速和空间索引由宿主负责，未给固定网格增加乘客玩法。见 `docs/simulation.md`。
+- `CMakeLists.txt` 注册 `tests/standalone_entity_riding_test.cpp`，扩展 `tests/entity_core_tests.cpp`。覆盖多层环、强制挂接、乘客转移、冷却、弱引用失效、嵌套弹出、移除重入、环境状态和座位偏移。WSL2 GCC 13 Release -O1，完整 CTest 197/197，独立模拟 24/24，移除两种世界实现和原生实体基类后内核 14/14。三个头单独语法编译通过，独立骑乘测试不链接项目库，-O3 严格警告及 ASan/UBSan 构建通过。未做真实 Java 服务端差分或本轮性能对比。
