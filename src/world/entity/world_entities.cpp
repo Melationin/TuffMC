@@ -4,6 +4,7 @@
 #include "tuff/world/entity/item/falling_block.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
 #include "world/entity/internal.hpp"
+#include "tuff/simulation/entity_push.hpp"
 #include "tuff/simulation/entity_queries.hpp"
 #include "tuff/simulation/entity_tick_pass.hpp"
 #include "tuff/world/entity/entity_event.hpp"
@@ -278,28 +279,6 @@ std::optional<Vec3> clipAabbEntryFace(const Aabb &bb, Vec3 from, Vec3 to) {
   return Vec3{from.x + scale * dx, from.y + scale * dy, from.z + scale * dz};
 }
 
-inline bool aabbIntersectsInline(const Aabb &a, const Aabb &b) noexcept {
-  return a.minX < b.maxX && a.maxX > b.minX && a.minY < b.maxY &&
-         a.maxY > b.minY && a.minZ < b.maxZ && a.maxZ > b.minZ;
-}
-
-inline bool computePushImpulse(double otherX, double otherZ, double sx,
-                               double sz, double &outDx,
-                               double &outDz) noexcept {
-  const double dx = otherX - sx;
-  const double dz = otherZ - sz;
-  const double distMax = std::max(std::abs(dx), std::abs(dz));
-  if (distMax < 0.01)
-    return false;
-  // 原版语义：s = sqrt(distMax)，inv = min(1.0, 1.0 / s)，
-  // (dx / s) * inv * 0.05 = dx * (distMax <= 1.0 ? 0.05 / sqrt(distMax) : 0.05 / distMax)，
-  // 将 3 次双精度除法降为 1 次（且 distMax > 1.0 时免除 sqrt）。
-  const double scale =
-      (distMax <= 1.0) ? (0.05 / std::sqrt(distMax)) : (0.05 / distMax);
-  outDx = dx * scale;
-  outDz = dz * scale;
-  return true;
-}
 } // namespace
 
 std::vector<Entity *> World::entitiesIn(const Aabb &box) const {
@@ -358,434 +337,152 @@ bool World::isEntityPushableBy(const Entity &pusher,
   const TeamCollisionRule theirRule =
       theirTeam != nullptr ? theirTeam->collisionRule
                            : TeamCollisionRule::Always;
-  if (theirRule == TeamCollisionRule::Never)
-    return false;
-  const bool sameTeam =
-      ownTeam != nullptr && theirTeam != nullptr && ownTeam == theirTeam;
-  if ((ownRule == TeamCollisionRule::PushOwnTeam ||
-       theirRule == TeamCollisionRule::PushOwnTeam) &&
-      sameTeam) {
-    return false;
-  }
-  return (ownRule != TeamCollisionRule::PushOtherTeams &&
-          theirRule != TeamCollisionRule::PushOtherTeams) ||
-         sameTeam;
+  return sim::teamAllowsPush(ownRule, theirRule,
+                             ownTeam && ownTeam == theirTeam);
 }
+
 int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
                               bool selfCanReceivePush, bool selfPassenger,
                               const Entity *selfRoot, double sx, double sz,
                               double &selfAccX, double &selfAccZ,
                               bool &anySelfPush) {
-  auto &storage = entityManager_->storage();
-  if (storage.empty() || storage.totalPushables() == 0u)
+  const auto &storage = entityManager_->storage();
+  if (!storage.totalPushables())
     return 0;
 
-  // Matches EntitySelector.pushableBy (EntitySelector.java:27-52):
-  // evaluate scoreboard team collision rules BEFORE counting candidates for
-  // maxEntityCramming or applying push impulses.
-  const bool hasTeams =
-      scoreboard_ != nullptr && !scoreboard_->listPlayerTeams().empty();
-  const bool noClimbable = !anyClimbableBlockPossible_;
-  auto isSelfClimbing = [&]() -> bool {
-    if (self.isLiving())
-      return static_cast<LivingEntity &>(self).onClimbableCached(*this);
-    return false;
+  const bool hasTeams = scoreboard_ && !scoreboard_->listPlayerTeams().empty();
+  const PlayerTeam *ownTeam =
+      hasTeams ? scoreboard_->getPlayersTeam(entityScoreboardName(self))
+               : nullptr;
+  const auto ownRule =
+      ownTeam ? ownTeam->collisionRule : TeamCollisionRule::Always;
+  if (ownRule == TeamCollisionRule::Never)
+    return 0;
+
+  struct Hooks {
+    World &world;
+    Entity &self;
+    const PlayerTeam *ownTeam;
+    TeamCollisionRule ownRule;
+
+    bool climbing(const Entity &e) { return isClimbingForPush(world, e); }
+    bool eligible(const Entity &e) {
+      return !(e.isPlayer() && e.isSpectator()) && e.isPushable();
+    }
+    bool teamAllows(const Entity &e) {
+      const auto *team =
+          world.scoreboard_->getPlayersTeam(entityScoreboardName(e));
+      const auto rule = team ? team->collisionRule : TeamCollisionRule::Always;
+      return sim::teamAllowsPush(ownRule, rule, ownTeam && ownTeam == team);
+    }
+    bool specialPush(Entity &other, bool climbing) {
+      if (!other.isVehicleEntity() && !other.canBeCollidedWith())
+        return false;
+      if (climbing && !other.isMinecart()) {
+        const Vec3 saved = self.deltaMovement;
+        const auto revision = self.motionRevision;
+        other.push(self);
+        self.deltaMovement = saved;
+        self.motionRevision = revision;
+      } else {
+        other.push(self);
+      }
+      return true;
+    }
+    int nextInt(int bound) { return self.getRandom().nextInt(bound); }
+    void hurt(float amount) {
+      self.hurtServer(world, DamageSource::fromKind(DamageKind::Cramming),
+                      amount);
+    }
   };
 
-  const int xMin = blockToSection(box.minX - 2.0);
-  const int yMin = blockToSection(box.minY - 4.0);
-  const int zMin = blockToSection(box.minZ - 2.0);
-  const int xMax = blockToSection(box.maxX + 2.0);
-  const int yMax = blockToSection(box.maxY);
-  const int zMax = blockToSection(box.maxZ + 2.0);
-  const bool singleSelfSection =
-      self.sectionBucket_ != nullptr && xMin == xMax && yMin == yMax &&
-      zMin == zMax && self.entitySection == sectionPosKey(xMin, yMin, zMin);
-
-  // Single-pass streaming fast path: when cramming is disabled, no scoreboard
-  // teams exist, and self is an ordinary non-passenger entity with physics,
-  // Phase 2 is a no-op and push impulses can be streamed directly from SoA
-  // bucket arrays without candidate collection, virtual calls, or heap allocs.
-  if (rules.maxEntityCramming <= 0 && !hasTeams && applyPush &&
-      !self.noPhysics && !selfPassenger) {
-    const bool selfOnClimbable = isSelfClimbing();
-    const bool curSelfCanReceivePush = selfCanReceivePush && !selfOnClimbable;
-
-    auto scanBucketFast = [&](EntitySectionBucket &bucket) {
+  // The section layout and the single-section shortcut are World-specific.
+  const auto search = [&](const auto &visit) {
+    const auto *home = self.sectionBucket_;
+    const auto selfIndex = self.entitySectionIndex;
+    // Neighbours on a common floor usually overlap vertically. Reject on
+    // the horizontal axes first and keep the query bounds invariant while
+    // applying impulses to nearby entities.
+    const auto intersects = [box](const Aabb &b) {
+      return b.minX < box.maxX && b.maxX > box.minX && b.minZ < box.maxZ &&
+             b.maxZ > box.minZ && b.minY < box.maxY && b.maxY > box.minY;
+    };
+    const auto scanBucket = [&](const auto &bucket) {
       if (bucket.active.empty() || bucket.pushable.empty())
         return;
-      const std::size_t words = bucket.wordCount();
-      const Aabb *boxes = bucket.boxes.data();
-      const EntitySectionBucket::PosXZ *posXZ = bucket.posXZ.data();
-      Entity *const *entities = bucket.entities.data();
-      const bool isSelfBucket = (&bucket == self.sectionBucket_);
-      const std::size_t selfIdx = self.entitySectionIndex;
-      const std::size_t selfWord =
-          (isSelfBucket && selfIdx < bucket.size()) ? (selfIdx >> 6u)
-                                                    : ~std::size_t{0};
-      const std::uint64_t selfMask =
-          (selfWord != ~std::size_t{0}) ? ~(1ull << (selfIdx & 63u)) : ~0ull;
-
+      const auto size = bucket.size();
+      const auto selfWord = &bucket == home && selfIndex < size
+                                ? selfIndex >> 6u
+                                : ~std::size_t{0};
+      const auto words = bucket.wordCount();
       for (std::size_t w = 0; w < words; ++w) {
-        std::uint64_t activePush =
-            bucket.active.wordAt(w) & bucket.pushable.wordAt(w);
+        auto mask = bucket.active.wordAt(w) & bucket.pushable.wordAt(w);
         if (w == selfWord)
-          activePush &= selfMask;
-        if (activePush == 0ull)
+          mask &= ~(1ull << (selfIndex & 63u));
+        if (!mask)
           continue;
-        const std::uint64_t simpleWord =
-            activePush & bucket.simplePushTarget.wordAt(w);
-        std::uint64_t fastWord = noClimbable ? simpleWord : 0ull;
-        std::uint64_t climbSimpleWord = noClimbable ? 0ull : simpleWord;
-        std::uint64_t slowWord = activePush & ~simpleWord;
-
-        while (fastWord != 0ull) {
-          const unsigned bit =
-              static_cast<unsigned>(std::countr_zero(fastWord));
-          fastWord &= (fastWord - 1ull);
-          const std::size_t idx = (w << 6u) | bit;
-          if (!aabbIntersectsInline(boxes[idx], box))
-            continue;
-          double dx = 0.0;
-          double dz = 0.0;
-          if (!computePushImpulse(posXZ[idx].x, posXZ[idx].z, sx, sz, dx, dz))
-            continue;
-          if (curSelfCanReceivePush) {
-            selfAccX -= dx;
-            selfAccZ -= dz;
-            anySelfPush = true;
+        const auto plain = mask & bucket.simplePushTarget.wordAt(w);
+        if (visit.separateSimple) {
+          mask &= ~plain;
+          // Simple targets cannot run custom push callbacks. Cache the
+          // parallel arrays for this word only, before visiting special
+          // targets.
+          const auto *boxes = bucket.boxes.data();
+          const auto *positions = bucket.posXZ.data();
+          auto *const *entities = bucket.entities.data();
+          const auto emit = [&](std::size_t i) {
+            if (intersects(boxes[i]))
+              visit.simple(*entities[i], positions[i].x, positions[i].z);
+          };
+          if (plain == ~std::uint64_t{0}) {
+            // A dense run needs no per-entity bit extraction.
+            for (auto i = w * 64; i < (w + 1) * 64; ++i)
+              emit(i);
+          } else {
+            for (auto bits = plain; bits; bits &= bits - 1)
+              emit(w * 64 + std::countr_zero(bits));
           }
-          Entity *other = entities[idx];
-          other->deltaMovement.x += dx;
-          other->deltaMovement.z += dz;
-          ++other->motionRevision;
         }
-        while (climbSimpleWord != 0ull) {
-          const unsigned bit =
-              static_cast<unsigned>(std::countr_zero(climbSimpleWord));
-          climbSimpleWord &= (climbSimpleWord - 1ull);
-          const std::size_t idx = (w << 6u) | bit;
-          if (!aabbIntersectsInline(boxes[idx], box))
+        while (mask) {
+          const auto bit = std::countr_zero(mask);
+          mask &= mask - 1;
+          const auto i = w * 64 + bit;
+          if (!intersects(bucket.boxes[i]))
             continue;
-          Entity *other = entities[idx];
-          if (isClimbingForPush(*this, *other))
-            continue;
-          double dx = 0.0;
-          double dz = 0.0;
-          if (!computePushImpulse(posXZ[idx].x, posXZ[idx].z, sx, sz, dx, dz))
-            continue;
-          if (curSelfCanReceivePush) {
-            selfAccX -= dx;
-            selfAccZ -= dz;
-            anySelfPush = true;
-          }
-          other->deltaMovement.x += dx;
-          other->deltaMovement.z += dz;
-          ++other->motionRevision;
-        }
-        while (slowWord != 0ull) {
-          const unsigned bit =
-              static_cast<unsigned>(std::countr_zero(slowWord));
-          slowWord &= (slowWord - 1ull);
-          const std::size_t idx = (w << 6u) | bit;
-          if (!aabbIntersectsInline(boxes[idx], box))
-            continue;
-          Entity *other = entities[idx];
-          if (!other || other == &self || other->isRemoved())
-            continue;
-          if (other->isPlayer() &&
-              (other->isSpectator() || !other->isPushable())) {
-            continue;
-          }
-          if (!other->isPushable() || isClimbingForPush(*this, *other))
-            continue;
-          if (other->noPhysics)
-            continue;
-          if (other->isVehicleEntity() || other->canBeCollidedWith()) {
-            if (selfOnClimbable && !other->isMinecart()) {
-              const Vec3 savedDelta = self.deltaMovement;
-              const std::uint64_t savedRev = self.motionRevision;
-              other->push(self);
-              self.deltaMovement = savedDelta;
-              self.motionRevision = savedRev;
-            } else {
-              other->push(self);
-            }
-            continue;
-          }
-          if (other->isPassenger() && selfRoot == &other->getRootVehicle())
-            continue;
-          double dx = 0.0;
-          double dz = 0.0;
-          if (!computePushImpulse(other->position.x, other->position.z, sx, sz,
-                                  dx, dz)) {
-            continue;
-          }
-          if (curSelfCanReceivePush) {
-            selfAccX -= dx;
-            selfAccZ -= dz;
-            anySelfPush = true;
-          }
-          if (!other->isVehicle() && other->isPushable()) {
-            other->deltaMovement.x += dx;
-            other->deltaMovement.z += dz;
-            ++other->motionRevision;
-          }
+          auto *other = bucket.entities[i];
+          if (other && other != &self && !other->isRemoved())
+            visit.checked(*other, (plain & (1ull << bit)) != 0);
         }
       }
     };
-
-    if (singleSelfSection) {
-      if (self.sectionBucket_->isAccessible())
-        scanBucketFast(*self.sectionBucket_);
+    const int x = blockToSection(box.minX - 2.0);
+    const int y = blockToSection(box.minY - 4.0);
+    const int z = blockToSection(box.minZ - 2.0);
+    if (home && x == blockToSection(box.maxX + 2.0) &&
+        y == blockToSection(box.maxY) && z == blockToSection(box.maxZ + 2.0) &&
+        self.entitySection == sectionPosKey(x, y, z)) {
+      if (home->isAccessible())
+        scanBucket(*home);
     } else {
-      storage.forEachAccessibleNonEmptySectionMut(box, scanBucketFast);
-    }
-    return 0;
-  }
-
-  const PlayerTeam *ownTeam = nullptr;
-  TeamCollisionRule ownRule = TeamCollisionRule::Always;
-  if (hasTeams) {
-    ownTeam = scoreboard_->getPlayersTeam(entityScoreboardName(self));
-    if (ownTeam != nullptr)
-      ownRule = ownTeam->collisionRule;
-    if (ownRule == TeamCollisionRule::Never)
-      return 0;
-  }
-  auto isTeamPushAllowed = [&](const Entity &other) -> bool {
-    if (!hasTeams)
-      return true;
-    const PlayerTeam *theirTeam =
-        scoreboard_->getPlayersTeam(entityScoreboardName(other));
-    const TeamCollisionRule theirRule =
-        theirTeam != nullptr ? theirTeam->collisionRule
-                             : TeamCollisionRule::Always;
-    if (theirRule == TeamCollisionRule::Never)
-      return false;
-    const bool sameTeam =
-        ownTeam != nullptr && theirTeam != nullptr && ownTeam == theirTeam;
-    if ((ownRule == TeamCollisionRule::PushOwnTeam ||
-         theirRule == TeamCollisionRule::PushOwnTeam) &&
-        sameTeam) {
-      return false;
-    }
-    return (ownRule != TeamCollisionRule::PushOtherTeams &&
-            theirRule != TeamCollisionRule::PushOtherTeams) ||
-           sameTeam;
-  };
-
-  // Phase 1: collect pushable entities (Level.getPushableEntities /
-  // LivingEntity.java:3153) and count non-passenger entities for cramming.
-  constexpr std::size_t kStackCandidates = 32;
-  std::array<PushCandidate, kStackCandidates> stackCandidates{};
-  std::size_t stackCount = 0;
-  std::vector<PushCandidate> overflowCandidates;
-  overflowCandidates.swap(pushCandidatesScratch_);
-  overflowCandidates.clear();
-  struct ScratchGuard {
-    std::vector<PushCandidate> &target;
-    std::vector<PushCandidate> &local;
-    ~ScratchGuard() {
-      local.clear();
-      if (target.capacity() < local.capacity())
-        target.swap(local);
-    }
-  } scratchGuard{pushCandidatesScratch_, overflowCandidates};
-  int crammingCount = 0;
-
-  auto appendCandidate = [&](Entity *other, bool isSimple) {
-    const PushCandidate cand{other, isSimple};
-    if (stackCount < kStackCandidates)
-      stackCandidates[stackCount++] = cand;
-    else
-      overflowCandidates.push_back(cand);
-  };
-
-  auto scanBucket = [&](EntitySectionBucket &bucket) {
-    if (bucket.active.empty() || bucket.pushable.empty())
-      return;
-    const std::size_t words = bucket.wordCount();
-    const Aabb *boxes = bucket.boxes.data();
-    Entity *const *entities = bucket.entities.data();
-    const bool isSelfBucket = (&bucket == self.sectionBucket_);
-    const std::size_t selfIdx = self.entitySectionIndex;
-    const std::size_t selfWord =
-        (isSelfBucket && selfIdx < bucket.size()) ? (selfIdx >> 6u)
-                                                  : ~std::size_t{0};
-    const std::uint64_t selfMask =
-        (selfWord != ~std::size_t{0}) ? ~(1ull << (selfIdx & 63u)) : ~0ull;
-
-    for (std::size_t w = 0; w < words; ++w) {
-      std::uint64_t activePush =
-          bucket.active.wordAt(w) & bucket.pushable.wordAt(w);
-      if (w == selfWord)
-        activePush &= selfMask;
-      if (activePush == 0ull)
-        continue;
-      const std::uint64_t simpleWord =
-          activePush & bucket.simplePushTarget.wordAt(w);
-      std::uint64_t fastWord = (noClimbable && !hasTeams) ? simpleWord : 0ull;
-      std::uint64_t slowWord = activePush & ~fastWord;
-
-      while (fastWord != 0ull) {
-        const unsigned bit =
-            static_cast<unsigned>(std::countr_zero(fastWord));
-        fastWord &= (fastWord - 1ull);
-        const std::size_t idx = (w << 6u) | bit;
-        if (!aabbIntersectsInline(boxes[idx], box))
-          continue;
-        appendCandidate(entities[idx], true);
-        ++crammingCount;
-      }
-      while (slowWord != 0ull) {
-        const unsigned bit =
-            static_cast<unsigned>(std::countr_zero(slowWord));
-        slowWord &= (slowWord - 1ull);
-        const std::size_t idx = (w << 6u) | bit;
-        if (!aabbIntersectsInline(boxes[idx], box))
-          continue;
-        Entity *other = entities[idx];
-        if (!other || other == &self || other->isRemoved())
-          continue;
-        const bool isSimple = ((simpleWord >> bit) & 1ull) != 0ull;
-        if (isSimple) {
-          if (!noClimbable && isClimbingForPush(*this, *other))
-            continue;
-          if (hasTeams && !isTeamPushAllowed(*other))
-            continue;
-          appendCandidate(other, true);
-          ++crammingCount;
-          continue;
-        }
-        // Player spectators may be toggled directly without syncSectionPushable.
-        if (other->isPlayer() && (other->isSpectator() || !other->isPushable()))
-          continue;
-        // Matches LivingEntity.isPushable (LivingEntity.java:3295-3298):
-        // living entities currently climbing a ladder/vine/scaffolding are not
-        // pushable and do not count toward maxEntityCramming.
-        if (!other->isPushable() || isClimbingForPush(*this, *other))
-          continue;
-        if (!isTeamPushAllowed(*other))
-          continue;
-        appendCandidate(other, false);
-        if (!other->isPassenger())
-          ++crammingCount;
-      }
+      storage.forEachAccessibleNonEmptySection(box, scanBucket);
     }
   };
-  if (singleSelfSection) {
-    if (self.sectionBucket_->isAccessible())
-      scanBucket(*self.sectionBucket_);
-  } else {
-    storage.forEachAccessibleNonEmptySectionMut(box, scanBucket);
-  }
 
-  const std::size_t totalCandidates = stackCount + overflowCandidates.size();
-  if (totalCandidates == 0u)
-    return 0;
-
-  // Phase 2: apply cramming damage BEFORE pushing targets
-  // (LivingEntity.java:3155-3170).
-  bool selfOnClimbable = isSelfClimbing();
-  double curSx = sx;
-  double curSz = sz;
-  bool curSelfCanReceivePush = selfCanReceivePush && !selfOnClimbable;
-  bool curSelfPassenger = selfPassenger;
-  const Entity *curSelfRoot = selfRoot;
-  bool didHurtSelf = false;
-  const int maxCramming = rules.maxEntityCramming;
-  if (maxCramming > 0 &&
-      static_cast<int>(totalCandidates) > maxCramming - 1 &&
-      self.getRandom().nextInt(4) == 0) {
-    if (crammingCount > maxCramming - 1) {
-      didHurtSelf = true;
-      self.hurtServer(*this, DamageSource::fromKind(DamageKind::Cramming),
-                      6.0f);
-      selfOnClimbable = isSelfClimbing();
-      curSx = self.position.x;
-      curSz = self.position.z;
-      curSelfCanReceivePush = applyPush && !self.isVehicle() &&
-                              self.isPushable() && !selfOnClimbable &&
-                              !self.isRemoved() && !self.noPhysics;
-      curSelfPassenger = applyPush && self.isPassenger();
-      curSelfRoot = curSelfPassenger ? &self.getRootVehicle() : &self;
-    }
-  }
-
-  // Phase 3: apply push impulses to collected targets (LivingEntity.java:3172-3174).
-  if (applyPush && !self.noPhysics) {
-    const bool allowSimpleFastPush = !didHurtSelf && !curSelfPassenger;
-    auto applyImpulse = [&](const PushCandidate &cand) {
-      Entity *other = cand.entity;
-      if (allowSimpleFastPush && cand.simple) {
-        double dx = 0.0;
-        double dz = 0.0;
-        if (!computePushImpulse(other->position.x, other->position.z, curSx,
-                                curSz, dx, dz)) {
-          return;
-        }
-        if (curSelfCanReceivePush) {
-          selfAccX -= dx;
-          selfAccZ -= dz;
-          anySelfPush = true;
-        }
-        other->deltaMovement.x += dx;
-        other->deltaMovement.z += dz;
-        ++other->motionRevision;
-        return;
-      }
-      if (!other || other->isRemoved() || other->noPhysics)
-        return;
-      // Dispatch virtually for vehicles (AbstractBoat hull-height check,
-      // Minecart asymmetric physics) and hard-colliding push targets (Shulker)
-      // matching LivingEntity.doPush -> entity.push(this) (LivingEntity.java:3172-3203).
-      if (other->isVehicleEntity() || other->canBeCollidedWith()) {
-        if (selfOnClimbable && !other->isMinecart()) {
-          const Vec3 savedDelta = self.deltaMovement;
-          const std::uint64_t savedRev = self.motionRevision;
-          other->push(self);
-          self.deltaMovement = savedDelta;
-          self.motionRevision = savedRev;
-        } else {
-          other->push(self);
-        }
-        return;
-      }
-      const bool otherPassenger = other->isPassenger();
-      if ((curSelfPassenger || otherPassenger) &&
-          curSelfRoot == &other->getRootVehicle()) {
-        return;
-      }
-      double dx = 0.0;
-      double dz = 0.0;
-      if (!computePushImpulse(other->position.x, other->position.z, curSx,
-                              curSz, dx, dz)) {
-        return;
-      }
-      if (curSelfCanReceivePush) {
-        selfAccX -= dx;
-        selfAccZ -= dz;
-        anySelfPush = true;
-      }
-      if (!other->isVehicle() && other->isPushable()) {
-        other->deltaMovement.x += dx;
-        other->deltaMovement.z += dz;
-        ++other->motionRevision;
-      }
-    };
-    for (std::size_t i = 0; i < stackCount; ++i)
-      applyImpulse(stackCandidates[i]);
-    for (const PushCandidate &cand : overflowCandidates)
-      applyImpulse(cand);
-  }
-
-  // Cramming damage has already been evaluated before impulse application;
-  // return 0 so LivingEntity::pushEntities does not apply cramming twice.
+  const auto push = sim::pushLivingEntities(
+      self,
+      sim::PushSource<Entity>{sx, sz, selfRoot, selfPassenger,
+                              selfCanReceivePush},
+      {rules.maxEntityCramming, applyPush, hasTeams,
+       anyClimbableBlockPossible_},
+      search, pushCandidatesScratch_, Hooks{*this, self, ownTeam, ownRule});
+  selfAccX += push.x;
+  selfAccZ += push.z;
+  anySelfPush |= push.received;
   return 0;
 }
-std::vector<Entity *> World::entitiesInSectionRange(int minX, int maxX, int minZ,
-                                                     int maxZ) const {
+
+std::vector<Entity *> World::entitiesInSectionRange(int minX, int maxX,
+                                                    int minZ, int maxZ) const {
   std::vector<Entity *> result;
   entityManager_->storage().forEachSectionInChunkRange(
       minX, maxX, minZ, maxZ, [&](const EntitySectionBucket &bucket) {

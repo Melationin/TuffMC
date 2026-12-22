@@ -2074,6 +2074,30 @@ void testPushFastPathVanillaParity() {
     using LivingEntity::pushEntities;
   };
 
+  // Exercise a full word of ordinary targets between a self-masked word
+  // and a partial tail. Both horizontal and vertical misses must be skipped.
+  for (int limit : {0, 200}) {
+    World world;
+    setupFloor(world, Blocks::STONE.defaultState(), 7, 9, 71, 7, 9);
+    world.rules.maxEntityCramming = limit;
+    auto self = std::make_shared<PushTester>();
+    self->setPos({8.0, 72.0, 8.0});
+    world.addEntity(self);
+    std::vector<std::shared_ptr<LivingEntity>> crowd;
+    for (int i = 0; i < 130; ++i) {
+      auto other = std::make_shared<LivingEntity>("minecraft:zombie");
+      other->setPos({8.25, i == 82 ? 75.0 : 72.0, i == 93 ? 10.0 : 8.0});
+      world.addEntity(other);
+      crowd.push_back(other);
+    }
+    self->pushEntities(world);
+    for (int i = 0; i < 130; ++i) {
+      const double expected = i == 82 || i == 93 ? 0.0 : 0.025;
+      assert(std::abs(crowd[i]->deltaMovement.x - expected) < 1.0e-12);
+    }
+    assert(std::abs(self->deltaMovement.x + 128 * 0.025) < 1.0e-12);
+  }
+
   // 1. Streaming fast path (maxEntityCramming == 0): ladder placed after start
   //    flips anyClimbableBlockPossible_ and blocks push; removing resumes push.
   {
