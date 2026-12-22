@@ -18,6 +18,7 @@
 #include "tuff/simulation/containers/inventory_transfers.hpp"
 #include "tuff/simulation/containers/storage_blocks_core.hpp"
 #include "tuff/simulation/entity_queries.hpp"
+#include "tuff/simulation/entity_tracking.hpp"
 #include "tuff/simulation/fluid/fluid_flow_core.hpp"
 #include "tuff/simulation/grid_entities.hpp"
 #include "tuff/simulation/neighbor_updater.hpp"
@@ -984,10 +985,8 @@ public:
     GridEntity *raw = ptr.get();
     entities_.push_back(std::move(ptr));
     activeEntities_.add(raw->id, raw);
-    const std::uint64_t secKey = entitySectionKey(raw->position);
-    entitySpatial_.setChunkVisibility(sectionKeyX(secKey), sectionKeyZ(secKey),
-                                      EntitySectionVisibility::Ticking);
-    entitySpatial_.addEntity(*raw, secKey);
+    // Unconfigured columns already default to Ticking.
+    entitySpatial_.addEntity(*raw, entitySectionKey(raw->position));
     return raw;
   }
 
@@ -996,21 +995,9 @@ public:
       detachEntitySpatial(entity);
       return;
     }
-    const std::uint64_t newKey = entitySectionKey(entity.position);
-    if (entity.spatialBucket != nullptr && entity.spatialSectionKey == newKey) {
-      const std::size_t idx = entity.spatialSlotIndex;
-      if (idx < entity.spatialBucket->boxes.size() &&
-          entity.spatialBucket->entities[idx] == &entity) {
-        entity.spatialBucket->boxes[idx] = entity.boundingBox();
-        entity.spatialBucket->posXZ[idx] = {entity.position.x,
-                                            entity.position.z};
-      }
-      return;
-    }
-    detachEntitySpatial(entity);
-    entitySpatial_.setChunkVisibility(sectionKeyX(newKey), sectionKeyZ(newKey),
-                                      EntitySectionVisibility::Ticking);
-    entitySpatial_.addEntity(entity, newKey);
+    sim::syncEntitySection(entitySpatial_, entity, entity.spatialBucket,
+                           entity.spatialSectionKey,
+                           entitySectionKey(entity.position));
   }
 
   [[nodiscard]] std::vector<GridEntity *> entitiesIn(const Aabb &box) {

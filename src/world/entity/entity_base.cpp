@@ -1,5 +1,6 @@
 #include "world/entity/internal.hpp"
 #include "tuff/simulation/entity_motion.hpp"
+#include "tuff/simulation/entity_tracking.hpp"
 #include "tuff/simulation/fluid/entity_fluid.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/core/shapes.hpp"
@@ -349,10 +350,8 @@ Aabb Entity::boundingBox() const {
   return dimensions_.makeBoundingBox(position);
 }
 void Entity::syncSectionBoundingBox() {
-  if (sectionBucket_ != nullptr &&
-      entitySectionIndex < sectionBucket_->boxes.size()) {
-    sectionBucket_->boxes[entitySectionIndex] = boundingBox();
-  }
+  if (sectionBucket_)
+    sim::refreshEntityPosition(*sectionBucket_, entitySectionIndex, *this);
 }
 double Entity::distanceToSqr(const Vec3 &to) const {
   Vec3 d = position - to;
@@ -363,10 +362,7 @@ void Entity::setPos(double x, double y, double z) {
   if (sectionBucket_ != nullptr) {
     const std::uint64_t newKey = entitySectionKey(position);
     if (newKey == entitySection) {
-      if (entitySectionIndex < sectionBucket_->boxes.size()) {
-        sectionBucket_->boxes[entitySectionIndex] = boundingBox();
-        sectionBucket_->posXZ[entitySectionIndex] = {x, z};
-      }
+      sim::refreshEntityPosition(*sectionBucket_, entitySectionIndex, *this);
     } else if (levelCallback_ != nullptr) {
       levelCallback_->onEntityMove(*this, newKey);
     }

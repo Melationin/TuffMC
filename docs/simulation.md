@@ -128,7 +128,8 @@ int main() {
 - [minecart_motion.hpp](../include/tuff/simulation/minecart_motion.hpp) 提供默认矿车的轨道定位、斜坡、制动、加速、脱轨和朝向计算。限速在沿轨移动前查询，阻力在移动后按新的浸水状况计算。固定网格只模拟普通空车。普通矿车相互推挤共用朝向和冲量算法，乘客、特殊矿车和实验性矿车行为仍由完整世界处理。
 - [collision_kernel.hpp](../include/tuff/simulation/collision_kernel.hpp) 通过 `BlockCollisionReader` 读取状态 ID 和碰撞形状。网格的占位检查与实体移动都能看到移动活塞当前进度对应的形状，并遵守活塞推挤时的临时穿透方向。
 - [entity_motion.hpp](../include/tuff/simulation/entity_motion.hpp) 的 `sim::moveEntity` 接收宿主实体记录、位移、活塞标志和回调。它依次处理无物理移动、活塞限位、减速、碰撞、位置与接地更新、摔落、撞轴速度归零、落地效果和水平速度倍率。宿主负责提供碰撞查询、支撑方块、伤害、声音与事件，也负责同步空间索引和安排实体刻。
-- [entity_queries.hpp](../include/tuff/simulation/entity_queries.hpp) 直接使用 `EntitySectionStorageOf<E, Traits>`。只读收集用 `sim::entitiesIn`，筛选函数不能修改索引。需要在遍历时移除实体，可用 `visitEntitiesInFlags` 或 `visitEntitiesOfTypes`，回调返回 `false` 会终止整个查询。多类型查询按区段和槽位顺序返回，同一实体只命中一次。进入区段后追加的槽位不参加本次区段遍历，尚未进入的区段按访问时的状态读取。
+- [entity_tracking.hpp](../include/tuff/simulation/entity_tracking.hpp) 的 `sim::syncEntitySection` 接收空间索引、实体、原区段桶和新旧区段键。实体提供 `position` 与 `boundingBox()`。同区段内同步包围盒和推挤使用的水平坐标，跨区段时解绑旧槽位并在目标区段末尾重新绑定。返回 `true` 表示建立了新绑定。区块可见性、计数、实体刻名单和区段变化通知由宿主管理。
+- [entity_queries.hpp](../include/tuff/simulation/entity_queries.hpp) 直接使用 `EntitySectionStorageOf<E, Traits>`。只读收集用 `sim::entitiesIn`，筛选函数不能修改索引。需要在遍历时移除实体，可用 `visitEntitiesInFlags` 或 `visitEntitiesOfTypes`，回调返回 `false` 会终止整个查询。多类型查询按区段和槽位顺序返回，重复指定类型不会重复访问同一槽位。进入区段后追加的槽位不参加本次区段遍历，尚未进入的区段按访问时的状态读取。若回调把实体移到稍后访问的区段，该实体可能再次命中。
 - 实体碰撞的候选集包括硬碰撞体，宿主可额外选入可推挤实体，并提供谓词排除自身或其他不参与碰撞的实体。`collectEntityCollisions` 收集扫掠需要的贴面候选，`hasEntityCollision` 只在重叠超过容差时命中并提前结束。
 - [explosion_kernel.hpp](../include/tuff/simulation/explosion_kernel.hpp) 提供 1,352 条射线的方向、威力、步进和方块与流体抗性，含水台阶和海带中的水都参与计算。[explosion_exposure.hpp](../include/tuff/simulation/explosion_exposure.hpp) 先收集爆炸范围内的实体，再从包围盒采样点逐格检查到爆心的遮挡，计算伤害与击退。宿主负责形状查询、缓存、方块破坏和实体回调。
 - [entity_damage.hpp](../include/tuff/simulation/entity_damage.hpp) 处理载具伤害累积、物品抗性和容器内容物散落。网格中，TNT 可以炸毁普通矿车和掉落物。新生成的物品不再参与同一次爆炸。下界之星默认免疫爆炸伤害，仍会被击退。

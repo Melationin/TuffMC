@@ -1,4 +1,5 @@
 #include "tuff/world/entity/entity_section_manager.hpp"
+#include "tuff/simulation/entity_tracking.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 #include "tuff/world/entity/entity_base.hpp"
@@ -176,21 +177,12 @@ bool EntitySectionManager::registerEntity(Entity &entity) {
 void EntitySectionManager::onEntityMove(Entity &entity,
                                         std::uint64_t newSectionKey) {
   const std::uint64_t oldSectionKey = entity.entitySection;
-  if (entity.sectionBucket_ != nullptr && oldSectionKey == newSectionKey) {
-    if (entity.entitySectionIndex < entity.sectionBucket_->boxes.size()) {
-      entity.sectionBucket_->boxes[entity.entitySectionIndex] =
-          entity.boundingBox();
-      entity.sectionBucket_->posXZ[entity.entitySectionIndex] = {
-          entity.position.x, entity.position.z};
-    }
+  const bool hadBucket = entity.sectionBucket_ != nullptr;
+  if (!sim::syncEntitySection(storage_, entity, entity.sectionBucket_,
+                              oldSectionKey, newSectionKey))
     return;
-  }
-  const bool hadBucket = (entity.sectionBucket_ != nullptr);
   const int oldChunkX = sectionKeyX(oldSectionKey);
   const int oldChunkZ = sectionKeyZ(oldSectionKey);
-  if (hadBucket)
-    storage_.removeFromBucket(entity, oldSectionKey, entity.sectionBucket_);
-  storage_.addEntity(entity, newSectionKey);
   const int newChunkX = sectionKeyX(newSectionKey);
   const int newChunkZ = sectionKeyZ(newSectionKey);
   if (!entity.isPlayer()) {
@@ -253,15 +245,13 @@ void EntitySectionManager::detachEntity(Entity &entity) {
 void EntitySectionManager::updateEntity(Entity &entity) {
   const std::uint64_t key = entitySectionKey(entity.position);
   if (key == entity.entitySection && entity.sectionBucket_ != nullptr &&
-      entity.entitySectionIndex < entity.sectionBucket_->size() &&
-      entity.sectionBucket_->entities[entity.entitySectionIndex] == &entity) {
+      sim::refreshEntityPosition(*entity.sectionBucket_,
+                                 entity.entitySectionIndex, entity)) {
     EntitySectionBucket &bucket = *entity.sectionBucket_;
     const std::size_t idx = entity.entitySectionIndex;
     const bool isActive = !entity.isRemoved();
     const bool isPushable = entity.isPushable();
     const bool isHardCollider = entity.canBeCollidedWith();
-    bucket.boxes[idx] = entity.boundingBox();
-    bucket.posXZ[idx] = {entity.position.x, entity.position.z};
     storage_.setFlag(bucket, idx, EntitySectionFlag::Active, isActive);
     // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
     storage_.setFlag(bucket, idx, EntitySectionFlag::Pushable, isPushable);

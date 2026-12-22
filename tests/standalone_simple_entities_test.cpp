@@ -9,6 +9,7 @@
 #include "tuff/simulation/explosion_kernel.hpp"
 #include "tuff/simulation/entity_spatial_index.hpp"
 #include "tuff/simulation/entity_tick_list.hpp"
+#include "tuff/simulation/entity_tracking.hpp"
 #include "tuff/simulation/entity_tick_pass.hpp"
 #include "tuff/simulation/simple_entity_kernels.hpp"
 #include "tuff/simulation/falling_block_core.hpp"
@@ -315,7 +316,7 @@ struct MiniEntity {
     return (position - p).lengthSqr();
   }
 
-  Aabb bounds() const noexcept {
+  Aabb boundingBox() const noexcept {
     return Aabb::ofSize(position, width, height);
   }
 };
@@ -352,7 +353,7 @@ struct MiniSpatialTraits {
 
   static EntitySpatialState captureState(const MiniEntity &entity) noexcept {
     EntitySpatialState state{};
-    state.bounds = entity.bounds();
+    state.bounds = entity.boundingBox();
     state.posX = entity.position.x;
     state.posZ = entity.position.z;
     state.isActive = !entity.removed;
@@ -427,21 +428,8 @@ public:
   }
 
   void syncSpatialPosition(MiniEntity &e) {
-    const std::uint64_t targetKey = entitySectionKey(e.position);
-    if (e.bucket == nullptr) {
-      spatial.addEntity(e, targetKey);
-      return;
-    }
-    if (targetKey != e.sectionKey) {
-      spatial.removeFromBucket(e, e.sectionKey, e.bucket);
-      spatial.addEntity(e, targetKey);
-      return;
-    }
-    const std::size_t idx = e.slotIndex;
-    if (idx < e.bucket->size() && e.bucket->entities[idx] == &e) {
-      e.bucket->boxes[idx] = e.bounds();
-      e.bucket->posXZ[idx] = {e.position.x, e.position.z};
-    }
+    sim::syncEntitySection(spatial, e, e.bucket, e.sectionKey,
+                           entitySectionKey(e.position));
   }
 
   void discardEntity(MiniEntity &e) {
@@ -461,7 +449,7 @@ public:
       Vec3 stuckMultiplier() const { return {}; }
       void clearStuck() {}
       Vec3 collide(Vec3 v) {
-        return resolveEntityCollision(reader, body.bounds(), v, 0.0f,
+        return resolveEntityCollision(reader, body.boundingBox(), v, 0.0f,
                                       body.onGround);
       }
       bool authoritative() const { return true; }
@@ -483,7 +471,7 @@ public:
                              self.itemCount, self.maxStackSize)) {
       return;
     }
-    const Aabb queryBox = self.bounds().inflate(0.5, 0.0, 0.5);
+    const Aabb queryBox = self.boundingBox().inflate(0.5, 0.0, 0.5);
     sim::visitEntitiesInFlags(
         spatial, queryBox, static_cast<std::uint8_t>(EntitySectionFlag::Item),
         [&](MiniEntity &candidate) {
@@ -586,7 +574,7 @@ struct MiniPhysicsWorld::WorldTickHooks {
         Vec3 &deltaMovement() { return self.deltaMovement; }
         bool refreshNoPhysics() {
           self.noPhysics =
-              hasBlockCollision(w, self.bounds().deflate(1.0e-7));
+              hasBlockCollision(w, self.boundingBox().deflate(1.0e-7));
           return self.noPhysics;
         }
         void pushOutOfBlocks() { ++self.pushOutCalls; }
@@ -830,7 +818,7 @@ void testIndependentExplosion() {
   explosion::visitTargets(world, &tnt, center, 4.0f,
       [&](MiniEntity *target, double distance, double diameter) {
         ++visits;
-        const explosion::ExposureSamples samples(target->bounds());
+        const explosion::ExposureSamples samples(target->boundingBox());
         const double exposure = samples.visibleFraction([&](Vec3 from) {
           return explosion::traverseSegment(from, center, [&](int x, int y, int z) {
             return world.getBlock({x, y, z}).is(Blocks::STONE);
@@ -1236,6 +1224,53 @@ void testReviewRegressionInstantiationsAndBranches() {
   }
 }
 
+void testSectionTracking() {
+  MiniPhysicsWorld world;
+  auto &a = world.spawn(std::make_unique<MiniEntity>());
+  auto &b = world.spawn(std::make_unique<MiniEntity>());
+  const auto origin = a.sectionKey;
+  const auto initialSlot = a.slotIndex;
+  a.noPhysics = true;
+  world.moveEntity(a, {4, 3, 6});
+  assert(a.slotIndex == initialSlot && a.sectionKey == origin);
+  assert(a.bucket->posXZ[initialSlot].x == 4);
+  assert(a.bucket->posXZ[initialSlot].z == 6);
+  assert(world.entitiesIn(a.boundingBox()) == std::vector<MiniEntity *>{&a});
+
+  // A stale index must not corrupt the other entity or reorder this section.
+  a.slotIndex = b.slotIndex;
+  a.setPos({6, 3, 7});
+  world.syncSpatialPosition(a);
+  assert(a.slotIndex == initialSlot);
+  assert(a.bucket->posXZ[b.slotIndex].x == 0);
+  assert(world.entitiesIn(b.boundingBox()) == std::vector<MiniEntity *>{&b});
+  assert(world.entitiesIn(a.boundingBox()) == std::vector<MiniEntity *>{&a});
+
+  // Move during traversal into a hidden column. No stale hit in the old
+  // section, no implicit visibility change and no double-counted type.
+  const auto oldBox = a.boundingBox();
+  world.spatial.setChunkVisibility(-2, 0, EntitySectionVisibility::Hidden);
+  int visited = 0;
+  assert(sim::visitEntitiesInFlags(world.spatial, oldBox, 0, [&](MiniEntity &e) {
+    ++visited;
+    world.moveEntity(e, {-23, -4, 0});
+    return true;
+  }));
+  assert(visited == 1 && a.sectionKey == sectionPosKey(-2, -1, 0));
+  assert(world.entitiesIn(oldBox).empty());
+  assert(world.entitiesIn(a.boundingBox()).empty());
+  assert(world.spatial.totalOfType(static_cast<std::uint16_t>(a.kind)) == 2);
+  world.spatial.setChunkVisibility(-2, 0, EntitySectionVisibility::Ticking);
+  assert(world.entitiesIn(a.boundingBox()) == std::vector<MiniEntity *>{&a});
+  const auto below = a.sectionKey;
+  world.moveEntity(a, {0, 17, 0});
+  assert(world.spatial.getSection(below) == nullptr);
+  assert(a.sectionKey == sectionPosKey(-2, 1, 0));
+  world.moveEntity(a, {23, -13, 0});
+  assert(a.bucket == b.bucket && a.slotIndex > b.slotIndex);
+  assert(world.spatial.totalOfType(static_cast<std::uint16_t>(a.kind)) == 2);
+}
+
 void testMovePipeline() {
   MiniEntity body;
   struct Hooks {
@@ -1296,6 +1331,7 @@ void testMovePipeline() {
 
 int main() {
   testMovePipeline();
+  testSectionTracking();
   testIndependentMotion();
   testIndependentItemsAndTnt();
   testPureHelpersAndConstants();
