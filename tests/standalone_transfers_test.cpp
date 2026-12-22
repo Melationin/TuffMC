@@ -126,6 +126,36 @@ void testCompoundAndRollback() {
   assert(!Transfers::resolveView(host, other).second);
 }
 
+void testSparsePullAndPartialInsertion() {
+  Host host;
+  auto &self = host.put(center, Blocks::HOPPER.defaultState());
+  auto &barrel = host.put(above, Blocks::BARREL.defaultState());
+  barrel.inv.setItem(26, ItemStack(Items::STONE, 2));
+  auto src = Transfers::resolveView(host, above);
+  for (int slot = 0; slot < self.inv.size(); ++slot)
+    self.inv.setItem(slot, ItemStack(Items::DIRT, 32));
+
+  // The only non-empty source slot is last. A rejected pull restores it.
+  assert((!pullFromInventoryT<Host, Transfers>(host, self, src)));
+  assert(barrel.inv.getItem(26).count == 2 && host.changes.empty());
+  self.inv.setItem(4, {});
+  assert((pullFromInventoryT<Host, Transfers>(host, self, src)));
+  assert(barrel.inv.getItem(26).count == 1);
+  assert(self.inv.getItem(4).is(Items::STONE) && self.inv.getItem(4).count == 1);
+
+  // Merge twice, skipping incompatible slots, and return only the excess.
+  self.inv.setItem(1, ItemStack(Items::STONE, 63));
+  self.inv.setItem(4, ItemStack(Items::STONE, 62));
+  auto dest = Transfers::resolveView(host, center);
+  host.changes.clear();
+  auto left = addItemToResolvedT<Host, Transfers>(
+      host, nullptr, dest, ItemStack(Items::STONE, 5), Direction::Up);
+  assert(left.is(Items::STONE) && left.count == 2);
+  assert(self.inv.getItem(1).count == 64 && self.inv.getItem(4).count == 64);
+  assert(self.inv.getItem(2).is(Items::DIRT) && self.inv.getItem(2).count == 32);
+  assert((host.changes == std::vector<Pos>{center, center}));
+}
+
 void testReentrantRemoval() {
   Host host;
   const auto state = Blocks::HOPPER.defaultState().with("facing", "down");
@@ -156,5 +186,6 @@ void testReentrantRemoval() {
 int main() {
   testHopperChain();
   testCompoundAndRollback();
+  testSparsePullAndPartialInsertion();
   testReentrantRemoval();
 }

@@ -220,20 +220,22 @@ inline ItemStack insertFromFace(ContainerInventory &dest, ItemStack stack,
 // ---------------------------------------------------------------------------
 // Generic Container-View Transfer Templates
 // ---------------------------------------------------------------------------
-template <typename W, typename Traits = ContainerWorldTraits<W>>
-inline ItemStack tryMoveInItemT(W &world, typename Traits::HopperHandle *source,
-                                typename Traits::ResolvedView &dest,
-                                ItemStack stack, int slot,
-                                Direction fromDirection) {
+namespace hopper_detail {
+
+// Keep the remainder in the caller across all slot attempts.
+template <typename W, typename Traits>
+inline void moveIntoSlot(W &world, typename Traits::HopperHandle *source,
+                         typename Traits::ResolvedView &dest, ItemStack &stack,
+                         int slot, Direction fromDirection) {
   using HopperHandle = typename Traits::HopperHandle;
   if (stack.empty())
-    return stack;
+    return;
   const int firstSize = Traits::viewFirstSize(dest);
   const int localSlot = slot < firstSize ? slot : slot - firstSize;
   if (!canPlaceItemFromFaceForKind(Traits::viewKindAtSlot(dest, slot),
                                    localSlot, fromDirection) ||
       !Traits::viewCanPlaceItem(dest, slot, stack)) {
-    return stack;
+    return;
   }
 
   const ItemStack &existing = Traits::viewGetItem(dest, slot);
@@ -258,6 +260,17 @@ inline ItemStack tryMoveInItemT(W &world, typename Traits::HopperHandle *source,
     }
     Traits::viewSetChanged(world, dest);
   }
+}
+
+} // namespace hopper_detail
+
+template <typename W, typename Traits = ContainerWorldTraits<W>>
+inline ItemStack tryMoveInItemT(W &world, typename Traits::HopperHandle *source,
+                                typename Traits::ResolvedView &dest,
+                                ItemStack stack, int slot,
+                                Direction fromDirection) {
+  hopper_detail::moveIntoSlot<W, Traits>(world, source, dest, stack, slot,
+                                         fromDirection);
   return stack;
 }
 
@@ -275,15 +288,15 @@ inline ItemStack addItemToResolvedT(W &world,
     const ContainerKind kind = Traits::viewKindAtSlot(dest, 0);
     hopper_detail::forEachSidedPlaceSlot(kind, size, fromDirection, [&](int i) {
       if (i < size)
-        stack = tryMoveInItemT<W, Traits>(world, source, dest, std::move(stack),
-                                          i, fromDirection);
+        hopper_detail::moveIntoSlot<W, Traits>(world, source, dest, stack, i,
+                                               fromDirection);
       return !stack.empty();
     });
     return stack;
   }
   for (int i = 0; i < size && !stack.empty(); ++i) {
-    stack = tryMoveInItemT<W, Traits>(world, source, dest, std::move(stack), i,
-                                      fromDirection);
+    hopper_detail::moveIntoSlot<W, Traits>(world, source, dest, stack, i,
+                                           fromDirection);
   }
   return stack;
 }
@@ -407,14 +420,12 @@ namespace hopper_detail {
 enum class PullResult { Skip, Moved, Detached };
 
 template <class W, class Traits>
-PullResult pullSlot(W &world, typename Traits::HopperHandle &dest,
-                    typename Traits::ResolvedView &srcView, int slot,
-                    Direction direction) {
+PullResult pullNonEmptySlot(W &world, typename Traits::HopperHandle &dest,
+                            typename Traits::ResolvedView &srcView, int slot,
+                            Direction direction, const ItemStack &itemStack) {
   const int firstSize = Traits::viewFirstSize(srcView);
   const int localSlot = slot < firstSize ? slot : slot - firstSize;
-  const ItemStack &itemStack = Traits::viewGetItem(srcView, slot);
-  if (itemStack.empty() ||
-      !canTakeItemFromFaceForKind(Traits::viewKindAtSlot(srcView, slot),
+  if (!canTakeItemFromFaceForKind(Traits::viewKindAtSlot(srcView, slot),
                                   localSlot, itemStack, direction))
     return PullResult::Skip;
 
@@ -443,6 +454,17 @@ PullResult pullSlot(W &world, typename Traits::HopperHandle &dest,
     return PullResult::Detached;
   Traits::setHopperChanged(world, dest);
   return PullResult::Moved;
+}
+
+// Empty slots stay in the scan loop without entering the transfer path.
+template <class W, class Traits>
+inline PullResult pullSlot(W &world, typename Traits::HopperHandle &dest,
+                           typename Traits::ResolvedView &srcView, int slot,
+                           Direction direction) {
+  const ItemStack &item = Traits::viewGetItem(srcView, slot);
+  if (item.empty())
+    return PullResult::Skip;
+  return pullNonEmptySlot<W, Traits>(world, dest, srcView, slot, direction, item);
 }
 } // namespace hopper_detail
 

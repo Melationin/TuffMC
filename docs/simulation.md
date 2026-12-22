@@ -55,12 +55,15 @@ ctest --test-dir build-kernels -C Release --output-on-failure
 - 加载时先调用 `onLoaded`，随后发布实体、注册 Tick 并调用 `onAttach`。正常放置还会发出变更通知。同类型替换保留可重新绑定的专用 Tick 槽位。已移除实体的通用 Tick 会失效。
 - 显式移除先从位置表移除，再调用 `onDetach` 并注销 Tick。方块替换先注销 Tick，再执行原方块移除副作用。批量卸载分两遍，所有实体都已标记移除并完成 Tick 注销后才开始调用 `onDetach`。
 - 宿主决定哪些实体需要自动创建、何时能读取方块、如何分配和清理 Tick 槽位。完整服务端的类型描述、存档、菜单和特定方块实体回调仍在原生层。
+- `World::ensureBlockEntity` 复用已定位的区块。原生工厂只接收位置和方块状态，按该位置构造实体。创建后仍通过 `sim::installBlockEntity` 完成放置。直接调用 `World::setBlockEntity` 时仍按实体位置查找区块。
 
 ### 跨容器传输
 
 [容器宿主示例](../tests/standalone_transfers_test.cpp) 通过 `sim::tickInventoryHopper(host, state, hopper, now)` 推进一刻。默认[适配器](../include/tuff/simulation/containers/inventory_transfers.hpp) 使用 `isLoaded`、`getBlock`、`containerAt`、`containerSharedAt` 和 `setContainerChanged`。容器记录持有 `ContainerInventory`、坐标、移除标记及漏斗状态。需要重置烧炼进度等副作用时，宿主可以提供 `setContainerSlotInternal`。
 
 内核先推送，再重新查找上方容器并吸取。支持双箱顺序、按面筛选、空漏斗接收时的 7 或 8 刻冷却、自定义长冷却及失败回滚。接收方在变更通知中被移除后，已经完成的传输仍会通知来源，随后停止扫描。宿主应在回调期间保留实体的有效句柄。单槽操作与按面插入也可单独调用。
+
+吸取时按原顺序读取来源槽，遇到空槽直接继续。只有非空槽才进入按面检查和提取流程。插入时各目标槽依次修改同一份局部剩余栈，每次成功写入仍单独触发变更通知。单槽接口 `tryMoveInItemT` 继续按值返回余量。
 
 容器专用入口只处理已解析的方块容器。需要堆肥桶、地面物品或实体容器时，使用 `hopperPushItemsTickT` 并提供对应宿主能力。完整服务端还负责战利品解包和休眠监听器。酿造内核使用内置的 26.1 配方与药水数据，燃料标签由宿主决定。完整游戏中的药水效果应用仍依赖生物和游戏服务。
 

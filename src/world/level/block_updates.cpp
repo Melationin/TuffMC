@@ -243,7 +243,14 @@ void World::ensureBlockEntity(Pos pos, const BlockState &state) {
     return;
   sim::ensureBlockEntity(
       *this, chunk->blockEntities, pos, state, beType, desc,
-      [this](auto created) { setBlockEntity(std::move(created)); });
+      [this, chunk, pos](auto &&created) {
+        // The factory creates at pos without accessing the world. Reuse the
+        // chunk resolved above, but keep the normal placement callbacks.
+        sim::installBlockEntity(
+            *this, chunk->blockEntities[pos], std::move(created),
+            blockEntityTypeDesc, sim::BlockEntityInstall::Placed, chunk->loaded,
+            [this](const auto &be) { registerBlockEntityForTicking(be); });
+      });
 }
 
 void World::notifyBlockEntityUpdate(Pos pos) {

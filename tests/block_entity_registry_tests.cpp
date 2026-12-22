@@ -1001,9 +1001,33 @@ std::move(wrongData));
   }
 }
 
+void testEnsureInResolvedChunk() {
+  World world;
+  world.loadChunk(-1, 1);
+  const Pos pos{-1, 64, 16};
+  const auto state = Blocks::BARREL.defaultState();
+  world.setBlock(pos, state, 3);
+  auto first = world.getBlockEntity(pos);
+  assert(first && first->type == BlockEntityType::Barrel);
+  world.removeBlockEntity(pos);
+  assert(first->removed && !world.getBlockEntity(pos));
+
+  world.ensureBlockEntity(pos, state);
+  auto replacement = world.getBlockEntity(pos);
+  assert(replacement && replacement != first && !replacement->removed);
+  assert(replacement->pos == pos && replacement->cachedState == state);
+  assert(replacement->type == BlockEntityType::Barrel);
+  world.ensureBlockEntity(pos, state);
+  assert(world.getBlockEntity(pos) == replacement);
+  const Pos missing{0, 64, 16};
+  world.ensureBlockEntity(missing, state);
+  assert(!world.getBlockEntity(missing));
+}
+
 } // namespace
 
 int main() {
+  testEnsureInResolvedChunk();
   testProtocolOrderMatchesEnum();
   testEveryTypeRoundTripsEmptyState();
   testKnownFieldsRoundTripLosslessly();
