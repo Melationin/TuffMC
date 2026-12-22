@@ -4,6 +4,7 @@
 #include "tuff/world/entity/item/falling_block.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
 #include "world/entity/internal.hpp"
+#include "tuff/simulation/entity_queries.hpp"
 #include "tuff/simulation/entity_tick_pass.hpp"
 #include "tuff/world/entity/entity_event.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
@@ -302,191 +303,29 @@ inline bool computePushImpulse(double otherX, double otherZ, double sx,
 } // namespace
 
 std::vector<Entity *> World::entitiesIn(const Aabb &box) const {
-  std::vector<Entity *> result;
-  const double qMinX = box.minX;
-  const double qMinY = box.minY;
-  const double qMinZ = box.minZ;
-  const double qMaxX = box.maxX;
-  const double qMaxY = box.maxY;
-  const double qMaxZ = box.maxZ;
-  entityManager_->storage().forEachAccessibleNonEmptySection(
-      box, [&](const EntitySectionBucket &bucket) {
-        if (bucket.active.empty())
-          return;
-        const std::size_t n = bucket.entities.size();
-        const Aabb *boxes = bucket.boxes.data();
-        Entity *const *ptrs = bucket.entities.data();
-        if (bucket.active.count == n) {
-          for (std::size_t i = 0; i < n; ++i) {
-            const Aabb &b = boxes[i];
-            if (b.minX < qMaxX && b.maxX > qMinX && b.minY < qMaxY &&
-                b.maxY > qMinY && b.minZ < qMaxZ && b.maxZ > qMinZ) {
-              result.push_back(ptrs[i]);
-            }
-          }
-          return;
-        }
-        const std::size_t words = bucket.wordCount();
-        for (std::size_t w = 0; w < words; ++w) {
-          std::uint64_t word = bucket.active.wordAt(w);
-          while (word != 0ull) {
-            const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
-            word &= (word - 1ull);
-            const std::size_t idx = (w << 6u) | bit;
-            const Aabb &b = boxes[idx];
-            if (b.minX < qMaxX && b.maxX > qMinX && b.minY < qMaxY &&
-                b.maxY > qMinY && b.minZ < qMaxZ && b.maxZ > qMinZ) {
-              if (Entity *entity = ptrs[idx])
-                result.push_back(entity);
-            }
-          }
-        }
-      });
-  return result;
+  return sim::entitiesIn(entityManager_->storage(), box,
+                         [](const Entity &) { return true; });
 }
+
 bool World::visitEntitiesInFlags(const Aabb &box, std::uint8_t anyFlagsMask,
                                  void *ctx,
                                  bool (*callback)(void *, Entity &)) const {
-  const bool activeOnly =
-      anyFlagsMask == 0 ||
-      anyFlagsMask == static_cast<std::uint8_t>(EntitySectionFlag::Active);
-  const bool wantPushable =
-      (anyFlagsMask & static_cast<std::uint8_t>(EntitySectionFlag::Pushable)) !=
-      0;
-  const bool wantHardCollider =
-      (anyFlagsMask &
-       static_cast<std::uint8_t>(EntitySectionFlag::HardCollider)) != 0;
-  const bool wantMinecart =
-      (anyFlagsMask & static_cast<std::uint8_t>(EntitySectionFlag::Minecart)) !=
-      0;
-  const bool wantItem =
-      (anyFlagsMask & static_cast<std::uint8_t>(EntitySectionFlag::Item)) != 0;
-  bool completed = true;
-  entityManager_->storage().forEachAccessibleNonEmptySection(
-      box, [&](const EntitySectionBucket &bucket) -> bool {
-        if (bucket.active.empty())
-          return true;
-        if (!activeOnly) {
-          const bool anyCandidate =
-              (wantPushable && !bucket.pushable.empty()) ||
-              (wantHardCollider && !bucket.hardCollider.empty()) ||
-              (wantMinecart && !bucket.minecart.empty()) ||
-              (wantItem && !bucket.item.empty());
-          if (!anyCandidate)
-            return true;
-        }
-        const std::size_t words = bucket.wordCount();
-        for (std::size_t w = 0; w < words; ++w) {
-          std::uint64_t word = bucket.active.wordAt(w);
-          if (word == 0ull)
-            continue;
-          if (!activeOnly) {
-            std::uint64_t typeWord = 0ull;
-            if (wantPushable)
-              typeWord |= bucket.pushable.wordAt(w);
-            if (wantHardCollider)
-              typeWord |= bucket.hardCollider.wordAt(w);
-            if (wantMinecart)
-              typeWord |= bucket.minecart.wordAt(w);
-            if (wantItem)
-              typeWord |= bucket.item.wordAt(w);
-            word &= typeWord;
-          }
-          while (word != 0ull) {
-            const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
-            word &= (word - 1ull);
-            const std::size_t idx = (w << 6u) | bit;
-            if (!aabbIntersectsInline(bucket.boxes[idx], box))
-              continue;
-            Entity *entity = bucket.entities[idx];
-            if (!entity || entity->isRemoved())
-              continue;
-            if (!callback(ctx, *entity)) {
-              completed = false;
-              return false;
-            }
-          }
-        }
-        return true;
-      });
-  return completed;
+  return sim::visitEntitiesInFlags(entityManager_->storage(), box, anyFlagsMask,
+                                   [&](Entity &e) {
+                                     return e.isRemoved() || callback(ctx, e);
+                                   });
 }
+
 bool World::visitEntitiesOfTypes(const Aabb &box,
                                  std::span<const std::uint16_t> typeIds,
                                  void *ctx,
                                  bool (*callback)(void *, Entity &)) const {
-  if (typeIds.empty())
-    return true;
-  const auto &storage = entityManager_->storage();
-  if (!storage.hasAnyOfTypes(typeIds))
-    return true;
-  std::array<std::uint64_t, 3> queryMask{};
-  for (std::uint16_t tid : typeIds) {
-    if (tid < EntitySectionBucket::kMaxIndexedTypeId)
-      queryMask[tid >> 6u] |= (1ull << (tid & 63u));
-  }
-  bool completed = true;
-  storage.forEachAccessibleNonEmptySection(
-      box, [&](const EntitySectionBucket &bucket) -> bool {
-        if (bucket.active.empty())
-          return true;
-        const std::uint64_t m0 = bucket.typeMask[0] & queryMask[0];
-        const std::uint64_t m1 = bucket.typeMask[1] & queryMask[1];
-        const std::uint64_t m2 = bucket.typeMask[2] & queryMask[2];
-        if ((m0 | m1 | m2) == 0ull) {
-          return true;
-        }
-        // Only binary-search the live matched types (skips all tombstone TypePlanes).
-        const EntitySectionBucket::BitPlane *planes[8];
-        std::size_t planeCount = 0;
-        std::vector<const EntitySectionBucket::BitPlane *> overflowPlanes;
-        const std::uint64_t matchedWords[3] = {m0, m1, m2};
-        for (std::size_t mw = 0; mw < 3u; ++mw) {
-          std::uint64_t bits = matchedWords[mw];
-          while (bits != 0ull) {
-            const unsigned bit = static_cast<unsigned>(std::countr_zero(bits));
-            bits &= (bits - 1ull);
-            const std::uint16_t tid =
-                static_cast<std::uint16_t>((mw << 6u) | bit);
-            const EntitySectionBucket::BitPlane *bp =
-                bucket.findTypePlane(tid);
-            if (!bp || bp->empty())
-              continue;
-            if (planeCount < 8u)
-              planes[planeCount++] = bp;
-            else
-              overflowPlanes.push_back(bp);
-          }
-        }
-        if (planeCount == 0u)
-          return true;
-        const std::size_t words = bucket.wordCount();
-        for (std::size_t w = 0; w < words; ++w) {
-          std::uint64_t typeWord = 0ull;
-          for (std::size_t p = 0; p < planeCount; ++p)
-            typeWord |= planes[p]->wordAt(w);
-          for (const auto *bp : overflowPlanes)
-            typeWord |= bp->wordAt(w);
-          std::uint64_t word = bucket.active.wordAt(w) & typeWord;
-          while (word != 0ull) {
-            const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
-            word &= (word - 1ull);
-            const std::size_t idx = (w << 6u) | bit;
-            if (!aabbIntersectsInline(bucket.boxes[idx], box))
-              continue;
-            Entity *entity = bucket.entities[idx];
-            if (!entity || entity->isRemoved())
-              continue;
-            if (!callback(ctx, *entity)) {
-              completed = false;
-              return false;
-            }
-          }
-        }
-        return true;
-      });
-  return completed;
+  return sim::visitEntitiesOfTypes(entityManager_->storage(), box, typeIds,
+                                   [&](Entity &e) {
+                                     return e.isRemoved() || callback(ctx, e);
+                                   });
 }
+
 namespace {
 bool isClimbingForPush(World &world, const Entity &entity) {
   if (!entity.isLiving())
@@ -2069,51 +1908,20 @@ std::vector<ShapeBox> World::getEntityCollisions(const Entity *source,
   collectEntityCollisions(source, box, result);
   return result;
 }
+namespace {
+bool acceptsCollision(const Entity *source, const Entity &other) {
+  return !source || (&other != source && !other.isRemoved() &&
+                     source->canCollideWith(other));
+}
+} // namespace
+
 void World::collectEntityCollisions(const Entity *source, const Aabb &box,
                                     std::vector<ShapeBox> &out) const {
-  if (box.getXsize() < 1.0e-7 || box.getYsize() < 1.0e-7 ||
-      box.getZsize() < 1.0e-7)
-    return;
-  // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
-  const bool customSource = source != nullptr && source->hasCustomEntityCollision();
-  const auto &storage = entityManager_->storage();
-  if (storage.totalHardColliders() == 0u &&
-      (!customSource || storage.totalPushables() == 0u))
-    return;
-  const Aabb inflated = box.inflate(1.0e-7);
-  storage.forEachAccessibleNonEmptySection(
-      inflated, [&](const EntitySectionBucket &bucket) {
-        if (bucket.active.empty())
-          return;
-        if (bucket.hardCollider.empty() &&
-            (!customSource || bucket.pushable.empty()))
-          return;
-        const std::size_t words = bucket.wordCount();
-        for (std::size_t w = 0; w < words; ++w) {
-          std::uint64_t filter = bucket.hardCollider.wordAt(w);
-          if (customSource)
-            filter |= bucket.pushable.wordAt(w);
-          std::uint64_t word = bucket.active.wordAt(w) & filter;
-          while (word != 0ull) {
-            const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
-            word &= (word - 1ull);
-            const std::size_t idx = (w << 6u) | bit;
-            const Aabb &otherBox = bucket.boxes[idx];
-            if (!otherBox.intersects(inflated))
-              continue;
-            if (source != nullptr) {
-              const Entity *other = bucket.entities[idx];
-              if (!other || other == source || other->isRemoved())
-                continue;
-              if (!source->canCollideWith(*other))
-                continue;
-            }
-            out.push_back({otherBox.minX, otherBox.minY, otherBox.minZ,
-                           otherBox.maxX, otherBox.maxY, otherBox.maxZ});
-          }
-        }
-      });
+  sim::collectEntityCollisions(
+      entityManager_->storage(), box, source && source->hasCustomEntityCollision(),
+      [&](const Entity &other) { return acceptsCollision(source, other); }, out);
 }
+
 void World::collectWorldBorderCollisions(const Entity *source, const Aabb &box,
                                          std::vector<ShapeBox> &out) const {
   // Matches Entity.collectColliders (Entity.java:1169-1173) and
@@ -2153,59 +1961,11 @@ void World::collectWorldBorderCollisions(const Entity *source, const Aabb &box,
       {innerMinX, outerMinY, innerMaxZ, innerMaxX, outerMaxY, outerMaxZ});
 }
 bool World::hasEntityCollision(const Entity *source, const Aabb &box) const {
-  if (box.getXsize() < 1.0e-7 || box.getYsize() < 1.0e-7 ||
-      box.getZsize() < 1.0e-7)
-    return false;
-  // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
-  const bool customSource = source != nullptr && source->hasCustomEntityCollision();
-  const auto &storage = entityManager_->storage();
-  if (storage.totalHardColliders() == 0u &&
-      (!customSource || storage.totalPushables() == 0u))
-    return false;
-  const Aabb inflated = box.inflate(1.0e-7);
-  bool collided = false;
-  storage.forEachAccessibleNonEmptySection(
-      inflated, [&](const EntitySectionBucket &bucket) -> bool {
-        if (bucket.active.empty())
-          return true;
-        if (bucket.hardCollider.empty() &&
-            (!customSource || bucket.pushable.empty()))
-          return true;
-        const std::size_t words = bucket.wordCount();
-        for (std::size_t w = 0; w < words; ++w) {
-          std::uint64_t filter = bucket.hardCollider.wordAt(w);
-          if (customSource)
-            filter |= bucket.pushable.wordAt(w);
-          std::uint64_t word = bucket.active.wordAt(w) & filter;
-          while (word != 0ull) {
-            const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
-            word &= (word - 1ull);
-            const std::size_t idx = (w << 6u) | bit;
-            const Aabb &otherBox = bucket.boxes[idx];
-            if (!otherBox.intersects(inflated))
-              continue;
-            if (!(box.maxX > otherBox.minX + EPS &&
-                  box.minX < otherBox.maxX - EPS &&
-                  box.maxY > otherBox.minY + EPS &&
-                  box.minY < otherBox.maxY - EPS &&
-                  box.maxZ > otherBox.minZ + EPS &&
-                  box.minZ < otherBox.maxZ - EPS))
-              continue;
-            if (source != nullptr) {
-              const Entity *other = bucket.entities[idx];
-              if (!other || other == source || other->isRemoved())
-                continue;
-              if (!source->canCollideWith(*other))
-                continue;
-            }
-            collided = true;
-            return false;
-          }
-        }
-        return true;
-      });
-  return collided;
+  return sim::hasEntityCollision(
+      entityManager_->storage(), box, source && source->hasCustomEntityCollision(),
+      [&](const Entity &other) { return acceptsCollision(source, other); });
 }
+
 bool World::noCollision(const Entity *source, const Aabb &box) {
   if (source == nullptr) {
     if (!noCollision(box))

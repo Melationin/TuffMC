@@ -17,6 +17,7 @@
 #include "tuff/simulation/containers/furnace_core.hpp"
 #include "tuff/simulation/containers/inventory_transfers.hpp"
 #include "tuff/simulation/containers/storage_blocks_core.hpp"
+#include "tuff/simulation/entity_queries.hpp"
 #include "tuff/simulation/fluid/fluid_flow_core.hpp"
 #include "tuff/simulation/grid_entities.hpp"
 #include "tuff/simulation/neighbor_updater.hpp"
@@ -1013,51 +1014,20 @@ public:
   }
 
   [[nodiscard]] std::vector<GridEntity *> entitiesIn(const Aabb &box) {
-    std::vector<GridEntity *> out;
-    if (activeEntities_.empty()) {
-      return out;
-    }
-    entitySpatial_.forEachAccessibleNonEmptySection(
-        box, [&](const GridEntityBucket &bucket) {
-          for (std::size_t i = 0; i < bucket.entities.size(); ++i) {
-            GridEntity *e = bucket.entities[i];
-            if (e && !e->removed && bucket.boxes[i].intersects(box)) {
-              out.push_back(e);
-            }
-          }
-        });
-    return out;
+    if (activeEntities_.empty())
+      return {};
+    return sim::entitiesIn(entitySpatial_, box,
+                           [](const GridEntity &e) { return !e.removed; });
   }
 
   template <class Fn>
   void forEachItemEntityInAabb(const Aabb &box, Fn &&fn) {
     if (activeEntities_.empty())
       return;
-    entitySpatial_.forEachAccessibleNonEmptySection(
-        box, [&](const GridEntityBucket &bucket) -> bool {
-          if (bucket.item.empty())
-            return true;
-          const std::size_t words = bucket.wordCount();
-          for (std::size_t w = 0; w < words; ++w) {
-            std::uint64_t mask =
-                bucket.active.wordAt(w) & bucket.item.wordAt(w);
-            while (mask != 0ull) {
-              const unsigned bit =
-                  static_cast<unsigned>(std::countr_zero(mask));
-              mask &= (mask - 1ull);
-              const std::size_t idx = (w << 6u) | bit;
-              if (idx >= bucket.boxes.size() ||
-                  !bucket.boxes[idx].intersects(box))
-                continue;
-              GridEntity *e = bucket.entities[idx];
-              if (!e || e->removed || !e->isItemEntity() ||
-                  e->itemStack.empty())
-                continue;
-              if (!fn(*e))
-                return false;
-            }
-          }
-          return true;
+    sim::visitEntitiesInFlags(
+        entitySpatial_, box, static_cast<std::uint8_t>(EntitySectionFlag::Item),
+        [&](GridEntity &e) {
+          return e.removed || !e.isItemEntity() || e.itemStack.empty() || fn(e);
         });
   }
 

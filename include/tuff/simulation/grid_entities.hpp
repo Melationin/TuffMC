@@ -393,59 +393,55 @@ struct GridEntity {
 
   template <class W>
   void move(W &world, Vec3 requested, bool isPiston = false) {
-    if (noPhysics) {
-      setPos(position + requested);
-      horizontalCollision = verticalCollision = verticalCollisionBelow = false;
-      return;
-    }
-    if (isPiston) {
-      requested = sim::pistonMovement(requested, world.gameTime(),
-                                      pistonDeltas, pistonTime);
-      if (requested.lengthSqr() == 0)
-        return;
-    }
-    if (stuckInWeb) {
-      if (!isPiston)
-        requested = requested.multiply(0.25, 0.05, 0.25);
-      stuckInWeb = false;
-      deltaMovement = {};
-    }
-    const Vec3 clipped = collideMovement(world, requested);
-    if (sim::shouldMove(requested, clipped))
-      setPos(position + clipped);
-    const bool xCollided = std::abs(requested.x - clipped.x) > 1.0e-5;
-    const bool zCollided = std::abs(requested.z - clipped.z) > 1.0e-5;
-    horizontalCollision = xCollided || zCollided;
-    verticalCollision = requested.y != clipped.y;
-    onGround = verticalCollisionBelow = verticalCollision && requested.y < 0.0;
-    mainSupportingBlockPos = sim::supportAfterMove(
-        onGround, onGroundNoBlocks, boundingBox(), clipped, [&](const Aabb &feet) {
-          return sim::supportingBlock(world, feet, position);
-        });
-    if (onGround)
-      fallDistance = 0.0;
-    else if (clipped.y < 0)
-      fallDistance -= static_cast<float>(clipped.y);
-    if (xCollided)
-      deltaMovement.x = 0.0;
-    if (zCollided)
-      deltaMovement.z = 0.0;
-    if (verticalCollision) {
-      if (world.getBlock(onPos(world, 0.2f)).is(Blocks::SLIME_BLOCK)) {
-        if (deltaMovement.y < 0)
-          deltaMovement.y *= -0.8;
-      } else {
-        deltaMovement.y = 0.0;
+    struct Hooks {
+      GridEntity &self;
+      W &world;
+
+      Vec3 limitPistonMovement(Vec3 delta) {
+        return sim::pistonMovement(delta, world.gameTime(), self.pistonDeltas,
+                                   self.pistonTime);
       }
-    }
-    const auto feet = world.getBlock(blockPosition());
-    if (!isMinecart() || !isRailBlock(feet)) {
-      const float speed = sim::blockSpeedFactor(feet, [&] {
-        return world.getBlock(onPos(world, isItemEntity() ? 0.999999f : 0.500001f));
-      });
-      deltaMovement.x *= speed;
-      deltaMovement.z *= speed;
-    }
+      Vec3 stuckMultiplier() const {
+        return self.stuckInWeb ? Vec3{0.25, 0.05, 0.25} : Vec3{};
+      }
+      void clearStuck() { self.stuckInWeb = false; }
+      Vec3 collide(Vec3 delta) { return self.collideMovement(world, delta); }
+      bool authoritative() const { return true; }
+      void updateGround(bool ground, Vec3 resolved) {
+        self.onGround = ground;
+        self.mainSupportingBlockPos = sim::supportAfterMove(
+            ground, self.onGroundNoBlocks, self.boundingBox(), resolved,
+            [&](const Aabb &feet) {
+              return sim::supportingBlock(world, feet, self.position);
+            });
+      }
+      void checkFallDamage(double dy) {
+        if (self.onGround)
+          self.fallDistance = 0.0;
+        else if (dy < 0)
+          self.fallDistance -= static_cast<float>(dy);
+      }
+      void afterCollision(bool landed, Vec3) {
+        if (!landed)
+          return;
+        if (world.getBlock(self.onPos(world, 0.2f)).is(Blocks::SLIME_BLOCK)) {
+          if (self.deltaMovement.y < 0)
+            self.deltaMovement.y *= -0.8;
+        } else {
+          self.deltaMovement.y = 0.0;
+        }
+      }
+      float speedFactor() {
+        const auto feet = world.getBlock(self.blockPosition());
+        if (self.isMinecart() && isRailBlock(feet))
+          return 1.0f;
+        return sim::blockSpeedFactor(feet, [&] {
+          return world.getBlock(
+              self.onPos(world, self.isItemEntity() ? 0.999999f : 0.500001f));
+        });
+      }
+    };
+    sim::moveEntity(*this, requested, isPiston, Hooks{*this, world});
   }
 
   template <class W> void applyEffectsFromBlocks(W &world) {

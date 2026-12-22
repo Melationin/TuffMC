@@ -3,6 +3,8 @@
 #include "tuff/core/pos.hpp"
 #include "tuff/simulation/collision_kernel.hpp"
 #include "tuff/simulation/entity_damage.hpp"
+#include "tuff/simulation/entity_motion.hpp"
+#include "tuff/simulation/entity_queries.hpp"
 #include "tuff/simulation/explosion_exposure.hpp"
 #include "tuff/simulation/explosion_kernel.hpp"
 #include "tuff/simulation/entity_spatial_index.hpp"
@@ -268,6 +270,10 @@ struct MiniEntity {
   double height = 0.98;
   bool onGround = false;
   bool noGravity = false;
+  bool horizontalCollision = false;
+  bool verticalCollision = false;
+  bool verticalCollisionBelow = false;
+  void setPos(Vec3 p) { position = p; }
   bool noPhysics = false;
   bool removed = false;
   int tickCount = 0;
@@ -416,11 +422,8 @@ public:
   }
 
   std::vector<MiniEntity *> entitiesIn(const Aabb &box) const {
-    std::vector<MiniEntity *> result;
-    for (const auto &entity : storage)
-      if (entity->bounds().intersects(box))
-        result.push_back(entity.get());
-    return result;
+    return sim::entitiesIn(spatial, box,
+                           [](const MiniEntity &e) { return !e.removed; });
   }
 
   void syncSpatialPosition(MiniEntity &e) {
@@ -451,24 +454,26 @@ public:
   }
 
   void moveEntity(MiniEntity &e, const Vec3 &movement) {
-    if (e.noPhysics) {
-      e.position += movement;
-      syncSpatialPosition(e);
-      return;
-    }
-    const Vec3 resolved =
-        resolveEntityCollision(*this, e.bounds(), movement, 0.0f, e.onGround);
-    e.position += resolved;
-    const bool xCol = resolved.x != movement.x;
-    const bool yCol = resolved.y != movement.y;
-    const bool zCol = resolved.z != movement.z;
-    e.onGround = yCol && movement.y < 0.0;
-    if (xCol)
-      e.deltaMovement.x = 0.0;
-    if (yCol)
-      e.deltaMovement.y = 0.0;
-    if (zCol)
-      e.deltaMovement.z = 0.0;
+    struct Hooks {
+      MiniPhysicsWorld &reader;
+      MiniEntity &body;
+      Vec3 limitPistonMovement(Vec3 v) { return v; }
+      Vec3 stuckMultiplier() const { return {}; }
+      void clearStuck() {}
+      Vec3 collide(Vec3 v) {
+        return resolveEntityCollision(reader, body.bounds(), v, 0.0f,
+                                      body.onGround);
+      }
+      bool authoritative() const { return true; }
+      void updateGround(bool ground, Vec3) { body.onGround = ground; }
+      void checkFallDamage(double) {}
+      void afterCollision(bool hit, Vec3) {
+        if (hit)
+          body.deltaMovement.y = 0.0;
+      }
+      float speedFactor() const { return 1.0f; }
+    };
+    sim::moveEntity(e, movement, false, Hooks{*this, e});
     syncSpatialPosition(e);
   }
 
@@ -479,32 +484,18 @@ public:
       return;
     }
     const Aabb queryBox = self.bounds().inflate(0.5, 0.0, 0.5);
-    spatial.forEachAccessibleNonEmptySectionMut(queryBox, [&](MiniBucket &b) {
-      const std::size_t words = b.wordCount();
-      for (std::size_t w = 0; w < words; ++w) {
-        std::uint64_t mask = b.active.wordAt(w) & b.item.wordAt(w);
-        while (mask != 0ull) {
-          const unsigned bit = static_cast<unsigned>(std::countr_zero(mask));
-          mask &= (mask - 1ull);
-          const std::size_t idx = (w << 6u) | bit;
-          if (idx >= b.size())
-            break;
-          MiniEntity *other = b.entities[idx];
-          if (!other || other == &self || other->removed)
-            continue;
-          if (!b.boxes[idx].intersects(queryBox))
-            continue;
-          if (other->itemId != self.itemId)
-            continue;
-          if (!isItemStackMergable(other->removed, other->pickupDelay,
+    sim::visitEntitiesInFlags(
+        spatial, queryBox, static_cast<std::uint8_t>(EntitySectionFlag::Item),
+        [&](MiniEntity &candidate) {
+          MiniEntity *other = &candidate;
+          if (other == &self || other->removed ||
+              other->itemId != self.itemId ||
+              !isItemStackMergable(other->removed, other->pickupDelay,
                                    other->age, other->itemCount,
-                                   other->maxStackSize)) {
-            continue;
-          }
-          if (self.itemCount + other->itemCount > other->maxStackSize)
-            continue;
-          MiniEntity *to =
-              (other->itemCount < self.itemCount) ? &self : other;
+                                   other->maxStackSize) ||
+              self.itemCount + other->itemCount > other->maxStackSize)
+            return true;
+          MiniEntity *to = (other->itemCount < self.itemCount) ? &self : other;
           MiniEntity *from = (to == &self) ? other : &self;
           const int delta = std::min(
               std::min(to->maxStackSize, 64) - to->itemCount, from->itemCount);
@@ -514,12 +505,8 @@ public:
           to->age = std::min(to->age, from->age);
           if (from->itemCount <= 0)
             discardEntity(*from);
-          if (self.removed)
-            return false;
-        }
-      }
-      return !self.removed;
-    });
+          return !self.removed;
+        });
   }
 
   struct WorldTickHooks;
@@ -1249,9 +1236,66 @@ void testReviewRegressionInstantiationsAndBranches() {
   }
 }
 
+void testMovePipeline() {
+  MiniEntity body;
+  struct Hooks {
+    MiniEntity &body;
+    Vec3 stuck{0.25, 0.05, 0.25};
+    bool local = true;
+    Vec3 limitPistonMovement(Vec3) { return {}; }
+    Vec3 stuckMultiplier() const { return stuck; }
+    void clearStuck() { stuck = {}; }
+    Vec3 collide(Vec3 v) {
+      body.events.push_back("collide");
+      return Vec3{0, 0, v.z};
+    }
+    void beforeMove(Vec3, Vec3) { body.events.push_back("before"); }
+    bool authoritative() const { return local; }
+    void updateGround(bool ground, Vec3) {
+      body.onGround = ground;
+      body.events.push_back("ground");
+    }
+    void checkFallDamage(double) { body.events.push_back("fall"); }
+    void afterCollision(bool hit, Vec3) {
+      if (hit) {
+        assert(body.onGround && body.deltaMovement.x == 0);
+        body.deltaMovement.z = 6;
+        body.events.push_back("land");
+      }
+    }
+    float speedFactor() const { return 0.5f; }
+  } hooks{body};
+  body.horizontalCollision = true;
+  body.deltaMovement = {2, -1, 3};
+  sim::moveEntity(body, {1, 0, 0}, true, hooks);
+  assert(body.events.empty() && body.horizontalCollision &&
+         hooks.stuck.x == 0.25);
+  body.noPhysics = true;
+  sim::moveEntity(body, {1, 0, 0}, true, hooks);
+  assert(body.position.x == 1 && !body.horizontalCollision &&
+         body.events.empty());
+  body.noPhysics = false;
+  sim::moveEntity(body, {0, 0, 4}, false, hooks);
+  assert(body.position.z == 1 && hooks.stuck.x == 0 &&
+         body.deltaMovement.lengthSqr() == 0);
+  body.events.clear();
+  body.deltaMovement = {2, -1, 3};
+  sim::moveEntity(body, body.deltaMovement, false, hooks);
+  assert(body.horizontalCollision && body.verticalCollisionBelow);
+  assert(body.position.z == 4 && body.deltaMovement.z == 3);
+  assert((body.events == std::vector<std::string>{"collide", "before", "ground",
+                                                  "fall", "land"}));
+  hooks.local = false;
+  body.deltaMovement = {1, 0, 0};
+  sim::moveEntity(body, {1.0e-5, 0, 0}, false, hooks);
+  assert(!body.horizontalCollision && body.deltaMovement.x == 0.5);
+  assert(body.onGround && body.verticalCollisionBelow);
+}
+
 } // namespace
 
 int main() {
+  testMovePipeline();
   testIndependentMotion();
   testIndependentItemsAndTnt();
   testPureHelpersAndConstants();

@@ -688,81 +688,55 @@ Vec3 Entity::collide(World &world, Vec3 movement) {
                               entityColliders, blockAxis, steps);
 }
 void Entity::move(World &world, MoverType moverType, Vec3 movement) {
-  if (noPhysics) {
-    setPos(position + movement);
-    horizontalCollision = false;
-    verticalCollision = false;
-    verticalCollisionBelow = false;
-    minorHorizontalCollision = false;
-    return;
-  }
-  if (moverType == MoverType::Piston) {
-    movement = limitPistonMovement(world, movement);
-    if (movement.x == 0 && movement.y == 0 && movement.z == 0)
-      return;
-  }
-  if (stuckSpeedMultiplier_.lengthSqr() > 1.0e-7) {
-    if (moverType != MoverType::Piston)
-      movement = movement.multiply(stuckSpeedMultiplier_.x,
-                                   stuckSpeedMultiplier_.y,
-                                   stuckSpeedMultiplier_.z);
-    stuckSpeedMultiplier_ = {};
-    setDeltaMovement(0.0, 0.0, 0.0);
-  }
-  const Vec3 resolved = collide(world, movement);
-  const double resolvedLenSqr = resolved.lengthSqr();
-  if (sim::shouldMove(movement, resolved)) {
-    if (fallDistance != 0.0 && resolvedLenSqr >= 1.0) {
-      const double resolvedLen = std::sqrt(resolvedLenSqr);
-      const double checkDist = std::min(resolvedLen, 8.0);
-      const Vec3 checkTo = position + resolved * (checkDist / resolvedLen);
-      if (world.clipFallDamageResetting(position, checkTo, this).hit)
-        resetFallDistance();
+  struct Hooks {
+    Entity &self;
+    World &world;
+
+    Vec3 limitPistonMovement(Vec3 delta) {
+      return self.limitPistonMovement(world, delta);
     }
-    const Vec3 oldPos = position;
-    const Vec3 nextPos = oldPos + resolved;
-    if (movementThisTick_.size() >= 100) {
-      const Movement first = movementThisTick_.front();
-      movementThisTick_.erase(movementThisTick_.begin());
-      const Movement second = movementThisTick_.front();
-      movementThisTick_.front() =
-          Movement{first.from, second.to, std::nullopt};
+    Vec3 stuckMultiplier() const { return self.stuckSpeedMultiplier_; }
+    void clearStuck() { self.stuckSpeedMultiplier_ = {}; }
+    Vec3 collide(Vec3 delta) { return self.collide(world, delta); }
+    void beforeMove(Vec3 requested, Vec3 resolved) {
+      const double lengthSqr = resolved.lengthSqr();
+      if (self.fallDistance != 0.0 && lengthSqr >= 1.0) {
+        const double length = std::sqrt(lengthSqr);
+        const Vec3 to = self.position + resolved * (std::min(length, 8.0) / length);
+        if (world.clipFallDamageResetting(self.position, to, &self).hit)
+          self.resetFallDistance();
+      }
+      auto &history = self.movementThisTick_;
+      if (history.size() >= 100) {
+        const Vec3 from = history.front().from;
+        history.erase(history.begin());
+        history.front() = Movement{from, history.front().to, std::nullopt};
+      }
+      history.push_back(Movement{self.position, self.position + resolved, requested});
     }
-    movementThisTick_.push_back(Movement{oldPos, nextPos, movement});
-    setPos(nextPos);
-  }
-  const bool xCollision = std::abs(movement.x - resolved.x) > COLLISION_EPS;
-  const bool zCollision = std::abs(movement.z - resolved.z) > COLLISION_EPS;
-  horizontalCollision = xCollision || zCollision;
-  if (std::abs(movement.y) > 0.0 || isLocalInstanceAuthoritative()) {
-    verticalCollision = movement.y != resolved.y;
-    verticalCollisionBelow = verticalCollision && movement.y < 0.0;
-    setOnGroundWithMovement(world, verticalCollisionBelow, horizontalCollision,
-                            resolved);
-  }
-  checkFallDamage(world, resolved.y, onGround);
-  minorHorizontalCollision = false;
-  if (horizontalCollision) {
-    if (xCollision)
-      deltaMovement.x = 0;
-    if (zCollision)
-      deltaMovement.z = 0;
-  }
-  const Pos effectPos = getOnPosLegacy(world);
-  const BlockState effectState = world.getBlock(effectPos);
-  if (verticalCollision && movement.y != resolved.y) {
-    effectState.block().updateEntityMovementAfterFallOn(world, *this);
-  }
-  if (!isRemoved()) {
-    const MovementEmission emission = getMovementEmission();
-    if (emission.emitsAnything() && !isPassenger()) {
-      applyMovementEmissionAndPlaySound(world, emission, resolved, effectPos,
-                                        effectState);
+    bool authoritative() const { return self.isLocalInstanceAuthoritative(); }
+    void updateGround(bool ground, Vec3 resolved) {
+      self.setOnGroundWithMovement(world, ground, self.horizontalCollision, resolved);
     }
-  }
-  const float speedFactor = getBlockSpeedFactor(world);
-  deltaMovement.x *= speedFactor;
-  deltaMovement.z *= speedFactor;
+    void checkFallDamage(double dy) {
+      self.checkFallDamage(world, dy, self.onGround);
+    }
+    void afterCollision(bool landed, Vec3 resolved) {
+      const Pos pos = self.getOnPosLegacy(world);
+      const BlockState state = world.getBlock(pos);
+      if (landed)
+        state.block().updateEntityMovementAfterFallOn(world, self);
+      if (!self.isRemoved()) {
+        const MovementEmission emission = self.getMovementEmission();
+        if (emission.emitsAnything() && !self.isPassenger())
+          self.applyMovementEmissionAndPlaySound(world, emission, resolved, pos,
+                                                 state);
+      }
+    }
+    float speedFactor() { return self.getBlockSpeedFactor(world); }
+  };
+  sim::moveEntity(*this, movement, moverType == MoverType::Piston,
+                  Hooks{*this, world});
 }
 
 bool Entity::isStateClimbable(const World &world,

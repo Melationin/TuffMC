@@ -49,6 +49,68 @@ inline bool shouldMove(Vec3 requested, Vec3 resolved) {
          (requested - resolved).lengthSqr() < 1.0e-7;
 }
 
+// Collision reporting follows Entity.move, not the smaller sweep tolerance.
+inline constexpr double kHorizontalCollisionEpsilon = 1.0e-5;
+
+// The body can be a host record or a view of one. Hooks own the collision
+// reader, support lookup and gameplay effects. No scheduler or spatial index
+// is required. A piston with no remaining displacement leaves all flags intact.
+template <class Body, class Hooks>
+inline void moveEntity(Body &body, Vec3 requested, bool piston, Hooks &&hooks) {
+  if (body.noPhysics) {
+    body.setPos(body.position + requested);
+    body.horizontalCollision = false;
+    body.verticalCollision = false;
+    body.verticalCollisionBelow = false;
+    if constexpr (requires { body.minorHorizontalCollision = false; })
+      body.minorHorizontalCollision = false;
+    return;
+  }
+  if (piston) {
+    requested = hooks.limitPistonMovement(requested);
+    if (requested.x == 0 && requested.y == 0 && requested.z == 0)
+      return;
+  }
+  const Vec3 stuck = hooks.stuckMultiplier();
+  if (stuck.lengthSqr() > 1.0e-7) {
+    if (!piston)
+      requested = requested.multiply(stuck.x, stuck.y, stuck.z);
+    hooks.clearStuck();
+    body.deltaMovement = {};
+  }
+
+  const Vec3 resolved = hooks.collide(requested);
+  if (shouldMove(requested, resolved)) {
+    if constexpr (requires { hooks.beforeMove(requested, resolved); })
+      hooks.beforeMove(requested, resolved);
+    body.setPos(body.position + resolved);
+  }
+
+  const bool hitX = std::abs(requested.x - resolved.x) > kHorizontalCollisionEpsilon;
+  const bool hitZ = std::abs(requested.z - resolved.z) > kHorizontalCollisionEpsilon;
+  body.horizontalCollision = hitX || hitZ;
+  if (std::abs(requested.y) > 0.0 || hooks.authoritative()) {
+    body.verticalCollision = requested.y != resolved.y;
+    body.verticalCollisionBelow = body.verticalCollision && requested.y < 0.0;
+    hooks.updateGround(body.verticalCollisionBelow, resolved);
+  }
+  hooks.checkFallDamage(resolved.y);
+  if constexpr (requires { body.minorHorizontalCollision = false; })
+    body.minorHorizontalCollision = false;
+  if (body.horizontalCollision) {
+    if (hitX)
+      body.deltaMovement.x = 0;
+    if (hitZ)
+      body.deltaMovement.z = 0;
+  }
+  // Land before applying horizontal drag: the block may change velocity.
+  const bool landed = body.verticalCollision && requested.y != resolved.y;
+  hooks.afterCollision(landed, resolved);
+  const float speed = hooks.speedFactor();
+  body.deltaMovement.x *= speed;
+  body.deltaMovement.z *= speed;
+}
+
 inline bool applyFluidCurrent(Vec3 &motion, Vec3 accumulatedCurrent,
                               int currentCount, double scale, bool isPlayer) {
   if (currentCount == 0 || accumulatedCurrent.lengthSqr() < 1.0e-5)

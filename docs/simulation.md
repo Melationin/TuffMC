@@ -127,6 +127,9 @@ int main() {
 - [block_entity_tick_pass.hpp](../include/tuff/simulation/block_entity_tick_pass.hpp) 按注册顺序合并待处理条目。遍历和末尾观察器中新注册的条目下一刻才执行。清理时先移除失效引用，再释放槽位，包括当刻注册后立即移除的槽位。宿主仍负责决定哪些方块实体可以运行。
 - [minecart_motion.hpp](../include/tuff/simulation/minecart_motion.hpp) 提供默认矿车的轨道定位、斜坡、制动、加速、脱轨和朝向计算。限速在沿轨移动前查询，阻力在移动后按新的浸水状况计算。固定网格只模拟普通空车。普通矿车相互推挤共用朝向和冲量算法，乘客、特殊矿车和实验性矿车行为仍由完整世界处理。
 - [collision_kernel.hpp](../include/tuff/simulation/collision_kernel.hpp) 通过 `BlockCollisionReader` 读取状态 ID 和碰撞形状。网格的占位检查与实体移动都能看到移动活塞当前进度对应的形状，并遵守活塞推挤时的临时穿透方向。
+- [entity_motion.hpp](../include/tuff/simulation/entity_motion.hpp) 的 `sim::moveEntity` 接收宿主实体记录、位移、活塞标志和回调。它依次处理无物理移动、活塞限位、减速、碰撞、位置与接地更新、摔落、撞轴速度归零、落地效果和水平速度倍率。宿主负责提供碰撞查询、支撑方块、伤害、声音与事件，也负责同步空间索引和安排实体刻。
+- [entity_queries.hpp](../include/tuff/simulation/entity_queries.hpp) 直接使用 `EntitySectionStorageOf<E, Traits>`。只读收集用 `sim::entitiesIn`，筛选函数不能修改索引。需要在遍历时移除实体，可用 `visitEntitiesInFlags` 或 `visitEntitiesOfTypes`，回调返回 `false` 会终止整个查询。多类型查询按区段和槽位顺序返回，同一实体只命中一次。进入区段后追加的槽位不参加本次区段遍历，尚未进入的区段按访问时的状态读取。
+- 实体碰撞的候选集包括硬碰撞体，宿主可额外选入可推挤实体，并提供谓词排除自身或其他不参与碰撞的实体。`collectEntityCollisions` 收集扫掠需要的贴面候选，`hasEntityCollision` 只在重叠超过容差时命中并提前结束。
 - [explosion_kernel.hpp](../include/tuff/simulation/explosion_kernel.hpp) 提供 1,352 条射线的方向、威力、步进和方块与流体抗性，含水台阶和海带中的水都参与计算。[explosion_exposure.hpp](../include/tuff/simulation/explosion_exposure.hpp) 先收集爆炸范围内的实体，再从包围盒采样点逐格检查到爆心的遮挡，计算伤害与击退。宿主负责形状查询、缓存、方块破坏和实体回调。
 - [entity_damage.hpp](../include/tuff/simulation/entity_damage.hpp) 处理载具伤害累积、物品抗性和容器内容物散落。网格中，TNT 可以炸毁普通矿车和掉落物。新生成的物品不再参与同一次爆炸。下界之星默认免疫爆炸伤害，仍会被击退。
 - [random_tick_access.hpp](../include/tuff/simulation/random_tick_access.hpp) 可单独包含，提供 `RandomTickAccess` 和草方块蔓延判定。宿主也可以直接实例化 [作物模板](../include/tuff/simulation/blocks/crop_random_tick.hpp)。完整的 `BlockState::randomTick` 注册分发仍依赖 `tuff_core`。
@@ -139,7 +142,7 @@ int main() {
 
 ## 验证范围
 
-`standalone_simple_entities` 使用独立的实体类型和稀疏存储，验证碰撞、矿车、TNT、掉落物与下落方块。爆炸测试检查整块遮挡、物品抗性，以及爆炸时新生成的物品不会被同一次爆炸命中。`standalone_custom_host` 验证流体更新、方块回调、方块实体调度、酿造与按面插入。
+`standalone_simple_entities` 使用独立的实体类型和稀疏存储，验证移动回调顺序、碰撞、矿车、TNT、掉落物与下落方块。`standalone_entity_spatial` 覆盖查询中增删实体、停用槽位、跨位图字的多类型筛选和碰撞边界。爆炸测试检查整块遮挡、物品抗性，以及爆炸时新生成的物品不会被同一次爆炸命中。`standalone_custom_host` 验证流体更新、方块回调、方块实体调度、酿造与按面插入。
 
 仅内核构建仍会包含方块和物品注册表。部分兼容回调的参数保留了 `World&`，编译时只需前置声明，执行自定义宿主的模拟无需创建 `World`。要检查是否引入了实现依赖，可以在独立源码副本中移除两种世界实现后，按上面的命令重新构建并运行测试。
 

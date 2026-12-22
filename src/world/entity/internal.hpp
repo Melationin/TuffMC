@@ -35,7 +35,6 @@ inline int floorToInt(double value) {
   const int truncated = static_cast<int>(value);
   return truncated - (value < static_cast<double>(truncated) ? 1 : 0);
 }
-constexpr double COLLISION_EPS = 1.0e-5;
 // 为缺少命名空间前缀的标识符补全 "minecraft:"，统一查表口径。
 inline std::string canonical(std::string n) {
   if (n.find(':') == std::string::npos)

@@ -1,4 +1,5 @@
 #include "tuff/core/allocator.hpp"
+#include "tuff/simulation/entity_queries.hpp"
 #include "tuff/simulation/entity_spatial_index.hpp"
 
 #include <algorithm>
@@ -552,9 +553,100 @@ void testDeferredCompactionDuringIterationAndInactiveRetention() {
   }
 }
 
+void testStandaloneQueries() {
+  const Aabb box{0, 0, 0, 4, 5, 4};
+  const auto key = entitySectionKey({1, 2, 3});
+  std::vector<TestSpatialEntity> records;
+  records.reserve(128);
+  TestStorage storage;
+  storage.setChunkVisibility(0, 0, EntitySectionVisibility::Ticking);
+  auto add = [&](int id, std::uint16_t type) {
+    auto &e = records.emplace_back(makeEntity(id, 1, 2, 3, type));
+    e.minecart = id == 0 || id == 3;
+    e.item = id == 0 || id == 66;
+    storage.addEntity(e, key);
+  };
+  const std::uint16_t types[] = {191, 1, 2, 3, 4, 5, 6, 7, 128, 65, 1, 192};
+  for (int i = 0; i < 67; ++i)
+    add(i, types[i % 10]);
+  const auto all = [](const auto &) { return true; };
+  assert(sim::entitiesIn(storage, box, all).size() == 67);
+  std::vector<int> seen;
+  assert(sim::visitEntitiesOfTypes(storage, box, types, [&](auto &e) {
+    seen.push_back(e.id);
+    if (e.id == 0) {
+      storage.removeFromBucket(records[1], key, records[1].bucket);
+      storage.setFlag(*e.bucket, 2, EntitySectionFlag::Active, false);
+      // Invalidate cached type-plane pointers before the second word.
+      for (int i = 67; i < 110; ++i)
+        add(i, i);
+      add(110, 1);
+    }
+    return true;
+  }));
+  assert(seen.size() == 65 && seen.front() == 0);
+  for (int i = 3; i <= 66; ++i)
+    assert(seen[i - 2] == i);
+  const auto hits = sim::entitiesIn(storage, box, all);
+  assert(hits.size() == 109 && hits[1]->id == 3 && hits.back()->id == 110);
+  seen.clear();
+  const auto flags = static_cast<std::uint8_t>(EntitySectionFlag::Minecart) |
+                     static_cast<std::uint8_t>(EntitySectionFlag::Item);
+  assert(!sim::visitEntitiesInFlags(storage, box, flags, [&](auto &e) {
+    seen.push_back(e.id);
+    if (e.id == 0)
+      storage.removeFromBucket(records[3], key, records[3].bucket);
+    return e.id != 66;
+  }));
+  assert((seen == std::vector<int>{0, 66}));
+  int count = 0;
+  assert(!sim::visitEntitiesOfTypes(storage, box, types, [&](auto &) {
+    ++count;
+    return false;
+  }));
+  assert(count == 1);
+  storage.setChunkVisibility(0, 0, EntitySectionVisibility::Hidden);
+  assert(sim::entitiesIn(storage, box, all).empty());
+  assert(
+      sim::visitEntitiesInFlags(storage, box, 0, [](auto &) { return false; }));
+}
+
+void testStandaloneEntityCollisions() {
+  auto hard = makeEntity(1, 1, 2, 3, 1, true, false, true);
+  auto soft = makeEntity(2, 1, 2, 3);
+  TestStorage storage;
+  const auto key = entitySectionKey({1, 2, 3});
+  storage.setChunkVisibility(0, 0, EntitySectionVisibility::Ticking);
+  storage.addEntity(hard, key);
+  storage.addEntity(soft, key);
+  const auto all = [](const auto &) { return true; };
+  const auto excludeHard = [&](const auto &e) { return &e != &hard; };
+  const auto box = hard.bounds;
+  assert(sim::hasEntityCollision(storage, box, false, all));
+  assert(!sim::hasEntityCollision(storage, box, false, excludeHard));
+  assert(sim::hasEntityCollision(storage, box, true, excludeHard));
+  std::vector<ShapeBox> out;
+  Aabb adjacent = box;
+  adjacent.minX = box.maxX;
+  adjacent.maxX += 1.0;
+  sim::collectEntityCollisions(storage, adjacent, false, all, out);
+  assert(out.size() == 1 && out[0].x1 == box.maxX);
+  assert(!sim::hasEntityCollision(storage, adjacent, false, all));
+  adjacent.minX -= kCollisionEps * 0.5;
+  assert(!sim::hasEntityCollision(storage, adjacent, false, all));
+  adjacent.minX -= kCollisionEps;
+  assert(sim::hasEntityCollision(storage, adjacent, false, all));
+  adjacent.maxX = adjacent.minX;
+  sim::collectEntityCollisions(storage, adjacent, true, all, out);
+  assert(out.size() == 1);
+  assert(!sim::hasEntityCollision(storage, adjacent, true, all));
+}
+
 } // namespace
 
 int main() {
+  testStandaloneQueries();
+  testStandaloneEntityCollisions();
   testSectionKeyCodec();
   testBucketInlineAndOverflowCompactAndTypePlanes();
   testFastAndSlowPathOrderEquivalence();
