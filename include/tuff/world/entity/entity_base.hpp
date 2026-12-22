@@ -4,6 +4,8 @@
 ///
 /// 该头文件是整个实体子系统的根基，汇总了空间分桶索引（`EntitySectionBucket` 联动）、
 /// 物理碰撞、骑乘树、传送门状态机与同步元数据访问等公共契约，并在末尾统一引入各派生实体头文件。
+#include "tuff/simulation/entity_body.hpp"
+#include "tuff/simulation/entity_riding.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/entity/entity_data.hpp"
 #include "tuff/core/nbt.hpp"
@@ -184,7 +186,9 @@ enum class ProjectileDeflection : std::uint8_t {
 
 /// 所有游戏实体的抽象基类，对齐原版 26.1 `net.minecraft.world.entity.Entity`。
 /// 承担位置/速度积分、方块与实体碰撞、骑乘树、传送门冷却与元数据同步等基础能力。
-class Entity : public std::enable_shared_from_this<Entity> {
+class Entity : public std::enable_shared_from_this<Entity>,
+               public sim::EntityBody,
+               public sim::RidingLinks<Entity, std::weak_ptr<Entity>> {
 public:
   static constexpr int kFlagOnFire = 0;
   static constexpr int kFlagShiftKeyDown = 1;
@@ -204,7 +208,6 @@ public:
   static constexpr std::uint8_t kDataTicksFrozenId = 7;
   static constexpr int kTotalAirSupply = 300;
   static constexpr int kBaseTicksRequiredToFreeze = 140;
-  static constexpr int kBoardingCooldown = 60;
 
   explicit Entity(std::string type);
   virtual ~Entity();
@@ -395,39 +398,15 @@ public:
   bool persistenceChunkTracked = false;
   int persistenceChunkX = 0;
   int persistenceChunkZ = 0;
-  // 速度脉冲单调版本号；使每个网络追踪会话（`TrackedEntity`）都能独立观测速度变化，而不破坏其他客户端的同步状态。
-  std::uint64_t motionRevision = 0;
   bool blocksBuilding = false;
   bool hurtMarked = false;
-  Vec3 position;
-  Vec3 oldPosition;
-  Vec3 deltaMovement;
-  float yaw = 0, pitch = 0;
-  float oldYaw = 0, oldPitch = 0;
-  int tickCount = 0;
-  bool onGround = false;
-  bool horizontalCollision = false;
-  bool verticalCollision = false;
-  bool verticalCollisionBelow = false;
-  bool minorHorizontalCollision = false;
-  bool noPhysics = false;
-  // 缓存的骑乘/玩家状态标志：用于在实体推挤热循环、空间查询与存档遍历时直接进行 O(1) 无锁判断，
-  // 避免频繁对 `weak_ptr` 执行 `lock()`/`expired()` 或依赖 `dynamic_cast`/虚函数分发。
-  bool hasVehicle_ = false;
-  bool hasPassengers_ = false;
   bool isPlayer_ = false;
-  int remainingFireTicks = 0;
   int portalCooldown = 0;
-  int boardingCooldown = 0;
-  double fallDistance = 0.0;
   double moveDist = 0.0;
   double flyDist = 0.0;
   float nextStep = 1.0f;
   float nextFlap = 1.0f;
-  bool isInPowderSnow = false;
-  bool wasInPowderSnow = false;
   bool wasTouchingWater = false;
-  bool wasEyeInWater = false;
   std::optional<Pos> mainSupportingBlockPos;
   /// 指令标签（对应原版 `Entity.tags`，由 `/tag` 与 `@e[tag=...]` 读写）。
   phmap::flat_hash_set<std::string, AnkerlStringHash, std::equal_to<>>
@@ -583,16 +562,6 @@ public:
   void setPos(double x, double y, double z);
   void setPos(const Vec3 &pos) { setPos(pos.x, pos.y, pos.z); }
   void reapplyPosition() { setPos(position); }
-  void setDeltaMovement(const Vec3 &value) { deltaMovement = value; }
-  void setDeltaMovement(double x, double y, double z) {
-    deltaMovement = {x, y, z};
-  }
-  void addDeltaMovement(const Vec3 &value) { deltaMovement += value; }
-  void setOldPosAndRot() {
-    oldPosition = position;
-    oldYaw = yaw;
-    oldPitch = pitch;
-  }
   void setOnGroundWithMovement(World &world, bool ground, Vec3 movement);
   void setOnGroundWithMovement(World &world, bool ground,
                                bool horizontalCollided, Vec3 movement);
@@ -614,7 +583,6 @@ public:
   virtual void onInsideBubbleColumn(World &world, bool dragDown);
   void makeStuckInBlock(const BlockState &state, Vec3 multiplier);
   void resetFallDistance() { fallDistance = 0.0; }
-  bool isRemoved() const { return removed_; }
   void discard();
   virtual void kill(World &world);
   virtual bool is(const Entity &other) const { return this == &other; }
@@ -658,14 +626,7 @@ public:
   void move(World &world, Vec3 movement, bool piston = false) {
     move(world, piston ? MoverType::Piston : MoverType::Self, movement);
   }
-  void push(double x, double y, double z) {
-    if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
-      deltaMovement.x += x;
-      deltaMovement.y += y;
-      deltaMovement.z += z;
-      ++motionRevision;
-    }
-  }
+  using sim::EntityBody::push;
   void push(const Vec3 &value);
   virtual void push(Entity &entity);
   void igniteForSeconds(float seconds);
@@ -719,40 +680,23 @@ public:
   virtual Vec3 getDismountLocationForPassenger(World &world,
                                                LivingEntity &passenger) const;
   void removeVehicle();
-  void ejectPassengers();
-  void unRide();
   virtual bool canRide(const Entity &vehicle) const {
     (void)vehicle;
     return !isShiftKeyDown() && boardingCooldown <= 0;
   }
   virtual bool canAddPassenger(const Entity &) const {
-    return passengers_.empty();
+    return !isVehicle();
   }
   virtual bool couldAcceptPassenger() const { return true; }
-  bool isPassenger() const { return hasVehicle_ && !vehicle_.expired(); }
-  bool isVehicle() const noexcept { return hasPassengers_; }
   virtual bool dismountsUnderwater() const {
     return tagBundle().hasTag(typeName(), EntityTypeTag::DismountsUnderwater);
   }
-  std::shared_ptr<Entity> getVehicle() const { return vehicle_.lock(); }
-  std::vector<std::shared_ptr<Entity>> getPassengers() const;
-  std::shared_ptr<Entity> getFirstPassenger() const;
   virtual std::shared_ptr<Entity> getControllingPassenger() const {
     return {};
   }
   // 26.1 Entity.isClientAuthoritative / isLocalInstanceAuthoritative (Entity.java:3518-3530).
   virtual bool isClientAuthoritative() const;
   bool isLocalInstanceAuthoritative() const;
-  Entity &getRootVehicle();
-  const Entity &getRootVehicle() const;
-  bool hasPassenger(const Entity &e) const;
-  bool hasIndirectPassenger(const Entity &e) const;
-  int countPlayerPassengers() const;
-  bool isPassengerOfSameVehicle(const Entity &other) const {
-    if (!isPassenger() && !other.isPassenger())
-      return false;
-    return &getRootVehicle() == &other.getRootVehicle();
-  }
   virtual bool isAlliedTo(const Entity *other) const {
     return other == nullptr
                ? false
@@ -829,9 +773,7 @@ protected:
   /// 当姿态或尺度变化导致碰撞箱变大时，尝试将实体挤出卡住的方块空间。
   bool fudgePositionAfterSizeChange(World &world,
                                     const EntityDimensions &previous);
-  bool removed_ = false;
   bool unloading_ = false;
-  bool firstTick_ = true;
   World *lastWorld_ = nullptr;
   const EntityType *type_ = nullptr;
   EntityDimensions dimensions_;
@@ -854,8 +796,6 @@ protected:
   Pose cachedPose_ = Pose::Standing;
   bool cachedNoGravity_ = false;
   bool cachedSilent_ = false;
-  std::weak_ptr<Entity> vehicle_;
-  std::vector<std::weak_ptr<Entity>> passengers_;
   std::vector<Movement> movementThisTick_;
   std::vector<Movement> finalMovementsThisTick_;
   StepBasedInsideBlockEffectApplier insideEffectCollector_;
@@ -871,8 +811,6 @@ private:
   friend class World;
   EntitySectionManager *levelCallback_ = nullptr;
   EntitySectionBucket *sectionBucket_ = nullptr;
-  void addPassenger(Entity &passenger);
-  void removePassenger(Entity &passenger);
   bool isStateClimbable(const World &world, const BlockState &state) const;
   bool vibrationAndSoundEffectsFromBlock(World &world, Pos pos,
                                          const BlockState &blockState,

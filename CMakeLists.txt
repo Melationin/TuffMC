@@ -243,6 +243,7 @@ function(tuff_add_standalone_tests)
   tuff_add_standalone_test(scheduling tuff_scheduling)
   foreach(name IN ITEMS
       neighbor_updater block_mutation entity_tick collision entity_spatial entity_push
+      entity_riding
       simple_entities custom_host lifecycle transfers piston)
     tuff_add_standalone_test(${name} tuff_simulation_kernels)
   endforeach()

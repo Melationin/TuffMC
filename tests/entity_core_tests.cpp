@@ -30,7 +30,7 @@ using namespace tuff;
 
 class StepProbeEntity final : public Entity {
 public:
-  StepProbeEntity() : Entity("minecraft:player") {}
+  explicit StepProbeEntity(const char *type = "minecraft:player") : Entity(type) {}
   float stepHeight = 0.6f;
   bool solidCollider = false;
   bool blockOnTick = false;
@@ -240,6 +240,30 @@ void testRidingAndVehicleTree() {
   rider->stopRiding();
   assert(!rider->isPassenger());
   assert(!cart->isVehicle());
+  assert(rider->boardingCooldown == 60);
+  assert(!rider->startRiding(*cart, false, false));
+  rider = std::make_shared<StepProbeEntity>("minecraft:pig");
+  rider->setPos(cart->position);
+  world.addEntity(rider);
+  assert(rider->startRiding(*cart, true, false));
+
+  // The native weak-link adapter must reject an unowned endpoint without
+  // detaching the current rider or leaving a phantom occupied seat.
+  StepProbeEntity unowned("minecraft:pig");
+  assert(!rider->startRiding(unowned, true, false));
+  assert(cart->hasPassenger(*rider) && !unowned.isVehicle());
+  auto child = std::make_shared<StepProbeEntity>("minecraft:pig");
+  child->setPos(rider->position);
+  world.addEntity(child);
+  assert(child->startRiding(*rider, true, false));
+  assert(cart->hasIndirectPassenger(*child));
+  assert(!cart->hasPassenger(*child));
+  assert(&child->getRootVehicle() == cart.get());
+  assert(!cart->startRiding(*child, true, false));
+  rider->discard();
+  assert(!cart->isVehicle() && !child->isPassenger());
+  assert(child->boardingCooldown == 60);
+  assert(!rider->isVehicle() && !rider->isPassenger());
 }
 
 void testEntitiesInPreservesSectionInsertionOrder() {

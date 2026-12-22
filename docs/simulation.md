@@ -18,7 +18,7 @@ cmake --build build-kernels --config Release --parallel
 ctest --test-dir build-kernels -C Release --output-on-failure
 ```
 
-只构建内核时运行 13 项测试。改用 `-DTUFF_SIMULATION_ONLY=ON` 并另设构建目录，会加入固定网格的 10 项测试。两个选项同时启用时，以 `TUFF_KERNELS_ONLY` 为准。
+只构建内核时运行 14 项测试。改用 `-DTUFF_SIMULATION_ONLY=ON` 并另设构建目录，会加入固定网格的 10 项测试。两个选项同时启用时，以 `TUFF_KERNELS_ONLY` 为准。
 
 ## 自定义宿主从哪里开始
 
@@ -120,6 +120,22 @@ int main() {
 ### 扩展到甘蔗、竹子和藤蔓
 
 包含 `tuff/simulation/blocks/plant_random_tick.hpp`，将示例中的 `CropRandomTicks{}` 换成 `PlantRandomTicks{}`，就能在同一轮抽样中额外处理甘蔗、仙人掌、竹子、竹笋、海带、洞穴藤蔓、垂泪藤和缠怨藤。竹子与竹笋生长也需要显式亮度。植物通过正常的方块更新生成新段，原有藤蔓尖端会随之转成茎段。普通藤蔓、紫颂花分枝和树苗生成尚未接入。
+
+## 轻量实体与骑乘关系
+
+[独立骑乘示例](../tests/standalone_entity_riding_test.cpp) 使用栈上实体和弱引用实体分别验证骑乘树。三个组件可以按需组合。
+
+| 组件 | 共享的行为 | 宿主提供的能力 |
+| --- | --- | --- |
+| [EntityBody](../include/tuff/simulation/entity_body.hpp) | 位置、朝向、速度、碰撞标志、运动版本、环境状态和一次性移除 | 实体 ID、所有权、包围盒、位置更新与移除通知 |
+| [tickEntityBase](../include/tuff/simulation/entity_base_tick.hpp) | 骑乘冷却、细雪和眼部浸水历史、火焰伤害时机、熔岩中的摔落距离衰减 | 环境查询、流体、游泳、伤害、越界处理及同步标志 |
+| [RidingLinks](../include/tuff/simulation/entity_riding.hpp) | 双向挂接、环检测、玩家优先、根载具、间接乘客、逆序弹出和下车冷却 | 座位规则、姿势、上下车事件、拴绳、空间索引失效通知和安全下车位置 |
+
+宿主可以让 `Body` 继承 `sim::EntityBody` 和 `sim::RidingLinks<Body>`。默认链接是非拥有指针，实体地址必须稳定，销毁前须调用 `unRide()`，并保证回调涉及的对象在调用结束前存活。完整实体使用 `sim::RidingLinks<Entity, std::weak_ptr<Entity>>`，双方都需要有效的共享所有者。失效的弱引用不会占用默认座位。
+
+通过 `mountVehicle` 和 `detachVehicle` 维护双向链接，变更回调看到的是已经同步的两端。强制上车可跳过冷却和座位数检查，仍要通过宿主的硬性限制与成环检查。下车时乘客获得 60 刻冷却。实体移除时先标记，再在 `discardOnce` 回调里解除骑乘并通知宿主。
+
+各世界自行选择实体刻的调度方式。`sim::rideTick` 将速度清零，调用乘客自身的 tick，再向此时的载具查询座位。乘客在 tick 中换车或下车时，旧载具不会覆盖其新位置。完整世界的方块、传送门、网络、存档和派生实体行为仍通过原生 `Entity` 接入。本次没有给固定网格增加载客玩法。
 
 ## 共享算法与宿主职责
 

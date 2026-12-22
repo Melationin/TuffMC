@@ -1,4 +1,5 @@
 #include "world/entity/internal.hpp"
+#include "tuff/simulation/entity_base_tick.hpp"
 #include "tuff/simulation/entity_motion.hpp"
 #include "tuff/simulation/entity_tracking.hpp"
 #include "tuff/simulation/fluid/entity_fluid.hpp"
@@ -303,15 +304,14 @@ void Entity::setSharedFlag(int flag, bool value) {
   entityData_.set(kDataSharedFlagsId, next);
 }
 void Entity::discard() {
-  if (removed_)
-    return;
-  removed_ = true;
-  unRide();
-  if (levelCallback_ != nullptr) {
-    EntitySectionManager *cb = levelCallback_;
-    levelCallback_ = nullptr;
-    cb->onEntityRemove(*this);
-  }
+  discardOnce([&] {
+    unRide();
+    if (levelCallback_ != nullptr) {
+      EntitySectionManager *cb = levelCallback_;
+      levelCallback_ = nullptr;
+      cb->onEntityRemove(*this);
+    }
+  });
 }
 bool Entity::fireImmune() const { return type_->fireImmune; }
 bool Entity::hurt(World &, DamageKind, float) { return false; }
@@ -507,33 +507,21 @@ void Entity::applyFireBlockEffect(World &world, float fireDamage) {
 }
 void Entity::baseTick(World &world) {
   inBlockState_ = std::nullopt;
-  if (isPassenger()) {
-    auto v = getVehicle();
-    if (!v || v->isRemoved())
-      stopRiding();
-  }
-  if (boardingCooldown > 0)
-    --boardingCooldown;
-  tickLeash(world);
-  handlePortal(world);
-  wasInPowderSnow = isInPowderSnow;
-  isInPowderSnow = false;
-  wasEyeInWater = isEyeInWater();
-  updateFluidInteraction(world);
-  updateSwimming();
-  if (remainingFireTicks > 0) {
-    if (fireImmune())
-      clearFire();
-    else {
-      if (remainingFireTicks % 20 == 0 && !isInLava())
-        hurt(world, DamageKind::OnFire, 1.0f);
-      --remainingFireTicks;
+  struct Hooks {
+    Entity &self;
+    World &world;
+
+    void beforeEnvironment() {
+      self.tickLeash(world);
+      self.handlePortal(world);
     }
-  }
-  if (isInLava())
-    fallDistance *= 0.5;
-  checkBelowWorld(world);
-  setSharedFlagOnFire(remainingFireTicks > 0);
+    void updateFluids() { self.updateFluidInteraction(world); }
+    void onFireDamage(float amount) {
+      self.hurt(world, DamageKind::OnFire, amount);
+    }
+    void checkBelowWorld() { self.checkBelowWorld(world); }
+  };
+  sim::tickEntityBase(*this, Hooks{*this, world});
   firstTick_ = false;
 }
 Vec3 Entity::limitPistonMovement(World &world, Vec3 movement) {
@@ -1107,10 +1095,7 @@ void Entity::spawnAtLocation(World &world, const ItemStack &stack) {
 
 // ---- Riding & Passenger Tree ----
 void Entity::rideTick(World &world) {
-  setDeltaMovement(Vec3{});
-  tick(world);
-  if (auto v = getVehicle())
-    v->positionRider(*this);
+  sim::rideTick(*this, [&] { tick(world); });
 }
 Vec3 Entity::getVehicleAttachmentPoint(const Entity &) const { return {}; }
 Vec3 Entity::getPassengerAttachmentPoint(const Entity &, EntityDimensions dims,
@@ -1122,34 +1107,17 @@ Vec3 Entity::getPassengerRidingPosition(const Entity &passenger) const {
   return position + getPassengerAttachmentPoint(passenger, dimensions_, 1.0f);
 }
 void Entity::positionRider(Entity &passenger) {
-  if (!hasPassenger(passenger))
-    return;
-  const Vec3 target = getPassengerRidingPosition(passenger);
-  const Vec3 offset = passenger.getVehicleAttachmentPoint(*this);
-  passenger.setPos(target.x - offset.x, target.y - offset.y,
-                   target.z - offset.z);
+  sim::positionRider(*this, passenger);
 }
 bool Entity::startRiding(Entity &vehicle, bool force, bool sendEvent) {
-  if (&vehicle == vehicle_.lock().get())
+  if (!mountVehicle(
+          vehicle, force,
+          [](const Entity &e) {
+            return e.couldAcceptPassenger() && e.type().canSerialize;
+          },
+          [&] { setPose(Pose::Standing); },
+          [](Entity &e) { e.syncSectionPushState(); }))
     return false;
-  if (!vehicle.couldAcceptPassenger())
-    return false;
-  if (!vehicle.type().canSerialize)
-    return false;
-  for (const Entity *cursor = &vehicle; cursor != nullptr;
-       cursor = cursor->vehicle_.lock().get()) {
-    if (cursor == this)
-      return false;
-  }
-  if (!force && (!canRide(vehicle) || !vehicle.canAddPassenger(*this)))
-    return false;
-  if (isPassenger())
-    stopRiding();
-  setPose(Pose::Standing);
-  vehicle_ = vehicle.weak_from_this();
-  hasVehicle_ = true;
-  syncSectionPushState();
-  vehicle.addPassenger(*this);
   if (sendEvent) {
     if (World *w = lastWorld_ ? lastWorld_ : vehicle.lastWorldPtr()) {
       w->gameEvent(GameEventId::EntityMount, vehicle.position,
@@ -1169,18 +1137,10 @@ bool Entity::startRiding(Entity &vehicle, bool force, bool sendEvent) {
   return true;
 }
 void Entity::removeVehicle() {
-  if (auto old = vehicle_.lock()) {
-    vehicle_.reset();
-    hasVehicle_ = false;
-    syncSectionPushState();
-    old->removePassenger(*this);
-    if (!unloading_ && lastWorld_ != nullptr) {
-      lastWorld_->gameEvent(GameEventId::EntityDismount, old->position,
-                            GameEventContext::of(this));
-    }
-  } else {
-    hasVehicle_ = false;
-    syncSectionPushState();
+  auto old = detachVehicle([](Entity &e) { e.syncSectionPushState(); });
+  if (old && !unloading_ && lastWorld_ != nullptr) {
+    lastWorld_->gameEvent(GameEventId::EntityDismount, old->position,
+                          GameEventContext::of(this));
   }
 }
 void Entity::stopRiding() { removeVehicle(); }
@@ -1190,110 +1150,6 @@ Vec3 Entity::getDismountLocationForPassenger(
   (void)passenger;
   return {position.x, boundingBox().maxY, position.z};
 }
-void Entity::ejectPassengers() {
-  for (std::size_t i = passengers_.size(); i > 0; --i) {
-    if (auto p = passengers_[i - 1].lock())
-      p->stopRiding();
-  }
-  passengers_.clear();
-  hasPassengers_ = false;
-  syncSectionPushState();
-}
-void Entity::unRide() {
-  if (isVehicle())
-    ejectPassengers();
-  if (isPassenger())
-    stopRiding();
-}
-void Entity::addPassenger(Entity &passenger) {
-  if (passenger.vehicle_.lock().get() != this)
-    throw std::logic_error("Use x.startRiding(y), not y.addPassenger(x)");
-  if (passengers_.empty()) {
-    passengers_.push_back(passenger.weak_from_this());
-    hasPassengers_ = true;
-    syncSectionPushState();
-    return;
-  }
-  auto first = getFirstPassenger();
-  if (passenger.isPlayer() && (!first || !first->isPlayer()))
-    passengers_.insert(passengers_.begin(), passenger.weak_from_this());
-  else
-    passengers_.push_back(passenger.weak_from_this());
-  hasPassengers_ = true;
-  syncSectionPushState();
-}
-void Entity::removePassenger(Entity &passenger) {
-  if (passenger.vehicle_.lock().get() == this)
-    throw std::logic_error("Use x.stopRiding(y), not y.removePassenger(x)");
-  passengers_.erase(
-      std::remove_if(passengers_.begin(), passengers_.end(),
-                     [&](const std::weak_ptr<Entity> &w) {
-                       auto s = w.lock();
-                       return !s || s.get() == &passenger;
-                     }),
-      passengers_.end());
-  hasPassengers_ = !passengers_.empty();
-  syncSectionPushState();
-  passenger.boardingCooldown = kBoardingCooldown;
-}
-std::vector<std::shared_ptr<Entity>> Entity::getPassengers() const {
-  std::vector<std::shared_ptr<Entity>> out;
-  out.reserve(passengers_.size());
-  for (const auto &w : passengers_) {
-    if (auto s = w.lock(); s && !s->isRemoved())
-      out.push_back(std::move(s));
-  }
-  return out;
-}
-std::shared_ptr<Entity> Entity::getFirstPassenger() const {
-  for (const auto &w : passengers_) {
-    if (auto s = w.lock(); s && !s->isRemoved())
-      return s;
-  }
-  return {};
-}
-Entity &Entity::getRootVehicle() {
-  Entity *cursor = this;
-  while (auto v = cursor->vehicle_.lock()) {
-    cursor = v.get();
-  }
-  return *cursor;
-}
-const Entity &Entity::getRootVehicle() const {
-  const Entity *cursor = this;
-  while (auto v = cursor->vehicle_.lock()) {
-    cursor = v.get();
-  }
-  return *cursor;
-}
-bool Entity::hasPassenger(const Entity &e) const {
-  for (const auto &w : passengers_) {
-    if (auto s = w.lock(); s.get() == &e)
-      return true;
-  }
-  return false;
-}
-bool Entity::hasIndirectPassenger(const Entity &e) const {
-  if (hasPassenger(e))
-    return true;
-  for (const auto &w : passengers_) {
-    if (auto s = w.lock(); s && s->hasIndirectPassenger(e))
-      return true;
-  }
-  return false;
-}
-int Entity::countPlayerPassengers() const {
-  int count = 0;
-  for (const auto &w : passengers_) {
-    if (auto s = w.lock(); s && !s->isRemoved()) {
-      if (s->isPlayer())
-        ++count;
-      count += s->countPlayerPassengers();
-    }
-  }
-  return count;
-}
-
 Vec3 Entity::getLookAngle() const {
   constexpr double kDegToRad = std::numbers::pi / 180.0;
   const double xRot = static_cast<double>(pitch) * kDegToRad;
