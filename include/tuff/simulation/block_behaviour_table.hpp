@@ -33,54 +33,17 @@ enum class UnavailableBehaviourPolicy : std::uint8_t {
 
 [[nodiscard]] const char *behaviourSupportName(BehaviourSupport support) noexcept;
 
-template <class W> struct BlockSimulationBehaviours {
-  using OnPlaceFn = void (*)(W &world, Pos pos, const BlockState &state,
-                             const BlockState &oldState, bool movedByPiston);
-  using AffectRemovalFn = void (*)(W &world, Pos pos, const BlockState &state,
-                                   bool movedByPiston);
-  using NeighborChangedFn = void (*)(W &world, Pos pos, const BlockState &state,
-                                     const BlockRef &source,
-                                     bool movedByPiston);
-  using UpdateShapeFn = BlockState (*)(W &world, Pos pos,
-                                       const BlockState &state,
-                                       Direction direction, Pos neighborPos,
-                                       const BlockState &neighbor);
-  using UpdateIndirectNeighbourShapesFn = void (*)(W &world, Pos pos,
-                                                   const BlockState &state,
-                                                   int flags, int limit);
-  using ScheduledTickFn = void (*)(W &world, Pos pos, const BlockState &state);
-  using BlockEventFn = bool (*)(W &world, Pos pos, const BlockState &state,
-                                int type, int data);
-  using IsSignalSourceFn = bool (*)(const W &world, const BlockState &state);
-  using GetSignalFn = int (*)(const W &world, Pos pos, const BlockState &state,
-                              Direction direction);
-  using GetDirectSignalFn = int (*)(const W &world, Pos pos,
-                                    const BlockState &state,
-                                    Direction direction);
-  using GetAnalogOutputSignalFn = int (*)(W &world, Pos pos,
-                                          const BlockState &state,
-                                          Direction direction);
-
-  OnPlaceFn onPlace = nullptr;
-  AffectRemovalFn affectNeighborsAfterRemoval = nullptr;
-  NeighborChangedFn neighborChanged = nullptr;
-  UpdateShapeFn updateShape = nullptr;
-  UpdateIndirectNeighbourShapesFn updateIndirectNeighbourShapes = nullptr;
-  ScheduledTickFn tick = nullptr;
-  BlockEventFn triggerEvent = nullptr;
-  IsSignalSourceFn isSignalSource = nullptr;
-  GetSignalFn getSignal = nullptr;
-  GetDirectSignalFn getDirectSignal = nullptr;
-  GetAnalogOutputSignalFn getAnalogOutputSignal = nullptr;
+template <class W>
+struct BlockSimulationBehaviours : BlockUpdateCallbacks<W>, BlockSignalCallbacks<W> {
   BehaviourSupport support = BehaviourSupport::Unavailable;
 
   [[nodiscard]] constexpr bool hasAnyCallback() const noexcept {
-    return onPlace != nullptr || affectNeighborsAfterRemoval != nullptr ||
-           neighborChanged != nullptr || updateShape != nullptr ||
-           updateIndirectNeighbourShapes != nullptr || tick != nullptr ||
-           triggerEvent != nullptr || isSignalSource != nullptr ||
-           getSignal != nullptr || getDirectSignal != nullptr ||
-           getAnalogOutputSignal != nullptr;
+    return this->onPlace != nullptr || this->affectNeighborsAfterRemoval != nullptr ||
+           this->neighborChanged != nullptr || this->updateShape != nullptr ||
+           this->updateIndirectNeighbourShapes != nullptr || this->tick != nullptr ||
+           this->triggerEvent != nullptr || this->isSignalSource != nullptr ||
+           this->getSignal != nullptr || this->getDirectSignal != nullptr ||
+           this->getAnalogOutputSignal != nullptr;
   }
 };
 
@@ -115,6 +78,21 @@ public:
     finalized_ = other.finalized_;
     other.finalized_ = false;
     return *this;
+  }
+
+  // Pack registration edits a copy so unrelated slots survive overlays.
+  // registerBlock itself still supports explicit whole-record replacement.
+  [[nodiscard]] BlockSimulationBehaviours<W> callbacksForRegistration(
+      const Block &block, BehaviourRegistrationMode mode) const {
+    if (mode == BehaviourRegistrationMode::AllowOverride &&
+        supportOf(block) == BehaviourSupport::Implemented)
+      return entryFor(block);
+    return {};
+  }
+
+  void registerStaticIfUnavailable(const Block &block) {
+    if (supportOf(block) == BehaviourSupport::Unavailable)
+      registerNoOverride(block);
   }
 
   void registerNoOverride(const Block &block) {

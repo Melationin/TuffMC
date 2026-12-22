@@ -14,7 +14,6 @@
 #include "tuff/simulation/blocks/dripstone_core.hpp"
 #include "tuff/simulation/blocks/mechanism_misc_core.hpp"
 #include "tuff/simulation/redstone/controls_core.hpp"
-#include "tuff/simulation/redstone_core_pack.hpp"
 #include "world/block/redstone/world_traits.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
@@ -69,27 +68,6 @@ void bigDripleafEntityInside(World &world, Pos pos, const BlockState &state,
     world.scheduleTick(pos, state.block(), 10);
   }
 }
-
-// `World` declares `friend struct detail::WorldBehaviours;` so observer
-// callbacks can invoke `World::observerNotify` without widening `World`'s API.
-struct WorldBehaviours {
-  static void observerOnPlace(World &world, Pos p, const BlockState &state,
-                              const BlockState &oldState, bool movedByPiston) {
-    tuff::redstone_core::observerOnPlace(world, p, state, oldState,
-                                         movedByPiston);
-  }
-
-  static void observerAffectRemoval(World &world, Pos p,
-                                    const BlockState &state,
-                                    bool movedByPiston) {
-    tuff::redstone_core::observerAffectRemoval(world, p, state, movedByPiston);
-  }
-
-  static void observerTick(World &world, Pos pos, const BlockState &s,
-                           Random &) {
-    tuff::redstone_core::observerTick(world, pos, s);
-  }
-};
 
 } // namespace detail
 
@@ -358,12 +336,6 @@ void tntNeighborChanged(World &world, Pos p, const BlockState &,
     world.primeTntBlock(p);
 }
 
-void redstoneLampNeighborChanged(World &world, Pos p, const BlockState &state,
-                                 const BlockRef &source, bool movedByPiston) {
-  tuff::redstone_core::redstoneLampNeighborChanged(world, p, state, source,
-                                                   movedByPiston);
-}
-
 bool noteBlockWorksAbove(const BlockState &state) noexcept {
   const auto inst = static_cast<Instrument>(
       propertyValue(state, PropertyKind::Instrument, 0));
@@ -419,13 +391,6 @@ BlockState pistonHeadUpdateShape(World &world, Pos, const BlockState &state,
   return state;
 }
 
-BlockState observerUpdateShape(World &world, Pos p, const BlockState &state,
-                               Direction direction, Pos neighborPos,
-                               const BlockState &neighbor) {
-  return tuff::redstone_core::observerUpdateShape(world, p, state, direction,
-                                                  neighborPos, neighbor);
-}
-
 BlockState netherPortalUpdateShape(World &world, Pos p, const BlockState &state,
                                    Direction direction, Pos neighborPos,
                                    const BlockState &neighbor) {
@@ -459,10 +424,6 @@ BlockState noteBlockUpdateShape(World &world, Pos p, const BlockState &state,
 }
 
 // ---- scheduled tick & triggerEvent ----
-void redstoneLampTick(World &world, Pos pos, const BlockState &s, Random &) {
-  tuff::redstone_core::redstoneLampTick(world, pos, s);
-}
-
 bool isLightningRodBlock(const Block &block) {
   return vanillaBlockTagContainsName(BlockTag::LightningRods, block.name());
 }
@@ -1979,14 +1940,6 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
       };
 
   static constexpr auto kEntries = std::to_array<BlockBehavioursEntry>({
-      {&Blocks::OBSERVER,
-       [](Block &, BlockBehaviours &beh) {
-         beh.onPlace = &WorldBehaviours::observerOnPlace;
-         beh.affectNeighborsAfterRemoval =
-             &WorldBehaviours::observerAffectRemoval;
-         beh.updateShape = &observerUpdateShape;
-         beh.tick = &WorldBehaviours::observerTick;
-       }},
       {&Blocks::TNT,
        [](Block &, BlockBehaviours &beh) {
          beh.onPlace = &tntOnPlace;
@@ -2055,11 +2008,6 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
          beh.affectNeighborsAfterRemoval = &tripWireAffectRemoval;
          beh.updateShape = &tripWireUpdateShape;
          beh.tick = &tripWireTick;
-       }},
-      {&Blocks::REDSTONE_LAMP,
-       [](Block &, BlockBehaviours &beh) {
-         beh.neighborChanged = &redstoneLampNeighborChanged;
-         beh.tick = &redstoneLampTick;
        }},
       {&Blocks::BARREL,
        [](Block &, BlockBehaviours &beh) {

@@ -1154,7 +1154,6 @@ private:
   BlockState updateShapeState(Pos pos, const BlockState &state,
                               Direction direction, Pos neighborPos,
                               const BlockState &neighbor);
-  void observerNotify(Pos pos, const BlockState &state);
   void shapeUpdate(Pos pos, Direction direction, Pos neighborPos,
                    const BlockState &neighbor, int flags, int limit);
   void tickBlockAt(Pos pos, const Block *expected);
@@ -1349,7 +1348,6 @@ private:
 
   friend class ChunkMap;
   friend class WorldChunkManager;
-  friend struct detail::WorldBehaviours;
   friend void pistonForgetWorld(World &);
   void registerBlockEntityForTicking(
       const std::shared_ptr<BlockEntity> &entity);

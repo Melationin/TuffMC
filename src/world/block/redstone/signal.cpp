@@ -4,6 +4,7 @@
 #include "world/gameplay_bindings.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
 #include "tuff/simulation/redstone_core_pack.hpp"
+#include "tuff/simulation/redstone/state_output.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/entity/entity_base.hpp"
@@ -59,21 +60,6 @@ int powerPropertyGetSignal(const World &, Pos, const BlockState &state,
   return static_cast<int>(propertyValue(state, PropertyKind::Power));
 }
 
-template <PropertyKind Kind, std::uint8_t Fallback = 0>
-int propAnalogOutput(World &, Pos, const BlockState &state, Direction) {
-  return static_cast<int>(propertyValue(state, Kind, Fallback));
-}
-
-template <int Value>
-int constAnalogOutput(World &, Pos, const BlockState &, Direction) {
-  return Value;
-}
-
-int observerGetSignal(const World &world, Pos pos, const BlockState &state,
-                      Direction direction) {
-  return tuff::redstone_core::observerGetSignal(world, pos, state, direction);
-}
-
 int poweredUpDirectSignal(const World &, Pos, const BlockState &state,
                           Direction direction) {
   return (direction == Direction::Up && poweredOf(state)) ? 15 : 0;
@@ -111,18 +97,6 @@ int shelfAnalogOutput(World &world, Pos pos, const BlockState &state,
   const int bit2 = shelf->items[2].empty() ? 0 : 1;
   return bit0 | (bit1 << 1) | (bit2 << 2);
 }
-
-// 对应 `CandleCakeBlock.getAnalogOutputSignal`：恒为 `CakeBlock.FULL_CAKE_SIGNAL`，
-// 即 `getOutputSignal(0) == (7 - 0) * 2 == 14`。
-int candleCakeAnalogOutput(World &, Pos, const BlockState &, Direction) {
-  return (7 - 0) * 2;
-}
-
-// `LecternBlock` / `JukeboxBlock` / `ChiseledBookShelfBlock` / `DecoratedPotBlock` /
-// `CrafterBlock` 的模拟输出都需要对应方块实体（`getRedstoneSignal` /
-// `getComparatorOutput` / `getLastInteractedSlot`），而这些 BE 尚未建模；
-// 它们保持无 `getAnalogOutputSignal` 槽位（`hasAnalogOutputSignal()` 为 false），
-// 绝不返回伪造值。见 `docs/block-functionality-plan.md` 的 Batch 5 / Batch 9。
 
 // ---- getAnalogOutputSignal ----
 int detectorRailAnalogOutput(World &world, Pos pos, const BlockState &state,
@@ -165,9 +139,9 @@ int containerAnalogOutput(World &world, Pos pos, const BlockState &state,
 namespace detail {
 void bindRedstoneBehaviours(Block &block) {
   auto &s = block.signalBehaviours_;
-  if (&block == &Blocks::REDSTONE_BLOCK) {
-    s.isSignalSource = &tuff::redstone_core::redstoneBlockIsSignalSource<World>;
-    s.getSignal = &tuff::redstone_core::redstoneBlockGetSignal<World>;
+  if (redstone_core::bindRedstoneCore(block, block.mutableBehaviours(), s) ||
+      redstone_sim::bindStateOutput(block, s)) {
+    // The storage and sculk binders below still run after shared registration.
   } else if (&block == &Blocks::REDSTONE_WIRE) {
     s.isSignalSource = [](const World &w, const BlockState &) {
       return w.wireShouldSignal();
@@ -216,9 +190,6 @@ void bindRedstoneBehaviours(Block &block) {
              &block == &Blocks::DAYLIGHT_DETECTOR) {
     s.isSignalSource = &alwaysSignalSource;
     s.getSignal = &powerPropertyGetSignal;
-  } else if (&block == &Blocks::OBSERVER) {
-    s.isSignalSource = &tuff::redstone_core::observerIsSignalSource<World>;
-    s.getSignal = s.getDirectSignal = &observerGetSignal;
   } else if (&block == &Blocks::DETECTOR_RAIL) {
     s.isSignalSource = &alwaysSignalSource;
     s.getSignal = &poweredFullSignal;
@@ -247,39 +218,6 @@ void bindRedstoneBehaviours(Block &block) {
       };
     }
     s.getAnalogOutputSignal = &containerAnalogOutput;
-  } else if (&block == &Blocks::COMPOSTER) {
-    s.getAnalogOutputSignal = &propAnalogOutput<PropertyKind::Level>;
-  } else if (&block == &Blocks::CAULDRON) {
-    s.getAnalogOutputSignal = &constAnalogOutput<0>;
-  } else if (&block == &Blocks::WATER_CAULDRON ||
-             &block == &Blocks::POWDER_SNOW_CAULDRON) {
-    s.getAnalogOutputSignal = &propAnalogOutput<PropertyKind::Level, 1>;
-  } else if (&block == &Blocks::LAVA_CAULDRON) {
-    s.getAnalogOutputSignal = &constAnalogOutput<3>;
-  } else if (&block == &Blocks::CAKE) {
-    s.getAnalogOutputSignal = [](World &, Pos, const BlockState &st,
-                                 Direction) {
-      return (7 - static_cast<int>(propertyValue(st, PropertyKind::Bites))) * 2;
-    };
-  } else if (&block == &Blocks::RESPAWN_ANCHOR) {
-    s.getAnalogOutputSignal = [](World &, Pos, const BlockState &st,
-                                 Direction) {
-      const int charges =
-          static_cast<int>(propertyValue(st, PropertyKind::Charges));
-      return charges == 0 ? 0 : charges * 4 - 1;
-    };
-  } else if (&block == &Blocks::BEEHIVE || &block == &Blocks::BEE_NEST) {
-    s.getAnalogOutputSignal = &propAnalogOutput<PropertyKind::HoneyLevel>;
-  } else if (block.isCopperBulb()) {
-    s.getAnalogOutputSignal = [](World &, Pos, const BlockState &st,
-                                 Direction) {
-      return litOf(st) ? 15 : 0;
-    };
-  } else if (&block == &Blocks::END_PORTAL_FRAME) {
-    s.getAnalogOutputSignal = [](World &, Pos, const BlockState &st,
-                                 Direction) {
-      return propertyValue(st, PropertyKind::Eye) != 0 ? 15 : 0;
-    };
   } else if (&block == &Blocks::FURNACE || &block == &Blocks::SMOKER ||
              &block == &Blocks::BLAST_FURNACE) {
     // `AbstractFurnaceBlock` 是 `BaseEntityBlock` 的子类，容器信号走方块实体；
@@ -299,8 +237,6 @@ void bindRedstoneBehaviours(Block &block) {
                            Direction d) {
       return (poweredOf(st) && directionOf(st, Direction::Up) == d) ? 15 : 0;
     };
-  } else if (block.isCandleCake()) {
-    s.getAnalogOutputSignal = &candleCakeAnalogOutput;
   } else if (&block == &Blocks::CRAFTER) {
     s.getAnalogOutputSignal = [](World &world, Pos pos, const BlockState &,
                                  Direction) {

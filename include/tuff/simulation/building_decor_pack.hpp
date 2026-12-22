@@ -16,17 +16,6 @@ namespace tuff::building_sim {
 namespace detail {
 
 template <class W>
-inline BlockSimulationBehaviours<W>
-existingOrEmpty(const BlockBehaviourTable<W> &table, const Block &block,
-                BehaviourRegistrationMode mode) {
-  if (mode == BehaviourRegistrationMode::AllowOverride &&
-      table.supportOf(block) == BehaviourSupport::Implemented) {
-    return table.entryFor(block);
-  }
-  return BlockSimulationBehaviours<W>{};
-}
-
-template <class W>
 inline void fallingBlockTickAdapter(W &world, Pos pos, const BlockState &s) {
   fallingBlockTickT(world, pos, s);
 }
@@ -49,46 +38,46 @@ inline void registerBuildingDecorPack(
   forEachRegisteredBlock([&](const Block &block) {
     // 1. 建筑结构家族（对应 `bindBuildingBlockBehaviours` + `Scaffolding`）
     if (block.isDoor()) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.neighborChanged = &doorNeighborChangedImplT<W>;
       beh.updateShape = &doorUpdateShapeImplT<W>;
       table.registerBlock(block, beh, mode);
     } else if (block.isTrapdoor()) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.neighborChanged = &trapdoorNeighborChangedImplT<W>;
       beh.updateShape = &trapdoorUpdateShapeImplT<W>;
       table.registerBlock(block, beh, mode);
     } else if (block.isBed()) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.updateShape = &bedUpdateShapeImplT<W>;
       table.registerBlock(block, beh, mode);
     } else if (block.isFenceGate()) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.neighborChanged = &fenceGateNeighborChangedT<W>;
       beh.updateShape = &fenceGateUpdateShapeT<W>;
       table.registerBlock(block, beh, mode);
     } else if (block.isWall()) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.updateShape = &wallBlockUpdateShapeT<W>;
       table.registerBlock(block, beh, mode);
     } else if (block.isStairs()) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.updateShape = &stairBlockUpdateShapeT<W>;
       table.registerBlock(block, beh, mode);
     } else if (block.isFence()) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.updateShape = &fenceBlockUpdateShapeT<W>;
       table.registerBlock(block, beh, mode);
     } else if (block.isIronBars()) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.updateShape = &ironBarsBlockUpdateShapeT<W>;
       table.registerBlock(block, beh, mode);
     } else if (block.isCarpet()) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.updateShape = &carpetUpdateShapeT<W>;
       table.registerBlock(block, beh, mode);
     } else if (block.is(Blocks::SCAFFOLDING)) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.onPlace = &scaffoldingOnPlaceT<W>;
       beh.updateShape = &scaffoldingUpdateShapeT<W>;
       beh.tick = &detail::scaffoldingTickAdapter<W>;
@@ -98,7 +87,7 @@ inline void registerBuildingDecorPack(
     // 2. 下落方块与混凝土粉末（`ConcretePowder` 同时具有 `isFalling()`，
     //    需保留 `onPlace`/`tick` 并以 `concretePowderUpdateShapeT` 覆写 `updateShape`）
     if (block.isFalling()) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.onPlace = &fallingBlockOnPlaceT<W>;
       beh.tick = &detail::fallingBlockTickAdapter<W>;
       beh.updateShape = findConcreteForPowder(block) != nullptr
@@ -110,46 +99,46 @@ inline void registerBuildingDecorPack(
 
     // 3. 装饰与家居家族（对应 `bindDecorAndFurnitureBehaviours`）
     if (block.isCandleCake()) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.updateShape = &candleCakeUpdateShapeT<W>;
       table.registerBlock(block, beh, mode);
     } else if (block.isCandle()) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.updateShape = &candleUpdateShapeT<W>;
       table.registerBlock(block, beh, mode);
     } else if (&block == &Blocks::CAKE) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.updateShape = &cakeUpdateShapeT<W>;
       table.registerBlock(block, beh, mode);
     } else if (block.isBanner()) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.updateShape = isStandingBannerBlock(block)
                             ? &bannerUpdateShapeT<W>
                             : &wallBannerUpdateShapeT<W>;
       table.registerBlock(block, beh, mode);
     } else if (block.isSkull()) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.neighborChanged = &skullNeighborChangedT<W>;
       table.registerBlock(block, beh, mode);
     } else if (isLanternBlock(block)) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.updateShape = &lanternUpdateShapeT<W>;
       table.registerBlock(block, beh, mode);
     } else if (isStandingTorchBlock(block)) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.updateShape = &torchUpdateShapeT<W>;
       table.registerBlock(block, beh, mode);
     } else if (isWallTorchBlock(block)) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.updateShape = &wallTorchUpdateShapeT<W>;
       table.registerBlock(block, beh, mode);
     } else if (&block == &Blocks::LADDER) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.updateShape = &ladderUpdateShapeT<W>;
       table.registerBlock(block, beh, mode);
     } else if (block.isSign()) {
       // 4. 告示牌 / 悬挂告示牌（对应 `bindSignAndCopperBehaviours`）
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       if (isWallHangingSignBlock(block)) {
         beh.updateShape = &wallHangingSignUpdateShapeT<W>;
       } else if (isCeilingHangingSignBlock(block)) {
@@ -163,11 +152,11 @@ inline void registerBuildingDecorPack(
         table.registerBlock(block, beh, mode);
       }
     } else if (isCopperGolemStatueBlock(block)) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.updateShape = &copperGolemStatueUpdateShapeT<W>;
       table.registerBlock(block, beh, mode);
     } else if (isLightningRodBlock(block)) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.onPlace = &lightningRodOnPlaceT<W>;
       beh.affectNeighborsAfterRemoval = &lightningRodAffectRemovalT<W>;
       beh.updateShape = &lightningRodUpdateShapeT<W>;

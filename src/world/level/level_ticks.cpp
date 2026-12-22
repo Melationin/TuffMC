@@ -1,6 +1,5 @@
 #include "world/level/internal.hpp"
 #include "tuff/simulation/scheduled_dispatch.hpp"
-#include "tuff/simulation/redstone_core_pack.hpp"
 #include "tuff/world/item/recipe.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
@@ -230,9 +229,6 @@ const RecipeRegistry &World::recipes() const {
 }
 void World::setRecipes(std::shared_ptr<const RecipeRegistry> registry) {
   recipeRegistry_ = std::move(registry);
-}
-void World::observerNotify(Pos p, const BlockState &s) {
-  tuff::redstone_core::observerNotify(*this, p, s);
 }
 // ServerLevel.tickBlock: re-read the position and only dispatch when the block
 // identity still matches. A stale tick silently does nothing.

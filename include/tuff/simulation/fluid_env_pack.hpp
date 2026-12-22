@@ -11,39 +11,16 @@
 
 namespace tuff::fluid_env_sim {
 
-namespace detail {
-
-template <class W>
-inline BlockSimulationBehaviours<W>
-existingOrEmpty(const BlockBehaviourTable<W> &table, const Block &block,
-                BehaviourRegistrationMode mode) {
-  if (mode == BehaviourRegistrationMode::AllowOverride &&
-      table.supportOf(block) == BehaviourSupport::Implemented) {
-    return table.entryFor(block);
-  }
-  return BlockSimulationBehaviours<W>{};
-}
-
-template <class W>
-inline void registerStaticIfUnavailable(BlockBehaviourTable<W> &table,
-                                        const Block &block) {
-  if (table.supportOf(block) == BehaviourSupport::Unavailable) {
-    table.registerNoOverride(block);
-  }
-}
-
-} // namespace detail
-
 // Water and lava hosts do not have to implement the fire, plant or
 // entity APIs used by the full environment pack.
 template <class W>
 inline void registerLiquidBlocks(
     BlockBehaviourTable<W> &table,
     BehaviourRegistrationMode mode = BehaviourRegistrationMode::AllowOverride) {
-  detail::registerStaticIfUnavailable(table, Blocks::AIR);
+  table.registerStaticIfUnavailable(Blocks::AIR);
 
   for (const Block *block : {&Blocks::WATER, &Blocks::LAVA, &Blocks::BUBBLE_COLUMN}) {
-    auto entry = detail::existingOrEmpty(table, *block, mode);
+    auto entry = table.callbacksForRegistration(*block, mode);
     aquatic_sim::bindLiquidCallbacks<W>(*block, entry);
     table.registerBlock(*block, entry, mode);
   }
@@ -57,14 +34,14 @@ inline void registerFluidEnvPack(
 
   // 2. 火焰与灵魂火
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::FIRE, mode);
+    auto beh = table.callbacksForRegistration(Blocks::FIRE, mode);
     beh.onPlace = &fire_sim::fireOnPlaceT<W>;
     beh.updateShape = &fire_sim::fireUpdateShapeT<W>;
     beh.tick = &fire_sim::fireTickT<W>;
     table.registerBlock(Blocks::FIRE, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::SOUL_FIRE, mode);
+    auto beh = table.callbacksForRegistration(Blocks::SOUL_FIRE, mode);
     beh.onPlace = &fire_sim::fireOnPlaceT<W>;
     beh.updateShape = &fire_sim::soulFireUpdateShapeT<W>;
     table.registerBlock(Blocks::SOUL_FIRE, beh, mode);
@@ -72,70 +49,70 @@ inline void registerFluidEnvPack(
 
   // 3. 海绵、气泡柱、霜冰、水生植物、海龟蛋、滴水叶、蛙卵
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::SPONGE, mode);
+    auto beh = table.callbacksForRegistration(Blocks::SPONGE, mode);
     beh.onPlace = &aquatic_sim::spongeOnPlaceT<W>;
     beh.neighborChanged = &aquatic_sim::spongeNeighborChangedT<W>;
     table.registerBlock(Blocks::SPONGE, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::WET_SPONGE, mode);
+    auto beh = table.callbacksForRegistration(Blocks::WET_SPONGE, mode);
     beh.onPlace = &aquatic_sim::wetSpongeOnPlaceT<W>;
     table.registerBlock(Blocks::WET_SPONGE, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::FROSTED_ICE, mode);
+    auto beh = table.callbacksForRegistration(Blocks::FROSTED_ICE, mode);
     beh.onPlace = &aquatic_sim::frostedIceOnPlaceT<W>;
     beh.neighborChanged = &aquatic_sim::frostedIceNeighborChangedT<W>;
     beh.tick = &aquatic_sim::frostedIceTickT<W>;
     table.registerBlock(Blocks::FROSTED_ICE, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::SEAGRASS, mode);
+    auto beh = table.callbacksForRegistration(Blocks::SEAGRASS, mode);
     beh.updateShape = &aquatic_sim::seagrassUpdateShapeT<W>;
     table.registerBlock(Blocks::SEAGRASS, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::TALL_SEAGRASS, mode);
+    auto beh = table.callbacksForRegistration(Blocks::TALL_SEAGRASS, mode);
     beh.updateShape = &aquatic_sim::tallSeagrassUpdateShapeT<W>;
     table.registerBlock(Blocks::TALL_SEAGRASS, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::KELP, mode);
+    auto beh = table.callbacksForRegistration(Blocks::KELP, mode);
     beh.updateShape = &aquatic_sim::kelpHeadUpdateShapeT<W>;
     beh.tick = &aquatic_sim::kelpTickT<W>;
     table.registerBlock(Blocks::KELP, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::KELP_PLANT, mode);
+    auto beh = table.callbacksForRegistration(Blocks::KELP_PLANT, mode);
     beh.updateShape = &aquatic_sim::kelpBodyUpdateShapeT<W>;
     beh.tick = &aquatic_sim::kelpTickT<W>;
     table.registerBlock(Blocks::KELP_PLANT, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::SEA_PICKLE, mode);
+    auto beh = table.callbacksForRegistration(Blocks::SEA_PICKLE, mode);
     beh.updateShape = &aquatic_sim::seaPickleUpdateShapeT<W>;
     table.registerBlock(Blocks::SEA_PICKLE, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::TURTLE_EGG, mode);
+    auto beh = table.callbacksForRegistration(Blocks::TURTLE_EGG, mode);
     beh.onPlace = &aquatic_sim::turtleEggOnPlaceT<W>;
     table.registerBlock(Blocks::TURTLE_EGG, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::BIG_DRIPLEAF, mode);
+    auto beh = table.callbacksForRegistration(Blocks::BIG_DRIPLEAF, mode);
     beh.neighborChanged = &aquatic_sim::bigDripleafNeighborChangedT<W>;
     beh.updateShape = &aquatic_sim::bigDripleafUpdateShapeT<W>;
     beh.tick = &aquatic_sim::bigDripleafTickT<W>;
     table.registerBlock(Blocks::BIG_DRIPLEAF, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::BIG_DRIPLEAF_STEM, mode);
+    auto beh = table.callbacksForRegistration(Blocks::BIG_DRIPLEAF_STEM, mode);
     beh.updateShape = &aquatic_sim::bigDripleafStemUpdateShapeT<W>;
     beh.tick = &aquatic_sim::bigDripleafStemTickT<W>;
     table.registerBlock(Blocks::BIG_DRIPLEAF_STEM, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::FROGSPAWN, mode);
+    auto beh = table.callbacksForRegistration(Blocks::FROGSPAWN, mode);
     beh.onPlace = &aquatic_sim::frogspawnOnPlaceT<W>;
     beh.updateShape = &aquatic_sim::frogspawnUpdateShapeT<W>;
     beh.tick = &aquatic_sim::frogspawnTickT<W>;
@@ -145,41 +122,41 @@ inline void registerFluidEnvPack(
   // 4. 全部活/死珊瑚家族（40 个方块）
   forEachRegisteredBlock([&](const Block &block) {
     if (aquatic_sim::isCoralBlockBlock(block)) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.updateShape = &aquatic_sim::coralBlockUpdateShapeT<W>;
       beh.tick = &aquatic_sim::coralBlockTickT<W>;
       table.registerBlock(block, beh, mode);
     } else if (aquatic_sim::isLiveCoralWallFan(block)) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.onPlace = &aquatic_sim::liveCoralPlantTypeOnPlaceT<W>;
       beh.updateShape = &aquatic_sim::coralPlantTypeUpdateShapeT<W>;
       beh.tick = &aquatic_sim::coralWallFanTickT<W>;
       table.registerBlock(block, beh, mode);
     } else if (aquatic_sim::isLiveCoralFan(block)) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.onPlace = &aquatic_sim::liveCoralPlantTypeOnPlaceT<W>;
       beh.updateShape = &aquatic_sim::coralPlantTypeUpdateShapeT<W>;
       beh.tick = &aquatic_sim::coralFanTickT<W>;
       table.registerBlock(block, beh, mode);
     } else if (aquatic_sim::isCoralPlantBlock(block)) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.onPlace = &aquatic_sim::liveCoralPlantTypeOnPlaceT<W>;
       beh.updateShape = &aquatic_sim::coralPlantTypeUpdateShapeT<W>;
       beh.tick = &aquatic_sim::coralPlantTickT<W>;
       table.registerBlock(block, beh, mode);
     } else if (aquatic_sim::isDeadCoralPlantBlock(block) ||
                block.isCoralFan() || block.isCoralWallFan()) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.updateShape = &aquatic_sim::coralPlantTypeUpdateShapeT<W>;
       table.registerBlock(block, beh, mode);
     } else if (aquatic_sim::isDeadCoralBlockBlock(block)) {
-      detail::registerStaticIfUnavailable(table, block);
+      table.registerStaticIfUnavailable(block);
     }
   });
 
   // 5. 滴水石锥与紫水晶簇/芽
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::POINTED_DRIPSTONE, mode);
+    auto beh = table.callbacksForRegistration(Blocks::POINTED_DRIPSTONE, mode);
     beh.updateShape = &dripstone_sim::pointedDripstoneUpdateShapeT<W>;
     beh.tick = &dripstone_sim::pointedDripstoneTickT<W>;
     table.registerBlock(Blocks::POINTED_DRIPSTONE, beh, mode);
@@ -187,7 +164,7 @@ inline void registerFluidEnvPack(
   for (const Block *crystal :
        {&Blocks::AMETHYST_CLUSTER, &Blocks::LARGE_AMETHYST_BUD,
         &Blocks::MEDIUM_AMETHYST_BUD, &Blocks::SMALL_AMETHYST_BUD}) {
-    auto beh = detail::existingOrEmpty(table, *crystal, mode);
+    auto beh = table.callbacksForRegistration(*crystal, mode);
     beh.updateShape = &dripstone_sim::amethystClusterUpdateShapeT<W>;
     table.registerBlock(*crystal, beh, mode);
   }
@@ -205,11 +182,11 @@ inline void registerFluidEnvPack(
         &Blocks::GRASS_BLOCK, &Blocks::GLASS, &Blocks::BARRIER, &Blocks::TNT,
         &Blocks::COBWEB, &Blocks::CAULDRON, &Blocks::WATER_CAULDRON,
         &Blocks::LAVA_CAULDRON, &Blocks::OAK_PLANKS, &Blocks::OAK_LOG}) {
-    detail::registerStaticIfUnavailable(table, *b);
+    table.registerStaticIfUnavailable(*b);
   }
   for (const Block *flammable : fire_sim::allFlammableBlocks()) {
     if (flammable)
-      detail::registerStaticIfUnavailable(table, *flammable);
+      table.registerStaticIfUnavailable(*flammable);
   }
 }
 

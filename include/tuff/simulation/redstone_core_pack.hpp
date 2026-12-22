@@ -153,40 +153,51 @@ inline int observerGetSignal(const W &, Pos, const BlockState &state,
              : 0;
 }
 
+// Native blocks store updates and signals separately. Host tables
+// embed both records in one entry. Only touch slots owned by this family.
+template <RedstoneCoreWorld W, class... Args>
+inline bool bindRedstoneCore(const Block &block,
+                             BlockUpdateCallbacks<W, Args...> &updates,
+                             BlockSignalCallbacks<W> &signals) {
+  if (&block == &Blocks::REDSTONE_BLOCK) {
+    signals.isSignalSource = &redstoneBlockIsSignalSource<W>;
+    signals.getSignal = &redstoneBlockGetSignal<W>;
+  } else if (&block == &Blocks::REDSTONE_LAMP) {
+    updates.neighborChanged = &redstoneLampNeighborChanged<W>;
+    updates.tick = [](W &world, Pos pos, const BlockState &state, Args...) {
+      redstoneLampTick(world, pos, state);
+    };
+  } else if (&block == &Blocks::OBSERVER) {
+    updates.onPlace = &observerOnPlace<W>;
+    updates.affectNeighborsAfterRemoval = &observerAffectRemoval<W>;
+    updates.updateShape = &observerUpdateShape<W>;
+    updates.tick = [](W &world, Pos pos, const BlockState &state, Args...) {
+      observerTick(world, pos, state);
+    };
+    signals.isSignalSource = &observerIsSignalSource<W>;
+    signals.getSignal = signals.getDirectSignal = &observerGetSignal<W>;
+  } else {
+    return false;
+  }
+  return true;
+}
+
 template <RedstoneCoreWorld W>
 inline void registerRedstoneCorePack(
     BlockBehaviourTable<W> &table,
     BehaviourRegistrationMode mode = BehaviourRegistrationMode::Strict) {
-  table.registerNoOverride(Blocks::AIR);
-  table.registerNoOverride(Blocks::STONE);
-  table.registerNoOverride(Blocks::SMOOTH_STONE);
-  table.registerNoOverride(Blocks::GLASS);
-  table.registerNoOverride(Blocks::DIRT);
-
-  {
-    BlockSimulationBehaviours<W> beh{};
-    beh.isSignalSource = &redstoneBlockIsSignalSource<W>;
-    beh.getSignal = &redstoneBlockGetSignal<W>;
-    table.registerBlock(Blocks::REDSTONE_BLOCK, beh, mode);
+  for (const Block *block : {&Blocks::AIR, &Blocks::STONE, &Blocks::SMOOTH_STONE,
+                             &Blocks::GLASS, &Blocks::DIRT}) {
+    if (mode == BehaviourRegistrationMode::Strict)
+      table.registerNoOverride(*block);
+    else
+      table.registerStaticIfUnavailable(*block);
   }
-
-  {
-    BlockSimulationBehaviours<W> beh{};
-    beh.neighborChanged = &redstoneLampNeighborChanged<W>;
-    beh.tick = &redstoneLampTick<W>;
-    table.registerBlock(Blocks::REDSTONE_LAMP, beh, mode);
-  }
-
-  {
-    BlockSimulationBehaviours<W> beh{};
-    beh.onPlace = &observerOnPlace<W>;
-    beh.affectNeighborsAfterRemoval = &observerAffectRemoval<W>;
-    beh.updateShape = &observerUpdateShape<W>;
-    beh.tick = &observerTick<W>;
-    beh.isSignalSource = &observerIsSignalSource<W>;
-    beh.getSignal = &observerGetSignal<W>;
-    beh.getDirectSignal = &observerGetSignal<W>;
-    table.registerBlock(Blocks::OBSERVER, beh, mode);
+  for (const Block *block : {&Blocks::REDSTONE_BLOCK, &Blocks::REDSTONE_LAMP,
+                             &Blocks::OBSERVER}) {
+    auto entry = table.callbacksForRegistration(*block, mode);
+    bindRedstoneCore(*block, entry, entry);
+    table.registerBlock(*block, entry, mode);
   }
 }
 

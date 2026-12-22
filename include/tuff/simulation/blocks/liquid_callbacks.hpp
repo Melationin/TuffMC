@@ -6,8 +6,9 @@ namespace tuff::aquatic_sim {
 
 // Use one binding for both callback layouts. An optional random argument is
 // accepted by the full registry but unused by scheduled liquid block ticks.
-template <class Level, class... TickArgs, class Entry>
-bool bindLiquidCallbacks(const Block &block, Entry &entry) {
+template <class Level, class... TickArgs>
+bool bindLiquidCallbacks(const Block &block,
+                         BlockUpdateCallbacks<Level, TickArgs...> &entry) {
   if (&block == &Blocks::WATER) {
     entry.onPlace = &waterOnPlaceWithBubbleT<Level>;
     entry.neighborChanged = &waterNeighborChangedWithBubbleT<Level>;

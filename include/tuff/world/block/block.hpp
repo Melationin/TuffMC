@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "tuff/core/hash.hpp"
+#include "tuff/simulation/block_callbacks.hpp"
 #include "tuff/world/block/property.hpp"
 
 namespace tuff {
@@ -461,34 +462,10 @@ struct BlockRegistration {
 // 本引擎避免将海量继承类暴露在头文件中，改为由每个 `Block` 单例在静态注册期通过
 // `bindBlockBehaviours` 一次性绑定静态函数指针，同时把空气、流体、活塞、铁轨等最高频判断
 // 保留为 `World` 中的内联快路径。
-struct BlockBehaviours {
-  using OnPlaceFn = void (*)(World &world, Pos pos, const BlockState &state,
-                             const BlockState &oldState, bool movedByPiston);
-  using AffectRemovalFn = void (*)(World &world, Pos pos,
-                                   const BlockState &state,
-                                   bool movedByPiston);
-  using NeighborChangedFn = void (*)(World &world, Pos pos,
-                                     const BlockState &state,
-                                     const BlockRef &source,
-                                     bool movedByPiston);
-  using UpdateShapeFn = BlockState (*)(World &world, Pos pos,
-                                       const BlockState &state,
-                                       Direction direction, Pos neighborPos,
-                                       const BlockState &neighbor);
-  // 对应 `BlockBehaviour.tick(BlockState, ServerLevel, BlockPos, RandomSource)`：
-  // 26.1 里 49 个 `tick` 覆写中只有 `EyeblossomBlock` / `FrogspawnBlock` /
-  // `FrostedIceBlock` 真正消费 `RandomSource`，但签名对所有方块统一携带
-  // `ServerLevel.random`（同一个世界级随机源，不另开序列）。
-  using ScheduledTickFn = void (*)(World &world, Pos pos,
-                                   const BlockState &state, Random &random);
-  using BlockEventFn = bool (*)(World &world, Pos pos, const BlockState &state,
-                                int type, int data);
+struct BlockBehaviours : BlockUpdateCallbacks<World, Random &> {
   using RandomTickFn = RandomTickResult (*)(RandomTickAccess &level, Pos pos,
                                             const BlockState &state,
                                             Random &random);
-  using UpdateIndirectNeighbourShapesFn = void (*)(World &world, Pos pos,
-                                                   const BlockState &state,
-                                                   int flags, int limit);
   // 对应 `BlockBehaviour.rotate` / `BlockBehaviour.mirror`：在放置旋转、结构生成与
   // 命令旋转等场景下变换方块状态。默认槽位是通用属性变换（facing/axis/
   // orientation/rotation/四向连接/rail shape）；原版 `BlockBehaviour` 的默认实现返回
@@ -515,13 +492,6 @@ struct BlockBehaviours {
   // `include/tuff/core/shapes.hpp` 的 `BlockShapeBehaviours` 承载。
   using GetCollisionShapeFnMarker = void;
 
-  OnPlaceFn onPlace = nullptr;
-  AffectRemovalFn affectNeighborsAfterRemoval = nullptr;
-  NeighborChangedFn neighborChanged = nullptr;
-  UpdateShapeFn updateShape = nullptr;
-  UpdateIndirectNeighbourShapesFn updateIndirectNeighbourShapes = nullptr;
-  ScheduledTickFn tick = nullptr;
-  BlockEventFn triggerEvent = nullptr;
   RandomTickFn randomTick = nullptr;
   RotateFn rotate = nullptr;
   MirrorFn mirror = nullptr;
@@ -530,23 +500,7 @@ struct BlockBehaviours {
 };
 
 // 红石信号与比较器模拟输出行为分发表：在注册期由 `bindRedstoneBehaviours` 一次性绑定。
-struct BlockSignalBehaviours {
-  using IsSignalSourceFn = bool (*)(const World &world,
-                                    const BlockState &state);
-  using GetSignalFn = int (*)(const World &world, Pos pos,
-                              const BlockState &state, Direction direction);
-  using GetDirectSignalFn = int (*)(const World &world, Pos pos,
-                                    const BlockState &state,
-                                    Direction direction);
-  using GetAnalogOutputSignalFn = int (*)(World &world, Pos pos,
-                                          const BlockState &state,
-                                          Direction direction);
-
-  IsSignalSourceFn isSignalSource = nullptr;
-  GetSignalFn getSignal = nullptr;
-  GetDirectSignalFn getDirectSignal = nullptr;
-  GetAnalogOutputSignalFn getAnalogOutputSignal = nullptr;
-};
+struct BlockSignalBehaviours : BlockSignalCallbacks<World> {};
 
 // 实体/物理/弹射物/爆炸/降水交互行为分发表：在注册期由 `bindEntityBlockBehaviours` 一次性绑定。
 struct BlockEntityBehaviours {

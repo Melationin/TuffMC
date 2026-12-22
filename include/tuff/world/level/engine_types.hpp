@@ -486,7 +486,4 @@ struct BlockPlaceContext {
 // 对应原版 `Direction.orderedByNearest`：按偏航/俯仰角计算视线向量分量大小排序的 6 个方向。
 std::array<Direction, 6> lookingDirections(float yaw, float pitch);
 
-namespace detail {
-struct WorldBehaviours;
-}
 } // namespace tuff

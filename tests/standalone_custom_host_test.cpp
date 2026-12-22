@@ -6,6 +6,8 @@
 #include "tuff/simulation/fluid_env_pack.hpp"
 #include "tuff/world/item/potion_registry.hpp"
 #include "tuff/simulation/scheduled_dispatch.hpp"
+#include "tuff/simulation/redstone_core_pack.hpp"
+#include "tuff/simulation/redstone/state_output.hpp"
 
 #include <cassert>
 #include <unordered_map>
@@ -43,6 +45,54 @@ struct SparseHost {
   }
   void dropBlockLoot(Pos, BlockState) { ++drops; }
 };
+
+struct Circuit : SparseHost {
+  bool hasScheduledTick(Pos, BlockRef) const { return blockTicks != 0; }
+  bool hasNeighborSignal(Pos) const { return false; }
+  void neighborChanged(Pos, BlockRef) { order.push_back(1); }
+  void updateNeighborsAt(Pos, BlockRef, std::optional<Direction>) {
+    order.push_back(2);
+  }
+};
+
+void testSharedBinding() {
+  Circuit host;
+  BlockBehaviourTable<Circuit> table;
+  BlockSimulationBehaviours<Circuit> extra;
+  extra.triggerEvent = [](Circuit &, Pos, const BlockState &, int, int) {
+    return true;
+  };
+  table.registerBlock(Blocks::OBSERVER, extra);
+  table.registerBlock(Blocks::STONE, extra);
+  redstone_core::registerRedstoneCorePack(table, BehaviourRegistrationMode::AllowOverride);
+  table.finalize();
+  const Pos p{1, 2, 3};
+  auto state = Blocks::OBSERVER.defaultState().with("facing", "north");
+  assert(table.triggerEvent(host, p, state, 0, 0));
+  assert(table.triggerEvent(host, p, Blocks::STONE.defaultState(), 0, 0));
+  table.tick(host, p, state);
+  const auto powered = host.getBlock(p);
+  assert(poweredOf(powered) && host.blockTicks == 1);
+  assert(table.getSignal(host, p, powered, Direction::North) == 15);
+  assert(table.getDirectSignal(host, p, powered, Direction::South) == 0);
+
+  // The same binder works with the split registry and an explicit RNG.
+  BlockUpdateCallbacks<Circuit, Circuit::Random &> updates;
+  BlockSignalCallbacks<Circuit> signals;
+  assert(redstone_core::bindRedstoneCore(Blocks::OBSERVER, updates, signals));
+  assert(!redstone_core::bindRedstoneCore(Blocks::DIRT, updates, signals));
+  sim::BlockDispatch{updates, host}.tick(p, powered, host.random);
+  assert(!poweredOf(host.getBlock(p)) && host.blockTicks == 1);
+  assert((host.order == std::vector<int>{1, 2, 1, 2}));
+  assert(signals.getDirectSignal(host, p, powered, Direction::North) == 15);
+  assert(redstone_sim::bindStateOutput(Blocks::CAULDRON, signals));
+  assert(signals.getAnalogOutputSignal);
+  assert(signals.getAnalogOutputSignal(host, p, Blocks::CAULDRON.defaultState(),
+                                       Direction::North) == 0);
+  assert(redstone_sim::bindStateOutput(Blocks::RESPAWN_ANCHOR, signals));
+  const auto anchor = Blocks::RESPAWN_ANCHOR.defaultState().with("charges", "3");
+  assert(signals.getAnalogOutputSignal(host, p, anchor, Direction::North) == 11);
+}
 
 void testBlockDispatch() {
   SparseHost host;
@@ -246,4 +296,5 @@ int main() {
   testContainerTicker();
   testLiquidDispatch();
   testBlockDispatch();
+  testSharedBinding();
 }

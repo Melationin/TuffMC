@@ -15,25 +15,6 @@ namespace tuff::mechanism_sculk_sim {
 namespace detail {
 
 template <class W>
-inline BlockSimulationBehaviours<W>
-existingOrEmpty(const BlockBehaviourTable<W> &table, const Block &block,
-                BehaviourRegistrationMode mode) {
-  if (mode == BehaviourRegistrationMode::AllowOverride &&
-      table.supportOf(block) == BehaviourSupport::Implemented) {
-    return table.entryFor(block);
-  }
-  return BlockSimulationBehaviours<W>{};
-}
-
-template <class W>
-inline void registerStaticIfUnavailable(BlockBehaviourTable<W> &table,
-                                        const Block &block) {
-  if (table.supportOf(block) == BehaviourSupport::Unavailable) {
-    table.registerNoOverride(block);
-  }
-}
-
-template <class W>
 inline void composterTickAdapter(W &world, Pos pos, const BlockState &state) {
   mechanism_sim::composterTickT(world, pos, state);
 }
@@ -92,12 +73,12 @@ inline void registerMechanismSculkPack(
         &Blocks::LEVER, &Blocks::DRIPSTONE_BLOCK, &Blocks::SCULK,
         &Blocks::SNOW_BLOCK, &Blocks::LAVA_CAULDRON,
         &Blocks::POWDER_SNOW_CAULDRON}) {
-    detail::registerStaticIfUnavailable(table, *host);
+    table.registerStaticIfUnavailable(*host);
   }
 
   // 2. 幽匿家族
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::SCULK_SENSOR, mode);
+    auto beh = table.callbacksForRegistration(Blocks::SCULK_SENSOR, mode);
     beh.onPlace = &sculk_sim::sculkSensorOnPlaceT<W>;
     beh.tick = &detail::sculkSensorTickAdapter<W>;
     beh.affectNeighborsAfterRemoval = &sculk_sim::sculkSensorAffectRemovalT<W>;
@@ -110,7 +91,7 @@ inline void registerMechanismSculkPack(
   }
   {
     auto beh =
-        detail::existingOrEmpty(table, Blocks::CALIBRATED_SCULK_SENSOR, mode);
+        table.callbacksForRegistration(Blocks::CALIBRATED_SCULK_SENSOR, mode);
     beh.onPlace = &sculk_sim::sculkSensorOnPlaceT<W>;
     beh.tick = &detail::sculkSensorTickAdapter<W>;
     beh.affectNeighborsAfterRemoval = &sculk_sim::sculkSensorAffectRemovalT<W>;
@@ -122,24 +103,24 @@ inline void registerMechanismSculkPack(
     table.registerBlock(Blocks::CALIBRATED_SCULK_SENSOR, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::SCULK_SHRIEKER, mode);
+    auto beh = table.callbacksForRegistration(Blocks::SCULK_SHRIEKER, mode);
     beh.tick = &detail::sculkShriekerTickAdapter<W>;
     table.registerBlock(Blocks::SCULK_SHRIEKER, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::SCULK_CATALYST, mode);
+    auto beh = table.callbacksForRegistration(Blocks::SCULK_CATALYST, mode);
     beh.tick = &detail::sculkCatalystTickAdapter<W>;
     table.registerBlock(Blocks::SCULK_CATALYST, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::SCULK_VEIN, mode);
+    auto beh = table.callbacksForRegistration(Blocks::SCULK_VEIN, mode);
     beh.updateShape = &sculk_sim::sculkVeinUpdateShapeT<W>;
     table.registerBlock(Blocks::SCULK_VEIN, beh, mode);
   }
 
   // 3. 剩余机关与杂项方块
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::COMPOSTER, mode);
+    auto beh = table.callbacksForRegistration(Blocks::COMPOSTER, mode);
     beh.onPlace = &mechanism_sim::composterOnPlaceT<W>;
     beh.tick = &detail::composterTickAdapter<W>;
     if (!beh.getAnalogOutputSignal) {
@@ -151,102 +132,102 @@ inline void registerMechanismSculkPack(
     table.registerBlock(Blocks::COMPOSTER, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::NETHER_PORTAL, mode);
+    auto beh = table.callbacksForRegistration(Blocks::NETHER_PORTAL, mode);
     beh.updateShape = &mechanism_sim::netherPortalUpdateShapeT<W>;
     table.registerBlock(Blocks::NETHER_PORTAL, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::SNOW, mode);
+    auto beh = table.callbacksForRegistration(Blocks::SNOW, mode);
     beh.updateShape = &mechanism_sim::snowUpdateShapeT<W>;
     table.registerBlock(Blocks::SNOW, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::BIG_DRIPLEAF, mode);
+    auto beh = table.callbacksForRegistration(Blocks::BIG_DRIPLEAF, mode);
     beh.neighborChanged = &mechanism_sim::bigDripleafNeighborChangedT<W>;
     beh.updateShape = &mechanism_sim::bigDripleafUpdateShapeT<W>;
     table.registerBlock(Blocks::BIG_DRIPLEAF, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::BIG_DRIPLEAF_STEM, mode);
+    auto beh = table.callbacksForRegistration(Blocks::BIG_DRIPLEAF_STEM, mode);
     beh.updateShape = &mechanism_sim::bigDripleafStemUpdateShapeT<W>;
     table.registerBlock(Blocks::BIG_DRIPLEAF_STEM, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::SMALL_DRIPLEAF, mode);
+    auto beh = table.callbacksForRegistration(Blocks::SMALL_DRIPLEAF, mode);
     beh.updateShape = &mechanism_sim::smallDripleafUpdateShapeT<W>;
     table.registerBlock(Blocks::SMALL_DRIPLEAF, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::SCAFFOLDING, mode);
+    auto beh = table.callbacksForRegistration(Blocks::SCAFFOLDING, mode);
     beh.onPlace = &mechanism_sim::scaffoldingOnPlaceT<W>;
     beh.updateShape = &mechanism_sim::scaffoldingUpdateShapeT<W>;
     table.registerBlock(Blocks::SCAFFOLDING, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::DRAGON_EGG, mode);
+    auto beh = table.callbacksForRegistration(Blocks::DRAGON_EGG, mode);
     beh.onPlace = &mechanism_sim::dragonEggOnPlaceT<W>;
     beh.updateShape = &mechanism_sim::dragonEggUpdateShapeT<W>;
     table.registerBlock(Blocks::DRAGON_EGG, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::BELL, mode);
+    auto beh = table.callbacksForRegistration(Blocks::BELL, mode);
     beh.neighborChanged = &mechanism_sim::bellNeighborChangedT<W>;
     table.registerBlock(Blocks::BELL, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::SNIFFER_EGG, mode);
+    auto beh = table.callbacksForRegistration(Blocks::SNIFFER_EGG, mode);
     beh.onPlace = &mechanism_sim::snifferEggOnPlaceT<W>;
     beh.tick = &detail::snifferEggTickAdapter<W>;
     table.registerBlock(Blocks::SNIFFER_EGG, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::DRIED_GHAST, mode);
+    auto beh = table.callbacksForRegistration(Blocks::DRIED_GHAST, mode);
     beh.tick = &detail::driedGhastTickAdapter<W>;
     table.registerBlock(Blocks::DRIED_GHAST, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::CAULDRON, mode);
+    auto beh = table.callbacksForRegistration(Blocks::CAULDRON, mode);
     beh.tick = &detail::cauldronTickAdapter<W>;
     table.registerBlock(Blocks::CAULDRON, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::WATER_CAULDRON, mode);
+    auto beh = table.callbacksForRegistration(Blocks::WATER_CAULDRON, mode);
     beh.tick = &detail::cauldronTickAdapter<W>;
     table.registerBlock(Blocks::WATER_CAULDRON, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::HOPPER, mode);
+    auto beh = table.callbacksForRegistration(Blocks::HOPPER, mode);
     beh.onPlace = &mechanism_sim::hopperOnPlaceT<W>;
     beh.neighborChanged = &mechanism_sim::hopperNeighborChangedT<W>;
     table.registerBlock(Blocks::HOPPER, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::DISPENSER, mode);
+    auto beh = table.callbacksForRegistration(Blocks::DISPENSER, mode);
     beh.neighborChanged = &mechanism_sim::dispenserNeighborChangedT<W>;
     table.registerBlock(Blocks::DISPENSER, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::DROPPER, mode);
+    auto beh = table.callbacksForRegistration(Blocks::DROPPER, mode);
     beh.neighborChanged = &mechanism_sim::dispenserNeighborChangedT<W>;
     table.registerBlock(Blocks::DROPPER, beh, mode);
   }
   {
-    auto beh = detail::existingOrEmpty(table, Blocks::CRAFTER, mode);
+    auto beh = table.callbacksForRegistration(Blocks::CRAFTER, mode);
     beh.neighborChanged = &mechanism_sim::crafterNeighborChangedT<W>;
     table.registerBlock(Blocks::CRAFTER, beh, mode);
   }
 
   forEachRegisteredBlock([&](const Block &block) {
     if (building_sim::isLightningRodBlock(block)) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.tick = &detail::lightningRodTickAdapter<W>;
       table.registerBlock(block, beh, mode);
     } else if (block.isChest()) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.updateShape = &mechanism_sim::chestUpdateShapeT<W>;
       table.registerBlock(block, beh, mode);
     } else if (building_sim::isCopperGolemStatueBlock(block)) {
-      auto beh = detail::existingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.affectNeighborsAfterRemoval =
           &mechanism_sim::copperGolemStatueAffectRemovalT<W>;
       table.registerBlock(block, beh, mode);
