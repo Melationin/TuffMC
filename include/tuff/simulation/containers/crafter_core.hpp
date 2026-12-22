@@ -251,7 +251,7 @@ template <typename W, typename Traits = ContainerWorldTraits<W>>
 inline void registerCrafterBlockPack(
     BlockBehaviourTable<W> &table,
     BehaviourRegistrationMode mode = BehaviourRegistrationMode::AllowOverride) {
-  auto beh = detail::storageExistingOrEmpty(table, Blocks::CRAFTER, mode);
+  auto beh = table.callbacksForRegistration(Blocks::CRAFTER, mode);
   beh.onPlace = &crafterOnPlaceT<W, Traits>;
   beh.affectNeighborsAfterRemoval = &crafterAffectRemovalT<W, Traits>;
   beh.neighborChanged = &crafterNeighborChangedT<W, Traits>;

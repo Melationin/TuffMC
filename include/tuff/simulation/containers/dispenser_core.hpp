@@ -1002,7 +1002,7 @@ inline void registerDispenserDropperPack(
     BlockBehaviourTable<W> &table,
     BehaviourRegistrationMode mode = BehaviourRegistrationMode::AllowOverride) {
   {
-    auto beh = detail::storageExistingOrEmpty(table, Blocks::DISPENSER, mode);
+    auto beh = table.callbacksForRegistration(Blocks::DISPENSER, mode);
     beh.onPlace = &dispenserOnPlaceT<W, Traits>;
     beh.affectNeighborsAfterRemoval = &dispenserAffectRemovalT<W, Traits>;
     beh.neighborChanged = &dispenserNeighborChangedT<W, Traits>;
@@ -1011,7 +1011,7 @@ inline void registerDispenserDropperPack(
     table.registerBlock(Blocks::DISPENSER, beh, mode);
   }
   {
-    auto beh = detail::storageExistingOrEmpty(table, Blocks::DROPPER, mode);
+    auto beh = table.callbacksForRegistration(Blocks::DROPPER, mode);
     beh.onPlace = &dispenserOnPlaceT<W, Traits>;
     beh.affectNeighborsAfterRemoval = &dispenserAffectRemovalT<W, Traits>;
     beh.neighborChanged = &dispenserNeighborChangedT<W, Traits>;

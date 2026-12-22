@@ -665,17 +665,6 @@ inline ItemStack composterTryExtractBoneMealT(W &world, Pos pos,
 // ---------------------------------------------------------------------------
 namespace detail {
 
-template <typename W>
-inline BlockSimulationBehaviours<W>
-storageExistingOrEmpty(const BlockBehaviourTable<W> &table, const Block &block,
-                       BehaviourRegistrationMode mode) {
-  if (mode == BehaviourRegistrationMode::AllowOverride &&
-      table.supportOf(block) == BehaviourSupport::Implemented) {
-    return table.entryFor(block);
-  }
-  return BlockSimulationBehaviours<W>{};
-}
-
 template <typename W, typename Traits>
 inline int containerAnalogAdapter(W &world, Pos pos, const BlockState &state,
                                   Direction) {
@@ -713,7 +702,7 @@ inline void registerStorageBlocksPack(
     BlockBehaviourTable<W> &table,
     BehaviourRegistrationMode mode = BehaviourRegistrationMode::AllowOverride) {
   {
-    auto beh = detail::storageExistingOrEmpty(table, Blocks::BARREL, mode);
+    auto beh = table.callbacksForRegistration(Blocks::BARREL, mode);
     beh.onPlace = &barrelOnPlaceT<W, Traits>;
     beh.affectNeighborsAfterRemoval = &barrelAffectRemovalT<W, Traits>;
     beh.tick = &barrelTickT<W, Traits>;
@@ -722,7 +711,7 @@ inline void registerStorageBlocksPack(
   }
 
   {
-    auto beh = detail::storageExistingOrEmpty(table, Blocks::COMPOSTER, mode);
+    auto beh = table.callbacksForRegistration(Blocks::COMPOSTER, mode);
     beh.onPlace = &composterOnPlaceT<W, Traits>;
     beh.tick = &composterTickT<W, Traits>;
     beh.getAnalogOutputSignal = &detail::composterAnalogAdapter<W>;
@@ -730,7 +719,7 @@ inline void registerStorageBlocksPack(
   }
 
   {
-    auto beh = detail::storageExistingOrEmpty(table, Blocks::BREWING_STAND, mode);
+    auto beh = table.callbacksForRegistration(Blocks::BREWING_STAND, mode);
     beh.onPlace = &brewingStandOnPlaceT<W, Traits>;
     beh.affectNeighborsAfterRemoval = &brewingStandAffectRemovalT<W, Traits>;
     beh.getAnalogOutputSignal = &detail::containerAnalogAdapter<W, Traits>;
@@ -741,7 +730,7 @@ inline void registerStorageBlocksPack(
     if (&block == &Blocks::ENDER_CHEST)
       return;
     if (&block == &Blocks::TRAPPED_CHEST) {
-      auto beh = detail::storageExistingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.onPlace = &chestOnPlaceT<W, Traits>;
       beh.affectNeighborsAfterRemoval = &chestAffectRemovalT<W, Traits>;
       beh.updateShape = &chestUpdateShapeT<W, Traits>;
@@ -754,7 +743,7 @@ inline void registerStorageBlocksPack(
       table.registerBlock(block, beh, mode);
     } else if (block.isChest() ||
                isCopperChestBlockState(block.defaultState())) {
-      auto beh = detail::storageExistingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.onPlace = &chestOnPlaceT<W, Traits>;
       beh.affectNeighborsAfterRemoval = &chestAffectRemovalT<W, Traits>;
       beh.updateShape = &chestUpdateShapeT<W, Traits>;
@@ -762,7 +751,7 @@ inline void registerStorageBlocksPack(
       beh.getAnalogOutputSignal = &detail::containerAnalogAdapter<W, Traits>;
       table.registerBlock(block, beh, mode);
     } else if (block.isShulkerBox()) {
-      auto beh = detail::storageExistingOrEmpty(table, block, mode);
+      auto beh = table.callbacksForRegistration(block, mode);
       beh.onPlace = &shulkerBoxOnPlaceT<W, Traits>;
       beh.affectNeighborsAfterRemoval = &shulkerBoxAffectRemovalT<W, Traits>;
       beh.getAnalogOutputSignal = &detail::containerAnalogAdapter<W, Traits>;

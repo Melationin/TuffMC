@@ -155,7 +155,7 @@ inline void registerFurnaceBlockPack(
     BehaviourRegistrationMode mode = BehaviourRegistrationMode::AllowOverride) {
   for (const Block *block :
        {&Blocks::FURNACE, &Blocks::BLAST_FURNACE, &Blocks::SMOKER}) {
-    auto beh = detail::storageExistingOrEmpty(table, *block, mode);
+    auto beh = table.callbacksForRegistration(*block, mode);
     beh.onPlace = &furnaceOnPlaceT<W, Traits>;
     beh.affectNeighborsAfterRemoval = &furnaceAffectRemovalT<W, Traits>;
     beh.getAnalogOutputSignal = &detail::containerAnalogAdapter<W, Traits>;

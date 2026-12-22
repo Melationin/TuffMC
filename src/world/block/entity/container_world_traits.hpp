@@ -298,6 +298,8 @@ template <> struct ContainerWorldTraits<World> {
   static ResolvedView viewForHopper(World &world, HopperHandle &h) {
     ResolvedView v;
     v.first = world.containerEntity(h.pos);
+    if (v.first.get() != &h || h.removed)
+      return {};
     return v;
   }
   static bool viewValid(const ResolvedView &v) noexcept { return v.valid(); }

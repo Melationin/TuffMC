@@ -270,10 +270,13 @@ inline ItemStack addItemToResolvedT(W &world,
     return stack;
   const int size = Traits::viewSize(dest);
   if (!Traits::viewHasSecond(dest)) {
+    if (size <= 0)
+      return stack;
     const ContainerKind kind = Traits::viewKindAtSlot(dest, 0);
     hopper_detail::forEachSidedPlaceSlot(kind, size, fromDirection, [&](int i) {
-      stack = tryMoveInItemT<W, Traits>(world, source, dest, std::move(stack),
-                                        i, fromDirection);
+      if (i < size)
+        stack = tryMoveInItemT<W, Traits>(world, source, dest, std::move(stack),
+                                          i, fromDirection);
       return !stack.empty();
     });
     return stack;
@@ -333,6 +336,39 @@ enum class HopperTickStatus : std::uint8_t {
   NoOp = 2,
 };
 
+// Resolved inventories can run independently of block lookup, item entities,
+// composters and loot tables. Keep re-entrancy checks after each mutation.
+template <class W, class Traits = ContainerWorldTraits<W>>
+bool pushToInventoryT(W &world, Pos pos, typename Traits::HopperHandle &self,
+                      typename Traits::ResolvedView &dest, Direction fromDir) {
+  if (!Traits::viewValid(dest))
+    return false;
+  Traits::viewUnpackLoot(world, dest, /*skipCrafter=*/true);
+  if (!Traits::isContainerStillAt(world, pos, self))
+    return false;
+  if (isResolvedContainerFullT<W, Traits>(world, dest))
+    return false;
+
+  const int size = Traits::hopperSize(self);
+  for (int slot = 0; slot < size; ++slot) {
+    const ItemStack &slotStack = Traits::hopperGetItem(self, slot);
+    if (slotStack.empty())
+      continue;
+    const ItemStack original = slotStack;
+    ItemStack single = Traits::hopperRemoveItem(self, slot, 1);
+    ItemStack remainder = addItemToResolvedT<W, Traits>(
+        world, &self, dest, std::move(single), fromDir);
+    if (!Traits::isContainerStillAt(world, pos, self))
+      return false;
+    if (remainder.empty()) {
+      Traits::setHopperChanged(world, self);
+      return true;
+    }
+    Traits::hopperSetItem(self, slot, original);
+  }
+  return false;
+}
+
 template <typename W, typename Traits = ContainerWorldTraits<W>>
 inline bool hopperEjectItemsT(W &world, Pos pos,
                               typename Traits::HopperHandle &self) {
@@ -364,55 +400,85 @@ inline bool hopperEjectItemsT(W &world, Pos pos,
     return Traits::tryEjectIntoExtraTargets(world, pos, self, targetPos,
                                             fromDir);
   }
-  Traits::viewUnpackLoot(world, dest, /*skipCrafter=*/true);
-  if (!Traits::isContainerStillAt(world, pos, self))
-    return false;
-  if (isResolvedContainerFullT<W, Traits>(world, dest))
-    return false;
-
-  const int size = Traits::hopperSize(self);
-  for (int slot = 0; slot < size; ++slot) {
-    const ItemStack &slotStack = Traits::hopperGetItem(self, slot);
-    if (slotStack.empty())
-      continue;
-    const ItemStack original = slotStack;
-    ItemStack single = Traits::hopperRemoveItem(self, slot, 1);
-    ItemStack remainder = addItemToResolvedT<W, Traits>(
-        world, &self, dest, std::move(single), fromDir);
-    if (!Traits::isContainerStillAt(world, pos, self))
-      return false;
-    if (remainder.empty()) {
-      Traits::setHopperChanged(world, self);
-      return true;
-    }
-    Traits::hopperSetItem(self, slot, original);
-  }
-  return false;
+  return pushToInventoryT<W, Traits>(world, pos, self, dest, fromDir);
 }
+
+namespace hopper_detail {
+enum class PullResult { Skip, Moved, Detached };
+
+template <class W, class Traits>
+PullResult pullSlot(W &world, typename Traits::HopperHandle &dest,
+                    typename Traits::ResolvedView &srcView, int slot,
+                    Direction direction) {
+  const int firstSize = Traits::viewFirstSize(srcView);
+  const int localSlot = slot < firstSize ? slot : slot - firstSize;
+  const ItemStack &itemStack = Traits::viewGetItem(srcView, slot);
+  if (itemStack.empty() ||
+      !canTakeItemFromFaceForKind(Traits::viewKindAtSlot(srcView, slot),
+                                  localSlot, itemStack, direction))
+    return PullResult::Skip;
+
+  const ItemStack original = itemStack;
+  ItemStack single = Traits::viewRemoveItem(world, srcView, slot, 1);
+  auto destView = Traits::viewForHopper(world, dest);
+  if (!Traits::viewValid(destView)) {
+    if (!single.empty())
+      Traits::viewRestoreItem(srcView, slot, original);
+    return PullResult::Detached;
+  }
+  if (single.empty())
+    return PullResult::Skip;
+  ItemStack remainder = addItemToResolvedT<W, Traits>(
+      world, Traits::viewAsSingleHopper(srcView), destView, std::move(single),
+      Direction::Up);
+  if (!remainder.empty()) {
+    Traits::viewRestoreItem(srcView, slot, original);
+    return PullResult::Skip;
+  }
+
+  // Insertion has committed even if a change listener removed the receiver.
+  // Notify the source exactly once and never scan another slot in this case.
+  Traits::viewSetHalfChanged(world, srcView, slot);
+  if (!Traits::isContainerStillAt(world, Traits::hopperPos(dest), dest))
+    return PullResult::Detached;
+  Traits::setHopperChanged(world, dest);
+  return PullResult::Moved;
+}
+} // namespace hopper_detail
 
 template <typename W, typename Traits = ContainerWorldTraits<W>>
 inline bool tryTakeInItemFromSlotT(W &world, typename Traits::HopperHandle &dest,
                                    typename Traits::ResolvedView &srcView,
                                    int slot, Direction direction) {
-  const int firstSize = Traits::viewFirstSize(srcView);
-  const int localSlot = slot < firstSize ? slot : slot - firstSize;
-  const ItemStack &itemStack = Traits::viewGetItem(srcView, slot);
-  if (!itemStack.empty() &&
-      canTakeItemFromFaceForKind(Traits::viewKindAtSlot(srcView, slot),
-                                 localSlot, itemStack, direction)) {
-    const ItemStack original = itemStack;
-    ItemStack single = Traits::viewRemoveItem(world, srcView, slot, 1);
-    auto destView = Traits::viewForHopper(world, dest);
-    ItemStack remainder = addItemToResolvedT<W, Traits>(
-        world, nullptr, destView, std::move(single), Direction::Up);
-    if (!Traits::isContainerStillAt(world, Traits::hopperPos(dest), dest))
-      return false;
-    if (remainder.empty()) {
-      Traits::viewSetHalfChanged(world, srcView, slot);
-      Traits::setHopperChanged(world, dest);
-      return true;
-    }
-    Traits::viewRestoreItem(srcView, slot, original);
+  return hopper_detail::pullSlot<W, Traits>(world, dest, srcView, slot, direction) ==
+         hopper_detail::PullResult::Moved;
+}
+
+template <class W, class Traits = ContainerWorldTraits<W>>
+bool pullFromInventoryT(W &world, typename Traits::HopperHandle &self,
+                        typename Traits::ResolvedView &src) {
+  if (!Traits::viewValid(src))
+    return false;
+  const Pos selfPos = Traits::hopperPos(self);
+  Traits::viewUnpackLoot(world, src, /*skipCrafter=*/true);
+  if (!Traits::isContainerStillAt(world, selfPos, self))
+    return false;
+  if (Traits::viewIsEmpty(src)) {
+    Traits::onCachedEmptyCheck(world);
+    return false;
+  }
+  // Furnace output precedes the fuel bucket, unlike ordinary slot order.
+  const bool furnace = Traits::viewIsSingleFurnace(src);
+  const int size = Traits::viewSize(src);
+  const int count = furnace ? 2 : size;
+  for (int i = 0; i < count; ++i) {
+    const int slot = furnace ? 2 - i : i;
+    if (slot >= size)
+      continue;
+    const auto result = hopper_detail::pullSlot<W, Traits>(
+        world, self, src, slot, Direction::Down);
+    if (result != hopper_detail::PullResult::Skip)
+      return result == hopper_detail::PullResult::Moved;
   }
   return false;
 }
@@ -444,29 +510,7 @@ inline bool hopperSuckInItemsT(W &world, typename Traits::HopperHandle &self) {
 
   auto src = Traits::resolveView(world, abovePos);
   if (Traits::viewValid(src)) {
-    Traits::viewUnpackLoot(world, src, /*skipCrafter=*/true);
-    if (!Traits::isContainerStillAt(world, selfPos, self))
-      return false;
-    if (Traits::viewIsEmpty(src)) {
-      Traits::onCachedEmptyCheck(world);
-      return false;
-    }
-    if (Traits::viewIsSingleFurnace(src)) {
-      static constexpr std::array<int, 2> kFurnaceSlotsForDown{2, 1};
-      for (int slot : kFurnaceSlotsForDown) {
-        if (tryTakeInItemFromSlotT<W, Traits>(world, self, src, slot,
-                                              Direction::Down))
-          return true;
-      }
-      return false;
-    }
-    const int size = Traits::viewSize(src);
-    for (int i = 0; i < size; ++i) {
-      if (tryTakeInItemFromSlotT<W, Traits>(world, self, src, i,
-                                            Direction::Down))
-        return true;
-    }
-    return false;
+    return pullFromInventoryT<W, Traits>(world, self, src);
   }
 
   if (const std::optional<bool> extraResult =
@@ -491,10 +535,10 @@ inline bool hopperSuckInItemsT(W &world, typename Traits::HopperHandle &self) {
 }
 
 template <typename W, typename Traits = ContainerWorldTraits<W>,
-          typename ActionFn>
-inline bool hopperTryMoveItemsT(W &world, Pos pos, const BlockState &state,
+          typename Push, typename ActionFn>
+inline bool runHopperTransfersT(W &world, Pos pos, const BlockState &state,
                                 typename Traits::HopperHandle &self,
-                                ActionFn &&suckAction) {
+                                Push &&push, ActionFn &&suckAction) {
   if (Traits::hopperIsOnCooldown(self))
     return false;
   if (state.getView("enabled", "true") != "true")
@@ -505,7 +549,7 @@ inline bool hopperTryMoveItemsT(W &world, Pos pos, const BlockState &state,
 
   bool changed = false;
   if (!Traits::hopperIsEmpty(self)) {
-    changed = hopperEjectItemsT<W, Traits>(world, pos, self);
+    changed = push();
     if (!Traits::isContainerStillAt(world, pos, self))
       return false;
   } else {
@@ -528,23 +572,40 @@ inline bool hopperTryMoveItemsT(W &world, Pos pos, const BlockState &state,
   return false;
 }
 
-template <typename W, typename Traits = ContainerWorldTraits<W>>
-inline HopperTickStatus hopperPushItemsTickT(
+template <class W, class Traits = ContainerWorldTraits<W>, class Action>
+bool hopperTryMoveItemsT(W &world, Pos pos, const BlockState &state,
+                         typename Traits::HopperHandle &self, Action &&suck) {
+  return runHopperTransfersT<W, Traits>(
+      world, pos, state, self,
+      [&] { return hopperEjectItemsT<W, Traits>(world, pos, self); },
+      std::forward<Action>(suck));
+}
+
+template <class W, class Traits, class Push, class Pull>
+inline HopperTickStatus tickHopperTransfersT(
     W &world, Pos pos, const BlockState &state,
-    typename Traits::HopperHandle &self, std::int64_t now) {
+    typename Traits::HopperHandle &self, std::int64_t now, Push push, Pull pull) {
   Traits::setHopperFacing(
       self, directionFromString(state.getView("facing", "down")));
   Traits::setHopperCooldownNoWake(self, Traits::hopperCooldown(self) - 1);
   Traits::setHopperTickedGameTime(self, now);
   if (!Traits::hopperIsOnCooldown(self)) {
     Traits::setHopperCooldownNoWake(self, 0);
-    const bool moved = hopperTryMoveItemsT<W, Traits>(world, pos, state, self,
-                                                      [&] {
-      return hopperSuckInItemsT<W, Traits>(world, self);
-    });
+    const bool moved = runHopperTransfersT<W, Traits>(world, pos, state, self,
+                                                      push, pull);
     return moved ? HopperTickStatus::Moved : HopperTickStatus::NoOp;
   }
   return HopperTickStatus::OnCooldown;
+}
+
+template <typename W, typename Traits = ContainerWorldTraits<W>>
+inline HopperTickStatus hopperPushItemsTickT(
+    W &world, Pos pos, const BlockState &state,
+    typename Traits::HopperHandle &self, std::int64_t now) {
+  return tickHopperTransfersT<W, Traits>(
+      world, pos, state, self, now,
+      [&] { return hopperEjectItemsT<W, Traits>(world, pos, self); },
+      [&] { return hopperSuckInItemsT<W, Traits>(world, self); });
 }
 
 // ---------------------------------------------------------------------------
@@ -623,7 +684,7 @@ template <typename W, typename Traits = ContainerWorldTraits<W>>
 inline void registerHopperBlockPack(
     BlockBehaviourTable<W> &table,
     BehaviourRegistrationMode mode = BehaviourRegistrationMode::AllowOverride) {
-  auto beh = detail::storageExistingOrEmpty(table, Blocks::HOPPER, mode);
+  auto beh = table.callbacksForRegistration(Blocks::HOPPER, mode);
   beh.onPlace = &hopperOnPlaceT<W, Traits>;
   beh.affectNeighborsAfterRemoval = &hopperAffectRemovalT<W, Traits>;
   beh.neighborChanged = &hopperNeighborChangedT<W, Traits>;
