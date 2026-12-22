@@ -39,12 +39,6 @@ namespace engine_internal {
 constexpr std::array<Direction, 6> neighborOrder = kNeighborUpdateOrder;
 constexpr std::array<Direction, 6> shapeOrder = kShapeUpdateOrder;
 inline std::string canonical(std::string n) { return canonicalName(std::move(n)); }
-// 校验活塞头是否匹配相邻的已伸出活塞底座（类型与朝向均需一致），供活塞破坏/移动回调使用。
-inline bool fittingBase(const BlockState &head, const BlockState &base) {
-  return (pistonTypeOf(head) == PistonType::Sticky ? base.is(Blocks::STICKY_PISTON)
-                                                   : base.is(Blocks::PISTON)) &&
-         extendedOf(base) && facingOf(base) == facingOf(head);
-}
 inline bool piston(const BlockState &s) {
   return s.block().isPiston();
 }

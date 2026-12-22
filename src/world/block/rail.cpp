@@ -1,3 +1,5 @@
+#include "tuff/simulation/blocks/rail_callbacks.hpp"
+#include "world/block/blocks/block_families_internal.hpp"
 #include "tuff/world/entity/vehicle/minecart.hpp"
 #include "tuff/world/block/rail.hpp"
 #include "tuff/core/shapes.hpp"
@@ -24,6 +26,10 @@ template <> struct rail_core::RailWorldTraits<World> {
     return dynamic_cast<const Minecart *>(entity) != nullptr;
   }
 };
+
+void detail::bindRailBehaviours(BlockBehaviours &b) {
+  rail_core::bindRailUpdates(b);
+}
 
 bool railCanSurvive(World &world, Pos pos, const BlockState &state) {
   return rail_core::railCanSurviveT(world, pos, state);

@@ -431,6 +431,30 @@ void testEntityInsideMovementDrivenByTickOnly() {
   assert(wirePower(grid, {20, 10, 7}) == 0);
 }
 
+void testCircuitPack() {
+  Grid grid(0, 32);
+  auto &table = grid.behaviours();
+  BlockSimulationBehaviours<Grid> extra;
+  extra.triggerEvent = [](Grid &, Pos, const BlockState &, int, int) {
+    return true;
+  };
+  table.registerBlock(Blocks::REPEATER, extra);
+  redstone_sim::registerCircuitPack(table, BehaviourRegistrationMode::AllowOverride);
+  grid.finalizeBehaviours();
+  assert(table.implementedCount() == 5);
+  assert(table.supportOf(Blocks::LEVER) == BehaviourSupport::Unavailable);
+  const Pos pos{0, 10, 0};
+  auto state = Blocks::REPEATER.defaultState()
+                   .with("facing", "east")
+                   .with("powered", "true");
+  assert(table.triggerEvent(grid, pos, state, 0, 0));
+  assert(table.getSignal(grid, pos, state, Direction::East) == 15);
+  assert(table.getDirectSignal(grid, pos, state, Direction::West) == 0);
+  auto torch = Blocks::REDSTONE_WALL_TORCH.defaultState().with("facing", "east");
+  assert(table.getSignal(grid, pos, torch, Direction::East) == 0);
+  assert(table.getDirectSignal(grid, pos, torch, Direction::Down) == 15);
+}
+
 void testStrictPackCompositionModes() {
   // 1. registerRedstoneFullPack respects Strict mode.
   {
@@ -472,6 +496,7 @@ int main() {
   testComparatorCompareSubtractAndAnalogSources();
   testControlsAndConsumers();
   testEntityInsideMovementDrivenByTickOnly();
+  testCircuitPack();
   testStrictPackCompositionModes();
   std::cout << "standalone_redstone_full_test passed\n";
   return 0;

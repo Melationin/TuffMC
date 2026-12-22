@@ -18,7 +18,7 @@ cmake --build build-kernels --config Release --parallel
 ctest --test-dir build-kernels -C Release --output-on-failure
 ```
 
-只构建内核时运行 11 项测试。改用 `-DTUFF_SIMULATION_ONLY=ON` 并另设构建目录，会加入固定网格的 10 项测试。两个选项同时启用时，以 `TUFF_KERNELS_ONLY` 为准。
+只构建内核时运行 12 项测试。改用 `-DTUFF_SIMULATION_ONLY=ON` 并另设构建目录，会加入固定网格的 10 项测试。两个选项同时启用时，以 `TUFF_KERNELS_ONLY` 为准。
 
 ## 自定义宿主从哪里开始
 
@@ -47,6 +47,25 @@ ctest --test-dir build-kernels -C Release --output-on-failure
 - [红石核心绑定](../include/tuff/simulation/redstone_core_pack.hpp) 同时处理红石块、红石灯和观察者的更新及信号。[属性输出绑定](../include/tuff/simulation/redstone/state_output.hpp) 处理炼药锅、堆肥桶、蛋糕、蜂巢、重生锚、铜灯等比较器输出。空炼药锅仍有输出回调，返回值为零。
 - 注册包用 `callbacksForRegistration(block, mode)` 取得待编辑副本。在 `AllowOverride` 下，仅覆盖本次赋值的槽位。直接调用 `registerBlock` 仍会替换整条记录。`Strict` 模式拒绝重复注册已实现的行为。
 - 原生方块保留内嵌表，其他宿主可使用独立表。两者共用回调定义和分发规则。部分方块族仍各自选择回调，玩家交互、战利品等原生绑定需要完整游戏服务。
+
+下列注册包可单独使用，默认采用 `Strict`。其中的回调绑定也用于原生方块。宿主决定何时派发事件、执行计划刻和推进方块实体。
+
+| 入口 | 包含的行为 |
+| --- | --- |
+| [`piston_core::registerPistonPack`](../include/tuff/simulation/blocks/piston_callbacks.hpp) | 普通与黏性活塞的放置、邻居变化和方块事件，活塞头的形状、转发和移除。移动活塞登记为无覆写，动态形状和推进另行处理 |
+| [`rail_core::registerRailPack`](../include/tuff/simulation/blocks/rail_callbacks.hpp) | 四类铁轨的放置、移除、邻居更新与计划刻，探测铁轨的弱信号与直接信号。矿车比较器输出由原生宿主补充 |
+| [`redstone_sim::registerCircuitPack`](../include/tuff/simulation/redstone/circuit_callbacks.hpp) | 红石粉、两种红石火把、中继器和比较器，包含信号回调 |
+| [`redstone_sim::registerControlPack`](../include/tuff/simulation/redstone/circuit_callbacks.hpp) | 拉杆、各类按钮和压力板、标靶、阳光探测器。玩家操作和实体进入检测仍由宿主触发 |
+
+### 独立活塞宿主
+
+[稀疏活塞测试](../tests/standalone_piston_test.cpp) 演示了用位置表直接存放 `piston_core::MovingPiston`。只接入活塞时不需要铁轨、容器、完整实体基类或专用的方块实体调度器。
+
+1. 为宿主的行为表调用 `piston_core::registerPistonPack(table)`。宿主提供方块读写、红石信号、邻居与形状更新，保存 `blockEvent` 请求，并在自己的事件阶段用当前方块状态派发 `triggerEvent`。
+2. 宿主通过 `emplacePistonEntity`、`pistonEntityAt`、`removePistonEntity` 管理移动记录，每次轮到该记录时调用 `piston_core::tickMovingPistonT(host, motion)`。完成回调允许立即擦除该记录。宿主需要保证实体推动期间引用有效，遍历容器时注意擦除导致的迭代器失效。提前移除时调用 `pistonPreRemoveSideEffectsT`。
+3. 用 `movingPistonCollisionShapeT(host, pos)` 查询实时形状。宿主提供 `std::optional<Direction> pistonNoClip` 与 `entitiesIn(box)`。自有实体布局可特化 `PistonBodyTraits<E>` 读取包围盒、位置、速度和支撑状态，执行移动与同步。移动期间临时设置碰撞排除方向，在调用 `afterMove` 前恢复，移动抛异常时也会恢复。
+
+区界、可刻性、掉落、游戏事件和完成通知由 `PistonWorldTraits<W>` 适配。默认不限制世界边界，加载检查仍由宿主提供。测试宿主仅记录邻居通知，未模拟完整更新传播。
 
 ### 方块实体生命周期
 

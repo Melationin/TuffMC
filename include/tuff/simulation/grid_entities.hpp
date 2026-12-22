@@ -115,26 +115,7 @@ private:
   bool haveNextNextGaussian_ = false;
 };
 
-// 独立网格世界的移动活塞方块实体（字段与 `PistonMovingBlockEntity` 保持一致）。
-struct GridPistonEntity {
-  Pos pos{};
-  BlockState movedState;
-  Direction direction = Direction::Down;
-  bool extending = false;
-  bool source = false;
-  float progress = 0.0f;
-  float progressO = 0.0f;
-  long long lastTicked = -1;
-  bool removed = false;
-
-  bool isLive() const noexcept { return !removed; }
-  Direction movementDirection() const noexcept {
-    return extending ? direction : opposite(direction);
-  }
-  float extendedProgress() const noexcept {
-    return extending ? progress - 1.0f : 1.0f - progress;
-  }
-};
+using GridPistonEntity = piston_core::MovingPiston;
 
 struct GridPistonTickerSlot {
   Pos pos{};

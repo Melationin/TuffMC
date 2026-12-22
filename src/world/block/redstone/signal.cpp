@@ -1,8 +1,11 @@
+#include "tuff/simulation/blocks/rail_callbacks.hpp"
 #include "tuff/simulation/block_dispatch.hpp"
 #include "tuff/world/entity/vehicle/minecart.hpp"
 #include "world/block/redstone/internal.hpp"
 #include "world/gameplay_bindings.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
+#include "world/block/redstone/world_traits.hpp"
+#include "tuff/simulation/redstone/circuit_callbacks.hpp"
 #include "tuff/simulation/redstone_core_pack.hpp"
 #include "tuff/simulation/redstone/state_output.hpp"
 #include "tuff/world/block/entity/containers.hpp"
@@ -13,51 +16,11 @@ namespace tuff {
 namespace {
 const detail::GameplayBindingsAutoRegister kGameplayBindings;
 
-using redstone_detail::faceAttachedConnectedDirection;
-using redstone_detail::isWireConnected;
-using redstone_detail::pressurePlateSignalOf;
-using redstone_detail::wirePowerOf;
-
 // ---- shared signal helpers ----
 bool alwaysSignalSource(const World &, const BlockState &) { return true; }
 
-int redstoneWireGetSignal(const World &world, Pos pos, const BlockState &state,
-                          Direction direction) {
-  if (!world.wireShouldSignal() || direction == Direction::Down)
-    return 0;
-  const int power = wirePowerOf(state);
-  if (power == 0)
-    return 0;
-  if (direction == Direction::Up)
-    return power;
-  const BlockState conn = redstoneWireConnectionState(world, pos, state);
-  return isWireConnected(conn, opposite(direction)) ? power : 0;
-}
-
-int redstoneWallTorchGetSignal(const World &, Pos, const BlockState &state,
-                               Direction direction) {
-  return (litOf(state) && directionOf(state) != direction) ? 15 : 0;
-}
-
-int repeaterGetSignal(const World &, Pos, const BlockState &state,
-                      Direction direction) {
-  return (poweredOf(state) && directionOf(state) == direction) ? 15 : 0;
-}
-
-int comparatorGetSignal(const World &world, Pos pos, const BlockState &state,
-                        Direction direction) {
-  return (poweredOf(state) && directionOf(state) == direction)
-             ? world.comparatorOutput(pos)
-             : 0;
-}
-
 int poweredFullSignal(const World &, Pos, const BlockState &state, Direction) {
   return poweredOf(state) ? 15 : 0;
-}
-
-int powerPropertyGetSignal(const World &, Pos, const BlockState &state,
-                           Direction) {
-  return static_cast<int>(propertyValue(state, PropertyKind::Power));
 }
 
 int poweredUpDirectSignal(const World &, Pos, const BlockState &state,
@@ -140,60 +103,12 @@ namespace detail {
 void bindRedstoneBehaviours(Block &block) {
   auto &s = block.signalBehaviours_;
   if (redstone_core::bindRedstoneCore(block, block.mutableBehaviours(), s) ||
+      redstone_sim::bindCircuit(block, block.mutableBehaviours(), s) ||
+      redstone_sim::bindControl(block, block.mutableBehaviours(), s) ||
       redstone_sim::bindStateOutput(block, s)) {
     // The storage and sculk binders below still run after shared registration.
-  } else if (&block == &Blocks::REDSTONE_WIRE) {
-    s.isSignalSource = [](const World &w, const BlockState &) {
-      return w.wireShouldSignal();
-    };
-    s.getSignal = s.getDirectSignal = &redstoneWireGetSignal;
-  } else if (&block == &Blocks::REDSTONE_TORCH) {
-    s.isSignalSource = &alwaysSignalSource;
-    s.getSignal = [](const World &, Pos, const BlockState &st, Direction d) {
-      return (litOf(st) && d != Direction::Up) ? 15 : 0;
-    };
-    s.getDirectSignal = [](const World &, Pos, const BlockState &st,
-                           Direction d) {
-      return (d == Direction::Down && litOf(st)) ? 15 : 0;
-    };
-  } else if (&block == &Blocks::REDSTONE_WALL_TORCH) {
-    s.isSignalSource = &alwaysSignalSource;
-    s.getSignal = &redstoneWallTorchGetSignal;
-    s.getDirectSignal = [](const World &w, Pos p, const BlockState &st,
-                           Direction d) {
-      return d == Direction::Down ? redstoneWallTorchGetSignal(w, p, st, d) : 0;
-    };
-  } else if (&block == &Blocks::REPEATER) {
-    s.isSignalSource = &alwaysSignalSource;
-    s.getSignal = s.getDirectSignal = &repeaterGetSignal;
-  } else if (&block == &Blocks::COMPARATOR) {
-    s.isSignalSource = &alwaysSignalSource;
-    s.getSignal = s.getDirectSignal = &comparatorGetSignal;
-  } else if (&block == &Blocks::LEVER || block.isButton()) {
-    s.isSignalSource = &alwaysSignalSource;
-    s.getSignal = &poweredFullSignal;
-    s.getDirectSignal = [](const World &, Pos, const BlockState &st,
-                           Direction d) {
-      return (poweredOf(st) && faceAttachedConnectedDirection(st) == d) ? 15
-                                                                        : 0;
-    };
-  } else if (block.isPressurePlate()) {
-    s.isSignalSource = &alwaysSignalSource;
-    s.getSignal = [](const World &, Pos, const BlockState &st, Direction) {
-      return pressurePlateSignalOf(st);
-    };
-    s.getDirectSignal = [](const World &, Pos, const BlockState &st,
-                           Direction d) {
-      return d == Direction::Up ? pressurePlateSignalOf(st) : 0;
-    };
-  } else if (&block == &Blocks::TARGET ||
-             &block == &Blocks::DAYLIGHT_DETECTOR) {
-    s.isSignalSource = &alwaysSignalSource;
-    s.getSignal = &powerPropertyGetSignal;
   } else if (&block == &Blocks::DETECTOR_RAIL) {
-    s.isSignalSource = &alwaysSignalSource;
-    s.getSignal = &poweredFullSignal;
-    s.getDirectSignal = &poweredUpDirectSignal;
+    rail_core::bindDetectorRailSignals(s);
     s.getAnalogOutputSignal = &detectorRailAnalogOutput;
   } else if (&block == &Blocks::LECTERN) {
     s.isSignalSource = &alwaysSignalSource;

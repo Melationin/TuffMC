@@ -4,10 +4,7 @@
 // 将原版 26.1 全部红石元件与纯属性模拟量输出方块注册到 `BlockBehaviourTable<W>`。
 #include "tuff/simulation/block_behaviour_table.hpp"
 #include "tuff/simulation/redstone/consumers_core.hpp"
-#include "tuff/simulation/redstone/controls_core.hpp"
-#include "tuff/simulation/redstone/diode_core.hpp"
-#include "tuff/simulation/redstone/torch_core.hpp"
-#include "tuff/simulation/redstone/wire_core.hpp"
+#include "tuff/simulation/redstone/circuit_callbacks.hpp"
 #include "tuff/simulation/redstone_core_pack.hpp"
 #include "tuff/simulation/redstone/state_output.hpp"
 #include "tuff/world/block/block.hpp"
@@ -79,98 +76,8 @@ inline void registerRedstoneFullExtrasPack(
     BlockBehaviourTable<W> &table,
     BehaviourRegistrationMode mode = BehaviourRegistrationMode::AllowOverride) {
 
-  // 红石粉
-  {
-    auto beh = table.callbacksForRegistration(Blocks::REDSTONE_WIRE, mode);
-    beh.onPlace = &redstoneWireOnPlaceT<W>;
-    beh.affectNeighborsAfterRemoval = &redstoneWireAffectRemovalT<W>;
-    beh.neighborChanged = &redstoneWireNeighborChangedT<W>;
-    beh.updateShape = &redstoneWireUpdateShapeT<W>;
-    beh.updateIndirectNeighbourShapes = &redstoneUpdateIndirectNeighbourShapesT<W>;
-    beh.isSignalSource = &redstoneWireIsSignalSourceT<W>;
-    beh.getSignal = &redstoneWireGetSignalT<W>;
-    beh.getDirectSignal = &redstoneWireGetSignalT<W>;
-    table.registerBlock(Blocks::REDSTONE_WIRE, beh, mode);
-  }
+  registerCircuitPack(table, mode);
 
-  // 红石火把与墙上红石火把
-  {
-    auto beh = table.callbacksForRegistration(Blocks::REDSTONE_TORCH, mode);
-    beh.onPlace = &redstoneTorchOnPlaceT<W>;
-    beh.affectNeighborsAfterRemoval = &redstoneTorchAffectRemovalT<W>;
-    beh.neighborChanged = &redstoneTorchNeighborChangedT<W>;
-    beh.updateShape = &redstoneTorchUpdateShapeT<W>;
-    beh.tick = &redstoneTorchTickT<W>;
-    beh.isSignalSource = &redstoneTorchIsSignalSourceT<W>;
-    beh.getSignal = &redstoneTorchGetSignalT<W>;
-    beh.getDirectSignal = &redstoneTorchGetDirectSignalT<W>;
-    table.registerBlock(Blocks::REDSTONE_TORCH, beh, mode);
-  }
-  {
-    auto beh = table.callbacksForRegistration(Blocks::REDSTONE_WALL_TORCH, mode);
-    beh.onPlace = &redstoneTorchOnPlaceT<W>;
-    beh.affectNeighborsAfterRemoval = &redstoneTorchAffectRemovalT<W>;
-    beh.neighborChanged = &redstoneTorchNeighborChangedT<W>;
-    beh.updateShape = &redstoneWallTorchUpdateShapeT<W>;
-    beh.tick = &redstoneTorchTickT<W>;
-    beh.isSignalSource = &redstoneTorchIsSignalSourceT<W>;
-    beh.getSignal = &redstoneWallTorchGetSignalT<W>;
-    beh.getDirectSignal = &redstoneWallTorchGetDirectSignalT<W>;
-    table.registerBlock(Blocks::REDSTONE_WALL_TORCH, beh, mode);
-  }
-
-  // 中继器与比较器
-  {
-    auto beh = table.callbacksForRegistration(Blocks::REPEATER, mode);
-    beh.onPlace = &repeaterOnPlaceT<W>;
-    beh.affectNeighborsAfterRemoval = &repeaterAffectRemovalT<W>;
-    beh.neighborChanged = &repeaterNeighborChangedT<W>;
-    beh.updateShape = &repeaterUpdateShapeT<W>;
-    beh.tick = &repeaterTickT<W>;
-    beh.isSignalSource = &diodeIsSignalSourceT<W>;
-    beh.getSignal = &repeaterGetSignalT<W>;
-    beh.getDirectSignal = &repeaterGetSignalT<W>;
-    table.registerBlock(Blocks::REPEATER, beh, mode);
-  }
-  {
-    auto beh = table.callbacksForRegistration(Blocks::COMPARATOR, mode);
-    beh.onPlace = &comparatorOnPlaceT<W>;
-    beh.affectNeighborsAfterRemoval = &comparatorAffectRemovalT<W>;
-    beh.neighborChanged = &comparatorNeighborChangedT<W>;
-    beh.updateShape = &comparatorUpdateShapeT<W>;
-    beh.tick = &comparatorTickT<W>;
-    beh.isSignalSource = &diodeIsSignalSourceT<W>;
-    beh.getSignal = &comparatorGetSignalT<W>;
-    beh.getDirectSignal = &comparatorGetSignalT<W>;
-    table.registerBlock(Blocks::COMPARATOR, beh, mode);
-  }
-
-  // 拉杆
-  {
-    auto beh = table.callbacksForRegistration(Blocks::LEVER, mode);
-    beh.affectNeighborsAfterRemoval = &leverAffectRemovalT<W>;
-    beh.updateShape = &leverUpdateShapeT<W>;
-    beh.isSignalSource = &alwaysSignalSourceT<W>;
-    beh.getSignal = &poweredFullSignalT<W>;
-    beh.getDirectSignal = &faceAttachedGetDirectSignalT<W>;
-    table.registerBlock(Blocks::LEVER, beh, mode);
-  }
-
-  // 标靶、阳光探测器、绊线、绊线钩、红石矿石
-  {
-    auto beh = table.callbacksForRegistration(Blocks::TARGET, mode);
-    beh.onPlace = &targetOnPlaceT<W>;
-    beh.tick = &targetTickT<W>;
-    beh.isSignalSource = &alwaysSignalSourceT<W>;
-    beh.getSignal = &powerPropertyGetSignalT<W>;
-    table.registerBlock(Blocks::TARGET, beh, mode);
-  }
-  {
-    auto beh = table.callbacksForRegistration(Blocks::DAYLIGHT_DETECTOR, mode);
-    beh.isSignalSource = &alwaysSignalSourceT<W>;
-    beh.getSignal = &powerPropertyGetSignalT<W>;
-    table.registerBlock(Blocks::DAYLIGHT_DETECTOR, beh, mode);
-  }
   {
     auto beh = table.callbacksForRegistration(Blocks::TRIPWIRE, mode);
     beh.onPlace = &tripWireOnPlaceT<W>;
@@ -244,24 +151,14 @@ inline void registerRedstoneFullExtrasPack(
     }
   }
 
-  // 遍历方块表以覆盖全部按钮、压力板、门、活板门、铜灯与蜡烛蛋糕变体
+  // 遍历方块表以覆盖所有输入元件、门、活板门、铜灯与蜡烛蛋糕变体
   forEachRegisteredBlock([&](const Block &block) {
     auto entry = table.callbacksForRegistration(block, mode);
-    if (block.isButton()) {
-      entry.affectNeighborsAfterRemoval = &buttonAffectRemovalT<W>;
-      entry.updateShape = &buttonUpdateShapeT<W>;
-      entry.tick = &buttonTickT<W>;
-      entry.isSignalSource = &alwaysSignalSourceT<W>;
-      entry.getSignal = &poweredFullSignalT<W>;
-      entry.getDirectSignal = &faceAttachedGetDirectSignalT<W>;
-    } else if (block.isPressurePlate()) {
-      entry.affectNeighborsAfterRemoval = &pressurePlateAffectRemovalT<W>;
-      entry.updateShape = &pressurePlateUpdateShapeT<W>;
-      entry.tick = &pressurePlateTickT<W>;
-      entry.isSignalSource = &alwaysSignalSourceT<W>;
-      entry.getSignal = &pressurePlateGetSignalT<W>;
-      entry.getDirectSignal = &pressurePlateGetDirectSignalT<W>;
-    } else if (block.isDoor()) {
+    if (bindControl(block, entry, entry)) {
+      table.registerBlock(block, entry, mode);
+      return;
+    }
+    if (block.isDoor()) {
       entry.neighborChanged = &doorNeighborChangedT<W>;
       entry.updateShape = &doorUpdateShapeT<W>;
     } else if (block.isTrapdoor()) {

@@ -1,3 +1,5 @@
+#include "tuff/simulation/blocks/piston_callbacks.hpp"
+#include "world/block/blocks/block_families_internal.hpp"
 #include "tuff/world/entity/decoration/armor_stand.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/core/shapes.hpp"
@@ -73,6 +75,10 @@ template <> struct piston_core::PistonWorldTraits<World> {
     return w.isHandlingTick();
   }
 };
+
+void detail::bindPistonBehaviours(const Block &block, BlockBehaviours &b) {
+  piston_core::bindPiston(block, b);
+}
 
 bool pistonIsPushable(World &w, Pos p, const BlockState &s, Direction d,
                       bool allowDestroy, Direction connection) {

@@ -12,7 +12,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -53,7 +55,54 @@ template <class W> struct PistonWorldTraits {
   static bool isHandlingTick(const W &w) noexcept { return w.isHandlingTick(); }
 };
 
+// Optional value type for hosts that do not have a block entity hierarchy.
+struct MovingPiston {
+  Pos pos{};
+  BlockState movedState;
+  Direction direction = Direction::Down;
+  bool extending = false;
+  bool source = false;
+  float progress = 0.0f;
+  float progressO = 0.0f;
+  long long lastTicked = -1;
+  bool removed = false;
+
+  bool isLive() const noexcept { return !removed; }
+  Direction movementDirection() const noexcept {
+    return extending ? direction : opposite(direction);
+  }
+  float extendedProgress() const noexcept {
+    return extending ? progress - 1.0f : 1.0f - progress;
+  }
+};
+
+// Specialize for a host's own body layout and movement pipeline. Piston
+// geometry, slime impulses and honey support rules remain in the kernel.
+template <class E> struct PistonBodyTraits {
+  static Aabb bounds(const E &e) { return e.boundingBox(); }
+  static Vec3 position(const E &e) { return e.position; }
+  static Vec3 velocity(const E &e) { return e.deltaMovement; }
+  static void setVelocity(E &e, Vec3 velocity) { e.setDeltaMovement(velocity); }
+  static bool onGround(const E &e) { return e.onGround; }
+  static bool supportedBy(const E &e, Pos p) { return e.isSupportedBy(p); }
+  template <class W> static void move(W &w, E &e, Vec3 delta) {
+    e.move(w, delta, true);
+  }
+  template <class W> static void afterMove(W &w, E &e, Vec3 previous) {
+    w.synchronizeEntityAfterMove(e, previous);
+    e.applyEffectsFromBlocks(w);
+  }
+};
+
 namespace detail {
+
+template <class W, class Value>
+inline void trace(W &w, const char *event, Pos pos, const Value &value) {
+  if constexpr (requires { w.traceUpdates; w.log.push_back({event, pos, value}); }) {
+    if (w.traceUpdates)
+      w.log.push_back({event, pos, value});
+  }
+}
 
 inline constexpr Direction kDirections[] = {Direction::Down,  Direction::Up,
                                             Direction::North, Direction::South,
@@ -271,12 +320,14 @@ inline void finalTickT(W &w, const PistonEntityPtr &e) {
   if (!e || e->progressO >= 1)
     return;
   e->progress = e->progressO = 1;
-  w.removePistonEntity(e->pos);
-  if (w.getBlock(e->pos).is(Blocks::MOVING_PISTON)) {
-    auto s = e->source ? airState()
-                       : w.updateFromNeighbourShapes(e->pos, e->movedState);
-    w.setBlock(e->pos, s, 3);
-    w.neighborChanged(e->pos, s.block());
+  const Pos pos = e->pos;
+  const bool source = e->source;
+  const BlockState movedState = e->movedState;
+  w.removePistonEntity(pos);
+  if (w.getBlock(pos).is(Blocks::MOVING_PISTON)) {
+    auto s = source ? airState() : w.updateFromNeighbourShapes(pos, movedState);
+    w.setBlock(pos, s, 3);
+    w.neighborChanged(pos, s.block());
   }
 }
 
@@ -315,18 +366,17 @@ inline bool pistonIsPushableT(W &w, Pos p, const BlockState &s, Direction d,
     return !extendedOf(s);
   const auto &metadata = blockMetadata(s);
   const PushReaction reaction = pushReactionOf(s);
-  if (metadata.hardness == -1 || s.getView("hardness") == "-1" ||
-      reaction == PushReaction::Block)
+  // Only imported extension states can override these metadata fields.
+  const bool extension = !s.isSchemaState();
+  if (metadata.hardness == -1 || reaction == PushReaction::Block ||
+      (extension && s.getView("hardness") == "-1"))
     return false;
   if (reaction == PushReaction::Destroy)
     return allowDestroy;
   if (reaction == PushReaction::PushOnly)
     return d == connection;
-  if (reaction == PushReaction::Ignore)
-    return !(s.block().hasBlockEntity() ||
-             s.getView("has_block_entity") == "true");
-  return !(s.block().hasBlockEntity() ||
-           s.getView("has_block_entity") == "true");
+  return !s.block().hasBlockEntity() &&
+         !(extension && s.getView("has_block_entity") == "true");
 }
 
 template <class W> class PistonStructureResolverT {
@@ -556,29 +606,26 @@ template <class W, class E>
 inline void moveEntityByPistonImplT(W &world, Direction pistonDirection,
                                     E &entity, double delta,
                                     Direction movement) {
-  world.pistonNoClip = pistonDirection;
-  const Vec3 previousPosition = entity.position;
-  entity.move(world,
-              Vec3{delta * (movement == Direction::East
-                                ? 1.0
-                                : movement == Direction::West ? -1.0 : 0.0),
-                   delta * (movement == Direction::Up
-                                ? 1.0
-                                : movement == Direction::Down ? -1.0 : 0.0),
-                   delta * (movement == Direction::South
-                                ? 1.0
-                                : movement == Direction::North ? -1.0 : 0.0)},
-              true);
-  world.pistonNoClip.reset();
-  world.synchronizeEntityAfterMove(entity, previousPosition);
-  entity.applyEffectsFromBlocks(world);
+  using Body = PistonBodyTraits<E>;
+  const Vec3 previous = Body::position(entity);
+  const Pos step = Pos{}.relative(movement);
+  {
+    struct RestoreClip {
+      std::optional<Direction> &clip;
+      std::optional<Direction> previous;
+      ~RestoreClip() { clip = previous; }
+    } restore{world.pistonNoClip, world.pistonNoClip};
+    world.pistonNoClip = pistonDirection;
+    Body::move(world, entity, {delta * step.x, delta * step.y, delta * step.z});
+  }
+  Body::afterMove(world, entity, previous);
 }
 
 template <class W, class E>
 inline void fixEntityWithinPistonBaseT(W &world, Pos pos, E &entity,
                                        Direction movement,
                                        double deltaProgress) {
-  Aabb entityBox = entity.boundingBox();
+  Aabb entityBox = PistonBodyTraits<E>::bounds(entity);
   Aabb pistonBox{double(pos.x), double(pos.y), double(pos.z), pos.x + 1.0,
                  pos.y + 1.0, pos.z + 1.0};
   if (!entityBox.intersects(pistonBox))
@@ -617,29 +664,30 @@ inline void moveCollidedEntitiesT(W &world, Pos pos, float newProgress,
     if (!entityPtr)
       continue;
     auto &entity = *entityPtr;
+    using Body = PistonBodyTraits<std::remove_reference_t<decltype(entity)>>;
     if (PistonWorldTraits<W>::entityIgnoresPistonPush(entity))
       continue;
     if (causeBounce) {
       if (PistonWorldTraits<W>::entityIsPlayer(entity))
         continue;
-      Vec3 movementVec = entity.deltaMovement;
+      Vec3 movementVec = Body::velocity(entity);
       if (movement == Direction::East || movement == Direction::West)
         movementVec.x = movement == Direction::East ? 1.0 : -1.0;
       else if (movement == Direction::Up || movement == Direction::Down)
         movementVec.y = movement == Direction::Up ? 1.0 : -1.0;
       else
         movementVec.z = movement == Direction::South ? 1.0 : -1.0;
-      entity.setDeltaMovement(movementVec);
+      Body::setVelocity(entity, movementVec);
     }
+    const Aabb bounds = Body::bounds(entity);
     double delta = 0;
     for (const auto &part : shape) {
       Aabb moving = movementArea(
           byPositionAndProgress(pos, toAabb(part), self), movement,
           deltaProgress);
-      if (!moving.intersects(entity.boundingBox()))
+      if (!moving.intersects(bounds))
         continue;
-      delta =
-          std::max(delta, getMovement(moving, movement, entity.boundingBox()));
+      delta = std::max(delta, getMovement(moving, movement, bounds));
       if (delta >= deltaProgress)
         break;
     }
@@ -668,12 +716,14 @@ inline void moveStuckEntitiesT(W &world, Pos pos, float newProgress,
     if (!entityPtr)
       continue;
     auto &entity = *entityPtr;
+    using Body = PistonBodyTraits<std::remove_reference_t<decltype(entity)>>;
     if (PistonWorldTraits<W>::entityIgnoresPistonPush(entity) ||
-        !entity.onGround)
+        !Body::onGround(entity))
       continue;
-    if (!entity.isSupportedBy(pos) &&
-        !(entity.position.x >= aabb.minX && entity.position.x <= aabb.maxX &&
-          entity.position.z >= aabb.minZ && entity.position.z <= aabb.maxZ))
+    const Vec3 position = Body::position(entity);
+    if (!Body::supportedBy(entity, pos) &&
+        !(position.x >= aabb.minX && position.x <= aabb.maxX &&
+          position.z >= aabb.minZ && position.z <= aabb.maxZ))
       continue;
     moveEntityByPistonImplT(world, movement, entity, deltaProgress, movement);
   }
@@ -761,11 +811,9 @@ inline void moveEntityByPistonT(W &world, Direction pistonDirection, E &entity,
                                   movement);
 }
 
-template <class W, class Slot>
-inline void pistonTickSingleSlotT(W &w, Slot &slot) {
-  if (slot.removed || !slot.entity)
-    return;
-  auto &e = *slot.entity;
+// A host may schedule one motion directly, without ticker slots or a manager.
+template <class W, class Motion>
+inline void tickMovingPistonT(W &w, Motion &e) {
   if (e.removed || !w.isLoaded(e.pos))
     return;
   if (!PistonWorldTraits<W>::isBlockTickPosReady(w, e.pos))
@@ -773,28 +821,26 @@ inline void pistonTickSingleSlotT(W &w, Slot &slot) {
   e.lastTicked = w.gameTime();
   e.progressO = e.progress;
   if (e.progressO >= 1) {
-    w.removePistonEntity(e.pos);
-    if (w.traceUpdates)
-      w.log.push_back({"piston_entity_remove", e.pos, ""});
-    PistonWorldTraits<W>::onPistonCompleted(w, e.pos);
-    if (w.getBlock(e.pos).is(Blocks::MOVING_PISTON)) {
-      if (w.traceUpdates)
-        w.log.push_back({"piston_shape_resolve", e.pos, ""});
-      auto s = w.updateFromNeighbourShapes(e.pos, e.movedState);
+    // A sparse host may erase the motion immediately on removal.
+    const Pos pos = e.pos;
+    const BlockState movedState = e.movedState;
+    w.removePistonEntity(pos);
+    detail::trace(w, "piston_entity_remove", pos, "");
+    PistonWorldTraits<W>::onPistonCompleted(w, pos);
+    if (w.getBlock(pos).is(Blocks::MOVING_PISTON)) {
+      detail::trace(w, "piston_shape_resolve", pos, "");
+      auto s = w.updateFromNeighbourShapes(pos, movedState);
       if (detail::air(s)) {
-        if (w.traceUpdates)
-          w.log.push_back({"piston_set_block", e.pos, "340"});
-        w.setBlock(e.pos, e.movedState, 340);
-        w.updateOrDestroy(e.pos, e.movedState, s, 3, 512);
+        detail::trace(w, "piston_set_block", pos, "340");
+        w.setBlock(pos, movedState, 340);
+        w.updateOrDestroy(pos, movedState, s, 3, 512);
       } else {
         if (waterloggedOf(s))
           s = s.with(PropertyKind::Waterlogged, std::uint8_t{0});
-        if (w.traceUpdates)
-          w.log.push_back({"piston_set_block", e.pos, "67"});
-        w.setBlock(e.pos, s, 67);
-        if (w.traceUpdates)
-          w.log.push_back({"piston_self_notify", e.pos, s.name()});
-        w.neighborChanged(e.pos, s.block());
+        detail::trace(w, "piston_set_block", pos, "67");
+        w.setBlock(pos, s, 67);
+        detail::trace(w, "piston_self_notify", pos, s.name());
+        w.neighborChanged(pos, s.block());
       }
     }
   } else {
@@ -804,6 +850,12 @@ inline void pistonTickSingleSlotT(W &w, Slot &slot) {
     e.progress = std::min(1.0f, next);
     PistonWorldTraits<W>::onPistonMutated(w, e.pos);
   }
+}
+
+template <class W, class Slot>
+inline void pistonTickSingleSlotT(W &w, Slot &slot) {
+  if (!slot.removed && slot.entity)
+    tickMovingPistonT(w, *slot.entity);
 }
 
 template <class W> inline void pistonTickBlockEntitiesT(W &w) {

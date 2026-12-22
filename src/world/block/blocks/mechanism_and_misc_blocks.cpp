@@ -108,11 +108,6 @@ void tntOnPlace(World &world, Pos p, const BlockState &state,
   }
 }
 
-void pistonOnPlaceHook(World &world, Pos p, const BlockState &state,
-                       const BlockState &oldState, bool) {
-  pistonOnPlace(world, p, state, oldState);
-}
-
 void carvedPumpkinOnPlace(World &world, Pos p, const BlockState &state,
                           const BlockState &oldState, bool) {
   if (oldState.sameBlock(state))
@@ -309,27 +304,7 @@ void witherSkullOnPlace(World &world, Pos p, const BlockState &state,
   }
 }
 
-// ---- affectNeighborsAfterRemoval ----
-void pistonHeadAffectRemoval(World &world, Pos p, const BlockState &state,
-                             bool) {
-  const Pos q = p.relative(opposite(directionOf(state)));
-  if (fittingBase(state, world.getBlock(q))) {
-    world.dropBlockLoot(q, world.getBlock(q));
-    world.setBlock(q, airState(), 3);
-  }
-}
-
 // ---- neighborChanged ----
-void pistonHeadNeighborChanged(World &world, Pos p, const BlockState &state,
-                               const BlockRef &source, bool) {
-  const Direction d = directionOf(state);
-  const Pos basePos = p.relative(opposite(d));
-  const BlockState base = world.getBlock(basePos);
-  if (fittingBase(state, base) ||
-      (base.is(Blocks::MOVING_PISTON) && facingOf(base) == facingOf(state)))
-    world.neighborChanged(basePos, source.str());
-}
-
 void tntNeighborChanged(World &world, Pos p, const BlockState &,
                         const BlockRef &, bool) {
   if (world.hasNeighborSignal(p) && world.rules.tntExplodes)
@@ -368,29 +343,12 @@ void noteBlockNeighborChanged(World &world, Pos p, const BlockState &state,
   }
 }
 
-void pistonNeighborChangedHook(World &world, Pos p, const BlockState &state,
-                               const BlockRef &, bool) {
-  pistonNeighborChanged(world, p, state);
-}
-
 void bellNeighborChanged(World &world, Pos pos, const BlockState &state,
                          const BlockRef &source, bool movedByPiston) {
   mechanism_sim::bellNeighborChangedT(world, pos, state, source, movedByPiston);
 }
 
 // ---- updateShape ----
-BlockState pistonHeadUpdateShape(World &world, Pos, const BlockState &state,
-                                 Direction direction, Pos neighborPos,
-                                 const BlockState &) {
-  if (opposite(direction) == directionOf(state)) {
-    const BlockState base = world.getBlock(neighborPos);
-    if (!fittingBase(state, base) &&
-        !(base.is(Blocks::MOVING_PISTON) && facingOf(base) == facingOf(state)))
-      return airState();
-  }
-  return state;
-}
-
 BlockState netherPortalUpdateShape(World &world, Pos p, const BlockState &state,
                                    Direction direction, Pos neighborPos,
                                    const BlockState &neighbor) {
@@ -1945,63 +1903,6 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
          beh.onPlace = &tntOnPlace;
          beh.neighborChanged = &tntNeighborChanged;
        }},
-      {&Blocks::PISTON_HEAD,
-       [](Block &, BlockBehaviours &beh) {
-         beh.affectNeighborsAfterRemoval = &pistonHeadAffectRemoval;
-         beh.neighborChanged = &pistonHeadNeighborChanged;
-         beh.updateShape = &pistonHeadUpdateShape;
-       }},
-      {&Blocks::REDSTONE_WIRE,
-       [](Block &, BlockBehaviours &beh) {
-         beh.onPlace = &redstoneWireOnPlace;
-         beh.affectNeighborsAfterRemoval = &redstoneWireAffectRemoval;
-         beh.neighborChanged = &redstoneWireNeighborChanged;
-         beh.updateShape = &redstoneWireUpdateShape;
-         beh.updateIndirectNeighbourShapes =
-             &redstoneUpdateIndirectNeighbourShapes;
-       }},
-      {&Blocks::REDSTONE_TORCH,
-       [](Block &, BlockBehaviours &beh) {
-         beh.onPlace = &redstoneTorchOnPlace;
-         beh.affectNeighborsAfterRemoval = &redstoneTorchAffectRemoval;
-         beh.neighborChanged = &redstoneTorchNeighborChanged;
-         beh.updateShape = &redstoneTorchUpdateShape;
-         beh.tick = &redstoneTorchTick;
-       }},
-      {&Blocks::REDSTONE_WALL_TORCH,
-       [](Block &, BlockBehaviours &beh) {
-         beh.onPlace = &redstoneTorchOnPlace;
-         beh.affectNeighborsAfterRemoval = &redstoneTorchAffectRemoval;
-         beh.neighborChanged = &redstoneTorchNeighborChanged;
-         beh.updateShape = &redstoneWallTorchUpdateShape;
-         beh.tick = &redstoneTorchTick;
-       }},
-      {&Blocks::REPEATER,
-       [](Block &, BlockBehaviours &beh) {
-         beh.onPlace = &repeaterOnPlace;
-         beh.affectNeighborsAfterRemoval = &repeaterAffectRemoval;
-         beh.neighborChanged = &repeaterNeighborChanged;
-         beh.updateShape = &repeaterUpdateShape;
-         beh.tick = &repeaterTick;
-       }},
-      {&Blocks::COMPARATOR,
-       [](Block &, BlockBehaviours &beh) {
-         beh.onPlace = &comparatorOnPlace;
-         beh.affectNeighborsAfterRemoval = &comparatorAffectRemoval;
-         beh.neighborChanged = &comparatorNeighborChanged;
-         beh.updateShape = &comparatorUpdateShape;
-         beh.tick = &comparatorTick;
-       }},
-      {&Blocks::LEVER,
-       [](Block &, BlockBehaviours &beh) {
-         beh.affectNeighborsAfterRemoval = &leverAffectRemoval;
-         beh.updateShape = &leverUpdateShape;
-       }},
-      {&Blocks::TARGET,
-       [](Block &, BlockBehaviours &beh) {
-         beh.onPlace = &targetOnPlace;
-         beh.tick = &targetTick;
-       }},
       {&Blocks::TRIPWIRE,
        [](Block &, BlockBehaviours &beh) {
          beh.onPlace = &tripWireOnPlace;
@@ -2132,15 +2033,7 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
   static const auto kMap =
       buildBinderMap(std::span<const BlockBehavioursEntry>(kEntries));
   if (!bindFromMap(kMap, block, b)) {
-    if (block.isButton()) {
-      b.affectNeighborsAfterRemoval = &buttonAffectRemoval;
-      b.updateShape = &buttonUpdateShape;
-      b.tick = &buttonTick;
-    } else if (block.isPressurePlate()) {
-      b.affectNeighborsAfterRemoval = &pressurePlateAffectRemoval;
-      b.updateShape = &pressurePlateUpdateShape;
-      b.tick = &pressurePlateTick;
-    } else if (block.isCopperBulb()) {
+    if (block.isCopperBulb()) {
       b.onPlace = &copperBulbOnPlace;
       b.neighborChanged = &copperBulbNeighborChanged;
     } else if (block.isChest()) {
@@ -2151,14 +2044,9 @@ void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b) {
       b.onPlace = &shulkerBoxOnPlace;
       b.affectNeighborsAfterRemoval = &shulkerBoxAffectRemoval;
     } else if (block.isRail()) {
-      b.onPlace = &railOnPlace;
-      b.affectNeighborsAfterRemoval = &railAffectNeighborsAfterRemoval;
-      b.neighborChanged = &railNeighborChanged;
-      b.tick = &railScheduledTick;
-    } else if (block.isPiston()) {
-      b.onPlace = &pistonOnPlaceHook;
-      b.neighborChanged = &pistonNeighborChangedHook;
-      b.triggerEvent = &pistonBlockEvent;
+      bindRailBehaviours(b);
+    } else if (block.isPiston() || &block == &Blocks::PISTON_HEAD) {
+      bindPistonBehaviours(block, b);
     }
   }
 

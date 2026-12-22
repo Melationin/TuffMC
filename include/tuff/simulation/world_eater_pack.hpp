@@ -6,8 +6,8 @@
 #include "tuff/core/pos.hpp"
 #include "tuff/generated/tags.hpp"
 #include "tuff/simulation/block_behaviour_table.hpp"
-#include "tuff/simulation/piston_core.hpp"
-#include "tuff/simulation/rail_core.hpp"
+#include "tuff/simulation/blocks/piston_callbacks.hpp"
+#include "tuff/simulation/blocks/rail_callbacks.hpp"
 #include "tuff/simulation/redstone_core_pack.hpp"
 #include "tuff/simulation/shapes_core.hpp"
 #include "tuff/world/block/block.hpp"
@@ -16,19 +16,27 @@
 
 namespace tuff::world_eater_pack {
 
+// Keep existing users of individual world-eater callbacks source compatible.
+using piston_core::pistonHeadAffectRemoval;
+using piston_core::pistonHeadNeighborChanged;
+using piston_core::pistonHeadUpdateShape;
+using piston_core::pistonNeighborChanged;
+using piston_core::pistonOnPlace;
+using piston_core::pistonTriggerEvent;
+using rail_core::detectorRailGetDirectSignal;
+using rail_core::detectorRailGetSignal;
+using rail_core::detectorRailIsSignalSource;
+using rail_core::railAffectRemoval;
+using rail_core::railNeighborChanged;
+using rail_core::railOnPlace;
+using rail_core::railTick;
+
 namespace detail {
 
 inline Direction dirOf(const BlockState &state,
                        Direction fallback = Direction::North) noexcept {
   return static_cast<Direction>(
       facingOf(state, static_cast<Facing>(fallback)));
-}
-
-inline bool fittingPistonBase(const BlockState &head,
-                              const BlockState &base) noexcept {
-  const bool sticky = pistonTypeOf(head) == PistonType::Sticky;
-  return base.is(sticky ? Blocks::STICKY_PISTON : Blocks::PISTON) &&
-         extendedOf(base) && facingOf(base) == facingOf(head);
 }
 
 inline bool noteBlockWorksAbove(const BlockState &state) noexcept {
@@ -45,103 +53,6 @@ inline bool fallingBlockIsFree(const W &world, const BlockState &state) {
 }
 
 } // namespace detail
-
-// ---- Piston Base ----
-template <class W>
-inline void pistonOnPlace(W &world, Pos p, const BlockState &state,
-                          const BlockState &oldState, bool) {
-  piston_core::pistonOnPlaceT(world, p, state, oldState);
-}
-
-template <class W>
-inline void pistonNeighborChanged(W &world, Pos p, const BlockState &state,
-                                  const BlockRef &, bool) {
-  piston_core::pistonNeighborChangedT(world, p, state);
-}
-
-template <class W>
-inline bool pistonTriggerEvent(W &world, Pos p, const BlockState &state,
-                               int type, int data) {
-  return piston_core::pistonBlockEventT(world, p, state, type, data);
-}
-
-// ---- Piston Head ----
-template <class W>
-inline void pistonHeadAffectRemoval(W &world, Pos p, const BlockState &state,
-                                    bool) {
-  const Pos q = p.relative(opposite(detail::dirOf(state)));
-  if (detail::fittingPistonBase(state, world.getBlock(q))) {
-    piston_core::PistonWorldTraits<W>::dropBlockLoot(world, q,
-                                                     world.getBlock(q));
-    world.setBlock(q, airState(), 3);
-  }
-}
-
-template <class W>
-inline void pistonHeadNeighborChanged(W &world, Pos p, const BlockState &state,
-                                      const BlockRef &source, bool) {
-  const Direction d = detail::dirOf(state);
-  const Pos basePos = p.relative(opposite(d));
-  const BlockState base = world.getBlock(basePos);
-  if (detail::fittingPistonBase(state, base) ||
-      (base.is(Blocks::MOVING_PISTON) && facingOf(base) == facingOf(state))) {
-    world.neighborChanged(basePos, source);
-  }
-}
-
-template <class W>
-inline BlockState pistonHeadUpdateShape(W &world, Pos, const BlockState &state,
-                                        Direction direction, Pos neighborPos,
-                                        const BlockState &) {
-  if (opposite(direction) == detail::dirOf(state)) {
-    const BlockState base = world.getBlock(neighborPos);
-    if (!detail::fittingPistonBase(state, base) &&
-        !(base.is(Blocks::MOVING_PISTON) && facingOf(base) == facingOf(state)))
-      return airState();
-  }
-  return state;
-}
-
-// ---- Rails ----
-template <class W>
-inline void railOnPlace(W &world, Pos p, const BlockState &state,
-                        const BlockState &oldState, bool movedByPiston) {
-  rail_core::railOnPlaceT(world, p, state, oldState, movedByPiston);
-}
-
-template <class W>
-inline void railNeighborChanged(W &world, Pos p, const BlockState &state,
-                                const BlockRef &source, bool movedByPiston) {
-  rail_core::railNeighborChangedT(world, p, state, source, movedByPiston);
-}
-
-template <class W>
-inline void railAffectRemoval(W &world, Pos p, const BlockState &state,
-                              bool movedByPiston) {
-  rail_core::railAffectNeighborsAfterRemovalT(world, p, state, movedByPiston);
-}
-
-template <class W>
-inline void railTick(W &world, Pos p, const BlockState &state) {
-  rail_core::railScheduledTickT(world, p, state);
-}
-
-template <class W>
-inline bool detectorRailIsSignalSource(const W &, const BlockState &) {
-  return true;
-}
-
-template <class W>
-inline int detectorRailGetSignal(const W &, Pos, const BlockState &state,
-                                 Direction) {
-  return poweredOf(state) ? 15 : 0;
-}
-
-template <class W>
-inline int detectorRailGetDirectSignal(const W &, Pos, const BlockState &state,
-                                       Direction d) {
-  return (d == Direction::Up && poweredOf(state)) ? 15 : 0;
-}
 
 // ---- Note Block ----
 template <class W>
@@ -272,7 +183,6 @@ inline void registerWorldEaterPack(BlockBehaviourTable<W> &table) {
   table.registerNoOverride(Blocks::OBSIDIAN);
   table.registerNoOverride(Blocks::SMOOTH_STONE);
   table.registerNoOverride(Blocks::BEDROCK);
-  table.registerNoOverride(Blocks::MOVING_PISTON);
   table.registerNoOverride(Blocks::SLIME_BLOCK);
   table.registerNoOverride(Blocks::HONEY_BLOCK);
   table.registerNoOverride(Blocks::BIRCH_WALL_SIGN);
@@ -287,36 +197,8 @@ inline void registerWorldEaterPack(BlockBehaviourTable<W> &table) {
   table.registerNoOverride(Blocks::WHITE_STAINED_GLASS);
   table.registerNoOverride(Blocks::LIGHT_GRAY_STAINED_GLASS);
 
-  // 活塞基座
-  BlockSimulationBehaviours<W> pistonBeh{};
-  pistonBeh.onPlace = &pistonOnPlace<W>;
-  pistonBeh.neighborChanged = &pistonNeighborChanged<W>;
-  pistonBeh.triggerEvent = &pistonTriggerEvent<W>;
-  table.registerBlock(Blocks::PISTON, pistonBeh);
-  table.registerBlock(Blocks::STICKY_PISTON, pistonBeh);
-
-  // 活塞头
-  BlockSimulationBehaviours<W> headBeh{};
-  headBeh.affectNeighborsAfterRemoval = &pistonHeadAffectRemoval<W>;
-  headBeh.neighborChanged = &pistonHeadNeighborChanged<W>;
-  headBeh.updateShape = &pistonHeadUpdateShape<W>;
-  table.registerBlock(Blocks::PISTON_HEAD, headBeh);
-
-  // 铁轨族
-  BlockSimulationBehaviours<W> railBeh{};
-  railBeh.onPlace = &railOnPlace<W>;
-  railBeh.neighborChanged = &railNeighborChanged<W>;
-  railBeh.affectNeighborsAfterRemoval = &railAffectRemoval<W>;
-  railBeh.tick = &railTick<W>;
-  table.registerBlock(Blocks::RAIL, railBeh);
-  table.registerBlock(Blocks::POWERED_RAIL, railBeh);
-  table.registerBlock(Blocks::ACTIVATOR_RAIL, railBeh);
-
-  BlockSimulationBehaviours<W> detectorRailBeh = railBeh;
-  detectorRailBeh.isSignalSource = &detectorRailIsSignalSource<W>;
-  detectorRailBeh.getSignal = &detectorRailGetSignal<W>;
-  detectorRailBeh.getDirectSignal = &detectorRailGetDirectSignal<W>;
-  table.registerBlock(Blocks::DETECTOR_RAIL, detectorRailBeh);
+  piston_core::registerPistonPack(table);
+  rail_core::registerRailPack(table);
 
   // 音符盒
   BlockSimulationBehaviours<W> noteBeh{};

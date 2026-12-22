@@ -279,6 +279,9 @@ void bindDecorAndFurnitureInteractions(Block &block,
 void bindDecorAndFurnitureEntityBehaviours(Block &block,
                                            BlockEntityBehaviours &e);
 
+// Instantiate beside the native trait specializations.
+void bindPistonBehaviours(const Block &block, BlockBehaviours &b);
+void bindRailBehaviours(BlockBehaviours &b);
 void bindMechanismAndMiscBehaviours(Block &block, BlockBehaviours &b);
 void bindMechanismAndMiscRandomTick(Block &block, BlockBehaviours &b);
 void bindMechanismAndMiscInteractions(Block &block,
