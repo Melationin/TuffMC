@@ -1557,3 +1557,10 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - `src/world/entity/entity_base.cpp`、`entity_section_manager.cpp`、`include/tuff/simulation/fixed_grid_world.hpp` 和独立稀疏宿主接入，网格复用未配置区块默认 Ticking 的行为。说明见 `docs/simulation.md`。区块计数、刻名单、区段变化通知与 Tick Loop 仍由宿主管理。实体基类、推挤及计分板规则仍依赖完整世界。
 - `tests/standalone_simple_entities_test.cpp` 验证同区段移动、失效槽位、遍历中迁入隐藏区块、跨负坐标区段、空区段回收、顺序和类型计数。WSL2 GCC 13 Release -O1，完整 CTest 195/195，独立模拟 22/22，去掉两种世界实现和原生实体基类的内核 12/12。新头独立语法编译通过，独立宿主测试翻译单元启用 ASan/UBSan 后通过，链接库为普通构建。
 - 两轮累计相对 `af8e56f`，GCC 13.3 -O3、jemalloc、逻辑 CPU 2，800×800 世吞每组 8 对 1000 刻。完整 World 耗时配对中位变化 −0.45%（95% 重采样区间 −6.10% 至 +0.88%），网格 −3.56%（−5.56% 至 −2.29%）。两宿主各自的四个指纹与基线一致。未测光照、网络、存档和真实 Java 服务端差分，结论仅限本场景。
+
+### 2026-12-22 · 生物推挤与拥挤伤害，世界自行加速搜索
+
+- `1faa299` 对照 Java 26.1 的 LivingEntity.pushEntities/doPush、EntitySelector.pushableBy 和 Entity.push。新增 `include/tuff/simulation/entity_push.hpp`，处理候选筛选、队伍碰撞规则、普通实体冲量与拥挤判定。以全部候选数决定是否抽取随机数，再用非乘客数量判定 6 点伤害，伤害回调后重读位置和骑乘状态。
+- `src/world/entity/world_entities.cpp` 自行搜索区段、缓存包围盒及水平坐标，完整 64 位普通目标直接连续遍历。内核只依赖标准库，接受世界提供的搜索回调。宿主负责攀爬与队伍查询、特殊碰撞、随机数、伤害结算、对象生存期和 Tick Loop。未改通用实体继承树、AI、载具专属物理或原有双精度冲量近似。说明见 `docs/simulation.md`。
+- `CMakeLists.txt` 新增 `tests/standalone_entity_push_test.cpp`，线性搜索宿主无空间索引，覆盖可见性、乘客、受伤后移动与重新骑乘、递归调用及超过 32 个目标。`tests/living_entity_tests.cpp` 新增完整世界的密集区段与末尾部分位图回归。WSL2 GCC 13 Release -O1，完整 CTest 196/196，独立模拟 23/23，移除两种世界实现的内核 13/13。只复制新头和测试到独立目录，-O3 严格警告和 ASan/UBSan 两种构建均通过。
+- 相对 `9ebea07`，GCC 13.3 -O3、jemalloc，逻辑 CPU 2 和 6 各 12 对。初版 900 苦力怕整刻慢 5.49%，调整水平轴过滤和连续遍历后，最终 96 刻配对耗时中位变化 −5.46% / −6.13%。192 实体各 1500 轮纯推挤 −11.46% / −11.49%，拥挤上限 24 时 −15.49% / −15.04%。两种探针均核对速度与运动版本校验值，后者每次 73,082 次伤害回调一致。探针只统计伤害请求，苦力怕场景关闭拥挤伤害，仅核对最终存活数。未做 Java 服务端差分。
