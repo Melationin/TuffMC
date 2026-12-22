@@ -1,5 +1,5 @@
 #include "world/level/internal.hpp"
-#include "tuff/simulation/block_entity_tick_pass.hpp"
+#include "tuff/simulation/block_entity_lifecycle.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
@@ -153,16 +153,9 @@ std::shared_ptr<BlockEntity> World::getBlockEntity(Pos pos) const {
 
 void World::registerBlockEntityForTicking(
     const std::shared_ptr<BlockEntity> &entity) {
-  if (!entity || entity->removed)
-    return;
-  const BlockEntityTypeDesc &desc = blockEntityTypeDesc(entity->type);
-  if (desc.registerTicker) {
-    desc.registerTicker(*this, entity);
-    return;
-  }
-  if (desc.hasGenericTicker() && desc.tickServer) {
+  sim::registerBlockEntityTicker(*this, entity, blockEntityTypeDesc,
+                                 [this](GenericBlockEntityTicker entry) {
     auto &tickers = blockEntityTickers();
-    GenericBlockEntityTicker entry{entity, entity->pos, desc.tickServer};
     auto &target = (tickers.tickingGenericBlockEntities_ ||
                     tickers.tickingUnifiedBlockEntities)
                        ? tickers.pendingGenericBlockEntityTickers_
@@ -170,55 +163,23 @@ void World::registerBlockEntityForTicking(
     target.push_back(entry);
     tickers.enqueueUnifiedTicker(UnifiedBlockEntityTicker{
         BlockEntityTickerKind::Generic, nullptr, nullptr, std::move(entry)});
-  }
+  });
 }
 
 void World::installLoadedBlockEntity(Chunk &chunk,
                                      std::shared_ptr<BlockEntity> entity) {
   if (!entity)
     return;
-  const Pos pos = entity->pos;
-  auto &current = chunk.blockEntities[pos];
-  if (current && current != entity) {
-    const BlockEntityTypeDesc &prevDesc = blockEntityTypeDesc(current->type);
-    current->removed = true;
-    if (prevDesc.onDetach)
-      prevDesc.onDetach(*this, *current);
-    if (current->type != entity->type && prevDesc.unregisterTicker)
-      prevDesc.unregisterTicker(*this, pos);
-  }
-  const BlockEntityTypeDesc &desc = blockEntityTypeDesc(entity->type);
-  entity->removed = false;
-  if (desc.onLoaded)
-    desc.onLoaded(*entity);
-  current = entity;
-  registerBlockEntityForTicking(entity);
-  if (desc.onAttach)
-    desc.onAttach(*this, *entity);
+  sim::installBlockEntity(
+      *this, chunk.blockEntities[entity->pos], entity, blockEntityTypeDesc,
+      sim::BlockEntityInstall::Loaded, false,
+      [this](const auto &be) { registerBlockEntityForTicking(be); });
 }
 
 void World::clearChunkBlockEntities(Chunk &chunk) {
   if (chunk.blockEntities.empty())
     return;
-  bool removedAnyTicker = false;
-  for (auto &[bePos, be] : chunk.blockEntities) {
-    if (!be)
-      continue;
-    be->removed = true;
-    const BlockEntityTypeDesc &desc = blockEntityTypeDesc(be->type);
-    if (desc.unregisterTicker && desc.unregisterTicker(*this, bePos))
-      removedAnyTicker = true;
-  }
-  for (auto &[bePos, be] : chunk.blockEntities) {
-    (void)bePos;
-    if (!be)
-      continue;
-    const BlockEntityTypeDesc &desc = blockEntityTypeDesc(be->type);
-    if (desc.onDetach)
-      desc.onDetach(*this, *be);
-  }
-  chunk.blockEntities.clear();
-  if (removedAnyTicker) {
+  if (sim::unloadBlockEntities(*this, chunk.blockEntities, blockEntityTypeDesc)) {
     const auto &tickers = blockEntityTickers();
     if (!tickers.tickingUnifiedBlockEntities) {
       if (!tickers.tickingPistonBlockEntities)
@@ -238,48 +199,18 @@ void World::setBlockEntity(std::shared_ptr<BlockEntity> entity) {
   Chunk *chunk = findChunkForBlockEntity(chunkIndex(pos.x), chunkIndex(pos.z));
   if (!chunk)
     return;
-  auto &current = chunk->blockEntities[pos];
-  if (current && current != entity) {
-    const BlockEntityTypeDesc &prevDesc = blockEntityTypeDesc(current->type);
-    current->removed = true;
-    if (prevDesc.onDetach)
-      prevDesc.onDetach(*this, *current);
-    if (current->type != entity->type && prevDesc.unregisterTicker)
-      prevDesc.unregisterTicker(*this, pos);
-  }
-  const BlockEntityTypeDesc &desc = blockEntityTypeDesc(entity->type);
-  entity->removed = false;
-  if (entity->cachedState.isAir() && chunk->loaded)
-    entity->cachedState = getBlock(pos);
-  current = entity;
-  registerBlockEntityForTicking(entity);
-  if (desc.onAttach)
-    desc.onAttach(*this, *entity);
-  if (desc.notifyMutation)
-    desc.notifyMutation(*this, pos);
+  sim::installBlockEntity(
+      *this, chunk->blockEntities[pos], std::move(entity), blockEntityTypeDesc,
+      sim::BlockEntityInstall::Placed, chunk->loaded,
+      [this](const auto &be) { registerBlockEntityForTicking(be); });
 }
 
 void World::removeBlockEntity(Pos pos) {
   if (pos.y < minY_ || pos.y >= maxY_)
     return;
   Chunk *chunk = findChunkForBlockEntity(chunkIndex(pos.x), chunkIndex(pos.z));
-  const BlockEntityTypeDesc *removedDesc = nullptr;
-  if (chunk && !chunk->blockEntities.empty()) {
-    if (auto it = chunk->blockEntities.find(pos);
-        it != chunk->blockEntities.end()) {
-      std::shared_ptr<BlockEntity> existing = std::move(it->second);
-      chunk->blockEntities.erase(it);
-      if (existing) {
-        removedDesc = &blockEntityTypeDesc(existing->type);
-        existing->removed = true;
-        if (removedDesc->onDetach)
-          removedDesc->onDetach(*this, *existing);
-        if (removedDesc->unregisterTicker)
-          removedDesc->unregisterTicker(*this, pos);
-      }
-    }
-  }
-  if (!removedDesc) {
+  if (!chunk || !sim::removeBlockEntity(*this, chunk->blockEntities, pos,
+                                        blockEntityTypeDesc)) {
     auto &tickers = blockEntityTickers();
     if (auto pit = tickers.pistonTickerSlots.find(pos);
         pit != tickers.pistonTickerSlots.end()) {
@@ -298,8 +229,6 @@ void World::removeBlockEntity(Pos pos) {
       tickers.containerTickerSlots.erase(cit);
     }
   }
-  if (removedDesc && removedDesc->notifyMutation)
-    removedDesc->notifyMutation(*this, pos);
 }
 
 void World::ensureBlockEntity(Pos pos, const BlockState &state) {
@@ -312,19 +241,9 @@ void World::ensureBlockEntity(Pos pos, const BlockState &state) {
   Chunk *chunk = findChunkForBlockEntity(chunkIndex(pos.x), chunkIndex(pos.z));
   if (!chunk)
     return;
-  if (auto it = chunk->blockEntities.find(pos);
-      it != chunk->blockEntities.end() && it->second && !it->second->removed &&
-      it->second->type == beType) {
-    it->second->cachedState = state;
-    if (desc.onBlockStateUpdated)
-      desc.onBlockStateUpdated(*this, pos, state, it->second);
-    return;
-  }
-  if (!desc.create)
-    return;
-  std::shared_ptr<BlockEntity> created = desc.create(pos, state);
-  if (created)
-    setBlockEntity(std::move(created));
+  sim::ensureBlockEntity(
+      *this, chunk->blockEntities, pos, state, beType, desc,
+      [this](auto created) { setBlockEntity(std::move(created)); });
 }
 
 void World::notifyBlockEntityUpdate(Pos pos) {
@@ -455,14 +374,7 @@ void World::setContainerEntity(Pos pos,
   entity->pos = pos;
   entity->removed = false;
   auto &current = chunk->blockEntities[pos];
-  if (current && current != entity) {
-    const BlockEntityTypeDesc &prevDesc = blockEntityTypeDesc(current->type);
-    current->removed = true;
-    if (prevDesc.onDetach)
-      prevDesc.onDetach(*this, *current);
-    if (current->type != entity->type && prevDesc.unregisterTicker)
-      prevDesc.unregisterTicker(*this, pos);
-  }
+  sim::detachReplaced(*this, current, entity, blockEntityTypeDesc);
   const BlockEntityTypeDesc &desc = blockEntityTypeDesc(entity->type);
   current = entity;
   if (registerTicker) {
@@ -818,17 +730,9 @@ struct WorldBlockMutationHooks {
         changedChunk->blockEntities.erase(it);
         if (be) {
           const BlockEntityTypeDesc &desc = blockEntityTypeDesc(be->type);
-          if (desc.unregisterTicker)
-            desc.unregisterTicker(world, p);
-          if (desc.preRemoveSideEffects)
-            desc.preRemoveSideEffects(
-                world, p, old, *be,
-                !(flags & BlockUpdateFlags::kSkipBlockEntitySideEffects));
-          be->removed = true;
-          if (desc.onDetach)
-            desc.onDetach(world, *be);
-          if (desc.notifyMutation)
-            desc.notifyMutation(world, p);
+          sim::removeForBlockChange(
+              world, p, old, *be, desc,
+              !(flags & BlockUpdateFlags::kSkipBlockEntitySideEffects));
         }
       }
     }
