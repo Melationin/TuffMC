@@ -27,7 +27,15 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#else
 #include <sys/resource.h>
+#endif
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -67,6 +75,28 @@ makeGenerator(const WorldgenRegistries &registries, const std::string &dim) {
       overworldDimensionType().minY, overworldDimensionType().height);
 }
 
+#ifdef _WIN32
+double processCpuSeconds() {
+  FILETIME created{}, exited{}, kernel{}, user{};
+  if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user))
+    throw std::runtime_error("GetProcessTimes failed");
+  const auto ticks = [](FILETIME t) {
+    return (static_cast<std::uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime;
+  };
+  return static_cast<double>(ticks(kernel) + ticks(user)) / 1.0e7;
+}
+
+long workingSetKb(bool peak) {
+  PROCESS_MEMORY_COUNTERS counters{};
+  if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)))
+    return -1;
+  return static_cast<long>((peak ? counters.PeakWorkingSetSize
+                                : counters.WorkingSetSize) / 1024);
+}
+
+long peakRssKb() { return workingSetKb(true); }
+long currentRssKb() { return workingSetKb(false); }
+#else
 double processCpuSeconds() {
   rusage usage{};
   getrusage(RUSAGE_SELF, &usage);
@@ -95,6 +125,7 @@ long statusKb(const char *field) {
 
 long peakRssKb() { return statusKb("VmHWM:"); }
 long currentRssKb() { return statusKb("VmRSS:"); }
+#endif
 
 #ifdef TUFF_USE_JEMALLOC
 std::size_t jemallocStat(const char *name) {
