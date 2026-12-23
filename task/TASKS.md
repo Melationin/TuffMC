@@ -1597,3 +1597,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - `db4c6e5` 依据包读取器的借用语义、实际发送队列双上限及 Windows 文件锁行为，修改 tests/batch4_client_sync_packets_test.cpp、tests/protocol_tests.cpp、tests/server_runtime_ux_test.cpp。validation/protocol775/backpressure_test.py 在登录前冻结模拟，消除漏掉首批更新的竞争。调整 CMakeLists.txt、src/world/chunk/{atomic_journal,region}.cpp 以支持 clang-cl 构建。
 - `461f290` 在 benchmarks/worldgen_throughput_benchmark.cpp 和 CMakeLists.txt 用 Windows 进程计时和工作集接口替代 Windows 缺失的 sys/resource.h。无模拟逻辑变更。两端 Release 完整 CTest 均为 197/197。8×8、seed 123456789、光照/安装/生成生物检查均有 64/64 区块与 0/384 安装差异，单线程两次 light_sum 各自一致但 Windows 为 540236934，Linux 为 540231148。未查明跨平台生成差异。Windows 临时目录专用服启动、生成、保存和重载检查通过。未进行原版 26.1 实服差分或多人验证。
 - 仅对 db4c6e5 修复版做跨平台 MSPT 对比。同机 Windows Clang 19.1.7 与 WSL2 GCC 13.3，Release -O3、jemalloc 5.3.0，使用相同世界模板副本与 TickLab 函数，视距和模拟距离均为 3，默认光照。核对启动进程 SHA256、游戏时间与工作量。34 项各三对，Windows D1 第二轮通断检查失败，排除该对并补跑，原因未定位。31 个增压场景中 Windows 有 27 项三轮中位数更高，Windows/Linux 的场景比值中位数 1.21。Windows 首轮偏慢，未锁频或绑核。世吞仅检查各时点矿车、TNT 与总实体数量，未验证推进距离。专用服采用窗口均值，无逐刻 P95。另测单房间 512 实体 10 轮。日志和复核脚本随 TUFF-MSPT-data.zip 交付，离线重算 HTML 与 CSV 一致。
+
+## 2026-12-24 同版本 TickLab 与落井诊断
+
+- `0fc3bc3` 更新 docs/benchmark.md、docs/ticklab/ 下的六张 SVG、绘图参数、采样数据、世吞检查点和三份 F1 诊断表。以实际 26.1 server.jar 和 Fabric 启动日志为版本依据，使用 Fabric Loader 0.20.1、Lithium 0.24.7 默认配置和 TUFF v0.1.0-alpha.2 的 Linux 发行二进制。同机 WSL2、同模板副本、相同场景和窗口，布置前增加区块就绪及 D1 和 F1 方块检查。未改引擎或原存档。
+- 33 项常规场景和独立 3,000 刻世吞两端均通过工作量检查。核对 74 行计时（含长窗口分段），重绘六张图并复核网站数据。F1 另行运行实体快照、稀疏时间标记、四波投放和同进程五次单波重测。TUFF 前 100 刻占 97.3%–97.8% 的窗口耗时，Fabric 同进程后续轮次显著降低。日志及可离线重算脚本另以 TickLab-26.1.zip 交付。
+- 本轮 CMake Release 增量构建完成，WSL2 CTest 197/197。主图每场景仅一轮，未测逐刻分位数、世吞推进距离、完整地形和多人长期性能。没有将分段计时当作单刻样本或将同版本工作量检查推断为完整原版等价。
