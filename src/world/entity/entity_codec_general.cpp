@@ -599,11 +599,12 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
           // Matches EntityType.loadPassengersRecursive (EntityType.java:1467-1477):
           // skip only the failing/unrecognized passenger subtree and retain the
           // valid root vehicle and valid sibling passengers.
-          if (!child.detail.empty()) {
-            if (!out.detail.empty())
-              out.detail += "; ";
-            out.detail += "skipped passenger: " + child.detail;
-          }
+          if (!out.detail.empty())
+            out.detail += "; ";
+          out.detail += "skipped passenger: ";
+          if (const auto *id = field(pTag, "id"); id && id->isString())
+            out.detail += id->asString() + ": ";
+          out.detail += child.detail;
           continue;
         }
         if (!child.detail.empty()) {
@@ -611,7 +612,10 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
             out.detail += "; ";
           out.detail += child.detail;
         }
-        child.entity->startRiding(*ent, true, false);
+        if (!child.entity->startRiding(*ent, true, false)) {
+          out.detail += "failed to attach passenger: " + child.entity->typeName();
+          continue;
+        }
         for (auto &owned : child.entities)
           out.entities.push_back(std::move(owned));
       }
@@ -636,6 +640,25 @@ DecodedGeneralEntity decodeEntityNbt(World &world, const nbt::Tag &tag) {
     return decodeEntityRecursive(world, upgraded, 0);
   }
   return decodeEntityRecursive(world, tag, 0);
+}
+
+DecodedGeneralEntity decodeStoredEntity(World &world, const nbt::Tag &tag) {
+  auto tree = decodeEntityNbt(world, tag);
+  // Commands tolerate an invalid child. A persisted tree must be complete.
+  if (tree.status != DecodeStatus::Ok)
+    return tree;
+  for (const auto &node : tree.entities) {
+    if (!node->canSerialize()) {
+      tree.detail = "entity cannot be saved in a managed chunk: " + node->typeName();
+      break;
+    }
+  }
+  if (!tree.detail.empty()) {
+    tree.status = DecodeStatus::Unsupported;
+    tree.entity.reset();
+    tree.entities.clear();
+  }
+  return tree;
 }
 
 DecodedGeneralEntityChunk

@@ -15,6 +15,7 @@ public:
   static void award(World &world, Vec3 pos, int amount);
   static void awardWithDirection(World &world, Vec3 pos, Vec3 roughDirection,
                                  int amount);
+  bool canSerialize() const override { return true; }
   void tick(World &world) override;
   MovementEmission getMovementEmission() const override {
     return MovementEmission::None;

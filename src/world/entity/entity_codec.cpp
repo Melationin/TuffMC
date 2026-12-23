@@ -46,8 +46,9 @@ bool finiteDoubleList(const nbt::Tag *tag, std::size_t size) {
   return true;
 }
 
-bool isSupportedGeneralMinecartId(std::string_view id) {
-  return id == "minecraft:chest_minecart" ||
+bool isGeneralRoot(std::string_view id) {
+  return isSupportedMobType(id) || id == "minecraft:experience_orb" ||
+         id == "minecraft:chest_minecart" ||
          id == "minecraft:hopper_minecart" ||
          id == "minecraft:tnt_minecart" ||
          id == "minecraft:furnace_minecart" ||
@@ -846,12 +847,11 @@ DecodedEntityChunk decodeEntityChunk(std::span<const std::uint8_t> bytes) {
       result.records.emplace_back(std::move(entity));
       continue;
     }
-    if (id && (isSupportedMobType(id->asStringView()) ||
-               isSupportedGeneralMinecartId(id->asStringView()) ||
+    if (id && (isGeneralRoot(id->asStringView()) ||
                isItemGeneralRecord(entry) ||
                isMinecartGeneralRecord(entry) ||
                tntGeneralRecord)) {
-      // S-1 + Audit #7：受支持生物、4 种功能矿车与带组件/扩展状态的掉落物保留完整实体标签，
+      // General records keep the full tag for validation on the main thread.
       // 后台线程只做「UUID/坐标/类型」这类与实体类无关的硬校验；字段白名单与真正的物化留给主线程 decodeEntityNbt，
       // 因此未知字段或非法组件会在安装阶段显式失败，而不是在后台被静默丢弃。
       GeneralEntityData entity;
@@ -897,7 +897,7 @@ DecodedEntityChunk decodeEntityChunk(std::span<const std::uint8_t> bytes) {
       if (floorDiv16(entity.pos[0]) != result.chunkX ||
           floorDiv16(entity.pos[2]) != result.chunkZ) {
         result.status = DecodeStatus::Unsupported;
-        result.detail = "mob entity position is outside its entity chunk";
+        result.detail = "entity position is outside its entity chunk";
         return result;
       }
       if (!uuids.insert(entity.uuid).second) {
@@ -908,6 +908,11 @@ DecodedEntityChunk decodeEntityChunk(std::span<const std::uint8_t> bytes) {
       entity.tag = entry;
       result.records.emplace_back(std::move(entity));
       continue;
+    }
+    if (id && id->asStringView() != "minecraft:item") {
+      result.status = DecodeStatus::Unsupported;
+      result.detail = "unsupported stored entity type: " + id->asString();
+      return result;
     }
     ItemEntityData item;
     if (!decodeItem(entry, result.chunkX, result.chunkZ, item, error)) {
@@ -1180,8 +1185,7 @@ bool patchEntitySequence(nbt::RootTag &root,
             const nbt::Tag *tagId = field(tag, "id");
             const nbt::Tag *tagUuid = required(tag, "UUID", 11);
             if (!tag.isCompound() || !tagId || !tagId->isString() ||
-                (!isSupportedMobType(tagId->asStringView()) &&
-                 !isSupportedGeneralMinecartId(tagId->asStringView()) &&
+                (!isGeneralRoot(tagId->asStringView()) &&
                  tagId->asStringView() != "minecraft:item" &&
                  tagId->asStringView() != "minecraft:minecart" &&
                  tagId->asStringView() != "minecraft:tnt")) {

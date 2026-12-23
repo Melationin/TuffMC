@@ -853,8 +853,21 @@ bool Mob::readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
       "CanPickUpLoot", "PersistenceRequired", "drop_chances", "Leashed",
       "home_radius", "home_pos", "LeftHanded", "NoAI", "NoActionTime",
       "Age", "IsBaby", "Size", "DespawnDelay"};
+  // Preserve registry keys not modeled by a subclass in extraNbt.
+  const auto &type = typeName();
+  const bool livestock = type == "minecraft:pig" || type == "minecraft:cow";
   for (const auto &[name, value] : compound.asCompound()) {
-    (void)value;
+    if ((name == "variant" && livestock) ||
+        (name == "sound_variant" &&
+         (livestock || type == "minecraft:chicken" ||
+          type == "minecraft:cat" || type == "minecraft:wolf"))) {
+      if (!value.isString() || value.asStringView().empty()) {
+        unsupported = false;
+        error = "invalid mob registry key: " + name;
+        return false;
+      }
+      continue;
+    }
     if (!allowed.contains(name) && !isAllowedAdditionalSaveField(name)) {
       unsupported = true;
       error = "unsupported mob field: " + name;

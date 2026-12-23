@@ -594,7 +594,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
             // S-1：生物标签的物化必须发生在主线程（installLoaded 由 drain() 调用），
             // I/O 线程只搬运 nbt::Tag。decodeEntityNbt 同时会把 Passengers 递归建成骑乘树。
             entity_codec::DecodedGeneralEntity general =
-                entity_codec::decodeEntityNbt(world_, decoded.tag);
+                entity_codec::decodeStoredEntity(world_, decoded.tag);
             if (general.status != entity_codec::DecodeStatus::Ok ||
                 !general.entity) {
               errors_[loaded.position] =

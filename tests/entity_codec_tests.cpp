@@ -746,6 +746,55 @@ void testGeneralStageE6Codec() {
   add(zombieTag, "Pos",
       nbt::Tag::makeList(6, {nbt::Tag::makeDouble(4.5), nbt::Tag::makeDouble(64.0),
                              nbt::Tag::makeDouble(4.5)}));
+  // Real 26.1 animal saves include both registry keys, even for a passenger.
+  for (const auto id : {"minecraft:pig", "minecraft:cow"}) {
+    auto animal = zombieTag;
+    animal.put("id", nbt::Tag::makeString(id));
+    animal.put("variant", nbt::Tag::makeString("minecraft:warm"));
+    animal.put("sound_variant", nbt::Tag::makeString("minecraft:classic"));
+    auto cart = zombieTag;
+    cart.put("id", nbt::Tag::makeString("minecraft:minecart"));
+    cart.put("Passengers", nbt::Tag::makeList(10, {animal}));
+    auto tree = decodeStoredEntity(world, cart);
+    require(tree.entities.size() == 2 && tree.detail.empty(), tree.detail);
+    auto saved = encodeEntityNbt(*tree.entity, error);
+    const auto *children = saved.get("Passengers");
+    require(children && children->asList().size() == 1, "lost passenger");
+    const auto &child = children->asList().front();
+    require(child.get("variant") && child.get("sound_variant") &&
+                child.get("variant")->asStringView() == "minecraft:warm" &&
+                child.get("sound_variant")->asStringView() == "minecraft:classic",
+            "registry keys must survive a passenger round trip");
+    animal.put("unknown_saved_field", nbt::Tag::makeString("do not discard"));
+    cart.put("Passengers", nbt::Tag::makeList(10, {animal}));
+    auto incomplete = decodeStoredEntity(world, cart);
+    require(incomplete.status == DecodeStatus::Unsupported && !incomplete.entity &&
+                incomplete.entities.empty() &&
+                incomplete.detail.find("unknown_saved_field") != std::string::npos,
+            "a failed passenger must block a partial disk load");
+  }
+  {
+    World loaded;
+    loaded.loadChunk(0, 0);
+    auto xp = std::make_shared<ExperienceOrb>(loaded, Vec3{4, 64, 4}, 7);
+    xp->age = 123;
+    xp->count = 3;
+    loaded.addEntity(xp);
+    require(xp->canSerialize(), "experience orb blocked managed chunk saves");
+    auto snap = loaded.snapshotChunkItemEntities(0, 0);
+    require(!snap.hasUnsupported && snap.records.size() == 1, snap.detail);
+    auto root = emptyEntityRoot(0, 0);
+    require(patchEntitySequence(root, snap.records, error), error);
+    auto chunk = decodeEntityChunk(encodeEntityChunk(root));
+    require(chunk.status == DecodeStatus::Ok && chunk.records.size() == 1,
+            chunk.detail);
+    auto decoded = decodeEntityNbt(
+        loaded, std::get<GeneralEntityData>(chunk.records[0].payload).tag);
+    auto *saved = dynamic_cast<ExperienceOrb *>(decoded.entity.get());
+    require(saved && saved->xpValue == 7 && saved->count == 3 &&
+                saved->age == 123 && saved->uuid == xp->uuid,
+            "experience orb must survive the managed chunk codec");
+  }
   DecodedGeneralEntity zResult = decodeEntityNbt(world, zombieTag);
   require(zResult.status == DecodeStatus::Ok && zResult.entity &&
               dynamic_cast<Mob *>(zResult.entity.get()) != nullptr,

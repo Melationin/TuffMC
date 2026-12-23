@@ -683,29 +683,10 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
       result.records.emplace_back(std::move(record));
       continue;
     }
-    // S-1：已支持的生物在**主线程**用 `encodeEntityNbt` 生成完整实体标签（含 Passengers），
-    // I/O 线程只搬运 `nbt::Tag`，不在后台构造 Entity。
-    if (isSupportedMobType(entity->typeName())) {
-      if (entity->uuid == entity_codec::EntityUuid{}) {
-        result.hasUnsupported = true;
-        result.detail = "mob entity has no persistable UUID";
+    if (isSupportedMobType(entity->typeName()) ||
+        entity->typeName() == "minecraft:experience_orb") {
+      if (!encodeGeneral(*entity, "entity"))
         return result;
-      }
-      // 乘客随载具的 Passengers 一起保存；若在此重复记录会把同一 UUID 写两次。
-      if (entity->isPassenger())
-        continue;
-      std::string error;
-      nbt::Tag tag = entity_codec::encodeEntityNbt(*entity, error);
-      if (tag.isEnd()) {
-        result.hasUnsupported = true;
-        result.detail = "mob entity is not safely encodable: " + error;
-        return result;
-      }
-      entity_codec::GeneralEntityData record;
-      record.uuid = entity->uuid;
-      record.pos = {entity->position.x, entity->position.y, entity->position.z};
-      record.tag = std::move(tag);
-      result.records.emplace_back(std::move(record));
       continue;
     }
     const auto *item = dynamic_cast<const ItemEntity *>(entity);

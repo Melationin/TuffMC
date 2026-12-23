@@ -194,6 +194,8 @@ struct DecodedGeneralEntityChunk {
 
 nbt::Tag encodeEntityNbt(const Entity &entity, std::string &error);
 DecodedGeneralEntity decodeEntityNbt(World &world, const nbt::Tag &tag);
+/// Disk loads must not replace an incomplete passenger tree on the next save.
+DecodedGeneralEntity decodeStoredEntity(World &world, const nbt::Tag &tag);
 DecodedGeneralEntityChunk
 decodeGeneralEntityChunk(World &world, std::span<const std::uint8_t> bytes);
 std::vector<std::uint8_t> encodeGeneralEntityChunk(
