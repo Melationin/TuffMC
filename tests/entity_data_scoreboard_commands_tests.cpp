@@ -618,6 +618,11 @@ void testTitleTellrawSpreadAndAdvancements(const Dispatcher &d) {
   require(d.run("advancement grant Alice from minecraft:story/mine_stone", src,
                 ctx) > 1,
           "advancement grant from");
+  // Sibling branches of smelt_iron must all survive growth of the BFS queue.
+  for (const char *id : {"minecraft:story/iron_tools",
+                         "minecraft:story/obtain_armor",
+                         "minecraft:story/lava_bucket"})
+    require(alice->advancements.at(id).done, "missing advancement branch");
   require(alice->advancements["minecraft:story/enter_the_end"].done,
           "from mine_stone must grant descendant enter_the_end");
   require(d.run("execute if entity @a[advancements={minecraft:story/root=true}]",

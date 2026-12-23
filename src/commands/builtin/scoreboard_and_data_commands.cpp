@@ -2204,14 +2204,14 @@ void collectAdvancementTreeNodes(
   if (includeRoot)
     pushNode(start);
   if (includeDescendants) {
-    std::vector<std::string> queue{start->id};
+    std::vector<const ResolvedAdvancement *> queue{start};
     for (std::size_t qi = 0; qi < queue.size(); ++qi) {
-      const std::string &parentId = queue[qi];
+      const std::string &parentId = queue[qi]->id;
       for (const auto &[_, cand] : all) {
         if (cand.parent && *cand.parent == parentId) {
           if (visited.insert(cand.id).second) {
             out.push_back(&cand);
-            queue.push_back(cand.id);
+            queue.push_back(&cand);
           }
         }
       }
