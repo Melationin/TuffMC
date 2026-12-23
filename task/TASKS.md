@@ -1589,3 +1589,11 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - `89ef291` 精简 README.md，更新 docs/README.md，在 docs/guide.md 说明模拟器目标、世界与共享逻辑的分工、运行方式和限制。依据 CMakeLists.txt、src/main.cpp、include/tuff/simulation/ 和独立世界测试。仅改文档和绘图工具。
 - docs/benchmark.md 与 docs/ticklab/ 摘录 TickLab-4-load 和 TickLab-3000 中 TUFF 26.1 1259d70 与 Fabric 26.3 + Lithium 0.26.3 的记录。核对可执行文件哈希、首尾及分段标记、有效窗口、世吞计数，排除 Fabric D4 物品检查失败的一轮。复算 74 个均值，六张 SVG 重绘一致，Markdown 本地链接和锚点检查通过。
 - WSL2 GCC Release 构建 tuff_cli、tuff_server，离线 8 刻共 9 帧，隔离目录验证 --init-settings，完整 CTest 197/197。未重跑跨端性能或真实原版差分。图表使用历史单轮数据，无逐刻分布或世吞推进距离验证。
+
+## 2026-12-24 Windows 堆损坏、回归测试与同版本 TickLab
+
+- `47aaeff` 按 src/world/levelgen/noise_chunk_generator.cpp 的 structureStartsAt 缓存所有权修正 promise 生命周期。Windows 调试栈在未兑现的 promise 析构时进入 __std_exception_destroy / RtlFreeHeap 并报告 0xc0000374。只有生产者创建 promise，命中缓存与等待分支不再创建。用 unique_lock 管理解锁，tests/worldgen_g3_features_tests.cpp 增加重复读取结构测试。单独恢复提前构造可复现三项测试失败，切换到系统分配器仍会失败。未确定更底层的运行库原因。
+- `b5b53c3` 依据 src/commands/builtin/scoreboard_and_data_commands.cpp 进度树遍历期间 vector 扩容导致的引用失效，改用稳定节点指针。tests/entity_data_scoreboard_commands_tests.cpp 增加分支回归。
+- `db4c6e5` 依据包读取器的借用语义、实际发送队列双上限及 Windows 文件锁行为，修改 tests/batch4_client_sync_packets_test.cpp、tests/protocol_tests.cpp、tests/server_runtime_ux_test.cpp。validation/protocol775/backpressure_test.py 在登录前冻结模拟，消除漏掉首批更新的竞争。调整 CMakeLists.txt、src/world/chunk/{atomic_journal,region}.cpp 以支持 clang-cl 构建。
+- `461f290` 在 benchmarks/worldgen_throughput_benchmark.cpp 和 CMakeLists.txt 用 Windows 进程计时和工作集接口替代 Windows 缺失的 sys/resource.h。无模拟逻辑变更。两端 Release 完整 CTest 均为 197/197。8×8、seed 123456789、光照/安装/生成生物检查均有 64/64 区块与 0/384 安装差异，单线程两次 light_sum 各自一致但 Windows 为 540236934，Linux 为 540231148。未查明跨平台生成差异。Windows 临时目录专用服启动、生成、保存和重载检查通过。未进行原版 26.1 实服差分或多人验证。
+- 仅对 db4c6e5 修复版做跨平台 MSPT 对比。同机 Windows Clang 19.1.7 与 WSL2 GCC 13.3，Release -O3、jemalloc 5.3.0，使用相同世界模板副本与 TickLab 函数，视距和模拟距离均为 3，默认光照。核对启动进程 SHA256、游戏时间与工作量。34 项各三对，Windows D1 第二轮通断检查失败，排除该对并补跑，原因未定位。31 个增压场景中 Windows 有 27 项三轮中位数更高，Windows/Linux 的场景比值中位数 1.21。Windows 首轮偏慢，未锁频或绑核。世吞仅检查各时点矿车、TNT 与总实体数量，未验证推进距离。专用服采用窗口均值，无逐刻 P95。另测单房间 512 实体 10 轮。日志和复核脚本随 TUFF-MSPT-data.zip 交付，离线重算 HTML 与 CSV 一致。
