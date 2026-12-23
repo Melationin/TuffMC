@@ -9,6 +9,7 @@
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectiles.hpp"
 #include "tuff/world/entity/vehicles.hpp"
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
@@ -531,10 +532,18 @@ void sessionOutputLimit(const ProtocolData &data) {
   Session slow(world, data, options), other(world, data, options);
   join(slow, data);
   join(other, data);
-  for (std::size_t i = 0; i < maxQueuedOutputPackets; ++i)
-    slow.sendTickTime(1.0, static_cast<std::int64_t>(i));
+  // The byte cap can be reached first, depending on the STL's OutPacket
+  // layout and vector growth. Use identical packets for an exact boundary.
+  slow.sendTickTime(1.0, 1);
+  const auto sample = slow.takeOutputItems();
+  assert(sample.size() == 1);
+  const auto limit = std::min(maxQueuedOutputPackets,
+                              maxQueuedOutputBytes / outPacketCharge(sample[0]));
+  assert(limit > 0);
+  for (std::size_t i = 0; i < limit; ++i)
+    slow.sendTickTime(1.0, 1);
   assert(!slow.closed());
-  slow.sendTickTime(1.0, maxQueuedOutputPackets);
+  slow.sendTickTime(1.0, 1);
   assert(slow.closed());
   assert(slow.error() == "Connection output backlog exceeded");
   assert(slow.takeOutputItems().empty());

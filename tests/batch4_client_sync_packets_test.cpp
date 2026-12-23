@@ -575,28 +575,32 @@ void testBossBarAndMiscSyncPackets(const ProtocolData &protocol) {
   {
     const int pid = protocol.packet("play", "clientbound", "stop_sound");
     {
-      Reader r(extractPayloadAndCheckId(
-          encodeStopSound(std::nullopt, std::nullopt, protocol), pid));
+      const Bytes payload = extractPayloadAndCheckId(
+          encodeStopSound(std::nullopt, std::nullopt, protocol), pid);
+      Reader r(payload);
       require(r.u8() == 0 && r.empty(), "stop_sound none");
     }
     {
-      Reader r(extractPayloadAndCheckId(
-          encodeStopSound(SoundSource::Players, std::nullopt, protocol), pid));
+      const Bytes payload = extractPayloadAndCheckId(
+          encodeStopSound(SoundSource::Players, std::nullopt, protocol), pid);
+      Reader r(payload);
       require(r.u8() == 1 && r.varInt() == 7 && r.empty(),
               "stop_sound source only");
     }
     {
-      Reader r(extractPayloadAndCheckId(
-          encodeStopSound(std::nullopt, "entity.pig.ambient", protocol), pid));
+      const Bytes payload = extractPayloadAndCheckId(
+          encodeStopSound(std::nullopt, "entity.pig.ambient", protocol), pid);
+      Reader r(payload);
       require(r.u8() == 2 && r.string() == "minecraft:entity.pig.ambient" &&
                   r.empty(),
               "stop_sound sound only");
     }
     {
-      Reader r(extractPayloadAndCheckId(
+      const Bytes payload = extractPayloadAndCheckId(
           encodeStopSound(SoundSource::Hostile, "minecraft:entity.zombie.hurt",
                           protocol),
-          pid));
+          pid);
+      Reader r(payload);
       require(r.u8() == 3 && r.varInt() == 5 &&
                   r.string() == "minecraft:entity.zombie.hurt" && r.empty(),
               "stop_sound both");

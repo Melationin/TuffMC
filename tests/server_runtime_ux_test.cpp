@@ -107,10 +107,6 @@ void testSessionLock(const std::filesystem::path &scratch) {
   assert(lock1->isLocked());
   assert(std::filesystem::exists(worldDir / "session.lock"));
 
-  // Check UTF-8 snowman marker "☃" (0xE2 0x98 0x83).
-  const std::string marker = readWholeFile(worldDir / "session.lock");
-  assert(marker == "\xE2\x98\x83");
-
   // Second acquire in same process must fail without disturbing lock1.
   err.clear();
   auto lock2 = SessionLock::acquire(worldDir, &err);
@@ -128,6 +124,11 @@ void testSessionLock(const std::filesystem::path &scratch) {
   moved.release();
   assert(!moved.isLocked());
   assert(!SessionLock::isLockedByOther(worldDir));
+
+  // Windows locks the first byte against reads from a second handle.
+  // Verify the marker after releasing the lock, before any other writer.
+  const std::string marker = readWholeFile(worldDir / "session.lock");
+  assert(marker == "\xE2\x98\x83");
 
   auto lock3 = SessionLock::acquire(worldDir, &err);
   assert(lock3.has_value());

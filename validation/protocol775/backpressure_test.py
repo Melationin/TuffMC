@@ -151,7 +151,8 @@ def run(server, assets):
     process = subprocess.Popen([str(server), "--port", "0", "--ticks", str(ticks),
                                 "--assets", str(assets), "--fluid-basin",
                                 "--debug-redstone-kit"],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE,
                                text=True, creationflags=flags)
     stop = threading.Event()
     worker = None
@@ -168,6 +169,10 @@ def run(server, assets):
         "fluid_slow_sections": [],
     }
     try:
+        # The pool can finish spreading before three sequential logins on
+        # a busy host. Keep networking live but hold the first fluid tick
+        # until both observers can receive the source-section updates.
+        print("tick freeze", file=process.stdin, flush=True)
         lines = []
         for _ in range(20):
             line = process.stdout.readline()
@@ -230,6 +235,7 @@ def run(server, assets):
         # real broadcast stream reached a non-reading session.
         fluid_slow = login("SlowFluidReader")
         healthy = login("HealthyReader")
+        print("tick unfreeze", file=process.stdin, flush=True)
         play = lambda name: pid("play", "clientbound", name)
         serverbound = lambda name: pid("play", "serverbound", name)
         block_update = play("block_update")

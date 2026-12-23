@@ -520,10 +520,19 @@ endif()
 # hot-path runtime methods): compiling at -O0 avoids GCC/Clang quadratic/cubic
 # optimizer passes on the giant static-init function (~180s -> ~12s) with zero
 # runtime hot-path cost.
+# clang-cl ignores a bare -O0. Keep the override in the same flag group
+# as a possible /clang:-O3 so it also applies to shared test PCHs.
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  set(_tuff_no_opt /clang:-O0)
+elseif(MSVC)
+  set(_tuff_no_opt /Od)
+else()
+  set(_tuff_no_opt -O0)
+endif()
 set_source_files_properties(
   src/world/block/blocks.cpp
   src/world/item/items_registry.cpp
-  PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/Od,-O0>")
+  PROPERTIES COMPILE_OPTIONS "${_tuff_no_opt}")
 set_source_files_properties(
   vendor/lz4/lz4.c
   vendor/lz4/xxhash.c
@@ -1629,11 +1638,7 @@ if(BUILD_TESTING)
   # 2) Shared PCH anchors reused across compatible test executables via REUSE_FROM.
   set(_tuff_test_opt_flag "")
   if(TUFF_FAST_TEST_COMPILE)
-    if(MSVC)
-      set(_tuff_test_opt_flag "$<$<NOT:$<CONFIG:Debug>>:/Od>")
-    else()
-      set(_tuff_test_opt_flag "$<$<NOT:$<CONFIG:Debug>>:-O0>")
-    endif()
+    set(_tuff_test_opt_flag "$<$<NOT:$<CONFIG:Debug>>:${_tuff_no_opt}>")
   endif()
 
   set(_tuff_pch_anchor_src "${CMAKE_CURRENT_BINARY_DIR}/tuff_test_pch_anchor.cpp")
