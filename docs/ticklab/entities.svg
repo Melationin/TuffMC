@@ -24,37 +24,37 @@
 <path d="M840.0 70 V335" stroke="#dfe6ed"/>
 <text x="20" y="103" font-size="14" fill="#526379" font-weight="600" text-anchor="start">E1</text>
 <text x="80" y="103" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">静止苦力怕</text>
-<rect x="252" y="82" width="252.173" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="94" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">3.860</text>
-<rect x="252" y="101" width="546.864" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="113" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">8.370</text>
+<rect x="252" y="82" width="270.413" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="94" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">4.139</text>
+<rect x="252" y="101" width="459.845" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="113" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">7.038</text>
 <text x="20" y="155" font-size="14" fill="#526379" font-weight="600" text-anchor="start">E2</text>
 <text x="80" y="155" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">载客矿车</text>
 <path d="M20 124 H920" stroke="#eef1f5"/>
-<rect x="252" y="134" width="311.162" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="146" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">4.763</text>
-<rect x="252" y="153" width="402.275" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="165" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">6.157</text>
+<rect x="252" y="134" width="294.631" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="146" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">4.510</text>
+<rect x="252" y="153" width="411.229" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="165" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">6.294</text>
 <text x="20" y="207" font-size="14" fill="#526379" font-weight="600" text-anchor="start">E2T0</text>
 <text x="80" y="207" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">独立根实体</text>
 <path d="M20 176 H920" stroke="#eef1f5"/>
-<rect x="252" y="186" width="254.169" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="198" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">3.890</text>
-<rect x="252" y="205" width="412.999" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="217" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">6.321</text>
+<rect x="252" y="186" width="290.946" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="198" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">4.453</text>
+<rect x="252" y="205" width="487.800" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="217" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">7.466</text>
 <text x="20" y="259" font-size="14" fill="#526379" font-weight="600" text-anchor="start">E2T4</text>
 <text x="80" y="259" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">四层乘载树</text>
 <path d="M20 228 H920" stroke="#eef1f5"/>
-<rect x="252" y="238" width="239.032" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="250" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">3.659</text>
-<rect x="252" y="257" width="353.544" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="269" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">5.411</text>
+<rect x="252" y="238" width="266.329" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="250" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">4.076</text>
+<rect x="252" y="257" width="466.343" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="269" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">7.138</text>
 <text x="20" y="311" font-size="14" fill="#526379" font-weight="600" text-anchor="start">E3</text>
 <text x="80" y="311" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">密集推挤</text>
 <path d="M20 280 H920" stroke="#eef1f5"/>
-<rect x="252" y="290" width="121.912" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="302" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">1.866</text>
-<rect x="252" y="309" width="515.524" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="321" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">7.891</text>
+<rect x="252" y="290" width="132.296" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="302" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">2.025</text>
+<rect x="252" y="309" width="449.207" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="321" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">6.876</text>
 </g>
 </svg>

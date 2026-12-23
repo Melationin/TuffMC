@@ -10,7 +10,7 @@ CHARTS = [
     ("devices", "发射器与投掷器", 8, 4, "D1 D1s D2 D2s D3 D3s D4 D4s D4c D4cs D5 D5s"),
     ("collection", "掉落与收集", 7, 7, "F1 F3 F4 F5 E5"),
     ("entities", "实体与乘载", 9, 6, "E1 E2 E2T0 E2T4 E3"),
-    ("idle", "空载与空漏斗", 0.32, 4, "idle E4"),
+    ("idle", "空载与空漏斗", 0.4, 4, "idle E4"),
     ("eater", "世吞 800 × 800", 30, 6, "W1 W1-3k W1-A W1-B W1-C"),
 ]
 ENGINES = [("tuff", "TUFF", "#00796d"), ("fab", "Fabric + Lithium", "#5059bf")]
@@ -59,9 +59,32 @@ def chart(title, limit, divisions, cases, data):
     return "\n".join(svg)
 
 
-if __name__ == "__main__":
+def load_samples():
+    runs = {}
     with (ROOT / "samples.csv").open(encoding="utf-8") as source:
-        samples = {(r["case"], r["engine"]): r for r in csv.DictReader(source)}
+        for row in csv.DictReader(source):
+            key = row["case"], row["engine"]
+            group = runs.setdefault(key, {})
+            number = int(row["round"])
+            assert number not in group, (key, number)
+            group[number] = row
+
+    samples = {}
+    for key, group in runs.items():
+        single = key[0].startswith("W1")
+        assert set(group) == ({1} if single else {1, 2, 3, 4, 5}), key
+        assert len({(r["ticks"], r["log"], r["pid"]) for r in group.values()}) == 1
+        for number, row in group.items():
+            assert int(row["included"]) == int(single or number >= 4)
+            mspt = (float(row["end_s"]) - float(row["begin_s"])) * 1000 / int(row["ticks"])
+            assert abs(mspt - float(row["mspt"])) < 1e-7
+        values = [float(r["mspt"]) for r in group.values() if r["included"] == "1"]
+        samples[key] = {**group[1], "mspt": sum(values) / len(values)}
+    return samples
+
+
+if __name__ == "__main__":
+    samples = load_samples()
     for filename, title, limit, divisions, codes in CHARTS:
         content = chart(title, limit, divisions, codes.split(), samples)
         (ROOT / (filename + ".svg")).write_bytes(content.encode("utf-8"))

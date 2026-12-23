@@ -10,26 +10,26 @@
 <text x="793" y="32" font-size="16" fill="#5059bf" font-weight="600" text-anchor="start">Fabric + Lithium</text>
 <text x="252.0" y="61" font-size="14" fill="#526379" font-weight="400" text-anchor="middle">0</text>
 <path d="M252.0 70 V179" stroke="#dfe6ed"/>
-<text x="399.0" y="61" font-size="14" fill="#526379" font-weight="400" text-anchor="middle">0.08</text>
+<text x="399.0" y="61" font-size="14" fill="#526379" font-weight="400" text-anchor="middle">0.1</text>
 <path d="M399.0 70 V179" stroke="#dfe6ed"/>
-<text x="546.0" y="61" font-size="14" fill="#526379" font-weight="400" text-anchor="middle">0.16</text>
+<text x="546.0" y="61" font-size="14" fill="#526379" font-weight="400" text-anchor="middle">0.2</text>
 <path d="M546.0 70 V179" stroke="#dfe6ed"/>
-<text x="693.0" y="61" font-size="14" fill="#526379" font-weight="400" text-anchor="middle">0.24</text>
+<text x="693.0" y="61" font-size="14" fill="#526379" font-weight="400" text-anchor="middle">0.3</text>
 <path d="M693.0 70 V179" stroke="#dfe6ed"/>
-<text x="840.0" y="61" font-size="14" fill="#526379" font-weight="400" text-anchor="middle">0.32</text>
+<text x="840.0" y="61" font-size="14" fill="#526379" font-weight="400" text-anchor="middle">0.4</text>
 <path d="M840.0 70 V179" stroke="#dfe6ed"/>
 <text x="20" y="103" font-size="14" fill="#526379" font-weight="600" text-anchor="start">idle</text>
 <text x="80" y="103" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">空载</text>
-<rect x="252" y="82" width="12.307" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="94" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">0.007</text>
-<rect x="252" y="101" width="85.175" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="113" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">0.046</text>
+<rect x="252" y="82" width="4.596" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="94" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">0.003</text>
+<rect x="252" y="101" width="39.841" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="113" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">0.027</text>
 <text x="20" y="155" font-size="14" fill="#526379" font-weight="600" text-anchor="start">E4</text>
 <text x="80" y="155" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">空漏斗</text>
 <path d="M20 124 H920" stroke="#eef1f5"/>
-<rect x="252" y="134" width="521.128" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="146" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">0.284</text>
-<rect x="252" y="153" width="204.142" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="165" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">0.111</text>
+<rect x="252" y="134" width="493.827" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="146" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">0.336</text>
+<rect x="252" y="153" width="118.787" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="165" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">0.081</text>
 </g>
 </svg>

@@ -26,58 +26,58 @@
 <path d="M840.0 70 V491" stroke="#dfe6ed"/>
 <text x="20" y="103" font-size="14" fill="#526379" font-weight="600" text-anchor="start">R0</text>
 <text x="80" y="103" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">黏性活塞推石</text>
-<rect x="252" y="82" width="97.023" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="94" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">1.155</text>
-<rect x="252" y="101" width="366.911" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="113" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">4.368</text>
+<rect x="252" y="82" width="88.338" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="94" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">1.052</text>
+<rect x="252" y="101" width="276.777" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="113" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">3.295</text>
 <text x="20" y="155" font-size="14" fill="#526379" font-weight="600" text-anchor="start">R1</text>
 <text x="80" y="155" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">侦测器单波</text>
 <path d="M20 124 H920" stroke="#eef1f5"/>
-<rect x="252" y="134" width="117.177" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="146" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">1.395</text>
-<rect x="252" y="153" width="127.603" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="165" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">1.519</text>
+<rect x="252" y="134" width="117.795" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="146" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">1.402</text>
+<rect x="252" y="153" width="134.896" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="165" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">1.606</text>
 <text x="20" y="207" font-size="14" fill="#526379" font-weight="600" text-anchor="start">R2</text>
 <text x="80" y="207" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">侦测器连续波</text>
 <path d="M20 176 H920" stroke="#eef1f5"/>
-<rect x="252" y="186" width="387.790" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="198" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">4.617</text>
-<rect x="252" y="205" width="448.608" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="217" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">5.341</text>
+<rect x="252" y="186" width="412.723" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="198" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">4.913</text>
+<rect x="252" y="205" width="442.623" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="217" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">5.269</text>
 <text x="20" y="259" font-size="14" fill="#526379" font-weight="600" text-anchor="start">R3</text>
 <text x="80" y="259" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">动力铁轨</text>
 <path d="M20 228 H920" stroke="#eef1f5"/>
-<rect x="252" y="238" width="302.022" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="250" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">3.596</text>
-<rect x="252" y="257" width="527.123" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="269" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">6.275</text>
+<rect x="252" y="238" width="309.176" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="250" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">3.681</text>
+<rect x="252" y="257" width="447.505" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="269" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">5.327</text>
 <text x="20" y="311" font-size="14" fill="#526379" font-weight="600" text-anchor="start">R3s</text>
 <text x="80" y="311" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">动力铁轨错峰</text>
 <path d="M20 280 H920" stroke="#eef1f5"/>
-<rect x="252" y="290" width="309.730" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="302" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">3.687</text>
-<rect x="252" y="309" width="508.123" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="321" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">6.049</text>
+<rect x="252" y="290" width="305.000" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="302" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">3.631</text>
+<rect x="252" y="309" width="451.906" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="321" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">5.380</text>
 <text x="20" y="363" font-size="14" fill="#526379" font-weight="600" text-anchor="start">R4</text>
 <text x="80" y="363" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">激活铁轨</text>
 <path d="M20 332 H920" stroke="#eef1f5"/>
-<rect x="252" y="342" width="315.981" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="354" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">3.762</text>
-<rect x="252" y="361" width="476.922" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="373" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">5.678</text>
+<rect x="252" y="342" width="298.685" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="354" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">3.556</text>
+<rect x="252" y="361" width="479.401" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="373" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">5.707</text>
 <text x="20" y="415" font-size="14" fill="#526379" font-weight="600" text-anchor="start">R4s</text>
 <text x="80" y="415" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">激活铁轨错峰</text>
 <path d="M20 384 H920" stroke="#eef1f5"/>
-<rect x="252" y="394" width="310.597" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="406" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">3.698</text>
-<rect x="252" y="413" width="460.175" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="425" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">5.478</text>
+<rect x="252" y="394" width="295.427" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="406" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">3.517</text>
+<rect x="252" y="413" width="515.104" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="425" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">6.132</text>
 <text x="20" y="467" font-size="14" fill="#526379" font-weight="600" text-anchor="start">R6</text>
 <text x="80" y="467" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">红石粉 15 格</text>
 <path d="M20 436 H920" stroke="#eef1f5"/>
-<rect x="252" y="446" width="383.002" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="458" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">4.560</text>
-<rect x="252" y="465" width="413.914" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="477" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">4.928</text>
+<rect x="252" y="446" width="370.606" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="458" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">4.412</text>
+<rect x="252" y="465" width="436.478" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="477" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">5.196</text>
 </g>
 </svg>
