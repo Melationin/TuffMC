@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="880" height="192" viewBox="0 0 880 192" role="img" aria-labelledby="title desc">
+  <title id="title">TuffMC observer and piston demo</title>
+  <desc id="desc">An observer powers an upward-facing piston at tick 2. The pulse ends and retraction starts at tick 4. The piston is back at rest by tick 6.</desc>
+  <defs>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse" x="0" y="18">
+      <path d="M0 0H40V40" fill="none" stroke="#30444d" stroke-width="2"/>
+    </pattern>
+    <g id="stone">
+      <path fill="#657883" d="M1 1H39V39H1Z"/>
+      <path fill="#93a9af" d="M1 1H39V5H5V35H1Z"/>
+      <path fill="#4c606d" d="M1 35H35V5H39V39H1Z"/>
+      <path fill="#778d97" d="M9 10H20V15H9ZM22 22H31V27H22Z"/>
+    </g>
+    <g id="head">
+      <path fill="#d89856" d="M1 1H39V11H1Z"/>
+      <path fill="#ffe1a1" d="M1 1H39V4H1Z"/>
+      <path fill="#925937" d="M9 4H12V11H9ZM28 4H31V11H28Z"/>
+    </g>
+    <g id="base">
+      <path fill="#566975" d="M1 13H39V39H1Z"/>
+      <path fill="#92a6ad" d="M1 13H8V33H1ZM32 13H39V33H32Z"/>
+      <path fill="#394d59" d="M9 13H31V29H9ZM1 35H39V39H1Z"/>
+      <path fill="#8296a0" d="M14 32H26V36H14Z"/>
+    </g>
+    <g id="row">
+      <use xlink:href="#stone" x="40"/>
+      <use xlink:href="#stone" x="120"/>
+      <path fill="#435862" d="M81 1H119V39H81Z"/>
+      <path fill="#93a9af" d="M81 1H119V6H81ZM113 6H119V34H113Z"/>
+      <path fill="#2b3e49" d="M81 34H119V39H81Z"/>
+      <path fill="#21333d" d="M81 12H93V28H81Z"/>
+      <path fill="currentColor" d="M81 15H90V25H81Z"/>
+      <path fill="#b2c4ca" d="M95 17H102V13L109 20 102 27V23H95Z"/>
+      <use xlink:href="#base"/>
+    </g>
+    <g id="rest" color="#a04348">
+      <use xlink:href="#row"/>
+      <use xlink:href="#head"/>
+    </g>
+    <path id="arrow" d="M-4 -6 2 0-4 6" stroke="#80a2ac" fill="none" stroke-width="3"/>
+  </defs>
+  <rect width="880" height="192" rx="14" fill="#10202a"/>
+  <g fill="url(#grid)">
+    <rect transform="translate(30)" y="58" width="160" height="81"/>
+    <rect transform="translate(250)" y="58" width="160" height="81"/>
+    <rect transform="translate(470)" y="58" width="160" height="81"/>
+    <rect transform="translate(690)" y="58" width="160" height="81"/>
+  </g>
+  <g font-family="monospace" font-size="18" font-weight="bold" text-anchor="middle" letter-spacing="1.5" fill="#b1c8d1">
+    <text x="110" y="38">TICK 0</text>
+    <text x="330" y="38" fill="#ff8675">TICK 2</text>
+    <text x="550" y="38" fill="#8cf3d6">TICK 4</text>
+    <text x="770" y="38">TICK 6</text>
+  </g>
+  <use xlink:href="#arrow" x="220" y="31"/>
+  <use xlink:href="#arrow" x="440" y="31"/>
+  <use xlink:href="#arrow" x="660" y="31"/>
+  <use xlink:href="#rest" x="30" y="98"/>
+  <g transform="translate(250 98)" color="#ff524a">
+    <use xlink:href="#row"/>
+    <path fill="#bc7f43" d="M14 -29H26V25H14Z"/>
+    <path fill="#f4c87e" d="M14 -29H19V25H14Z"/>
+    <use xlink:href="#head" y="-40"/>
+    <path fill="none" stroke="#8cf3d6" stroke-width="3.5" d="M48 -9V-32M40 -24 48 -32 56 -24"/>
+    <path d="M38 20H86" stroke="#ff514b" stroke-width="9"/>
+    <path d="M38 20H86" stroke="#ffca8a" stroke-width="3"/>
+  </g>
+  <g transform="translate(470 98)" color="#a04348">
+    <use xlink:href="#row"/>
+    <path fill="#bc7f43" d="M14 -11H26V25H14Z"/>
+    <path fill="#f4c87e" d="M14 -11H19V25H14Z"/>
+    <use xlink:href="#head" y="-22"/>
+    <path fill="none" stroke="#8cf3d6" stroke-width="3.5" d="M48 -32V-9M40 -17 48 -9 56 -17"/>
+  </g>
+  <use xlink:href="#rest" x="690" y="98"/>
+  <path stroke="#415864" stroke-width="3" d="M30 163H850"/>
+  <path fill="none" stroke="#ff655b" stroke-width="4" d="M30 163H330V149H550V163H850"/>
+  <path fill="#ff9884" d="M105 158H115V168H105ZM325 144H335V154H325ZM545 158H555V168H545ZM765 158H775V168H765Z"/>
+</svg>

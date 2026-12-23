@@ -1,61 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="148" height="148" viewBox="0 0 148 148" fill="none" role="img" aria-label="TuffMC Logo">
-  <defs>
-    <linearGradient id="tuffTop" x1="28" y1="22" x2="118" y2="74" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#76817d"/>
-      <stop offset="100%" stop-color="#5a6360"/>
-    </linearGradient>
-    <linearGradient id="tuffLeft" x1="24" y1="48" x2="74" y2="128" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#5a6360"/>
-      <stop offset="100%" stop-color="#424946"/>
-    </linearGradient>
-    <linearGradient id="tuffRight" x1="74" y1="74" x2="124" y2="124" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#434b48"/>
-      <stop offset="100%" stop-color="#2c3230"/>
-    </linearGradient>
-    <linearGradient id="copperRim" x1="24" y1="44" x2="124" y2="112" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#f09a64"/>
-      <stop offset="50%" stop-color="#d97742"/>
-      <stop offset="100%" stop-color="#a85227"/>
-    </linearGradient>
-    <linearGradient id="amethystLight" x1="56" y1="16" x2="74" y2="56" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#d8c4ff"/>
-      <stop offset="100%" stop-color="#9d6bff"/>
-    </linearGradient>
-    <linearGradient id="amethystDark" x1="74" y1="16" x2="96" y2="56" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#9d6bff"/>
-      <stop offset="100%" stop-color="#6836cc"/>
-    </linearGradient>
-  </defs>
-
-  <!-- Isometric Tuff Block Base -->
-  <polygon points="74,24 124,52 74,80 24,52" fill="url(#tuffTop)"/>
-  <polygon points="24,52 74,80 74,136 24,108" fill="url(#tuffLeft)"/>
-  <polygon points="74,80 124,52 124,108 74,136" fill="url(#tuffRight)"/>
-
-  <!-- Subtle Tuff Chiseled Facets -->
-  <polygon points="34,68 64,85 64,120 34,103" fill="#4c5451" opacity="0.55"/>
-  <polygon points="84,85 114,68 114,103 84,120" fill="#353c39" opacity="0.7"/>
-
-  <!-- Copper Inlay & Edge Bevel -->
-  <polygon points="74,24 124,52 124,108 74,136 24,108 24,52" stroke="url(#copperRim)" stroke-width="3" stroke-linejoin="round"/>
-  <path d="M24 52 L74 80 L124 52 M74 80 L74 136" stroke="url(#copperRim)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-
-  <!-- Geometric Redstone / Copper Circuit Traces -->
-  <path d="M40 94 L56 103 L56 114" stroke="#d97742" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M108 94 L92 103 L92 114" stroke="#d97742" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="40" cy="94" r="2.8" fill="#ff5e3a"/>
-  <circle cx="108" cy="94" r="2.8" fill="#ff5e3a"/>
-
-  <!-- Top Socket Collar -->
-  <polygon points="74,36 96,49 74,62 52,49" fill="#2c3230" stroke="#d97742" stroke-width="1.8" stroke-linejoin="round"/>
-
-  <!-- Emerging Geometric Amethyst Crystal -->
-  <polygon points="74,10 56,38 74,56" fill="url(#amethystLight)"/>
-  <polygon points="74,10 92,38 74,56" fill="url(#amethystDark)"/>
-  <polygon points="74,10 66,34 74,44 82,34" fill="#e9ddff" opacity="0.75"/>
-  <polygon points="74,10 92,38 74,56 56,38" stroke="#cbb0ff" stroke-width="1.4" stroke-linejoin="round"/>
-
-  <!-- Inner Resonance Spark -->
-  <polygon points="74,31 79,38 74,45 69,38" fill="#ff6a45"/>
-  <polygon points="74,34 76.5,38 74,42 71.5,38" fill="#ffd29d"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160" role="img" aria-labelledby="title">
+  <title id="title">TuffMC</title>
+  <!-- A voxel T, viewed along its front edge. -->
+  <path fill="#102930" stroke="#102930" stroke-width="9" stroke-linejoin="round"
+        d="M80 7 150 42V76L108 97V139L80 153 52 139V97L10 76V42Z"/>
+  <path fill="#8cf3d6" d="M10 42 80 7 150 42 80 78Z"/>
+  <path fill="#28c6a2" d="M10 42 80.5 77V153L52 139V97L10 76Z"/>
+  <path fill="#087b78" d="M80 77 150 42V76L108 97V139L80 153Z"/>
+  <path fill="#10a38d" d="M52 97 80 111V122L52 108Z"/>
+  <path fill="#07595f" d="M80 111 108 97V108L80 122Z"/>
+  <path fill="#ccffed" d="M10 42 80 77 150 42 144 39 80 71 16 39Z"/>
+  <!-- Redstone pulse and terminal pads laid into the top face. -->
+  <path d="M46 42 63 33.5 97 50.5 114 42" fill="none" stroke="#12383d" stroke-width="11" stroke-linejoin="miter"/>
+  <path fill="#12383d" d="M27 42 46 32.5 65 42 46 51.5ZM95 42 114 32.5 133 42 114 51.5Z"/>
+  <path d="M46 42 63 33.5 97 50.5 114 42" fill="none" stroke="#ff4d46" stroke-width="5.4" stroke-linejoin="miter"/>
+  <path fill="#ff6c53" d="M34 42 46 36 58 42 46 48ZM102 42 114 36 126 42 114 48Z"/>
+  <path fill="#fff4ba" d="M40 42 46 39 52 42 46 45ZM108 42 114 39 120 42 114 45Z"/>
+  <path fill="#a3ffe4" d="M19 55 27 59V67L19 63ZM32 61.5 40 65.5V73.5L32 69.5Z"/>
+  <path fill="#3fe2bc" d="M123 60 141 51V59L123 68Z"/>
 </svg>

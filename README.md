@@ -1,213 +1,129 @@
 <div align="center">
-  <img src=".github/assets/tuff-logo.svg" width="120" alt="TuffMC Logo">
+  <img src=".github/assets/tuff-logo.svg" width="128" height="128" alt="TuffMC">
   <h1>TuffMC</h1>
-  <p><strong>原版的规则，原生的速度。</strong><br><sub>Vanilla rules. Native speed.</sub></p>
-  <p>以 <strong>C++20</strong> 从零实现的 <strong>Minecraft Java Edition 26.1</strong> 服务端（协议 775 / DataVersion 4786）</p>
-
+  <p><strong>面向 Minecraft Java 版 26.1 的高性能模拟器</strong></p>
+  <p>C++20 · 逐刻模拟 · 可嵌入 · Alpha</p>
   <p>
-    <img src="https://img.shields.io/badge/Minecraft-26.1%20·%20Protocol%20775-0f172a?style=flat-square" alt="Minecraft 26.1">
-    <img src="https://img.shields.io/badge/C%2B%2B-20-0891b2?style=flat-square&logo=cplusplus&logoColor=white" alt="C++20">
-    <img src="https://img.shields.io/badge/CTest-153%20%2F%20153-10b981?style=flat-square" alt="CTest 153 / 153">
-    <img src="https://img.shields.io/badge/stage-Alpha-f59e0b?style=flat-square" alt="Alpha">
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-LGPL--3.0-475569?style=flat-square" alt="LGPL-3.0"></a>
-  </p>
-
-  <p>
-    <a href="https://melationin.github.io/TuffMC-Website/">Website</a> ·
-    <a href="https://melationin.github.io/TuffMC-Website/#progress">Progress Tree</a> ·
-    <a href="https://melationin.github.io/TuffMC-Website/#benchmarks">Benchmarks</a> ·
-    <a href="docs/README.md">Docs</a> ·
-    <a href="docs/architecture.md">Architecture</a> ·
-    <a href="docs/compatibility.md">Compatibility</a>
+    <a href="#运行第一个模拟">离线运行</a> ·
+    <a href="#把模拟嵌入自己的程序">嵌入开发</a> ·
+    <a href="#测量每刻耗时">性能测试</a> ·
+    <a href="docs/README.md">文档</a> ·
+    <a href="https://melationin.github.io/TuffMC-Website/">项目主页</a>
   </p>
 </div>
 
+TuffMC 用 C++20 实现 Minecraft 的游戏刻循环（tick loop）。你可以在本地推进一台红石机器，逐刻检查活塞和方块状态，也可以让几百个实体在同一间密室里推挤，测量每刻的计算开销。整个过程无需启动客户端或监听网络端口。
+
+模拟的目标是**在保留原版更新顺序和行为的前提下，缩短每刻的计算时间**。如果只需要其中一部分机制，可以把共享算法接到自己的世界实现上，由世界决定怎样存储方块、查找实体和安排每一刻。需要玩家连接时，可以启用服务端。
+
+## 运行第一个模拟
+
+内置示例只有四个方块。放下最后一块平滑石，侦测器感知到变化，隔着一块平滑石给朝上的活塞供电。
+
+![第 0 刻待机，第 2 刻侦测器通电、活塞伸出，第 4 刻断电回缩，第 6 刻复位](.github/assets/tick-trace.svg)
+
+在 Linux 或 WSL 中，准备支持 C++20 的编译器、CMake 3.24+、Ninja、zlib 和 jemalloc 开发包。下面只构建离线工具。首次配置时可能看到缺少官方资源的警告，内置示例可直接运行。
+
+```bash
+git clone https://github.com/Melationin/TuffMC.git
+cd TuffMC
+cmake -S . -B build-sim -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DTUFF_BUILD_VANILLA_SERVER=OFF -DTUFF_BUILD_TOOLS=ON \
+  -DTUFF_BUILD_BENCHMARKS=ON
+cmake --build build-sim --target tuff_cli --parallel 6
+./build-sim/tuff_cli --demo --ticks 8 --dump > trace.jsonl
+```
+
+`trace.jsonl` 包含初始状态和之后每刻的快照，共 9 行。每行是一个 JSON 对象，包含 `time`、`blocks` 和 `entities`。上图选取其中四帧，红线表示侦测器的输出。想确认活塞何时开始回缩，可以检查坐标 `(2, 0, 4)` 的方块类型。
+
+```bash
+python3 - <<'PY'
+import json
+with open("trace.jsonl") as snapshots:
+    for frame in map(json.loads, snapshots):
+        blocks = {(b["x"], b["y"], b["z"]): b for b in frame["blocks"]}
+        base = blocks[2, 0, 4]
+        print(frame["time"], base["name"], base["properties"].get("extended", "-"))
+PY
+```
+
+第 2 刻，活塞的 `extended` 变为 `true`。第 4、5 刻，底座位置变成 `minecraft:moving_piston`。第 6 刻，它重新成为收回的活塞。只比较开始和结束两帧，就会漏掉中间的整个脉冲。
+
+<details>
+<summary>用自己的 Anvil 存档做离线实验</summary>
+
+```bash
+./build-sim/tuff_cli --world /path/to/world-copy \
+  --dimension minecraft:overworld --force 0 0 --ticks 20 --dump > world.jsonl
+```
+
+`--force` 接受区块坐标，可重复传入。跨区块机器要把相关区块一起选上。**离线工具先读取存档，再按坐标筛选。** 如果所选维度含有未生成完整的区块，即使它们位于指定范围外，导入也可能报 `chunk is not fully generated`。这类存档可改用下方的完整世界入口。
+
+`tuff_cli` 的离线导入只覆盖部分存档行为。先查看标准错误中的 `unsupported_blocks` 和 `*_not_simulated` 计数，再判断结果是否可用。需要加载票、实体持久化和存档写回时，使用完整世界的[存档工作流](docs/storage.md)。
+
+</details>
+
+## 把模拟嵌入自己的程序
+
+| 你想做什么 | CMake 目标 | 构建选项 |
+| --- | --- | --- |
+| 使用自己的方块存储、实体索引和时间调度 | `tuff_simulation_kernels` | `TUFF_KERNELS_ONLY=ON` |
+| 在一块有限空间里搭建和测试机器 | `tuff_simulation` | `TUFF_SIMULATION_ONLY=ON` |
+| 使用完整区块、加载票、光照、世界生成和存档 | `tuff_core` | 常规构建，可关闭服务端 |
+
+三个入口共享模拟逻辑。自定义世界可以按需接入红石、活塞、流体、漏斗、实体碰撞、推挤与骑乘。**刻循环由世界安排**。例如，实体推挤需要查询附近的碰撞箱，世界可以用区段索引加速查询，也可以在很小的场景里直接遍历实体。
+
+从[自定义稀疏世界示例](tests/standalone_custom_host_test.cpp)或[轻量实体示例](tests/standalone_simple_entities_test.cpp)开始。两种独立构建都无需官方游戏资源。下面的命令只编译共享算法及其测试。
+
+```bash
+cmake -S . -B build-kernels -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DTUFF_KERNELS_ONLY=ON -DTUFF_ALLOCATOR=system -DBUILD_TESTING=ON
+cmake --build build-kernels --parallel 6
+ctest --test-dir build-kernels --output-on-failure
+```
+
+各世界可以采用不同的随机数序列，接入的机制也可以不同。具体接口和限制见[共享模拟逻辑](docs/simulation.md)、[架构](docs/architecture.md)和[实体系统](docs/entities.md)。
+
+## 测量每刻耗时
+
+沿用上面的 `build-sim` 目录，运行一个无需外部存档的密集推挤测试。
+
+```bash
+cmake --build build-sim --target tuff_creeper_cramming_benchmark --parallel 6
+./build-sim/tuff_creeper_cramming_benchmark \
+  --start 512 --max 512 --first-warmup 100 --ticks 256
+```
+
+程序在 4 × 4 × 3 的房间里放入 512 只苦力怕，关闭拥挤伤害，预热 100 刻，再逐刻计时 256 刻。先确认 `CRAMMING_ROW` 中的 `alive=512`，再看平均每刻耗时（`mean_ms`）、中位数、P95 和最大值。计时包含 `World::tick()` 和清空事件日志的开销。
+
+比较版本时，固定输入、编译选项、预热和采样窗口，并核对机器完成的工作。比如测试世吞，应同时记录推进距离、TNT 数量和最终方块状态。更多场景见[基准程序](benchmarks/)、[投影导入说明](docs/litematic.md)和[历史性能分析](docs/performance.md)。
+
+## 兼容性与验证
+
+TuffMC 处于 **Alpha** 阶段，行为参照 Minecraft Java 版 **26.1**（DataVersion 4786）。项目分别记录原版源码对照、C++ 回归测试和真实原版服务端差分。三者的覆盖范围不同。
+
+已经通过原版 → TuffMC → 原版的存档副本验证矿车乘客、牛、经验球、容器物品和红石灯延迟熄灭，也对照过高压苦力怕的头颅掉落和牛繁殖经验。其他实体、数据包和多人场景仍需逐项验证。详见[兼容性边界](docs/compatibility.md)与[验证记录](task/TASKS.md)。
+
 > [!IMPORTANT]
-> **Alpha 阶段。** TuffMC 的兼容性结论严格分三层：**26.1 Java 源码对照**、**C++ CTest 回归（153 / 153）**、**真实 26.1 JVM 服务端差分**。第三层尚未全量完成，因此 TuffMC **不声称与原版等价，也尚不能直接替代生产环境的原版服务端**。边界详见 [docs/compatibility.md](docs/compatibility.md)。
+> 使用已有世界时请先备份，在副本上测试。默认预检按维度抽样。下方的 `--check-world --full` 会扫描全部区块槽位，仍不能保证所有原版行为等价。
 
----
+## 可选的服务端
 
-## 一览 · At a glance
-
-| | |
-|---|---|
-| **目标** | Minecraft Java Edition **26.1** · 协议 **775** · DataVersion **4786** |
-| **实现** | 独立 C++20（`namespace tuff`、`include/tuff/`）· 默认 `jemalloc` |
-| **方块** | **1,168 / 1,168** 原版方块（29,873 个状态）· **49 / 49** 方块实体，**0** 骨架 |
-| **实体与事件** | **89** 种已建模生物 · **60** 项 `GameEvent` + `VibrationSystem` |
-| **世界** | 加载票驱动的区块生命周期 · 并行世界生成 · 每维度唯一的 `LightService` · 异步 Anvil 写回 |
-| **验证** | **153 / 153** CTest 回归套件通过 · 进度树 **110 / 110** 节点完成 |
-
----
-
-## 为什么对标 Fabric + Lithium · Why Fabric + Lithium
-
-Paper / Spigot 的部分提速来自放宽原版红石与更新顺序的怪癖；**Fabric + Lithium** 则坚持与原版行为一致，是 JVM 上「忠实优化」的标杆——也是 TuffMC 真正的同类。两者遵守同一部法律，区别在于运行时：
-
-| 维度 | Fabric + Lithium（JVM） | TuffMC（C++20） |
-|---|---|---|
-| **内存回收** | Java 堆 + G1 / ZGC；Lithium 减少了热路径分配，但停顿、写屏障与堆调优由 JVM 决定 | 无 GC：值类型 + `unique_ptr` / `shared_ptr` 显式归属，分配器经 `allocator.hpp` 统一切换（默认 `jemalloc`），没有 stop-the-world 停顿 |
-| **数据布局** | 12–16 B 对象头、引用跳转、虚方法分派（依赖 JIT 内联） | 零虚表 `Block` / `BlockEntity` / `Item`；最小位宽压位 `ChunkSection`；稠密位集 `WorldTagBundle`（O(1)，约 37–40 KB）；编译期 `NbtCodec<T>`，无运行时反射 |
-| **并行管线** | 以服务器主线程为中心；并行生成 / 光照通常依赖 C2ME、ScalableLux 等额外模组 | `WorldGenScheduler` 多 worker + SIMD 噪声内核；`LightService` 经无锁 SPSC 直读实时 `shared_ptr<const BaseChunk>`（无几何镜像）；`WorldChunkManager` 专用 I/O 线程 |
-| **启动** | JVM 启动、类加载、JIT 预热；堆上限需预先配置 | 单一原生二进制，AOT 编译，没有预热阶段 |
-| **原版行为** | 以「不改变原版行为」为目标 | 以只读 26.1 源码为依据，八条更新通道分别建模，保留活塞与更新顺序怪癖 |
-
-**Fabric + Lithium 目前仍然领先的地方**（如实说明）：
-
-- **生态**：Fabric API 与大量现成模组；TuffMC 尚无原生插件 / 模组 API。
-- **成熟度**：多年线上生存与多人运营验证；TuffMC 尚未完成全量在线差分与长期多人压测。
-- **行为基线**：Lithium 修改的就是原版代码；TuffMC 的一致性来自源码对照 + 153 项回归测试，需要持续证明。
-- **对比数据**：我们**尚未**在同一硬件上与 Fabric + Lithium 做端到端基准，因此这里只做架构对照，不给出对比数字。
-
----
-
-## 基准 · Benchmarks
-
-独立子系统的离线基准（Intel Core i9-13980HX · Release · `jemalloc`）。它们衡量各模块自身的开销，**不代表完整在线多人负载下的端到端性能**。
-
-| 基准 | 负载 | 结果 | 环境 |
-|---|---|---|---|
-| `worldgen_throughput_benchmark` | 32 × 32 = 1,024 FULL 区块 | 纯生成 **787.6 chunks/s**（1.30 s · 1.27 ms/chunk）<br>含异步双光层 **407.3 lit chunks/s**（2.51 s · 光照校验 1,024 / 1,024 · 安装偏差 0 / 6,144 · 安装 26.4 ms） | Release + jemalloc |
-| `tuff_tick_benchmark` | 世吞红石 · 3,000 刻 · 70,111 方块 · 2,916 区块 · 峰值 5,187 活塞 | 每刻中位 **7.41 ms** · p95 37.44 ms · 区块缓存命中 99.72% | Windows MSVC |
-| `tuff_random_tick_benchmark` | 9,000 区块 · 2.877 亿非空气方块 · `randomTickSpeed=3` | randomTick 中位 **3.47 ms** · 整刻中位 3.89 ms | WSL2 |
-| `natural_spawn_benchmark` | 1 玩家 · 289 区块 · 怪物上限 70 | 每刻中位 **28.8 µs**（目标 < 300 µs） | WSL2 |
-| `tuff_block_light_benchmark` | 500 轮 · 1,000 次光源变化 | 每对增删均值 **0.081 ms** | WSL2 |
-| `tuff_fluid_perf_benchmark` | 1,000 刻 · 1,192 次流体调度 | 每刻中位 **0.019 ms** · 0 次 > 50 ms | WSL2 |
-
-世界生成相对 `worldgen-opt` 之前的基线提速 **4.13×**。图表与复现命令见 **[Website · Benchmarks](https://melationin.github.io/TuffMC-Website/#benchmarks)** 与 [docs/performance.md](docs/performance.md)。
-
----
-
-## 架构 · Architecture
-
-```mermaid
-flowchart LR
-  C["26.1 client"] --> S["tuff_server<br/>protocol 775"]
-  S --> K["tuff_core<br/>tick loop · tickets"]
-  K --> G["WorldGenScheduler<br/>parallel workers"]
-  K --> L["LightService<br/>one per dimension"]
-  K --> W["WorldChunkManager<br/>async Anvil I/O"]
-  G -. light inputs .-> L
-  W --> D[("region/*.mca<br/>level.dat")]
-```
-
-- **核心与网络分离**：`tuff_core` 不包含任何 `tuff/network/*` 头文件；`tuff_server` 与调试客户端 `tuff_client` 均为独立可选构建。网络断连或积压不会中断核心更新链。
-- **八条更新通道**：shape update · `neighborChanged` · 放置 / 移除回调 · 方块计划刻 · 流体计划刻 · `BlockEvent` · `GameEvent` · 方块实体刻——分别建模，不合并为泛化的邻居刷新。
-- **加载票**：`TicketSourceManager` 按 26.1 等级传播（Full = 33 / BlockTicking = 32 / EntityTicking = 31）决定驻留与可刻。
-- **协议数据**：固定来自 26.1 原版导出，不猜数值 ID；普通方块变化在区块广播阶段合并，成功方块事件立即发送。
-
----
-
-## 当前状态 · Status
-
-逐模块状态（已完成 / 未测试 / 未完成）与依赖关系见 **[交互式进度树](https://melationin.github.io/TuffMC-Website/#progress)**（数据源 [docs/progress-tree.json](docs/progress-tree.json)）。
-
-<details>
-<summary><strong>已闭环（源码对照 + C++ CTest）</strong></summary>
-
-- 严格分阶段的 `ServerLevel.tick` 流水线；1,168 方块 / 29,873 状态的形状与光学元数据；红石与移动活塞；全量随机刻
-- `FlowingFluid` 传播与反应，实体 / 玩家流体推流
-- 完整 `BlockEvent`、60 项 `GameEvent` + `VibrationSystem` 与幽匿系列（`SculkSpreader`、`WardenSpawnTracker`）；`LevelEvent`、音效与粒子载荷广播
-- 每维度独立的无锁双光层 `LightService` 与协议 775 光照包
-- 加载票传播、异步 Anvil 持久化（`region` / `entities` / `poi`、`level.dat`、`world_clocks.dat` 等）、`DataFixer` 升级管线与跨 region 的 `AtomicJournal` 崩溃恢复
-- 89 种原版生物（含末影龙龙战、凋灵、监守者、26.1 新生物）、寻路与 AI、自然刷怪；1,506 种物品、1,085 张战利品表、1,515 份配方、附魔与药水
-- 49 / 49 种方块实体具象化（0 骨架）
-- 并行世界生成：噪声 / 群系 / 地表 / 雕刻器、16 / 16 种 `StructureType` 与生成期方块实体
-- 多维度 `ServerWorldSet`、`WorldClocks`、传送门与多人睡眠跳夜
-- Brigadier 风格命令系统（41 类参数、完整实体选择器）与协议 775 指令树同步
-- 原生 `tuff_server`：在线 / 离线加密握手（纯 C++20 RSA / AES-CFB8 / SHA-1）、帧压缩、区块 / 实体同步与容器菜单
-
-</details>
-
-**尚未声称：** 与真实 26.1 JVM 服务端 / 客户端的全量在线差分、长期多人压测、原生插件 API，以及少量 `// TODO`（客户端粒子音效细节、部分数据包扩展 Provider、热路径优化）。见 [docs/compatibility.md](docs/compatibility.md)。
-
----
-
-## 快速开始 · Quick start
-
-**1 · 提取官方 26.1 资产**（首次必需）
-
-> [!NOTE]
-> 仓库**不分发**任何 Mojang 资产。请用自备的官方 Minecraft Java Edition **26.1** `server.jar` 提取（需要 Python 3.10+ 与 JDK 25+，输出至已 gitignore 的 `assets/`，见 [assets/README.md](assets/README.md)）。
+`tuff_server` 在完整模拟世界上提供 Java 版协议 775 的玩家连接、控制台和存档管理。默认 CMake 配置启用此目标。运行服务端、世界生成或完整回归测试前，请按[资源提取说明](assets/README.md)准备自己持有的官方 26.1 `server.jar`、Python 3.10+ 和 JDK 25+。
 
 ```bash
-python3 scripts/extract_assets.py --server-jar /path/to/minecraft_server_26.1.jar
-# 同时构建 Windows 调试客户端 tuff_client 时追加：
-#   --client-jar /path/to/26.1.jar
+python3 scripts/extract_assets.py --server-jar /path/to/server-26.1.jar
+cmake -S . -B build-server -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-server --target tuff_server --parallel 6
+./build-server/tuff_server --check-world /path/to/world-copy --full
 ```
 
-**2 · 构建服务端**（WSL / Ubuntu 24.04；依赖 `build-essential`、`cmake` ≥ 3.24、`ninja-build`、`zlib1g-dev`、`libjemalloc-dev`）
+新建世界可跳过预检。运行 `./build-server/tuff_server --init-settings` 生成配置，阅读并同意 EULA 后，在同一目录将 `eula.txt` 中的 `eula` 设为 `true`，然后运行 `./build-server/tuff_server --nogui`。更多选项见[开服手册](docs/server_guide.md)和[开发与自动化参数](docs/server_dev_cli.md)。
 
-```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
-```
+## 参与开发
 
-> 默认仅构建 `tuff_server`（启用预编译头并自动选用 `mold` / `lld` / `gold` 链接器与 `sccache` / `ccache`），不编译测试套、基准程序或离线工具。
+行为修改请附上 26.1 源码依据和可复现的测试。完整回归需要先提取资源，然后配置 `-DTUFF_BUILD_TESTS=ON`，构建全部目标并运行 CTest。参阅[开发约定](AGENTS.md)、[路线图](PLAN.md)和[工作记录](task/TASKS.md)。
 
-**3 · 运行**
+感谢 [Lithium](https://github.com/CaffeineMC/lithium)、[SteelMC](https://github.com/Steel-Foundation/SteelMC)、[C2ME](https://github.com/RelativityMC/C2ME-fabric) 和 [ScalableLux](https://github.com/RelativityMC/ScalableLux) 提供的优化思路。
 
-#### 快速开服（Dedicated 服务端模式）
-
-1. 将构建产物 `tuff_server` 与上一步提取的 `assets/` 放入服务端目录（或通过 `--assets` / `TUFF_ASSETS_DIR` 指定资产路径）。
-2. 初始化配置模板：`./tuff_server --init-settings`，按需编辑 `server.properties`（26.1 原版键）与 `tuff.toml`（线程、日志、备份等引擎选项）。
-3. 同意 EULA：将 `eula.txt` 中的 `eula=false` 改为 `eula=true`（容器 / CI 可传 `--accept-eula` 或设置 `TUFF_EULA=TRUE`）。
-4. 零参数启动：`./tuff_server`（或 `--server-dir /path/to/server`）。看到 `Done (x.xxxs)! For help, type "help"` 即可进服；控制台输入 `stop` 或按 Ctrl+C 优雅关服（二次 Ctrl+C 为紧急中止）。
-
-#### 从原版 26.1 服务端迁移
-
-1. **先停掉原版 `server.jar`**（`session.lock` 会阻止两个进程同时以读写模式打开同一世界）并做好备份。
-2. 无损预检：`./tuff_server --check-world ./world`
-   - **A 读写直开**：直接将 `tuff_server` 放入原版 26.1 服务端目录运行，沿用 `server.properties`、`ops.json`、`whitelist.json`、`players/*` 与维度目录。
-   - **B 只读**：存在尚未支持的数据包或自定义维度，可进服浏览但不会写回磁盘。
-   - **C 需升级**：1.21 等旧布局/旧版本存档，执行 `./tuff_server --forceUpgrade`（先自动备份到 `../backups`，再原子迁移至 26.1 布局并升级区块）。
-   - **D 拒绝**：例如未来版本存档、`Mixed` 半升级目录、锁冲突或缺少必需资产，按提示排查。
-3. 回到原版：在 TuffMC 执行 `stop` 优雅关服后，原版 `server.jar` 可直接打开同一目录。
-
-> 完整配置体系（`CLI > TUFF_* > tuff.toml > server.properties > 26.1 默认值`）、7 级资产发现链、Docker / systemd 部署与错误速查见 **[专用服务端用户手册](docs/server_guide.md)**；离线测试/CI 参数与机读 stdout 契约见 **[Dev/CI CLI 参考](docs/server_dev_cli.md)**。
->
-> 兼容性边界：当前对原版 26.1 存档与配置的互通结论依据 **Java 26.1 源码对照**与 **C++ 回归测试**，真实官方 26.1 `server.jar` 双向差分尚未运行（见 [docs/compatibility.md](docs/compatibility.md)）。
-
-<details>
-<summary>Windows（MSVC + 静态 jemalloc）与 CMake 选项</summary>
-
-```powershell
-cmake -S . -B build-jemalloc -G "Visual Studio 18 2026" -A x64 `
-  -DCMAKE_PREFIX_PATH="$PWD/third_party/vcpkg-installed/x64-windows-static"
-cmake --build build-jemalloc --config Release -j 6
-```
-
-| 选项 | 默认 | 说明 |
-|---|---|---|
-| `TUFF_ALLOCATOR` | `jemalloc` | 分配后端：`jemalloc` 或 `system`（Linux 自定义安装可加 `-DCMAKE_PREFIX_PATH`） |
-| `TUFF_BUILD_VANILLA_SERVER` | `ON` | 构建协议 775 服务端 `tuff_server` 与 `tuff_protocol` |
-| `TUFF_BUILD_TESTS` | `OFF` | 构建 CTest 回归测试套（同 `BUILD_TESTING`，仅开发与贡献时需要） |
-| `TUFF_BUILD_TOOLS` | `OFF` | 构建离线 CLI 与世界辅助工具（`tuff_cli`、`tuff_create_test_world`、`tuff_fill_tnt`） |
-| `TUFF_BUILD_CLIENT` | `OFF` | 构建 Windows 轻量 OpenGL 调试客户端 `tuff_client` |
-| `TUFF_BUILD_BENCHMARKS` | `OFF` | 构建刻 / 流体 / 光照 / 随机刻 / 世界生成 / 刷怪基准 |
-| `TUFF_BENCHMARK_COUNT_ALLOCATIONS` | `OFF` | 为 `tuff_tick_benchmark` 开启全局 `new` 分配计数 |
-| `TUFF_USE_PCH` | `ON` | 为 `tuff_core` / `tuff_protocol` 启用预编译头加速编译 |
-| `TUFF_USE_FAST_LINKER` | `ON` | Linux 下自动选用 `mold` / `lld` / `gold` 加速链接 |
-| `TUFF_USE_CCACHE` | `ON` | 自动检测并启用 `sccache` / `ccache` 编译缓存 |
-| `TUFF_FETCH_ZLIB` | `ON` | 系统缺少 zlib 时自动拉取固定版本 |
-
-</details>
-
----
-
-## 文档与贡献 · Docs & contributing
-
-- **文档**：[docs/README.md](docs/README.md) · [docs/server_guide.md](docs/server_guide.md) · [docs/server_dev_cli.md](docs/server_dev_cli.md) · [docs/architecture.md](docs/architecture.md) · [docs/protocol775.md](docs/protocol775.md) · [docs/compatibility.md](docs/compatibility.md)
-- **规范与进度**：[AGENTS.md](AGENTS.md) · [PLAN.md](PLAN.md) · [task/TASKS.md](task/TASKS.md)
-- **贡献要求**：行为修改以只读 26.1 Java 源码为依据（包括更新顺序与原版漏洞）；`tuff_core` 不得引入 `tuff/network/*`；未实现路径保留 `// TODO` 并在 `docs/` 说明；提交前需以 `-DTUFF_BUILD_TESTS=ON` 构建并通过完整 CTest 回归。
-
-## 致谢 · Acknowledgements
-
-在区块 / 爆炸 / 状态表布局与并行架构上，TuffMC 参考了这些优秀项目的思路：
-[Lithium](https://github.com/CaffeineMC/lithium) · [SteelMC](https://github.com/Steel-Foundation/SteelMC) · [C2ME](https://github.com/RelativityMC/C2ME-fabric) · [ScalableLux](https://github.com/RelativityMC/ScalableLux)
-
-## 许可证 · License
-
-[GNU Lesser General Public License v3.0](LICENSE)
-
-<sub>Minecraft 是 Mojang AB / Microsoft 的商标。TuffMC 是独立开源项目，与 Mojang AB 或 Microsoft 无隶属或授权关系。</sub>
+[LGPL-3.0](LICENSE) · Minecraft 是 Mojang AB / Microsoft 的商标。TuffMC 是独立开源项目，与 Mojang AB 或 Microsoft 无隶属或授权关系。
