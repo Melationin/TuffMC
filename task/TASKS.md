@@ -1603,3 +1603,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - `0fc3bc3` 更新 docs/benchmark.md、docs/ticklab/ 下的六张 SVG、绘图参数、采样数据、世吞检查点和三份 F1 诊断表。以实际 26.1 server.jar 和 Fabric 启动日志为版本依据，使用 Fabric Loader 0.20.1、Lithium 0.24.7 默认配置和 TUFF v0.1.0-alpha.2 的 Linux 发行二进制。同机 WSL2、同模板副本、相同场景和窗口，布置前增加区块就绪及 D1 和 F1 方块检查。未改引擎或原存档。
 - 33 项常规场景和独立 3,000 刻世吞两端均通过工作量检查。核对 74 行计时（含长窗口分段），重绘六张图并复核网站数据。F1 另行运行实体快照、稀疏时间标记、四波投放和同进程五次单波重测。TUFF 前 100 刻占 97.3%–97.8% 的窗口耗时，Fabric 同进程后续轮次显著降低。日志及可离线重算脚本另以 TickLab-26.1.zip 交付。
 - 本轮 CMake Release 增量构建完成，WSL2 CTest 197/197。主图每场景仅一轮，未测逐刻分位数、世吞推进距离、完整地形和多人长期性能。没有将分段计时当作单刻样本或将同版本工作量检查推断为完整原版等价。
+
+## 2026-12-24 TickLab 同进程五轮复测
+
+- `1dbe185` 更新 docs/benchmark.md、docs/ticklab/samples.csv、render.py 和五张图。TUFF v0.1.0-alpha.2（d99a40d）对比 Minecraft 26.1、Fabric Loader 0.20.1、Lithium 0.24.7，WSL2 同机串行运行专用服。沿用 TickLab 数据包、测试副本、窗口和游戏规则。依据各轮进程文件哈希、START/END 标记、游戏时间和 PASS 检查复核 320 个窗口，每端每场景连续五轮只取第 4、5 轮均值。世吞不复跑，图表及数据保留此前的单轮结果。
+- Fabric 首次 D4s 物品合计失败。整组复跑中 D4 两轮、D4s 一轮少 1 件，原因未定位。D4 采用首次通过的整组五轮，D4s 两端各开进程单测，分别五轮均为 27,648 件。原始尝试和重算脚本见 TickLab-26.1-warm5.zip。解压离线重算两份 CSV 逐字节一致，网站 74 个值和 SVG 柱长全部核对通过。
+- Release 增量构建完成，WSL2 CTest 197/197。无引擎修改。未检验长期稳态、逐刻尾延迟或完整原版等价，未分离 JIT、GC 和调度影响。
