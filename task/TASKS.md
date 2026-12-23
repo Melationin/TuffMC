@@ -1578,3 +1578,8 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - `87d6f2d` 更新 world_compat、docs/storage.md、tests/server_world_layout_compat_test.cpp。地形和实体区域各自采样，--full 扫描全部槽位，复用实际区块及实体树解码。仅检查同一实体区块的 UUID 冲突。未知乘客字段测试的普通和全量预检均为 D_Refuse，34 个文件内容保持不变。
 - `878bac7` 对照 Creeper.killedEntity、LivingEntity.die、Animal.finalizeSpawnChildFromBreeding 与嗅探兽、青蛙、海龟繁殖流程，更新 monster、living_entity、ageable_mob、sniffer、tadpole_and_nautilus、docs/entities.md、tests/{loot,overworld_mobs_o2}_tests.cpp。高压苦力怕复用 charged_creeper/root 战利品表，繁殖按 mob_drops 生成单个 1–7 经验球。玩家统计与进度未补。
 - WSL2 GCC 13 Release，专项 4/4、完整 CTest 197/197。使用官方 26.1 server.jar 和 Tuff --nogui 分别运行独立 TickLab 副本。原版 → Tuff → 原版保留矿车猪乘客、3 头牛、经验球、头颅、箱子 3 颗钻石及红石灯熄灭结果。Tuff 农场直接测试得到骷髅头和繁殖经验，所有最终 Tuff 测试均正常关服且 unsaved=0。未覆盖所有实体类型、客户端变体显示、长期多人存档或离线 --world 导入。
+
+### 2026-12-23 · 模拟器首页与图标
+
+- `a7cc628` 重写 README.md，按离线运行、嵌入开发、性能测试和可选服务端组织。重绘 .github/assets/tuff-logo.svg，新增 tick-trace.svg。示例依据 src/main.cpp 的内置场景和 benchmarks/creeper_cramming_benchmark.cpp 的计时逻辑，不涉及游戏行为修改。
+- WSL2 Release 验证关闭服务端目标仍可构建离线工具和推挤基准。8 刻输出 9 帧，第 2 刻通电，第 4 刻回缩，第 6 刻复位。512 实体预热 100 刻、采样 256 刻，结束时仍有 512 只。完整回归 197/197，独立模拟 24/24，内核 14/14。离线导入完整区块样本成功，遇到半生成区块可能在筛选前失败，已注明。使用现有构建目录及本地资源，未重新提取 JAR 或进行跨端性能比较。
