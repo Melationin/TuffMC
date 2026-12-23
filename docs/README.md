@@ -1,6 +1,12 @@
-# TuffMC 文档索引
+# TUFF 文档索引
 
 项目总览见 [../README.md](../README.md)，工程约束见 [../AGENTS.md](../AGENTS.md)，分期路线见 [../PLAN.md](../PLAN.md)，追加式工作日志见 [../task/TASKS.md](../task/TASKS.md)。
+
+## 快速开始
+
+- [使用与设计指南](guide.md) · 项目目标、设计思路、使用方法和限制
+- [TickLab 性能基准](benchmark.md) · 场景构成、测量方法与 Fabric + Lithium 对比
+- [服务端使用手册](server_guide.md) · [开发与自动化参数](server_dev_cli.md)
 
 ## 架构与边界
 - [架构总览](architecture.md) — TuffMC C++20 分层防火墙、零虚表对象模型、统一 Codec、`World::tick` 流水线、事件与后台服务
