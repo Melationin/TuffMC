@@ -142,6 +142,22 @@ int main(int argc, char **argv) {
   assert(owVillageCounts.count("minecraft:dirt_path") &&
          owVillageCounts.at("minecraft:dirt_path") > 0);
 
+  // Revisit a known structure start with fresh chunks. Reusing the same
+  // pipeline chunk would skip createStructures and never exercise the cache.
+  const auto *villageData = findChunkStructureData(owVillage);
+  assert(villageData && !villageData->references.empty());
+  const auto &[id, sources] = *villageData->references.begin();
+  assert(!sources.empty());
+  const auto source = sources.front();
+  for (int pass = 0; pass < 2; ++pass) {
+    ProtoChunk copy(source, owGen.minY(), owGen.height());
+    owGen.createStructures(copy, kSeed);
+    const auto *data = findChunkStructureData(copy);
+    assert(data && data->startsPopulated && data->starts.contains(id));
+    const auto &start = data->starts.at(id);
+    assert(start.isValid() && start.chunkPos == source);
+  }
+
   // 5. Nether (-1, 0) Features (ancient_debris / quartz / gold / gravel)
   const auto *neSettings = reg.findNoiseSettings("minecraft:nether");
   assert(neSettings != nullptr);

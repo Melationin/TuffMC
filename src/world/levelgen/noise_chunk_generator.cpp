@@ -9,6 +9,7 @@
 #include <bit>
 #include <cmath>
 #include <iostream>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 
@@ -530,26 +531,21 @@ NoiseBasedChunkGenerator::structureStartsAt(ChunkTicketPos chunkPos,
   const CarverBiomeKey key{worldSeed, chunkPos.x, chunkPos.z};
   const std::size_t shardIdx = CarverBiomeKeyHash{}(key) & 31u;
   auto &shard = structureStartsCache_[shardIdx];
-  std::promise<std::shared_ptr<const StructureStartsMap>> promise;
-  {
-    std::lock_guard<std::mutex> lock(shard.mutex);
-    if (auto found = shard.map.find(key); found != shard.map.end())
-      return found->second;
-    if (auto inflight = shard.inFlight.find(key);
-        inflight != shard.inFlight.end()) {
-      auto fut = inflight->second;
-      shard.mutex.unlock();
-      try {
-        auto res = fut.get();
-        shard.mutex.lock();
-        return res;
-      } catch (...) {
-        shard.mutex.lock();
-        throw;
-      }
-    }
-    shard.inFlight.emplace(key, promise.get_future().share());
+  std::unique_lock cacheLock(shard.mutex);
+  if (auto found = shard.map.find(key); found != shard.map.end())
+    return found->second;
+  if (auto inflight = shard.inFlight.find(key);
+      inflight != shard.inFlight.end()) {
+    auto future = inflight->second;
+    cacheLock.unlock();
+    return future.get();
   }
+
+  // Only the producer owns a promise. A discarded promise on a cache hit
+  // would abandon its shared state and can construct a broken_promise error.
+  std::promise<std::shared_ptr<const StructureStartsMap>> promise;
+  shard.inFlight.emplace(key, promise.get_future().share());
+  cacheLock.unlock();
 
   auto finishGuard = [&shard, &key, &promise](
                          std::shared_ptr<const StructureStartsMap> result) {
