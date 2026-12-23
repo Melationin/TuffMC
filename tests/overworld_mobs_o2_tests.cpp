@@ -1108,6 +1108,8 @@ void testEggBreedingAndStatueFailure() {
   Sniffer mate;
   Animal &parent = sniffer;
   parent.spawnChildFromBreeding(world, mate);
+  O2_CHECK(world.entities.size() == 2);
+  O2_CHECK(world.entities.front()->typeName() == "minecraft:experience_orb");
   const auto *egg = dynamic_cast<ItemEntity *>(world.entities.back().get());
   O2_CHECK(egg && egg->item.is(Items::SNIFFER_EGG));
   O2_CHECK(parent.getAge() == 6000 && mate.getAge() == 6000);
@@ -1115,12 +1117,14 @@ void testEggBreedingAndStatueFailure() {
   Frog frog;
   Frog frogMate;
   frog.spawnChildFromBreeding(world, frogMate);
-  O2_CHECK(frog.isPregnant() && world.entities.size() == 1);
+  O2_CHECK(frog.isPregnant() && world.entities.size() == 3);
+  O2_CHECK(world.entities.back()->typeName() == "minecraft:experience_orb");
   Turtle turtle;
   Turtle turtleMate;
   turtle.spawnChildFromBreeding(world, turtleMate);
   O2_CHECK(turtle.hasEgg() && !turtle.canFallInLove() &&
-           world.entities.size() == 1);
+           world.entities.size() == 4);
+  O2_CHECK(world.entities.back()->typeName() == "minecraft:experience_orb");
 
   const Pos obstruction{0, 64, 0};
   world.setBlock(obstruction, Blocks::STONE.defaultState(), 18);

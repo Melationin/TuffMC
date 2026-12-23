@@ -2126,9 +2126,9 @@ void LivingEntity::die(World &world, const DamageSource &source) {
     stopSleeping(world);
   stopUsingItem();
   dead_ = true;
-  // TODO(LT-4): Charged Creeper skull drops (`minecraft:charged_creeper/*`, requires tracking
-  // explosion source as a powered Creeper before `canDropMobsSkull` + drop).
   if (!isRemoved()) {
+    if (auto *creeper = dynamic_cast<Creeper *>(source.causingEntity))
+      creeper->onKilledEntity(world, *this, source);
     world.gameEvent(GameEventId::EntityDie, position,
                     GameEventContext::of(this));
     dropAllDeathLoot(world, source);

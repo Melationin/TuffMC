@@ -654,10 +654,12 @@ void Sniffer::spawnChildFromBreeding(World &world, Animal &partner) {
   auto egg = std::make_shared<ItemEntity>(
       world, position, ItemStack(Items::SNIFFER_EGG, 1));
   egg->pickupDelay = 10;
-  world.addEntity(std::move(egg));
-  world.playEntitySound("minecraft:entity.sniffer.egg_plop",
-                        SoundSource::Neutral, *this, 1.0f, 0.5f);
   finishBreeding(world, partner);
+  const float first = getRandom().nextFloat();
+  const float pitch = (first - getRandom().nextFloat()) * 0.2f + 0.5f;
+  world.playEntitySound("minecraft:entity.sniffer.egg_plop",
+                        SoundSource::Neutral, *this, 1.0f, pitch);
+  world.addEntity(std::move(egg));
 }
 
 bool Sniffer::interact(World &world, ServerPlayer &player) {

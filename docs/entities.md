@@ -46,3 +46,9 @@
 
 - 完整 `ServerLevel.tickPassenger` 载具骑乘物理、实体流体推流独立单测、爆炸对玩家击退与玩家完整服务端生存移动物理仍待补齐；`CreakingHeartBlockEntity` 仍为骨架（保留 `// TODO`）。
 - 完整 26.1 `EntityEvent` 命名常量表（[entity_event.hpp](../include/tuff/world/entity/entity_event.hpp)，含全量 61 项 `EntityEvent.java` 常量 + 箭矢粒子 `0` 与 3 类发包路由范围）、全量 43 种 `EntityDataSerializer`（含 `Particles` ID 17 与 `LivingEntity` `DATA_EFFECT_PARTICLES`）及全部 7 项实体 `GameEvent`（`Step` / `Swim` / `Splash` / `Flap` / `ElytraGlide` / `InstrumentPlay` / `LightningStrike`）均已接线落地。
+
+## 26.1 生物掉落与繁殖
+
+- 高压苦力怕击杀时，以受害者为战利品上下文，查询当前世界的 `minecraft:charged_creeper/root`。同一只苦力怕第一次成功产出后停止再次判定。普通苦力怕、关闭 `mob_drops` 或没有匹配的战利品时不会产生额外头颅。
+- 开启 `mob_drops` 时，动物完成繁殖会在亲本处生成一个价值 1–7 的经验球。嗅探兽先产生经验，再加入嗅探兽蛋掉落物。玩家繁殖统计与进度触发仍待补齐。
+- C++ 回归覆盖多目标、无匹配目标、普通与高压苦力怕、游戏规则开关，以及牛、嗅探兽、青蛙和海龟的繁殖。原版 26.1 真服差分仅验证了骷髅头和牛繁殖经验样本。存档读写边界见 [storage.md](storage.md)。

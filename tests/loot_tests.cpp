@@ -8,6 +8,8 @@
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/golems.hpp"
 #include "tuff/world/entity/mob/livestock.hpp"
+#include "tuff/world/entity/mob/monster.hpp"
+#include "tuff/world/entity/item/experience_orb.hpp"
 #include "tuff/world/entity/mob/nether_mobs.hpp"
 #include "tuff/world/entity/mob/slime.hpp"
 #include "tuff/world/entity/mob/overworld_monsters.hpp"
@@ -2331,6 +2333,48 @@ assert(enchanted.components->getExtra("minecraft:additional_trade_cost") && (*en
          bundled[0].count == 63 && bundled[1].id() == "minecraft:cookie");
 }
 
+void testFarmDrops() {
+  for (bool drops : {false, true}) {
+    World world;
+    world.loadChunk(0, 0);
+    world.rules.mobDrops = drops;
+    Cow first, second;
+    first.setPos({4, 64, 4});
+    first.spawnChildFromBreeding(world, second);
+    int orbs = 0;
+    for (const auto &e : world.entities) {
+      if (auto *orb = dynamic_cast<ExperienceOrb *>(e.get())) {
+        ++orbs;
+        assert(orb->xpValue >= 1 && orb->xpValue <= 7);
+      }
+    }
+    assert(orbs == (drops ? 1 : 0));
+    for (bool charged : {false, true}) {
+      auto creeper = std::make_shared<Creeper>();
+      creeper->setPowered(charged);
+      creeper->setPos({5, 64, 4});
+      world.addEntity(creeper);
+      for (const auto id : {"minecraft:cow", "minecraft:skeleton", "minecraft:zombie"}) {
+        auto victim = createEntityById(world, id, {6, 64, 4});
+        assert(victim);
+        world.addEntity(victim);
+        victim->hurtServer(world, DamageSource::fromKind(
+            DamageKind::Explosion, creeper.get(), creeper.get()), 500.0f);
+      }
+      int skulls = 0;
+      for (const auto &e : world.entities) {
+        auto *item = dynamic_cast<ItemEntity *>(e.get());
+        if (!item)
+          continue;
+        assert(item->item.id() != "minecraft:zombie_head");
+        if (item->item.id() == "minecraft:skeleton_skull")
+          skulls += item->item.count;
+      }
+      assert(skulls == (drops && charged ? 1 : 0));
+    }
+  }
+}
+
 void testExplosionCallbacksAndFillRandom() {
   World world;
   world.loadChunk(0, 0);
@@ -2946,6 +2990,7 @@ int main() {
   testActiveBlockLootAndRecipes();
   testCorruptSequencesAndServerClockLoot();
   testLootModifierRegressions();
+  testFarmDrops();
   testExplosionCallbacksAndFillRandom();
   testLootDamageTagsAndSkullName();
   testExplorationMapClaimsAndStorageComponents();

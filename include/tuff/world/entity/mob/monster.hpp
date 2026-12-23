@@ -108,6 +108,8 @@ public:
   static constexpr std::uint8_t kDataIsIgnitedId = 18;
 
   explicit Creeper(std::string_view typeId = "minecraft:creeper");
+  void onKilledEntity(World &world, LivingEntity &victim,
+                      const DamageSource &source);
 
   void tick(World &world) override;
   int getMaxFallDistance() const override;
@@ -144,6 +146,7 @@ private:
   int swell_ = 0;
   int maxSwell_ = 30;
   int explosionRadius_ = 3;
+  bool droppedSkulls_ = false;
 };
 
 /// 蜘蛛实体（`minecraft:spider`），支持攀墙导航、白天中立与 1% 骷髅骑士生成。

@@ -636,6 +636,20 @@ void Creeper::readAdditionalSaveData(const nbt::Tag &compound) {
   Monster::readAdditionalSaveData(compound);
 }
 
+void Creeper::onKilledEntity(World &world, LivingEntity &victim,
+                             const DamageSource &source) {
+  // Creeper.killedEntity: only a successful roll consumes the one-skull
+  // allowance. Resolve the active table against the victim, not the killer.
+  if (!isPowered() || droppedSkulls_ || !shouldDropLoot(world))
+    return;
+  victim.dropFromLootTable(
+      world, source, false, "minecraft:charged_creeper/root",
+      [&](ItemStack stack) {
+        victim.spawnAtLocation(world, stack);
+        droppedSkulls_ = true;
+      });
+}
+
 void Creeper::explodeCreeper(World &world) {
   const float mult = isPowered() ? 2.0f : 1.0f;
   dead_ = true;

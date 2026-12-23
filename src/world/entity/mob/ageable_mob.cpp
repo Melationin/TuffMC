@@ -6,6 +6,7 @@
 #include "tuff/world/entity/ai/navigation/ground_path_navigation.hpp"
 #include "tuff/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/item/experience_orb.hpp"
 #include "tuff/world/entity/vehicle/boat.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/item_tags.hpp"
@@ -229,12 +230,16 @@ void Animal::spawnChildFromBreeding(World &world, Animal &partner) {
 }
 
 void Animal::finishBreeding(World &world, Animal &partner) {
-  // TODO: award breeding stat/advancement & spawn ExperienceOrb.
+  // TODO: award the responsible player the breeding stat and advancement.
   setAge(6000);
   partner.setAge(6000);
   resetLove();
   partner.resetLove();
   world.broadcastEntityEvent(*this, EntityEvent::InLoveHearts);
+  // Animal.finalizeSpawnChildFromBreeding creates one unsplit orb.
+  if (world.rules.mobDrops)
+    world.addEntity(std::make_shared<ExperienceOrb>(
+        world, position, getRandom().nextInt(7) + 1));
 }
 
 void Animal::usePlayerItem(World &, ServerPlayer &player,

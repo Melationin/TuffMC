@@ -560,8 +560,8 @@ std::shared_ptr<AgeableMob> Frog::getBreedOffspring(World &world,
 }
 
 void Frog::spawnChildFromBreeding(World &world, Animal &partner) {
-  pregnant_ = true;
   finishBreeding(world, partner);
+  pregnant_ = true;
 }
 
 void Frog::tryLaySpawn(World &world) {
