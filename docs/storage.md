@@ -36,6 +36,12 @@ Runtime read/write paths do **not** silently fall back to legacy `DIM-1/`, `DIM1
 | **C (`C_NeedsUpgrade`)** | `20` | `DataVersion < 4786` (within C++ `DataFixer` floor), `LegacyPre4772` layout, or mixed chunk DataVersions | **Refused by default with zero disk writes**; requires `--forceUpgrade` |
 | **D (`D_Refuse`)** | `30` | `DataVersion > 4786`, invalid `version`, `Mixed` layout, `session.lock` conflict (read-write), DV below `DataFixer` floor, missing required assets, or insufficient backup space | Startup aborted with diagnostic paths and exit code `30` |
 
+### Managed entity chunks in 26.1 worlds
+
+The preflight reads the separate `entities/r.x.z.mca` index. Terrain and entity regions each have a budget of 64 populated slots per dimension. Use `--check-world <dir> --full` to scan all slots. The JSON field `sampled_entity_chunks` reports entity coverage separately. Validation checks the chunk envelope and position, decodes stored entity trees with the same rules used at installation, and checks UUID collisions within the slot. An incomplete passenger tree or an entity that cannot be saved blocks installation. A failure found during preflight returns `D_Refuse` (30) with the region path, coordinates and reason. Normal startup samples the world and can miss an incompatible slot beyond its budget.
+
+Pig and cow registry keys `variant` and `sound_variant` survive the round trip as NBT. This does not establish client appearance or sound parity. Experience orbs use the general entity record for both reads and writes, including value, count, age and health. The legacy offline `--world` importer uses a different path. The current checks do not establish coverage for every vanilla entity, every custom component or cross-chunk UUID conflicts.
+
 When `--forceUpgrade` is explicitly passed for a Tier C world, `include/tuff/world/storage/world_upgrader.hpp` (`WorldUpgrader`) executes four ordered stages:
 1. Create and verify a full backup under `<backups>/<level>_<yyyyMMdd-HHmmss>` (default `../backups`, matching `makeWorldBackup`).
 2. Copy-on-write migrate legacy directories (`playerdata -> players/data`, `stats -> players/stats`, `advancements -> players/advancements`, `<root>/{region,entities,poi} -> dimensions/minecraft/overworld/...`, `DIM-1 -> dimensions/minecraft/the_nether`, `DIM1 -> dimensions/minecraft/the_end`, and legacy `level.dat` weather/border tags into SavedData) using temporary staging + atomic `rename`.

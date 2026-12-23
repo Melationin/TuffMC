@@ -76,6 +76,7 @@ struct WorldCompatReport {
   std::optional<std::int32_t> chunkDvMin;
   std::optional<std::int32_t> chunkDvMax;
   std::size_t sampledChunks = 0;
+  std::size_t sampledEntityChunks = 0;
   std::size_t totalRegionFiles = 0;
   std::size_t corruptChunks = 0;
 

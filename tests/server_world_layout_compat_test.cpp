@@ -12,6 +12,7 @@
 #include "tuff/world/levelgen/generator_factory.hpp"
 #include "tuff/world/scores/boss_bar.hpp"
 #include "tuff/world/storage/world_compat.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/storage/world_layout.hpp"
 #include "tuff/world/storage/world_upgrader.hpp"
 
@@ -290,6 +291,41 @@ void testWorldCompatReportGates(const std::filesystem::path &scratch) {
   badAssets.errorMessage = "missing loot26_1";
 
   // 1. Tier A (A_ReadWrite, exit 0)
+  {
+    const auto dir = scratch / "compat_entities";
+    require(ensureWorldDirectory(dir, 4242), "create entity test world");
+    const auto layout = WorldLayout::detect(dir);
+    auto root = entity_codec::emptyEntityRoot(0, 0);
+    auto cart = nbt::Tag::makeCompound();
+    cart.put("id", nbt::Tag::makeString("minecraft:minecart"));
+    cart.put("UUID", nbt::Tag::makeIntArray({1, 2, 3, 4}));
+    cart.put("Pos", nbt::Tag::makeList(6, {nbt::Tag::makeDouble(1),
+        nbt::Tag::makeDouble(64), nbt::Tag::makeDouble(1)}));
+    auto child = cart;
+    child.put("id", nbt::Tag::makeString("minecraft:pig"));
+    child.put("UUID", nbt::Tag::makeIntArray({5, 6, 7, 8}));
+    child.put("variant", nbt::Tag::makeString("minecraft:temperate"));
+    child.put("sound_variant", nbt::Tag::makeString("minecraft:classic"));
+    for (bool bad : {false, true}) {
+      if (bad)
+        child.put("unmodeled_test_key", nbt::Tag::makeString("retain me"));
+      cart.put("Passengers", nbt::Tag::makeList(10, {child}));
+      root.value.put("Entities", nbt::Tag::makeList(10, {cart}));
+      const auto bytes = nbt::writeRoot(root);
+      const auto path = layout.entitiesDir("minecraft:overworld");
+      require(region::writeChunkNbt(path, 0, 0, bytes, 100).wrote, "write entities");
+      for (bool full : {false, true}) {
+        auto rep = assessWorld(layout, &goodAssets, AccessIntent::CheckOnly, full);
+        require(rep.sampledEntityChunks == 1, "entity-only region was not checked");
+        require(rep.tier == (bad ? CompatTier::D_Refuse : CompatTier::A_ReadWrite),
+                "entity preflight: " + rep.formatText());
+        if (bad)
+          require(rep.formatText().find("unmodeled_test_key") != std::string::npos,
+                  "report the rejected passenger field");
+        require(region::readChunkNbt(path, 0, 0).nbt == bytes, "preflight wrote data");
+      }
+    }
+  }
   const auto dirA = scratch / "compat_A";
   require(ensureWorldDirectory(dirA, 4242), "ensureWorldDirectory dirA");
   writeRegionChunk(WorldLayout(dirA).regionDir("minecraft:overworld"), 0, 0,

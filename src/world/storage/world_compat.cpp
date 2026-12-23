@@ -5,6 +5,9 @@
 #include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/chunk/region.hpp"
 #include "tuff/world/level/dimension.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/entity/entity_base.hpp"
+#include "tuff/world/level/world.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,6 +20,9 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
+#include <memory>
+#include <span>
 #include <set>
 #include <sstream>
 
@@ -163,12 +169,51 @@ std::uint32_t be32(const std::uint8_t *p) noexcept {
          static_cast<std::uint32_t>(p[3]);
 }
 
+// Match the two stages used by the chunk worker and installLoaded. A scratch
+// world is needed only for general entities and is never ticked or saved.
+std::string checkStoredEntities(std::span<const std::uint8_t> bytes, int cx,
+                                int cz, std::unique_ptr<World> &scratch) {
+  auto decoded = entity_codec::decodeEntityChunk(bytes);
+  if (decoded.status != entity_codec::DecodeStatus::Ok)
+    return decoded.detail.empty() ? "entity decode failed" : decoded.detail;
+  if (decoded.chunkX != cx || decoded.chunkZ != cz)
+    return "entity chunk Position does not match slot";
+  std::set<entity_codec::EntityUuid> seen;
+  for (const auto &record : decoded.records) {
+    const auto *general =
+        std::get_if<entity_codec::GeneralEntityData>(&record.payload);
+    if (!general) {
+      if (!seen.insert(entity_codec::recordUuid(record)).second)
+        return "duplicate entity UUID";
+      continue;
+    }
+    if (!scratch)
+      scratch = std::make_unique<World>();
+    auto tree = entity_codec::decodeStoredEntity(*scratch, general->tag);
+    if (tree.status != entity_codec::DecodeStatus::Ok || !tree.entity)
+      return general->tag.get("id")->asString() + ": " + tree.detail;
+    for (const auto &node : tree.entities) {
+      if (node->uuid == entity_codec::EntityUuid{} ||
+          !seen.insert(node->uuid).second)
+        return "duplicate or zero entity UUID in " + node->typeName();
+    }
+  }
+  return {};
+}
+
+enum class RegionKind { Terrain, Entities };
+
 void scanRegionDirectory(const std::filesystem::path &regDir,
                          bool fullScan,
                          DimensionCompatInfo &dimInfo,
                          WorldCompatReport &report,
                          bool &needsUpgrade,
-                         bool &mustRefuse) {
+                         bool &mustRefuse,
+                         RegionKind kind = RegionKind::Terrain) {
+  const bool entities = kind == RegionKind::Entities;
+  std::unique_ptr<World> scratch;
+  std::size_t entityChunks = 0;
+  auto &sampled = entities ? entityChunks : dimInfo.sampledChunks;
   std::error_code ec;
   if (!std::filesystem::is_directory(regDir, ec) || ec)
     return;
@@ -196,15 +241,17 @@ void scanRegionDirectory(const std::filesystem::path &regDir,
     return a.rz < b.rz;
   });
 
-  dimInfo.regionFiles += mcas.size();
-  report.totalRegionFiles += mcas.size();
+  if (!entities) {
+    dimInfo.regionFiles += mcas.size();
+    report.totalRegionFiles += mcas.size();
+  }
 
   const std::size_t cap =
       fullScan ? std::numeric_limits<std::size_t>::max()
                : kDefaultSampleChunksPerDimension;
 
   for (const auto &mca : mcas) {
-    if (dimInfo.sampledChunks >= cap)
+    if (sampled >= cap)
       break;
     std::ifstream in(mca.path, std::ios::binary);
     if (!in) {
@@ -232,7 +279,7 @@ void scanRegionDirectory(const std::filesystem::path &regDir,
     in.close();
 
     for (std::size_t slot = 0; slot < 1024; ++slot) {
-      if (dimInfo.sampledChunks >= cap)
+      if (sampled >= cap)
         break;
       const std::uint32_t loc = be32(locations.data() + slot * 4);
       if (loc == 0)
@@ -253,6 +300,25 @@ void scanRegionDirectory(const std::filesystem::path &regDir,
                                  ") in " + mca.path.generic_string() + ": " +
                                  rr.detail);
         report.evidencePaths.push_back(mca.path.generic_string());
+        continue;
+      }
+
+      if (entities) {
+        ++sampled;
+        ++report.sampledEntityChunks;
+        std::string error;
+        try {
+          error = checkStoredEntities(rr.nbt, cx, cz, scratch);
+        } catch (const std::exception &ex) {
+          error = ex.what();
+        }
+        if (!error.empty()) {
+          mustRefuse = true;
+          report.reasons.push_back("cannot load entity chunk (" +
+                                   std::to_string(cx) + "," + std::to_string(cz) +
+                                   ") in " + mca.path.generic_string() + ": " + error);
+          report.evidencePaths.push_back(mca.path.generic_string());
+        }
         continue;
       }
 
@@ -553,7 +619,7 @@ std::string WorldCompatReport::formatText() const {
       oss << ".." << *chunkDvMax;
   }
   oss << " | sampled " << sampledChunks << " chunks (" << totalRegionFiles
-      << " regions)";
+      << " regions) | entity chunks checked " << sampledEntityChunks;
   if (usedLevelDatOld)
     oss << " | restored-from-level.dat_old";
   if (!dimensions.empty()) {
@@ -612,6 +678,7 @@ std::string WorldCompatReport::formatJson() const {
     root.putNull("chunk_dv_max");
   }
   root.putInt("sampled_chunks", static_cast<std::int64_t>(sampledChunks));
+  root.putInt("sampled_entity_chunks", static_cast<std::int64_t>(sampledEntityChunks));
   root.putInt("total_region_files",
               static_cast<std::int64_t>(totalRegionFiles));
   root.putInt("corrupt_chunks", static_cast<std::int64_t>(corruptChunks));
@@ -1005,6 +1072,9 @@ WorldCompatReport assessWorld(const WorldLayout &layout,
 
     scanRegionDirectory(layout.regionDir(dimId), fullScan, info, report,
                         needsUpgrade, mustRefuse);
+    // Entities have their own sparse region index and independent sample cap.
+    scanRegionDirectory(layout.entitiesDir(dimId), fullScan, info, report,
+                        needsUpgrade, mustRefuse, RegionKind::Entities);
 
     if (layout.kind() == LayoutKind::LegacyPre4772 ||
         layout.kind() == LayoutKind::Mixed) {
