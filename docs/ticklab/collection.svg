@@ -26,37 +26,37 @@
 <path d="M840.0 70 V335" stroke="#dfe6ed"/>
 <text x="20" y="103" font-size="14" fill="#526379" font-weight="600" text-anchor="start">F1</text>
 <text x="80" y="103" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">落井与死亡收集</text>
-<rect x="252" y="82" width="25.807" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="94" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">0.307</text>
-<rect x="252" y="101" width="215.571" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="113" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">2.566</text>
+<rect x="252" y="82" width="30.904" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="94" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">0.368</text>
+<rect x="252" y="101" width="239.440" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="113" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">2.850</text>
 <text x="20" y="155" font-size="14" fill="#526379" font-weight="600" text-anchor="start">F3</text>
 <text x="80" y="155" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">混合物品</text>
 <path d="M20 124 H920" stroke="#eef1f5"/>
-<rect x="252" y="134" width="24.856" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="146" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">0.296</text>
-<rect x="252" y="153" width="97.926" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="165" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">1.166</text>
+<rect x="252" y="134" width="25.110" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="146" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">0.299</text>
+<rect x="252" y="153" width="59.057" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="165" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">0.703</text>
 <text x="20" y="207" font-size="14" fill="#526379" font-weight="600" text-anchor="start">F4</text>
 <text x="80" y="207" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">锁定后释放</text>
 <path d="M20 176 H920" stroke="#eef1f5"/>
-<rect x="252" y="186" width="128.838" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="198" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">1.534</text>
-<rect x="252" y="205" width="236.315" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="217" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">2.813</text>
+<rect x="252" y="186" width="134.483" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="198" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">1.601</text>
+<rect x="252" y="205" width="277.047" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="217" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">3.298</text>
 <text x="20" y="259" font-size="14" fill="#526379" font-weight="600" text-anchor="start">F5</text>
 <text x="80" y="259" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">持续过载</text>
 <path d="M20 228 H920" stroke="#eef1f5"/>
-<rect x="252" y="238" width="168.237" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="250" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">2.003</text>
-<rect x="252" y="257" width="332.061" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="269" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">3.953</text>
+<rect x="252" y="238" width="165.069" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="250" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">1.965</text>
+<rect x="252" y="257" width="345.894" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="269" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">4.118</text>
 <text x="20" y="311" font-size="14" fill="#526379" font-weight="600" text-anchor="start">E5</text>
 <text x="80" y="311" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">锁定漏斗物品合并</text>
 <path d="M20 280 H920" stroke="#eef1f5"/>
-<rect x="252" y="290" width="297.440" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="302" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">3.541</text>
-<rect x="252" y="309" width="538.547" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="321" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">6.411</text>
+<rect x="252" y="290" width="305.943" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="302" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">3.642</text>
+<rect x="252" y="309" width="523.220" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="321" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">6.229</text>
 </g>
 </svg>

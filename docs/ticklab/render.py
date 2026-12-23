@@ -6,7 +6,7 @@ from xml.sax.saxutils import escape
 
 ROOT = Path(__file__).resolve().parent
 CHARTS = [
-    ("redstone", "红石与活塞", 6, 6, "R0 R1 R2 R3 R3s R4 R4s R6"),
+    ("redstone", "红石与活塞", 7, 7, "R0 R1 R2 R3 R3s R4 R4s R6"),
     ("devices", "发射器与投掷器", 8, 4, "D1 D1s D2 D2s D3 D3s D4 D4s D4c D4cs D5 D5s"),
     ("collection", "掉落与收集", 7, 7, "F1 F3 F4 F5 E5"),
     ("entities", "实体与乘载", 9, 6, "E1 E2 E2T0 E2T4 E3"),

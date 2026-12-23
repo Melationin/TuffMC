@@ -20,16 +20,16 @@
 <path d="M840.0 70 V179" stroke="#dfe6ed"/>
 <text x="20" y="103" font-size="14" fill="#526379" font-weight="600" text-anchor="start">idle</text>
 <text x="80" y="103" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">空载</text>
-<rect x="252" y="82" width="25.240" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="94" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">0.014</text>
-<rect x="252" y="101" width="84.130" height="13" rx="2" fill="#5059bf"/>
+<rect x="252" y="82" width="12.307" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="94" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">0.007</text>
+<rect x="252" y="101" width="85.175" height="13" rx="2" fill="#5059bf"/>
 <text x="918" y="113" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">0.046</text>
 <text x="20" y="155" font-size="14" fill="#526379" font-weight="600" text-anchor="start">E4</text>
 <text x="80" y="155" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">空漏斗</text>
 <path d="M20 124 H920" stroke="#eef1f5"/>
-<rect x="252" y="134" width="536.384" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="146" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">0.292</text>
-<rect x="252" y="153" width="259.442" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="165" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">0.141</text>
+<rect x="252" y="134" width="521.128" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="146" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">0.284</text>
+<rect x="252" y="153" width="204.142" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="165" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">0.111</text>
 </g>
 </svg>
