@@ -1583,3 +1583,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 
 - `a7cc628` 重写 README.md，按离线运行、嵌入开发、性能测试和可选服务端组织。重绘 .github/assets/tuff-logo.svg，新增 tick-trace.svg。示例依据 src/main.cpp 的内置场景和 benchmarks/creeper_cramming_benchmark.cpp 的计时逻辑，不涉及游戏行为修改。
 - WSL2 Release 验证关闭服务端目标仍可构建离线工具和推挤基准。8 刻输出 9 帧，第 2 刻通电，第 4 刻回缩，第 6 刻复位。512 实体预热 100 刻、采样 256 刻，结束时仍有 512 只。完整回归 197/197，独立模拟 24/24，内核 14/14。离线导入完整区块样本成功，遇到半生成区块可能在筛选前失败，已注明。使用现有构建目录及本地资源，未重新提取 JAR 或进行跨端性能比较。
+
+### 2026-12-23 · TUFF 入门指南与 TickLab 对比
+
+- `89ef291` 精简 README.md，更新 docs/README.md，在 docs/guide.md 说明模拟器目标、世界与共享逻辑的分工、运行方式和限制。依据 CMakeLists.txt、src/main.cpp、include/tuff/simulation/ 和独立世界测试。仅改文档和绘图工具。
+- docs/benchmark.md 与 docs/ticklab/ 摘录 TickLab-4-load 和 TickLab-3000 中 TUFF 26.1 1259d70 与 Fabric 26.3 + Lithium 0.26.3 的记录。核对可执行文件哈希、首尾及分段标记、有效窗口、世吞计数，排除 Fabric D4 物品检查失败的一轮。复算 74 个均值，六张 SVG 重绘一致，Markdown 本地链接和锚点检查通过。
+- WSL2 GCC Release 构建 tuff_cli、tuff_server，离线 8 刻共 9 帧，隔离目录验证 --init-settings，完整 CTest 197/197。未重跑跨端性能或真实原版差分。图表使用历史单轮数据，无逐刻分布或世吞推进距离验证。
