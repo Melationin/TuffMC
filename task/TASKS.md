@@ -1571,3 +1571,10 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 新增 `include/tuff/simulation/{entity_body,entity_base_tick,entity_riding}.hpp`。共享运动状态、环境状态更新、一次性移除、双向骑乘关系、玩家优先、逆序弹出、下车冷却和换乘后的座位定位。使用父链检查间接乘客和成环。轻量宿主可使用稳定地址，销毁前须解除关系。完整实体使用弱引用，拒绝没有共享所有者的端点，避免留下无效座位。
 - `include/tuff/world/entity/entity_base.hpp` 和 `src/world/entity/entity_base.cpp` 接入三组件。原生 Entity 仍依赖完整世界处理方块、特殊载具、事件、拴绳、安全下车、网络、存档等。搜索加速和空间索引由宿主负责，未给固定网格增加乘客玩法。见 `docs/simulation.md`。
 - `CMakeLists.txt` 注册 `tests/standalone_entity_riding_test.cpp`，扩展 `tests/entity_core_tests.cpp`。覆盖多层环、强制挂接、乘客转移、冷却、弱引用失效、嵌套弹出、移除重入、环境状态和座位偏移。WSL2 GCC 13 Release -O1，完整 CTest 197/197，独立模拟 24/24，移除两种世界实现和原生实体基类后内核 14/14。三个头单独语法编译通过，独立骑乘测试不链接项目库，-O3 严格警告及 ASan/UBSan 构建通过。未做真实 Java 服务端差分或本轮性能对比。
+
+### 2026-12-23 · 原版实体区块、预检与生电产出
+
+- `2e792ff` 对照 26.1 Entity、EntityType、Cow、Pig 与 ExperienceOrb。更新 entity_codec、entity_codec_general、mob、world_entities、experience_orb 及 chunk_manager/residency_persistence。保留猪牛变体键，经验球支持读写、快照和卸载。区块安装遇到不完整乘客树时拒绝部分结果，命令路径仍允许跳过无效子树。覆盖 tests/entity_codec_tests.cpp。
+- `87d6f2d` 更新 world_compat、docs/storage.md、tests/server_world_layout_compat_test.cpp。地形和实体区域各自采样，--full 扫描全部槽位，复用实际区块及实体树解码。仅检查同一实体区块的 UUID 冲突。未知乘客字段测试的普通和全量预检均为 D_Refuse，34 个文件内容保持不变。
+- `878bac7` 对照 Creeper.killedEntity、LivingEntity.die、Animal.finalizeSpawnChildFromBreeding 与嗅探兽、青蛙、海龟繁殖流程，更新 monster、living_entity、ageable_mob、sniffer、tadpole_and_nautilus、docs/entities.md、tests/{loot,overworld_mobs_o2}_tests.cpp。高压苦力怕复用 charged_creeper/root 战利品表，繁殖按 mob_drops 生成单个 1–7 经验球。玩家统计与进度未补。
+- WSL2 GCC 13 Release，专项 4/4、完整 CTest 197/197。使用官方 26.1 server.jar 和 Tuff --nogui 分别运行独立 TickLab 副本。原版 → Tuff → 原版保留矿车猪乘客、3 头牛、经验球、头颅、箱子 3 颗钻石及红石灯熄灭结果。Tuff 农场直接测试得到骷髅头和繁殖经验，所有最终 Tuff 测试均正常关服且 unsaved=0。未覆盖所有实体类型、客户端变体显示、长期多人存档或离线 --world 导入。
