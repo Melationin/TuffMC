@@ -538,7 +538,8 @@ bool tryTakeFromStorage(World &world, HopperBlockEntity &destHopper,
 }
 
 // 对应 HopperBlockEntity.getEntityContainer：在目标格收集存活容器实体后随机抽选一个。
-ContainerEntity *pickRandomContainerEntityAt(World &world, Pos pos) {
+ContainerEntity *pickRandomContainerEntityAt(World &world, Pos pos,
+                                             HopperBlockEntity *hopper = nullptr) {
   const Aabb box{static_cast<double>(pos.x), static_cast<double>(pos.y),
                  static_cast<double>(pos.z), pos.x + 1.0, pos.y + 1.0,
                  pos.z + 1.0};
@@ -551,6 +552,8 @@ ContainerEntity *pickRandomContainerEntityAt(World &world, Pos pos) {
   }
   if (candidates.empty())
     return nullptr;
+  if (hopper && candidates.size() > 1)
+    hopper->retryEntitySelection = true;
   return candidates[static_cast<std::size_t>(
       world.random.nextInt(static_cast<int>(candidates.size())))];
 }
@@ -631,49 +634,6 @@ bool hasBlockContainerAt(World &world, Pos pos) {
   if (world.containerEntity(pos) != nullptr)
     return true;
   return resolveStorageContainer(world, pos).valid();
-}
-
-bool hasContainerEntityAt(World &world, Pos pos) {
-  if (world.entities.empty())
-    return false;
-  const Aabb box{static_cast<double>(pos.x), static_cast<double>(pos.y),
-                 static_cast<double>(pos.z), pos.x + 1.0, pos.y + 1.0,
-                 pos.z + 1.0};
-  bool found = false;
-  world.forEachEntityInFlags(
-      box,
-      static_cast<std::uint8_t>(EntitySectionFlag::Minecart) |
-          static_cast<std::uint8_t>(EntitySectionFlag::HardCollider),
-      [&](Entity &entity) -> bool {
-        if (entity.isRemoved() || !entity.isAlive())
-          return true;
-        if (dynamic_cast<ContainerEntity *>(&entity) != nullptr) {
-          found = true;
-          return false;
-        }
-        return true;
-      });
-  return found;
-}
-
-bool hopperHasNearbyEntityContainer(World &world, Pos pos,
-                                    const BlockState &state,
-                                    const HopperBlockEntity &hopper) {
-  if (world.entities.empty())
-    return false;
-  const Pos abovePos = pos.relative(Direction::Up);
-  if (!hopper.isInventoryFull() && !hasBlockContainerAt(world, abovePos) &&
-      hasContainerEntityAt(world, abovePos)) {
-    return true;
-  }
-  const Direction facing =
-      directionFromString(state.getView("facing", "down"));
-  const Pos destPos = pos.relative(facing);
-  if (!hopper.isEmpty() && !hasBlockContainerAt(world, destPos) &&
-      hasContainerEntityAt(world, destPos)) {
-    return true;
-  }
-  return false;
 }
 
 Aabb shulkerProgressDeltaAabb(float size, Direction direction,
@@ -830,7 +790,7 @@ bool tryEjectIntoExtraTargetsWorld(World &world, Pos /*pos*/,
     return false;
   }
   if (ContainerEntity *containerEntity =
-          pickRandomContainerEntityAt(world, targetPos)) {
+          pickRandomContainerEntityAt(world, targetPos, &self)) {
     if (containerEntity->isContainerFull())
       return false;
     for (int slot = 0; slot < self.containerSize(); ++slot) {
@@ -860,7 +820,7 @@ std::optional<bool> trySuckFromExtraTargetsWorld(World &world,
   }
 
   if (ContainerEntity *containerEntity =
-          pickRandomContainerEntityAt(world, abovePos)) {
+          pickRandomContainerEntityAt(world, abovePos, &self)) {
     if (containerEntity->isContainerEmpty())
       return false;
     ResolvedContainerView destView;
@@ -1315,29 +1275,52 @@ Aabb ShulkerBoxBlockEntity::getBoundingBox(
                                   Vec3{0.5, 0.0, 0.5});
 }
 
+void wakeHoppersForContainer(World &world, const Aabb &bounds,
+                             const Aabb *previous) {
+  // Reuse the exact input/output positions registered by attachSleepWatchers.
+  // An entity can overlap a cell before its centre crosses the block boundary.
+  const auto &byPos = world.blockEntityTickers().hopperBlockWatchersByPos_;
+  if (byPos.empty())
+    return;
+  std::vector<std::shared_ptr<HopperBlockEntity>> pending;
+  auto visit = [&](const Aabb &box, const Aabb *other) {
+    for (int x = static_cast<int>(std::floor(box.minX)); x < box.maxX; ++x)
+      for (int y = static_cast<int>(std::floor(box.minY)); y < box.maxY; ++y)
+        for (int z = static_cast<int>(std::floor(box.minZ)); z < box.maxZ; ++z) {
+          const Pos pos{x, y, z};
+          if (other && other->intersects(pos))
+            continue;
+          auto it = byPos.find(pos);
+          if (it == byPos.end() || hasBlockContainerAt(world, pos))
+            continue;
+          for (const auto &weak : it->second) {
+            auto hopper = weak.lock();
+            if (!hopper || hopper->removed)
+              continue;
+            if ((pos == hopper->pos.relative(Direction::Up) &&
+                 !hopper->isInventoryFull()) ||
+                (pos == hopper->pos.relative(hopper->facing) &&
+                 !hopper->isEmpty()))
+              pending.push_back(std::move(hopper));
+          }
+        }
+  };
+  visit(bounds, previous);
+  if (previous)
+    visit(*previous, &bounds);
+  // wake() unregisters the hopper from all lists, including the one visited.
+  for (auto &hopper : pending)
+    hopper->wake(world);
+}
+
 void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
                              std::int64_t now) {
   auto &stats = world.diagnostics().containerTickStats;
   if (slot.removed || !slot.entity || slot.entity->removed)
     return;
   if (slot.sleepMode == ContainerSleepMode::SleepIndefinite) {
-    bool wakeForEntityContainer = false;
-    if (slot.entity->type == BlockEntityType::Hopper &&
-        world.isLoaded(slot.pos)) {
-      const BlockState state = world.getBlock(slot.pos);
-      if (state.is(Blocks::HOPPER) &&
-          state.getView("enabled", "true") == "true") {
-        const auto *hopper =
-            static_cast<const HopperBlockEntity *>(slot.entity.get());
-        wakeForEntityContainer =
-            hopperHasNearbyEntityContainer(world, slot.pos, state, *hopper);
-      }
-    }
-    if (!wakeForEntityContainer) {
-      ++stats.sleepingSkippedTicks;
-      return;
-    }
-    static_cast<HopperBlockEntity *>(slot.entity.get())->wake(world);
+    ++stats.sleepingSkippedTicks;
+    return;
   }
   if (slot.sleepMode == ContainerSleepMode::SleepUntil) {
     if (now < slot.wakeGameTime) {
@@ -1393,6 +1376,7 @@ void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
   if (!hopper)
     return;
   ++stats.activeTicks;
+  hopper->retryEntitySelection = false;
   const int prevCooldown = hopper->cooldownTime;
   const sim::HopperTickStatus tickStatus =
       sim::hopperPushItemsTickT<World, sim::ContainerWorldTraits<World>>(
@@ -1401,9 +1385,7 @@ void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
     ++stats.cachedNoOpTransfers;
     const bool enabled = state.getView("enabled", "true") == "true";
     if (slot.sleepMode == ContainerSleepMode::Active &&
-        !hopper->isOnCooldown() &&
-        (!enabled ||
-         !hopperHasNearbyEntityContainer(world, pos, state, *hopper))) {
+        !hopper->isOnCooldown() && !hopper->retryEntitySelection) {
       attachSleepWatchers(world, pos, hopper, enabled);
       hopper->sleepIndefinite(world);
     }

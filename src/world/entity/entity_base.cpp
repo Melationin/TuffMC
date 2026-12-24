@@ -349,7 +349,13 @@ bool Entity::ignoreExplosion(World &) const { return false; }
 Aabb Entity::boundingBox() const {
   return dimensions_.makeBoundingBox(position);
 }
+void Entity::notifyContainerInventoryChanged() {
+  if (levelCallback_ && isContainerVehicle_)
+    levelCallback_->onContainerChanged(*this);
+}
 void Entity::syncSectionBoundingBox() {
+  if (isContainerVehicle_ && levelCallback_)
+    levelCallback_->onContainerMove(*this, entitySection);
   if (sectionBucket_)
     sim::refreshEntityPosition(*sectionBucket_, entitySectionIndex, *this);
 }
@@ -361,6 +367,8 @@ void Entity::setPos(double x, double y, double z) {
   position = {x, y, z};
   if (sectionBucket_ != nullptr) {
     const std::uint64_t newKey = entitySectionKey(position);
+    if (isContainerVehicle_ && levelCallback_)
+      levelCallback_->onContainerMove(*this, newKey);
     if (newKey == entitySection) {
       sim::refreshEntityPosition(*sectionBucket_, entitySectionIndex, *this);
     } else if (levelCallback_ != nullptr) {

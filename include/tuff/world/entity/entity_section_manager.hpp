@@ -100,6 +100,8 @@ public:
   void syncEntityPushState(Entity &entity) noexcept;
   void syncEntityHardCollider(Entity &entity) noexcept;
   void onPlayerMoved(Entity &entity) noexcept;
+  void onContainerMove(const Entity &entity, std::uint64_t newSectionKey);
+  void onContainerChanged(const Entity &entity);
 
   bool consumePendingSweep() noexcept {
     const bool pending = pendingEntitySweep_;
@@ -109,7 +111,8 @@ public:
 
 private:
   void decrementChunkEntityCount(std::uint64_t chunkKey) noexcept;
-  void syncChunkEntitiesTicking(int chunkX, int chunkZ, bool shouldTick);
+  void syncChunkEntitiesTicking(int chunkX, int chunkZ, bool shouldTick,
+                                bool accessibilityChanged);
 
   World *world_ = nullptr;
   EntitySectionStorage storage_;

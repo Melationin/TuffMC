@@ -851,8 +851,6 @@ public:
   void setChunkVisibility(int chunkX, int chunkZ,
                           EntitySectionVisibility visibility) {
     chunkVisibility_[entityColumnKey(chunkX, chunkZ)] = visibility;
-    if (sections_.empty())
-      return;
     if (outOfRangeYCount_ == 0u) {
       const auto colIt = columnYMask_.find(entityColumnKey(chunkX, chunkZ));
       if (colIt == columnYMask_.end())
@@ -882,8 +880,6 @@ public:
   bool clearChunkVisibility(int chunkX, int chunkZ) {
     if (chunkVisibility_.erase(entityColumnKey(chunkX, chunkZ)) == 0u)
       return false;
-    if (sections_.empty())
-      return true;
     if (outOfRangeYCount_ == 0u) {
       const auto colIt = columnYMask_.find(entityColumnKey(chunkX, chunkZ));
       if (colIt != columnYMask_.end()) {
@@ -997,7 +993,7 @@ public:
   template <class F>
   void forEachSectionInChunkRange(int minX, int maxX, int minZ, int maxZ,
                                   F &&visit) const {
-    if (sections_.empty() || maxX < minX || maxZ < minZ)
+    if (maxX < minX || maxZ < minZ)
       return;
     IterationGuard guard(*this);
     const std::int64_t dx = static_cast<std::int64_t>(maxX) - minX + 1;
@@ -1091,8 +1087,6 @@ private:
   template <class Self, class F>
   static void forEachAccessibleNonEmptySectionImpl(Self &self, const Aabb &box,
                                                    F &&visit) {
-    if (self.sections_.empty())
-      return;
     IterationGuard guard(self);
     const int xMin = blockToSection(box.minX - 2.0);
     const int yMin = blockToSection(box.minY - 4.0);
@@ -1168,8 +1162,6 @@ private:
   static void forEachAccessibleNonEmptySectionSlowImpl(Self &self,
                                                        const Aabb &box,
                                                        F &&visit) {
-    if (self.sections_.empty())
-      return;
     IterationGuard guard(self);
     const int xMin = blockToSection(box.minX - 2.0);
     const int yMin = blockToSection(box.minY - 4.0);

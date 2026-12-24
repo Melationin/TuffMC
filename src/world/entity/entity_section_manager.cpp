@@ -3,6 +3,8 @@
 #include "tuff/world/level/world_observers.hpp"
 
 #include "tuff/world/entity/entity_base.hpp"
+#include "tuff/world/entity/vehicle/vehicle.hpp"
+#include "tuff/world/block/entity/containers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -107,8 +109,8 @@ bool EntitySectionManager::isChunkTickingForList(int chunkX,
   return storage_.isChunkTicking(chunkX, chunkZ);
 }
 
-void EntitySectionManager::syncChunkEntitiesTicking(int chunkX, int chunkZ,
-                                                    bool shouldTick) {
+void EntitySectionManager::syncChunkEntitiesTicking(
+    int chunkX, int chunkZ, bool shouldTick, bool accessibilityChanged) {
   storage_.forEachSectionInChunkRange(
       chunkX, chunkX, chunkZ, chunkZ, [&](const EntitySectionBucket &bucket) {
         for (Entity *entity : bucket.entities) {
@@ -119,6 +121,8 @@ void EntitySectionManager::syncChunkEntitiesTicking(int chunkX, int chunkZ,
           // of chunk section visibility.
           if (entity->isPlayer())
             continue;
+          if (accessibilityChanged && world_ && entity->isContainerVehicle_)
+            wakeHoppersForContainer(*world_, entity->boundingBox());
           if (shouldTick) {
             if (!tickList_.contains(entity->id))
               tickList_.add(entity);
@@ -131,15 +135,17 @@ void EntitySectionManager::syncChunkEntitiesTicking(int chunkX, int chunkZ,
 
 void EntitySectionManager::updateChunkVisibility(
     int chunkX, int chunkZ, EntitySectionVisibility visibility) {
+  const bool wasAccessible = isEntitySectionAccessible(chunkVisibility(chunkX, chunkZ));
   storage_.setChunkVisibility(chunkX, chunkZ, visibility);
   syncChunkEntitiesTicking(chunkX, chunkZ,
-                           visibility == EntitySectionVisibility::Ticking);
+                           visibility == EntitySectionVisibility::Ticking,
+                           wasAccessible != isEntitySectionAccessible(visibility));
 }
 
 void EntitySectionManager::clearChunkVisibility(int chunkX, int chunkZ) {
-  if (storage_.clearChunkVisibility(chunkX, chunkZ)) {
-    syncChunkEntitiesTicking(chunkX, chunkZ, true);
-  }
+  const bool wasAccessible = isEntitySectionAccessible(chunkVisibility(chunkX, chunkZ));
+  if (storage_.clearChunkVisibility(chunkX, chunkZ))
+    syncChunkEntitiesTicking(chunkX, chunkZ, true, !wasAccessible);
 }
 
 bool EntitySectionManager::registerEntity(Entity &entity) {
@@ -160,6 +166,10 @@ bool EntitySectionManager::registerEntity(Entity &entity) {
   const int chunkZ = sectionKeyZ(sectionKey);
   storage_.addEntity(entity, sectionKey);
   entity.levelCallback_ = this;
+  entity.isContainerVehicle_ =
+      entity.isVehicleEntity() && dynamic_cast<ContainerEntity *>(&entity);
+  if (entity.isContainerVehicle_)
+    onContainerChanged(entity);
   if (!entity.isPlayer()) {
     ++entityCountsByChunk_[entityColumnKey(chunkX, chunkZ)];
   }
@@ -172,6 +182,37 @@ bool EntitySectionManager::registerEntity(Entity &entity) {
     tickList_.remove(entity.id);
   }
   return true;
+}
+
+void EntitySectionManager::onContainerChanged(const Entity &entity) {
+  if (world_ && entity.sectionBucket_ && entity.sectionBucket_->isAccessible())
+    wakeHoppersForContainer(*world_, entity.boundingBox());
+}
+
+// Called before overwriting the indexed box, even for a move inside a section.
+// Only cells gained or lost by the box can change a hopper's candidate set.
+void EntitySectionManager::onContainerMove(const Entity &entity,
+                                            std::uint64_t newKey) {
+  const auto *bucket = entity.sectionBucket_;
+  const auto index = entity.entitySectionIndex;
+  if (!world_ || !bucket || index >= bucket->entities.size() ||
+      bucket->entities[index] != &entity)
+    return;
+  const Aabb &before = bucket->boxes[index];
+  const Aabb after = entity.boundingBox();
+  if (before.minX == after.minX && before.minY == after.minY &&
+      before.minZ == after.minZ && before.maxX == after.maxX &&
+      before.maxY == after.maxY && before.maxZ == after.maxZ)
+    return;
+  const bool wasVisible = bucket->isAccessible();
+  const bool visible = newKey == entity.entitySection
+      ? wasVisible
+      : isEntitySectionAccessible(chunkVisibility(sectionKeyX(newKey),
+                                                  sectionKeyZ(newKey)));
+  if (visible)
+    wakeHoppersForContainer(*world_, after, wasVisible ? &before : nullptr);
+  else if (wasVisible)
+    wakeHoppersForContainer(*world_, before);
 }
 
 void EntitySectionManager::onEntityMove(Entity &entity,
@@ -208,6 +249,8 @@ void EntitySectionManager::onEntityMove(Entity &entity,
 }
 
 void EntitySectionManager::onEntityRemove(Entity &entity) {
+  if (entity.isContainerVehicle_)
+    onContainerChanged(entity);
   if (entity.sectionBucket_ != nullptr) {
     const std::uint64_t oldSectionKey = entity.entitySection;
     storage_.removeFromBucket(entity, oldSectionKey, entity.sectionBucket_);
@@ -229,6 +272,8 @@ void EntitySectionManager::onEntityRemove(Entity &entity) {
 }
 
 void EntitySectionManager::detachEntity(Entity &entity) {
+  if (entity.isContainerVehicle_)
+    onContainerChanged(entity);
   entity.levelCallback_ = nullptr;
   if (entity.sectionBucket_ != nullptr) {
     const std::uint64_t oldSectionKey = entity.entitySection;
@@ -244,6 +289,8 @@ void EntitySectionManager::detachEntity(Entity &entity) {
 
 void EntitySectionManager::updateEntity(Entity &entity) {
   const std::uint64_t key = entitySectionKey(entity.position);
+  if (entity.isContainerVehicle_)
+    onContainerMove(entity, key);
   if (key == entity.entitySection && entity.sectionBucket_ != nullptr &&
       sim::refreshEntityPosition(*entity.sectionBucket_,
                                  entity.entitySectionIndex, entity)) {

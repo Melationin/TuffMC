@@ -11,6 +11,8 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
+#include "tuff/world/entity/vehicle/boat.hpp"
 #include "tuff/world/entity/vehicle/minecart.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/chunk/litematic.hpp"
@@ -348,6 +350,107 @@ void testHopperTransferLockChainAndComposter() {
   w.removeBlock({30, 65, 30}, false);
   tickN(w, 15);
   assert(itemHop->getItem(1).id() == "minecraft:glass");
+}
+
+void testHopperContainerEvents() {
+  // Isolate block-entity dispatch from vehicle physics. A cart's edge can
+  // enter the input cell while the cart centre stays in the same block.
+  const Pos pos{10, 64, 10};
+  auto prepare = [&](World &w) {
+    setupPlatform(w);
+    w.setBlock(pos, Blocks::HOPPER.defaultState().with("facing", "down"), 3);
+    tickN(w, 5);
+    return hopperEntityAt(w, pos);
+  };
+  {
+    World w;
+    auto hopper = prepare(w);
+    const auto &stats = w.diagnostics().containerTickStats;
+    const auto wakes = stats.wakeups;
+    auto cart = std::make_shared<MinecartChest>(w, Vec3{11.8, 65.1, 10.5});
+    w.addEntity(cart);
+    assert(stats.wakeups == wakes);
+    cart->setPos(11.25, 65.1, 10.5);
+    assert(stats.wakeups == wakes + 1);
+    tickContainerBlockEntities(w);
+    const auto active = stats.activeTicks;
+    cart->setPos(11.2, 65.1, 10.5);
+    tickContainerBlockEntities(w);
+    assert(stats.activeTicks == active && stats.wakeups == wakes + 1);
+    cart->setContainerItem(0, itemStack(Items::DIAMOND, 1));
+    assert(stats.wakeups == wakes + 2);
+    tickContainerBlockEntities(w);
+    assert(hopper->getItem(0).is(Items::DIAMOND) && cart->isContainerEmpty());
+  }
+  {
+    World w;
+    auto hopper = prepare(w);
+    // Removing an item from a stationary, previously full output cart must
+    // wake the hopper even when neither bounding box nor visibility changes.
+    auto cart = std::make_shared<MinecartChest>(w, Vec3{10.5, 63.1, 10.5});
+    for (int i = 0; i < cart->containerSize(); ++i)
+      cart->setContainerItem(i, itemStack(Items::IRON_INGOT, 64));
+    w.addEntity(cart);
+    hopper->setItem(0, itemStack(Items::IRON_INGOT, 1));
+    hopper->setChanged(w);
+    tickContainerBlockEntities(w);
+    const auto &stats = w.diagnostics().containerTickStats;
+    const auto active = stats.activeTicks;
+    tickContainerBlockEntities(w);
+    assert(stats.activeTicks == active && !hopper->isEmpty());
+    const auto wakes = stats.wakeups;
+    auto removed = cart->removeContainerItem(0, 1);
+    assert(removed.count == 1 && stats.wakeups == wakes + 1);
+    tickContainerBlockEntities(w);
+    assert(hopper->isEmpty() && cart->getContainerItem(0).count == 64);
+  }
+  {
+    World w;
+    auto hopper = prepare(w);
+    // An empty vehicle masks loose items until it leaves the input.
+    auto boat = std::make_shared<ChestBoat>(w, Vec3{10.5, 65.1, 10.5});
+    w.addEntity(boat);
+    w.spawnItemAt({10.5, 65.2, 10.5}, "diamond");
+    tickContainerBlockEntities(w);
+    assert(hopper->isEmpty());
+    const auto wakes = w.diagnostics().containerTickStats.wakeups;
+    boat->discard();
+    assert(w.diagnostics().containerTickStats.wakeups == wakes + 1);
+    tickContainerBlockEntities(w);
+    assert(hopper->getItem(0).is(Items::DIAMOND));
+  }
+  {
+    World w;
+    auto hopper = prepare(w);
+    auto &manager = w.entitySectionManager();
+    manager.updateChunkVisibility(0, 0, EntitySectionVisibility::Hidden);
+    auto boat = std::make_shared<ChestBoat>(w, Vec3{10.5, 65.1, 10.5});
+    boat->setContainerItem(0, itemStack(Items::IRON_INGOT, 1));
+    w.addEntity(boat);
+    tickContainerBlockEntities(w);
+    assert(hopper->isEmpty());
+    manager.updateChunkVisibility(0, 0, EntitySectionVisibility::Tracked);
+    tickContainerBlockEntities(w);
+    assert(hopper->getItem(0).is(Items::IRON_INGOT));
+  }
+  {
+    World w;
+    auto hopper = prepare(w);
+    auto first = std::make_shared<MinecartChest>(w, Vec3{10.5, 65.1, 10.5});
+    auto second = std::make_shared<MinecartChest>(w, Vec3{10.5, 65.1, 10.5});
+    w.addEntity(first);
+    w.addEntity(second);
+    const auto &stats = w.diagnostics().containerTickStats;
+    const auto active = stats.activeTicks;
+    tickContainerBlockEntities(w);
+    tickContainerBlockEntities(w);
+    // A failed random choice must not freeze the choice of container.
+    assert(stats.activeTicks == active + 2);
+    second->discard();
+    tickContainerBlockEntities(w);
+    tickContainerBlockEntities(w);
+    assert(stats.activeTicks == active + 3 && hopper->isEmpty());
+  }
 }
 
 void testLithiumSleepingTickerAndWakeups() {
@@ -1631,9 +1734,18 @@ void testS3CP0ContainerAndDispenserParityFixes() {
     w.setBlock(pullHopPos, Blocks::HOPPER.defaultState().with("facing", "down"),
                3);
     tickN(w, 5); // settle into SleepIndefinite
-    auto cartAbove = std::make_shared<MinecartChest>(w, Vec3{10.5, 65.1, 10.5});
+    // An unrelated container in another section must not wake the hopper.
+    auto cartAbove = std::make_shared<MinecartChest>(w, Vec3{40.5, 64, 40.5});
     cartAbove->setContainerItem(0, itemStack(Items::DIAMOND, 2));
+    const auto &stats = w.diagnostics().containerTickStats;
+    const auto active = stats.activeTicks;
+    const auto wakes = stats.wakeups;
     w.addEntity(cartAbove);
+    tickN(w, 5);
+    assert(stats.activeTicks == active && stats.wakeups == wakes);
+    assert(cartAbove->getContainerItem(0).count == 2);
+    cartAbove->setPos(Vec3{10.5, 65.1, 10.5});
+    assert(stats.wakeups == wakes + 1);
     tickN(w, 3);
     auto pullHop = hopperEntityAt(w, pullHopPos);
     assert(pullHop && pullHop->getItem(0).is(Items::DIAMOND) &&
@@ -2732,6 +2844,7 @@ int main() {
   testDispenserAndDropper();
   testHopperTransferLockChainAndComposter();
   testLithiumSleepingTickerAndWakeups();
+  testHopperContainerEvents();
   testStorageNbtImport();
   testUnifiedBlockEntitySkeleton();
   testDispenserRegistryAndBehaviors();

@@ -724,8 +724,10 @@ const ItemStack &ChestBoat::getContainerItem(int slot) const {
 }
 
 void ChestBoat::setContainerItem(int slot, ItemStack stack) {
-  if (slot >= 0 && slot < 27)
+  if (slot >= 0 && slot < 27) {
     items_[static_cast<std::size_t>(slot)] = std::move(stack);
+    notifyContainerInventoryChanged();
+  }
 }
 
 ItemStack ChestBoat::removeContainerItem(int slot, int count) {
@@ -740,10 +742,13 @@ ItemStack ChestBoat::removeContainerItem(int slot, int count) {
   s.count -= take;
   if (s.count <= 0)
     s = {};
+  notifyContainerInventoryChanged();
   return out;
 }
 
-void ChestBoat::setContainerChanged(World &) {}
+void ChestBoat::setContainerChanged(World &) {
+  notifyContainerInventoryChanged();
+}
 
 void ChestBoat::onDestroyDrop(World &world) {
   AbstractBoat::onDestroyDrop(world);

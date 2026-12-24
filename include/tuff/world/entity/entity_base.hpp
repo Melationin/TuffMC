@@ -401,6 +401,7 @@ public:
   bool blocksBuilding = false;
   bool hurtMarked = false;
   bool isPlayer_ = false;
+  bool isContainerVehicle_ = false;
   int portalCooldown = 0;
   double moveDist = 0.0;
   double flyDist = 0.0;
@@ -804,6 +805,7 @@ protected:
   void syncSectionPushable() noexcept;
   void syncSectionPushState() noexcept;
   void syncSectionHardCollider() noexcept;
+  void notifyContainerInventoryChanged();
 
 private:
   friend struct WorldEntitySpatialTraits;

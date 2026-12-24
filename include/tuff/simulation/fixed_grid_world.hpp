@@ -1001,16 +1001,12 @@ public:
   }
 
   [[nodiscard]] std::vector<GridEntity *> entitiesIn(const Aabb &box) {
-    if (activeEntities_.empty())
-      return {};
     return sim::entitiesIn(entitySpatial_, box,
                            [](const GridEntity &e) { return !e.removed; });
   }
 
   template <class Fn>
   void forEachItemEntityInAabb(const Aabb &box, Fn &&fn) {
-    if (activeEntities_.empty())
-      return;
     sim::visitEntitiesInFlags(
         entitySpatial_, box, static_cast<std::uint8_t>(EntitySectionFlag::Item),
         [&](GridEntity &e) {
@@ -2009,9 +2005,6 @@ private:
   }
 
   void tickGridEntities() {
-    if (activeEntities_.empty()) {
-      return;
-    }
     bool anyRemoved = false;
     hasRemovedEntities_ = false;
     activeEntities_.forEach([&](GridEntity &entity) {

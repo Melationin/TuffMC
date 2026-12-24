@@ -240,6 +240,8 @@ struct HopperBlockEntity final
     return t == BlockEntityType::Hopper;
   }
 
+  // Several overlapping inventories require another random choice next tick.
+  bool retryEntitySelection = false;
   int cooldownTime = -1;
   std::int64_t tickedGameTime = 0;
   Direction facing = Direction::Down;
@@ -434,6 +436,10 @@ struct ResolvedContainerView {
   std::vector<Pos> positions() const;
 };
 struct ContainerTickerSlot;
+// Bounds entering/leaving a block can change which inventory a hopper sees.
+// For an inventory change or registration only the current bounds are needed.
+void wakeHoppersForContainer(World &world, const Aabb &bounds,
+                             const Aabb *previous = nullptr);
 void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
                              std::int64_t now);
 ResolvedContainerView resolveContainerView(World &world, Pos pos,

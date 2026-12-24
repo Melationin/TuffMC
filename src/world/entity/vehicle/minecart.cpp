@@ -904,8 +904,10 @@ const ItemStack &AbstractMinecartContainer::getContainerItem(int slot) const {
 }
 
 void AbstractMinecartContainer::setContainerItem(int slot, ItemStack stack) {
-  if (slot >= 0 && slot < static_cast<int>(items_.size()))
+  if (slot >= 0 && slot < static_cast<int>(items_.size())) {
     items_[static_cast<std::size_t>(slot)] = std::move(stack);
+    notifyContainerInventoryChanged();
+  }
 }
 
 ItemStack AbstractMinecartContainer::removeContainerItem(int slot, int count) {
@@ -920,10 +922,13 @@ ItemStack AbstractMinecartContainer::removeContainerItem(int slot, int count) {
   s.count -= take;
   if (s.count <= 0)
     s = {};
+  notifyContainerInventoryChanged();
   return out;
 }
 
-void AbstractMinecartContainer::setContainerChanged(World &) {}
+void AbstractMinecartContainer::setContainerChanged(World &) {
+  notifyContainerInventoryChanged();
+}
 
 bool AbstractMinecartContainer::hasPendingLootTable() const {
   if (!extraNbt || !extraNbt->isCompound())
