@@ -275,7 +275,7 @@ template <> struct ContainerWorldTraits<World> {
   }
   static void wakeHopper(World &world, Pos pos) {
     if (auto h = hopperAt(world, pos))
-      h->wakeFromWatcher(world);
+      h->wake(world);
   }
   static void wakeHopperHandle(World &world, HopperHandle &h) {
     h.wake(world);

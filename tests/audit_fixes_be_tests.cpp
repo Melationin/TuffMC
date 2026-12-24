@@ -622,12 +622,17 @@ void testHopperPowerRetainsSleepLinks() {
   tickN(w, 10);
   checkLinks();
 
-  // Power updates cannot cancel a transfer's one-tick cooldown skip.
+  // Inventory notifications preserve the one-tick skip. A block state
+  // refresh reactivates the existing ticker just like a normal rebind.
   hopper->sleepOnlyCurrentTick(w);
-  w.setBlock(power, Blocks::REDSTONE_BLOCK.defaultState(), 3);
-  w.removeBlock(power, false);
+  chest->setChanged(w);
   assert(tickers.containerTickerSlots.at(pos)->sleepMode ==
          ContainerSleepMode::SleepUntil);
+  w.setBlock(pos, w.getBlock(pos).with("enabled", "false"), 2);
+  assert(tickers.containerTickerSlots.at(pos)->sleepMode ==
+         ContainerSleepMode::Active);
+  w.setBlock(pos, w.getBlock(pos).with("enabled", "true"), 2);
+  checkLinks();
   tickN(w, 3);
 
   // An upstream hopper watching this position also keeps its output links.

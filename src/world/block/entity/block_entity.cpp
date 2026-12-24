@@ -671,8 +671,12 @@ void hopperOnBlockStateUpdated(World &world, Pos pos, const BlockState &state,
       const auto &slots = world.blockEntityTickers().containerTickerSlots;
       auto it = slots.find(pos);
       if (it != slots.end() && it->second && !it->second->removed &&
-          it->second->entity.get() == h)
+          it->second->entity.get() == h) {
+        // Match registerContainerTicker's explicit block-state refresh,
+        // including when a transfer was scheduled to skip the current tick.
+        it->second->sleepMode = ContainerSleepMode::Active;
         return;
+      }
     }
     h->facing = facing;
     world.registerContainerTicker(
