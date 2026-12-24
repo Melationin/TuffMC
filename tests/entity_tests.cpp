@@ -650,6 +650,42 @@ void minecartFluidTiming() {
           "next tick uses the cached water speed cap and drag");
 }
 
+void hopperVehicleInsertionOrder() {
+  World world;
+  world.loadChunk(0, 0);
+  MinecartHopper cart(world, Vec3{4.5, 64.0625, 4.5});
+  auto nuggets = [](int n) { return itemStack("minecraft:gold_nugget", n); };
+
+  // The filter releases one filler slot at a time, back to front. Each
+  // incoming nugget belongs in the newly opened slot, not in a later stack.
+  for (int i = 0; i < 5; ++i)
+    cart.setContainerItem(i, itemStack("minecraft:netherite_sword", 1));
+  for (int i = 4; i >= 0; --i) {
+    cart.setContainerItem(i, {});
+    require(cart.addItemToContainer(world, nuggets(1)).empty(),
+            "newly released slot accepts a nugget");
+    for (int k = i; k < 5; ++k)
+      require(cart.getContainerItem(k).is(Items::GOLD_NUGGET) &&
+                  cart.getContainerItem(k).count == 1,
+              "a later matching stack must not bypass an empty slot");
+  }
+  auto flesh = cart.addItemToContainer(world, itemStack("minecraft:rotten_flesh", 64));
+  require(flesh.count == 64, "five seeded slots reject rotten flesh");
+  cart.setContainerItem(0, nuggets(63));
+  cart.setContainerItem(1, {});
+  require(cart.addItemToContainer(world, nuggets(4)).empty() &&
+              cart.getContainerItem(0).count == 64 &&
+              cart.getContainerItem(1).count == 3 &&
+              cart.getContainerItem(2).count == 1,
+          "merge the first stack then insert the rest into the next empty slot");
+  for (int i = 1; i < 5; ++i)
+    cart.setContainerItem(i, nuggets(64));
+  cart.setContainerItem(3, nuggets(62));
+  require(cart.addItemToContainer(world, nuggets(5)).count == 3 &&
+              cart.getContainerItem(3).count == 64,
+          "a partial transfer returns only the unplaced items");
+}
+
 void minecartIntakeAndCargo() {
   World world;
   world.loadChunk(0, 0);
@@ -2161,6 +2197,7 @@ int main() {
     sandPistonCompletion();
     minecartFall();
     minecartFluidTiming();
+    hopperVehicleInsertionOrder();
     minecartIntakeAndCargo();
     minecartCauldronTiming();
     railMovement();

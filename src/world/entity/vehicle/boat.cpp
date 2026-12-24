@@ -106,29 +106,30 @@ ItemStack ContainerEntity::addItemToContainer(World &world, ItemStack stack) {
     return stack;
   const int size = containerSize();
   const int maxStack = std::max(1, stack.maxStackSize());
+  // HopperBlockEntity.addItem and Lithium HopperHelper visit each slot
+  // once. An earlier empty slot takes precedence over a later matching stack.
   for (int i = 0; i < size && stack.count > 0; ++i) {
     const ItemStack &cur = getContainerItem(i);
-    if (!cur.empty() && cur.isSameItemSameComponents(stack)) {
-      const int slotLimit = std::max(1, std::min(maxStack, cur.maxStackSize()));
-      if (cur.count < slotLimit) {
-        const int move = std::min(stack.count, slotLimit - cur.count);
-        ItemStack updated = cur;
-        updated.count += move;
-        setContainerItem(i, std::move(updated));
-        stack.count -= move;
-      }
-    }
-  }
-  for (int i = 0; i < size && stack.count > 0; ++i) {
-    if (getContainerItem(i).empty()) {
+    if (cur.empty()) {
       const int move = std::min(stack.count, maxStack);
       ItemStack placed = stack;
       placed.count = move;
       setContainerItem(i, std::move(placed));
       stack.count -= move;
+    } else {
+      if (!cur.isSameItemSameComponents(stack))
+        continue;
+      const int space = std::min(maxStack, cur.maxStackSize()) - cur.count;
+      if (space <= 0)
+        continue;
+      const int move = std::min(stack.count, space);
+      ItemStack updated = cur;
+      updated.count += move;
+      setContainerItem(i, std::move(updated));
+      stack.count -= move;
     }
+    setContainerChanged(world);
   }
-  setContainerChanged(world);
   return stack;
 }
 
