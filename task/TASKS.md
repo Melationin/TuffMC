@@ -1628,3 +1628,10 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - `54ca8f8` 更新 docs/benchmark.md、docs/ticklab 的七份 SVG、samples.csv、w1-counts.csv 和 F1 分段与轮次数据。以事件唤醒实现 `69beb74`、26.1 HopperBlockEntity.java 源码对照及 TickLab 场景调度和校验函数为依据。未修改引擎、原存档或 Release。
 - 同机 WSL2 将 TUFF 32 个常规场景每项复测五轮，E4c 使用同一二进制的独立五轮。Fabric 26.1 + Lithium 沿用同条件记录，连续世吞采用网站 w3a-fab.log。核对实际运行文件 SHA-256、游戏时间、工作量和 340 行计时记录。新版 TUFF 的独立 1,000 刻、连续 3,000 刻世吞分别通过 15 和 39 项计数核验，F1 独立诊断重跑并复核。原始日志及重算程序见 TickLab-69beb74.zip。
 - Release 增量构建完成，完整 CTest 197/197 通过。离线重算五份 CSV 逐字节一致。未重新运行 Fabric 和 Horizon，未测逐刻尾延迟、世吞推进距离或完整地形等价性。
+
+## 2026-12-25 漏斗长期监听与猪人塔复测
+
+- `2a43c73` 根据 `69beb74` 的 attachSleepWatchers、唤醒与方块实体生命周期及猪人塔 perf 采样，修改 containers.hpp / .cpp、block_entity_tickers.hpp、block_updates.cpp 和 block_entity.cpp。普通唤醒、搬运与当前刻跳过均保留订阅。区段广播后暂停重复派发，有漏斗再次休眠时恢复。监听位置的方块状态变化、依赖容器替换、ticker 重绑和移除卸载会解绑。容器反向弱引用改由漏斗持有。未改区段范围、随机选择和刻顺序。同步 docs/hash-tables.md。
+- tests/audit_fixes_be_tests.cpp 增加共享区段反复唤醒、活动中拆除、单刻跳过、实际转运、转向和同位置重装容器检查。WSL2、i9-13980HX、GCC 13.3 Release -O3 jemalloc，完整构建通过，CTest 197/197。测试用独立副本，核对实际进程哈希。
+- 依次为旧 TUFF、新 TUFF、Fabric 26.1 + Lithium 0.24.7。每端每项同进程五轮，取第 4、5 轮窗口均值。抢夺 III 猪人塔每刻 180 只，8,640 个漏斗，48 刻后计时 96 刻，44.961 / 32.642 / 55.216 MSPT。E4c 停靠 512 辆空箱子矿车，160 刻后计时 640 刻，0.653 / 0.635 / 1.204 MSPT。
+- 连续 1,200 刻每端一轮，跳过 48 刻，旧版沿用同机同参数记录，44.134 / 31.915 / 54.172 MSPT。各端均击杀 216,000 只，排空后三种物品合计 875,097 件，计时结束时散落物实体数和中间库存有差异。复核脚本为部分 Fabric 裁剪区块补齐扇区末尾空白，逐块核对坐标并复算物品数。单独 perf 采样主线程漏斗与容器栈占比 43.82% → 22.64%。原始数据、补丁、校验程序见 TickLab-Hopper.zip。控制台时间含日志延迟，未验证引擎内部逐刻延迟、跨维或原版逐刻等价性。未推送或发布。
