@@ -14,6 +14,7 @@
 #include "tuff/world/entity/entity_data.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <optional>
@@ -160,6 +161,10 @@ public:
                 std::span<const ItemStack> slots,
                 const World *world = nullptr) const;
 
+  // 26.1 CrafterBlock uses a separate ten-entry lookup cache.
+  std::optional<CraftingRecipeMatch>
+  matchCrafter(std::span<const ItemStack> slots, const World &world) const;
+
   const CookingRecipe *matchCooking(RecipeKind kind,
                                     const ItemStack &input) const;
   float cookingRecipeExperience(std::string_view recipeId) const;
@@ -203,6 +208,11 @@ public:
   const Diagnostics &diagnostics() const noexcept { return diagnostics_; }
 
 private:
+  std::optional<CraftingRecipeMatch>
+  matchCraftingImpl(int gridWidth, int gridHeight,
+                    std::span<const ItemStack> slots, const World *world,
+                    bool forCrafter) const;
+  std::uint64_t craftingRevision_ = 0;
   std::vector<CraftingRecipe> craftingRecipes_;
   std::vector<CookingRecipe> cookingRecipes_;
   std::vector<StonecutterRecipe> stonecutterRecipes_;

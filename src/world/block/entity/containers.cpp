@@ -3342,8 +3342,7 @@ std::optional<ItemStack> tryHostCustomDispenseWorld(
 std::optional<sim::SimCraftingMatch>
 matchCrafterRecipeWorld(World &world, Pos /*pos*/,
                         CrafterBlockEntity &crafter) {
-  auto match =
-      defaultRecipeRegistry().matchCrafting(3, 3, crafter.items, &world);
+  auto match = world.recipes().matchCrafter(crafter.items, world);
   if (!match || match->result.empty())
     return std::nullopt;
   sim::SimCraftingMatch out;

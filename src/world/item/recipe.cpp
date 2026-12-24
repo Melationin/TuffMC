@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
@@ -27,6 +28,66 @@ const nbt::Tag &itemPrototypeData();
 }
 
 namespace {
+
+// Copies with the same immutable recipe list can share a revision. Every
+// mutation (including failed reloads) invalidates it, even at a reused address.
+std::uint64_t nextCraftingRevision() {
+  static std::atomic<std::uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+// RecipeCache.java: match the cropped grid, including internal holes. The key
+// owns immutable components. Counts are ignored, never copied into the result.
+struct CrafterCache {
+  struct Entry {
+    std::array<ItemStack, 9> slots{};
+    int width = 0, height = 0;
+    std::size_t candidate = 0;
+  };
+  std::array<Entry, 10> entries{};
+  std::array<unsigned, 10> order{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+  std::size_t used = 0;
+  std::uint64_t revision = 0;
+
+  Entry *lookup(std::uint64_t current, int width, int height,
+                std::span<const ItemStack> grid) {
+    if (revision != current) {
+      for (std::size_t i = 0; i < used; ++i)
+        entries[order[i]] = {};
+      used = 0;
+      revision = current;
+    }
+    for (std::size_t i = 0; i < used; ++i) {
+      auto &entry = entries[order[i]];
+      if (entry.width != width || entry.height != height ||
+          !std::equal(grid.begin(), grid.end(), entry.slots.begin(),
+                      [](const ItemStack &a, const ItemStack &b) {
+                        return a.isSameItemSameComponents(b);
+                      }))
+        continue;
+      std::rotate(order.begin(), order.begin() + i, order.begin() + i + 1);
+      return &entry;
+    }
+    return nullptr;
+  }
+
+  void remember(int width, int height, std::span<const ItemStack> grid,
+                std::size_t candidate) {
+    used = std::min(entries.size(), used + 1);
+    std::rotate(order.begin(), order.begin() + used - 1, order.begin() + used);
+    auto &entry = entries[order.front()];
+    entry = {};
+    entry.width = width;
+    entry.height = height;
+    entry.candidate = candidate;
+    for (std::size_t i = 0; i < grid.size(); ++i) {
+      if (!grid[i].empty()) {
+        entry.slots[i] = grid[i];
+        entry.slots[i].count = 1;
+      }
+    }
+  }
+};
 
 constexpr std::size_t kMaxShapelessIngredients = 9;
 
@@ -1012,7 +1073,6 @@ std::optional<ItemStack>
 tryMatchMapExtending(const CraftingRecipe &rec, int gridWidth, int gridHeight,
                      int ingCount, std::span<const ItemStack> slots,
                      const World *world) {
-  // TODO: Pass the world through the core crafter's recipe lookup.
   if (!world || gridWidth != 3 || gridHeight != 3 || ingCount != 9)
     return std::nullopt;
   const ItemStack &center = slots[4];
@@ -1118,6 +1178,7 @@ bool RecipeIngredient::matches(const ItemStack &stack) const {
 bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
                                     std::string_view jsonText,
                                     std::string &outError) {
+  craftingRevision_ = nextCraftingRevision();
   outError.clear();
   ++diagnostics_.filesScanned;
   std::string jsonErr;
@@ -1656,6 +1717,7 @@ bool RecipeRegistry::loadSingleJson(std::string_view recipeId,
 }
 
 bool RecipeRegistry::load(const std::filesystem::path &dir) {
+  craftingRevision_ = nextCraftingRevision();
   craftingRecipes_.clear();
   cookingRecipes_.clear();
   stonecutterRecipes_.clear();
@@ -1695,6 +1757,19 @@ std::optional<CraftingRecipeMatch>
 RecipeRegistry::matchCrafting(int gridWidth, int gridHeight,
                               std::span<const ItemStack> slots,
                               const World *world) const {
+  return matchCraftingImpl(gridWidth, gridHeight, slots, world, false);
+}
+
+std::optional<CraftingRecipeMatch>
+RecipeRegistry::matchCrafter(std::span<const ItemStack> slots,
+                             const World &world) const {
+  return matchCraftingImpl(3, 3, slots, &world, true);
+}
+
+std::optional<CraftingRecipeMatch>
+RecipeRegistry::matchCraftingImpl(int gridWidth, int gridHeight,
+                                 std::span<const ItemStack> slots,
+                                 const World *world, bool forCrafter) const {
   if (gridWidth <= 0 || gridHeight <= 0 || gridWidth > 3 || gridHeight > 3)
     return std::nullopt;
   const auto gridSize = static_cast<std::size_t>(gridWidth * gridHeight);
@@ -1727,11 +1802,39 @@ RecipeRegistry::matchCrafting(int gridWidth, int gridHeight,
   const int ingCount = static_cast<int>(nonEmpty.size());
   const std::span<const ItemStack> activeSlots = slots.first(gridSize);
 
-  for (const CraftingRecipe &rec : craftingRecipes_) {
-    const auto match = [&rec](ItemStack result)
+  // Only cache the selected recipe index (size means no ordinary match).
+  // Reassemble from live stacks. The repair fallback below always checks the
+  // original counts, including after a negative lookup.
+  CrafterCache *cache = nullptr;
+  std::array<ItemStack, 9> cropped{};
+  std::span<const ItemStack> key;
+  const auto end = craftingRecipes_.size();
+  std::size_t first = 0, last = end;
+  if (forCrafter && end != 0) {
+    static thread_local CrafterCache local;
+    if (subW == gridWidth) {
+      key = activeSlots.subspan(minY * gridWidth, subW * subH);
+    } else {
+      for (int y = 0; y < subH; ++y)
+        std::copy_n(activeSlots.begin() + (minY + y) * gridWidth + minX,
+                    subW, cropped.begin() + y * subW);
+      key = std::span<const ItemStack>(cropped).first(subW * subH);
+    }
+    if (auto *hit = local.lookup(craftingRevision_, subW, subH, key)) {
+      first = hit->candidate;
+      last = std::min(first + 1, end);
+    } else {
+      cache = &local;
+    }
+  }
+  for (std::size_t index = first; index < last; ++index) {
+    const CraftingRecipe &rec = craftingRecipes_[index];
+    const auto match = [&](ItemStack result)
         -> std::optional<CraftingRecipeMatch> {
       if (!isValidRecipeResult(result))
         return std::nullopt;
+      if (cache)
+        cache->remember(subW, subH, key, index);
       return CraftingRecipeMatch{rec.id, std::move(result), false, rec.kind};
     };
     switch (rec.kind) {
@@ -1854,6 +1957,10 @@ RecipeRegistry::matchCrafting(int gridWidth, int gridHeight,
         return match(std::move(*out));
       break;
     case RecipeKind::CraftingSpecialMapExtending:
+      // World map data can change both the match and the precedence of a
+      // later recipe. Bypass positive and negative entries for such grids.
+      if (cache && ingCount == 9 && rec.imbueSource.matches(slots[4]))
+        cache = nullptr;
       if (auto out = tryMatchMapExtending(rec, gridWidth, gridHeight, ingCount,
                                          activeSlots, world)) {
         return match(std::move(*out));
@@ -1868,6 +1975,8 @@ RecipeRegistry::matchCrafting(int gridWidth, int gridHeight,
     }
   }
 
+  if (cache)
+    cache->remember(subW, subH, key, end);
   if (hasRepairItemRecipe_) {
     if (auto repaired = tryRepairItem(nonEmpty);
         repaired && isValidRecipeResult(*repaired)) {

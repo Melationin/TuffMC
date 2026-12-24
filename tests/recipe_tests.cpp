@@ -215,6 +215,60 @@ void testCraftingGridAndShapelessBounds() {
   assert(!reg.matchCrafting(1, 4, grid));
 }
 
+void testCrafterCache() {
+  World world;
+  const auto &vanilla = defaultRecipeRegistry();
+  std::array<ItemStack, 9> grid{};
+  assert(!vanilla.matchCrafter(grid, world));
+  grid[0] = grid[1] = itemStack("oak_planks");
+  for (int i = 0; i < 2; ++i) {
+    const auto plate = vanilla.matchCrafter(grid, world);
+    assert(plate && plate->result.is("oak_pressure_plate"));
+    grid.fill({});
+    grid[7] = grid[8] = itemStack("oak_planks", 24);
+  }
+  // Same items in a vertical grid, then a grid with an internal hole.
+  grid[7] = {};
+  grid[5] = grid[8];
+  assert(vanilla.matchCrafter(grid, world)->result.is("stick"));
+  grid[5] = {};
+  grid[2] = grid[8];
+  assert(!vanilla.matchCrafter(grid, world));
+  assert(!vanilla.matchCrafter(grid, world));
+
+  // A cached negative result must not survive appending or reloading recipes.
+  auto reg = std::make_shared<RecipeRegistry>();
+  std::string err;
+  assert(reg->loadSingleJson("test:first",
+      R"({"type":"minecraft:crafting_shapeless","result":"minecraft:dirt","ingredients":["minecraft:stick"]})", err));
+  grid.fill({});
+  grid[0] = itemStack("bedrock", 3);
+  assert(!reg->matchCrafter(grid, world));
+  assert(!reg->matchCrafter(grid, world));
+  assert(reg->loadSingleJson("test:bedrock",
+      R"({"type":"minecraft:crafting_shapeless","result":"minecraft:diamond","ingredients":["minecraft:bedrock"]})", err));
+  assert(reg->matchCrafter(grid, world)->result.is("diamond"));
+  assert(!vanilla.matchCrafter(grid, world));
+
+  // Exercise the block entry point across registry changes, not just lookup.
+  world.loadChunk(0, 0);
+  const Pos p{4, 64, 4};
+  world.setBlock(p, Blocks::CRAFTER.defaultState(), 3);
+  auto crafter = crafterEntityAt(world, p);
+  assert(crafter);
+  crafter->setItem(0, grid[0]);
+  Random random(42);
+  world.setRecipes(reg);
+  crafterTick(world, p, world.getBlock(p), random);
+  assert(crafter->getItem(0).count == 2);
+  world.setRecipes(nullptr);
+  crafterTick(world, p, world.getBlock(p), random);
+  assert(crafter->getItem(0).count == 2);
+  assert(reg->matchCrafter(grid, world));
+  assert(reg->load(discoverDefaultRecipeDirectory()));
+  assert(!reg->matchCrafter(grid, world));
+}
+
 void testCraftingRepairCustomDurability() {
   const RecipeRegistry &reg = defaultRecipeRegistry();
   ItemComponentData first;
@@ -232,6 +286,13 @@ second.set<ComponentId::Damage>(1'900'000'000);
   assert(match->result.components->get<ComponentId::MaxDamage>() && *match->result.components->get<ComponentId::MaxDamage>() == 2'000'000'000);
   assert(match->result.damageValue() == 1'700'000'000);
   assert(!match->result.isUnbreakable());
+  World world;
+  std::array<ItemStack, 9> repair{grid[0], grid[1]};
+  assert(reg.matchCrafter(repair, world)->repairSpecial);
+  repair[0].count = 2;
+  assert(!reg.matchCrafter(repair, world));
+  repair[0].count = 1;
+  assert(reg.matchCrafter(repair, world)->repairSpecial);
 
   for (std::string_view component : {"minecraft:max_damage", "minecraft:damage"}) {
     ItemComponentData removed = second;
@@ -866,6 +927,7 @@ assert(m->result.components->getExtra("minecraft:banner_patterns")->asList().siz
 
 void testEffectiveDyeComponents() {
   const auto &reg = defaultRecipeRegistry();
+  World world;
   ItemComponentData overrideDye;
   overrideDye.setExtra("minecraft:dye", nbt::Tag::makeString("blue"));
   ItemComponentData removedDye;
@@ -887,7 +949,14 @@ const auto &colors = input == "gunpowder" ? data.get<ComponentId::FireworkExplos
 : data.get<ComponentId::FireworkExplosion>()->fadeColors;
       assert(colors.size() == 1 && colors.front() == 2437522);
     }
+    std::array<ItemStack, 9> cached{grid[0], grid[1]};
+    auto result = reg.matchCrafter(cached, world);
+    assert(result && result->result == dyed->result);
     grid[1] = withItemComponents(itemStack("red_dye"), removedDye);
+    cached[1] = grid[1];
+    assert(!reg.matchCrafter(cached, world));
+    cached[1] = withItemComponents(itemStack("red_dye"), overrideDye);
+    assert(reg.matchCrafter(cached, world)->result == dyed->result);
     assert(!reg.matchCrafting(2, 1, grid));
   }
 }
@@ -985,6 +1054,7 @@ const auto &fw = *m->result.components->get<ComponentId::Fireworks>();
     assert(!reg.matchCrafting(3, 3, mapGrid));
     assert(!reg.matchCrafting(3, 3, mapGrid, &world));
 
+    assert(!reg.matchCrafter(mapGrid, world));
     MapItemSavedData data;
     data.scale = 4;
     world.setMapData(17, data);
@@ -1000,6 +1070,10 @@ const auto &fw = *m->result.components->get<ComponentId::Fireworks>();
     data.locked = true;
     data.decorations = {{26, 0, 0, 0, std::nullopt}};
     world.setMapData(17, data);
+    assert(reg.matchCrafter(mapGrid, world));
+    World other;
+    assert(!reg.matchCrafter(mapGrid, other));
+    assert(reg.matchCrafter(mapGrid, world));
     auto m = reg.matchCrafting(3, 3, mapGrid, &world);
     assert(m && m->kind == RecipeKind::CraftingSpecialMapExtending);
     assert(m->result.id() == "minecraft:filled_map" && m->result.count == 1);
@@ -1070,6 +1144,7 @@ int main() {
   testCrafting2x2And3x3ShapedShapelessAndMirror();
   testRecipeNumericBounds();
   testCraftingGridAndShapelessBounds();
+  testCrafterCache();
   testCraftingRepairCustomDurability();
   testFurnaceExperiencePayout();
   testFireworkRocketLifetime();
