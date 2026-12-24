@@ -3828,7 +3828,7 @@ void testMinecartEntityStoreLifecycle() {
         loaded = candidate;
     require(loaded && loaded->uuid == minecart.uuid &&
                 loaded->deltaMovement.x == 0.125 && loaded->deltaMovement.y == 0.0 && loaded->deltaMovement.z == 0.0625 &&
-                loaded->flipped && !loaded->firstTick,
+                loaded->flipped && !loaded->isFirstTick(),
             "minecart install restores Motion and persisted flags");
     const Pos rail{position.x * 16 + 4, 0, position.z * 16 + 4};
     require(manager.setBlock(

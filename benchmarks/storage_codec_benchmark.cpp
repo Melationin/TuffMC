@@ -815,7 +815,7 @@ void populateChunkEntities(ChunkFixture &fix, World &world, std::uint64_t seed,
     cart->uuid = makeUuid(6);
     cart->deltaMovement = {0.15, 0.0, 0.05};
     cart->flipped = (chunkIndex % 2) == 0;
-    cart->firstTick = false;
+    cart->restoreFirstTick(false);
     fix.ownedEntities.push_back(cart);
     fix.rootEntityPtrs.push_back(cart.get());
   }

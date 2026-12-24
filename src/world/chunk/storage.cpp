@@ -497,7 +497,7 @@ void importEntity(World &world, const Tag &tag) {
     entity->flipped = boolOr(tag, "FlippedRotation", false);
     // AbstractMinecart reads/writes firstTick directly as HasTicked despite
     // the counterintuitive name. Do not invert it.
-    entity->firstTick = boolOr(tag, "HasTicked", false);
+    entity->restoreFirstTick(boolOr(tag, "HasTicked", false));
     applyRotation(*entity, tag);
     world.addEntity(entity);
     return;

@@ -641,7 +641,7 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
       record.fireTicks = minecart->remainingFireTicks;
       record.fallDistance = minecart->fallDistance;
       record.flipped = minecart->flipped;
-      record.firstTick = minecart->firstTick;
+      record.firstTick = minecart->isFirstTick();
       result.records.emplace_back(std::move(record));
       continue;
     }

@@ -226,6 +226,7 @@ struct GridEntity {
   std::int64_t pistonTime = -1;
   bool removed = false;
   bool firstTick = true;
+  bool touchingWater = false;
   bool onRails = false;
   int tickCount = 0;
   std::optional<Pos> mainSupportingBlockPos;
@@ -442,6 +443,8 @@ struct GridEntity {
       }
     };
     sim::moveEntity(*this, requested, isPiston, Hooks{*this, world});
+    if (isMinecart())
+      applyEffectsFromBlocks(world);
   }
 
   template <class W> void applyEffectsFromBlocks(W &world) {
@@ -501,7 +504,7 @@ struct GridEntity {
   }
 
   template <class W> void comeOffTrack(W &world) {
-    comeOffTrack(world, fluidHeightFor(world, false) > 0.0);
+    comeOffTrack(world, touchingWater);
   }
 
   template <class W> void comeOffTrack(W &world, bool wet) {
@@ -511,21 +514,16 @@ struct GridEntity {
 
   template <class W> void moveAlongTrack(W &world) {
     const Pos pos = currentBlockPosOrRailBelow(world);
-    moveAlongTrack(world, pos, world.getBlock(pos),
-                   fluidHeightFor(world, false) > 0.0);
+    moveAlongTrack(world, pos, world.getBlock(pos), touchingWater);
   }
 
   template <class W>
   void moveAlongTrack(W &world, Pos pos, const BlockState &state, bool wet) {
     minecart_sim::moveAlongTrack(
         world, *this, pos, state, wet, 1.0,
-        [&] {
-          return minecart_sim::oldMaxSpeed(fluidHeightFor(world, false) > 0.0);
-        },
-        [&](Vec3 v) {
-          // The cart may have crossed into or out of water during move().
-          return minecart_sim::naturalSlowdown(
-              v, fluidHeightFor(world, false) > 0.0, false, false);
+        [wet] { return minecart_sim::oldMaxSpeed(wet); },
+        [wet](Vec3 v) {
+          return minecart_sim::naturalSlowdown(v, wet, false, false);
         });
   }
 
@@ -538,7 +536,7 @@ struct GridEntity {
       discard();
       return;
     }
-    auto wet = [&] { return fluidHeightFor(world, false) > 0.0; };
+    auto wet = [&] { return touchingWater; };
     minecart_sim::stepDefault(
         world, *this, wet, [&] { return minecart_sim::oldMaxSpeed(wet()); },
         [&](Vec3 v) {
@@ -552,6 +550,8 @@ struct GridEntity {
           }
         },
         [&] { pushNearbyCarts(world); });
+    if (!removed)
+      updateFluidInteraction(world);
     firstTick = false;
   }
 
@@ -751,7 +751,8 @@ struct GridEntity {
 
   template <class W> void updateFluidInteraction(W &world) {
     const auto fluids = sim::sampleFluids<true>(world, boundingBox());
-    if (fluids[0].height > 0)
+    touchingWater = fluids[0].height > 0;
+    if (touchingWater)
       fallDistance = 0;
     fluids[0].push(deltaMovement, 0.014);
     fluids[1].push(deltaMovement, world.fastLava() ? 0.007 : 0.0023333333333333335);

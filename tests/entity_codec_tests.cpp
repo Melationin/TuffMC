@@ -900,10 +900,10 @@ void testVirtualSaveDataAndEntityFactory() {
     cart->uuid = {103, 1, 1, 1};
     cart->displayOffset = 12;
     cart->flipped = true;
-    cart->firstTick = false;
+    cart->restoreFirstTick(false);
     cart->customDisplayBlock = defaultState("redstone_block");
     auto out = std::dynamic_pointer_cast<Minecart>(roundTrip(*cart));
-    require(out && out->displayOffset == 12 && out->flipped && !out->firstTick &&
+    require(out && out->displayOffset == 12 && out->flipped && !out->isFirstTick() &&
                 out->customDisplayBlock == defaultState("redstone_block"),
             "Minecart virtual save data round-trip");
 

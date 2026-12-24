@@ -587,7 +587,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
             minecart->remainingFireTicks = decoded.fireTicks;
             minecart->fallDistance = decoded.fallDistance;
             minecart->flipped = decoded.flipped;
-            minecart->firstTick = decoded.firstTick;
+            minecart->restoreFirstTick(decoded.firstTick);
             entity = std::move(minecart);
           } else if constexpr (std::is_same_v<
                                    T, entity_codec::GeneralEntityData>) {

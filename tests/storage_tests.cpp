@@ -431,7 +431,7 @@ static void entityNumericImport() {
     World world;
     importWorld(loaded, world);
     auto minecart = dynamic_cast<Minecart *>(world.entities[0].get());
-    assert(minecart && minecart->firstTick == hasTicked);
+    assert(minecart && minecart->isFirstTick() == hasTicked);
   }
   for (double x : {1.0e300, -1.0e300}) {
     auto far = tag;

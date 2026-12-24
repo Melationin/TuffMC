@@ -19,6 +19,10 @@ public:
   explicit Minecart(World &world, Vec3 pos,
                     std::string typeName = "minecraft:minecart");
   void tick(World &world) override;
+  using Entity::move;
+  void move(World &world, MoverType moverType, Vec3 movement) override;
+  using Entity::applyEffectsFromBlocks;
+  void applyEffectsFromBlocks(World &world) override;
   MovementEmission getMovementEmission() const override {
     return MovementEmission::Events;
   }
@@ -54,7 +58,8 @@ public:
 
   bool onRails = false;
   bool flipped = false;
-  bool firstTick = true;
+  bool isFirstTick() const noexcept { return firstTick_; }
+  void restoreFirstTick(bool value) noexcept { firstTick_ = value; }
   double rotationOffset = 0;
   Vec3 pendingRiderInput{};
   std::optional<BlockState> customDisplayBlock;

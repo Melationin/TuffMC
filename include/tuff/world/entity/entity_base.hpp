@@ -623,7 +623,7 @@ public:
   const PortalProcessState &portalProcess() const noexcept {
     return portalProcess_;
   }
-  void move(World &world, MoverType moverType, Vec3 movement);
+  virtual void move(World &world, MoverType moverType, Vec3 movement);
   void move(World &world, Vec3 movement, bool piston = false) {
     move(world, piston ? MoverType::Piston : MoverType::Self, movement);
   }
@@ -639,7 +639,7 @@ public:
   bool updateFluidHeightAndDoFluidPushing(World &world, bool lava);
   bool updateFluidInteraction(World &world);
   void updateSwimming();
-  void applyEffectsFromBlocks(World &world);
+  virtual void applyEffectsFromBlocks(World &world);
   void applyEffectsFromBlocks(World &world, Vec3 from, Vec3 to);
   void applyEffectsFromBlocksForLastMovements(World &world);
   bool isInWater(World &world) const;

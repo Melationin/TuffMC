@@ -2146,14 +2146,14 @@ void testScenario19MinecartMotion() {
       Blocks::POWERED_RAIL.defaultState().with("shape", "east_west");
   check(rail, start, {0.5, 0, 0}, 6, -0.1, 0.48);
   check(rail.with("waterlogged", "true"), start, {0.5, 0, 0}, 6,
-        -0.3, 0.48 * static_cast<double>(0.95f));
-  // The cart starts dry but touches the waterlogged rail after moving.
+        -0.1, 0.48);
+  // Water contact is sampled after movement and affects the following tick.
   check(rail, {-0.6, 6.0625, 0.5}, {0.3, 0, 0}, 5, -0.3,
-        0.3 * 0.96 * static_cast<double>(0.95f), true);
+        0.3 * 0.96, true);
   check(powered, start, {0.2, 0, 0}, 4, -0.4, 0.096);
   check(powered.with("powered", "true"), start, {0.2, 0, 0}, 4,
         -0.3, 0.252);
-  check(Blocks::WATER.defaultState(), start, {0.5, 0, 0}, 1, -0.3, 0.19);
+  check(Blocks::WATER.defaultState(), start, {0.5, 0, 0}, 1, -0.1, 0.38);
 }
 
 void testScenario20ExplosionEntityEffects() {

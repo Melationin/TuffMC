@@ -358,18 +358,18 @@ double Minecart::maxSpeed(World &world) const {
     // Matches NewMinecartBehavior.getMaxSpeed (NewMinecartBehavior.java:480-482)
     // and GameRules.MAX_MINECART_SPEED (default 8, range [1, 1000]).
     const int maxSpeedRule = std::clamp(world.rules.maxMinecartSpeed, 1, 1000);
-    return static_cast<double>(maxSpeedRule) * (isInWater(world) ? 0.5 : 1.0) /
+    return static_cast<double>(maxSpeedRule) * (isInWater() ? 0.5 : 1.0) /
            20.0;
   }
-  return minecart_sim::oldMaxSpeed(isInWater(world));
+  return minecart_sim::oldMaxSpeed(isInWater());
 }
 Vec3 Minecart::naturalSlowdown(World &world, Vec3 movement) {
-  return minecart_sim::naturalSlowdown(movement, isInWater(world), isVehicle(),
+  return minecart_sim::naturalSlowdown(movement, isInWater(), isVehicle(),
                                        world.minecartImprovements);
 }
-void Minecart::applyMinecartGravity(World &world) {
+void Minecart::applyMinecartGravity(World &) {
   if (!isNoGravity())
-    deltaMovement.y -= minecart_sim::gravity(isInWater(world));
+    deltaMovement.y -= minecart_sim::gravity(isInWater());
 }
 void Minecart::tick(World &world) {
   tickHurtDecay();
@@ -381,12 +381,32 @@ void Minecart::tick(World &world) {
     tickOldBehavior(world);
   if (isRemoved())
     return;
-  if (isInLava(world)) {
+  // AbstractMinecart.tick refreshes fluid contact only after movement.
+  // Rail snapping, speed limits and drag all read the previous tick's state.
+  updateFluidInteraction(world);
+  if (isInLava()) {
     igniteForSeconds(15.0f);
     lavaHurt(world);
     fallDistance *= 0.5;
   }
-  firstTick = false;
+  firstTick_ = false;
+}
+
+void Minecart::move(World &world, MoverType moverType, Vec3 movement) {
+  Entity::move(world, moverType, movement);
+  if (!world.minecartImprovements)
+    applyEffectsFromBlocks(world);
+}
+
+void Minecart::applyEffectsFromBlocks(World &world) {
+  if (world.minecartImprovements) {
+    Entity::applyEffectsFromBlocks(world);
+    return;
+  }
+  // AbstractMinecart.move and OldMinecartBehavior.tick each check the
+  // current position. Rail snapping between these checks can change it.
+  Entity::applyEffectsFromBlocks(world, position, position);
+  movementThisTick_.clear();
 }
 
 void Minecart::makeStepAlongTrack(World &world, Pos pos, RailShape shape,
@@ -641,7 +661,7 @@ double Minecart::stepAlongTrackNew(World &world, Pos pos, RailShape shape,
 void Minecart::tickNewBehavior(World &world) {
   const Pos initPos = currentBlockPosOrRailBelow(world);
   const BlockState initState = world.getBlock(initPos);
-  if (firstTick) {
+  if (firstTick_) {
     onRails = isRailBlock(initState);
     adjustToRails(world, initPos, initState);
   }
@@ -681,7 +701,7 @@ void Minecart::tickNewBehavior(World &world) {
       if (!iter.hasGainedSlopeSpeed) {
         double slideSpeed =
             std::max(0.0078125, newDelta.horizontalDistance() * 0.02);
-        if (isInWater(world))
+        if (isInWater())
           slideSpeed *= 0.2;
         Vec3 sloped = newDelta;
         switch (shape) {
@@ -825,7 +845,7 @@ void Minecart::tickNewBehavior(World &world) {
 }
 void Minecart::tickOldBehavior(World &world) {
   minecart_sim::stepDefault(
-      world, *this, [&] { return isInWater(world); },
+      world, *this, [&] { return isInWater(); },
       [&] { return maxSpeed(world); },
       [&](Vec3 v) { return naturalSlowdown(world, v); }, isVehicle() ? 0.75 : 1.0,
       [&](Pos pos, bool powered) { activateMinecart(world, pos, powered); },
@@ -937,13 +957,13 @@ bool AbstractMinecartContainer::hasPendingLootTable() const {
   return lt && lt->isString() && !lt->asStringView().empty();
 }
 
-Vec3 AbstractMinecartContainer::naturalSlowdown(World &world, Vec3 movement) {
+Vec3 AbstractMinecartContainer::naturalSlowdown(World &, Vec3 movement) {
   float keep = 0.98f;
   if (!hasPendingLootTable()) {
     const int emptiness = 15 - comparatorSignal();
     keep += static_cast<float>(emptiness) * 0.001f;
   }
-  if (isInWater(world))
+  if (isInWater())
     keep *= 0.95f;
   return movement.multiply(static_cast<double>(keep), 0.0,
                            static_cast<double>(keep));
@@ -1238,7 +1258,7 @@ void MinecartFurnace::tick(World &world) {
 }
 
 double MinecartFurnace::maxSpeed(World &world) const {
-  return isInWater(world) ? Minecart::maxSpeed(world) * 0.75
+  return isInWater() ? Minecart::maxSpeed(world) * 0.75
                           : Minecart::maxSpeed(world) * 0.5;
 }
 
@@ -1251,7 +1271,7 @@ Vec3 MinecartFurnace::naturalSlowdown(World &world, Vec3 movement) {
           normalizeVanilla(projectedOn(pushForce, movement)) * pushForce.length();
     }
     next = movement.multiply(0.8, 0.0, 0.8) + pushForce;
-    if (isInWater(world))
+    if (isInWater())
       next = next * 0.1;
   } else {
     next = movement.multiply(0.98, 0.0, 0.98);
@@ -1283,7 +1303,7 @@ void Minecart::addAdditionalSaveData(nbt::Tag &compound) const {
   using namespace entity_nbt;
   addTag(compound, "DisplayOffset", intTag(3, displayOffset));
   addTag(compound, "FlippedRotation", intTag(1, flipped ? 1 : 0));
-  addTag(compound, "HasTicked", intTag(1, firstTick ? 1 : 0));
+  addTag(compound, "HasTicked", intTag(1, firstTick_ ? 1 : 0));
   if (customDisplayBlock.has_value())
     addTag(compound, "DisplayState", encodeBlockStateTag(*customDisplayBlock));
 }
@@ -1295,7 +1315,7 @@ void Minecart::readAdditionalSaveData(const nbt::Tag &compound) {
   if (auto fl = integerField(compound, "FlippedRotation"))
     flipped = *fl != 0;
   if (auto ht = integerField(compound, "HasTicked"))
-    firstTick = *ht != 0;
+    firstTick_ = *ht != 0;
   if (const nbt::Tag *ds = field(compound, "DisplayState")) {
     BlockState custom;
     if (decodeBlockStateTag(*ds, custom))

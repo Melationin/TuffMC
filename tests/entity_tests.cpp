@@ -609,6 +609,64 @@ void minecartFall() {
           "off-track minecart rests on the floor");
   require(cart->onGround, "minecart reports onGround");
 }
+void minecartFluidTiming() {
+  World world;
+  world.loadChunk(0, 0);
+  // The north-west bend projects the cart briefly over the adjacent wet
+  // rail. Vanilla 26.1 does not apply water drag at the projected position.
+  world.rawSetBlock({5, 64, 5}, defaultState("rail").with("shape", "north_west"));
+  world.rawSetBlock({4, 64, 4}, defaultState("powered_rail")
+                                     .with("powered", "true")
+                                     .with("waterlogged", "true"));
+  auto cart = std::make_shared<MinecartHopper>(
+      world, Vec3{5.5, 64.0625, 5.18793547249222});
+  for (int slot = 0; slot < 4; ++slot)
+    cart->setContainerItem(slot, itemStack("minecraft:hopper_minecart", 1));
+  cart->setContainerItem(4, itemStack("minecraft:gold_nugget", 1));
+  cart->deltaMovement = {0, 0, 0.7979655829735532};
+  world.addEntity(cart);
+  world.tick();
+  require(close(cart->position.x, 5.0060322637539) &&
+              close(cart->position.z, 5.49396773624611) &&
+              close(cart->deltaMovement.z, 0.5546547006017424),
+          "rail snapping must not resample water during the move");
+  require(!cart->isInWater() && !cart->isFirstTick(),
+          "cart finishes the bend dry");
+
+  World wet;
+  wet.loadChunk(0, 0);
+  for (int z = 4; z <= 6; ++z)
+    wet.rawSetBlock({4, 64, z}, defaultState("rail").with("waterlogged", "true"));
+  auto entering = std::make_shared<Minecart>(wet, Vec3{4.5, 64.0625, 4.5});
+  entering->deltaMovement = {0, 0, 0.5};
+  wet.addEntity(entering);
+  wet.tick();
+  require(entering->isInWater() && close(entering->position.z, 4.9) &&
+              close(entering->deltaMovement.z, 0.48),
+          "first tick samples water after rail movement");
+  wet.tick();
+  require(close(entering->position.z, 5.1) &&
+              close(entering->deltaMovement.z, 0.48 * 0.96 * 0.95f),
+          "next tick uses the cached water speed cap and drag");
+}
+
+void minecartCauldronTiming() {
+  World world;
+  world.loadChunk(0, 0);
+  world.rawSetBlock({4, 64, 4}, defaultState("rail").with("waterlogged", "true"));
+  world.rawSetBlock({4, 64, 5}, defaultState("lava_cauldron"));
+  auto cart = std::make_shared<MinecartHopper>(
+      world, Vec3{4.49000000953674, 65.921, 4.99000000953674});
+  cart->deltaMovement = {0, -0.05605, 0};
+  world.addEntity(cart);
+  world.tick();
+  require(cart->isRemoved(), "legacy cart takes both cauldron hits in one tick");
+  auto *drop = itemAt(world);
+  require(drop && drop->item.id() == "minecraft:hopper_minecart" &&
+              !itemAt(world, 1) && close(drop->position.z, 4.99),
+          "one hopper minecart drops at the recovery rail");
+}
+
 void railMovement() {
   World world;
   world.loadChunk(0, 0);
@@ -2049,6 +2107,8 @@ int main() {
     fallingBlock();
     sandPistonCompletion();
     minecartFall();
+    minecartFluidTiming();
+    minecartCauldronTiming();
     railMovement();
     poweredRail();
     poweredRailChain();
