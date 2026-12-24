@@ -1616,3 +1616,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 对照 26.1 HopperBlockEntity.java 的 getContainerAt 和 getEntityContainer。方块容器优先，多个实体候选随机选取，失败后继续尝试。单个停靠容器无法转运时可休眠，可能少消耗 nextInt(1)。未验证全局 RNG 一致性或真实原版服务端差分。
 - WSL2 GCC 13.3 Release -O3 jemalloc 全量构建成功，CTest 197/197。覆盖跨区段和同格边缘移动、静止时加货和腾出输出空间、箱船移除、可见性及重叠候选重试。实测入口为 tuff_server --nogui。TickLab E4 共 8192 个启用漏斗，每组同进程 5 轮，预热 160 刻，取第 4、5 轮 640 刻窗口的平均 MSPT。
 - 依次列出 alpha.2、仅删除全局特判、事件版。无实体 0.305 / 0.835 / 0.052，远处单实体 0.840 / 0.795 / 0.056，512 辆空箱子矿车停靠 1.974 / 2.322 / 0.933。核对 45 个窗口、实体数、启用方块数、矿车位置和进程哈希。原始记录与复核脚本见 TickLab-E4-events.zip。没有测移动矿车吞吐、逐刻尾延迟或 Windows 性能。
+
+## 2026-12-24 TickLab E4c 空箱子矿车停靠
+
+- `dd525b7` 更新 docs/benchmark.md 和 docs/ticklab 下的 e4c.py、samples.csv、render.py、parked.svg。基于既有 TickLab E4 的布置和调度函数，前 512 个漏斗上方各停一辆空箱子矿车。按 e4_arm.mcfunction 和冲刺日志把原 E4 预热记录从 0 改为 160 刻，旧窗口计时不变。未修改模拟器。
+- WSL2 独立模板副本串行补测。每组同进程五轮，预热 160 刻，取 640 刻窗口第 4、5 轮均值。26.1 的 Alpha 2 为 1.648 MSPT，Fabric + Lithium 为 1.153。事件版 69beb74 为 0.582，单列诊断。网站 fde3568 另含 Horizon 4d72ee1 的 26.4.1 参考值 32.717。核对 20 个窗口、实际二进制、实体总数、停靠位置和漏斗启用数。日志与独立复核脚本见 E4c-results.zip。
+- Release 增量构建完成，CTest 197/197。重绘七张图，复核 340 行数据和新场景生成器。网站 1280、360 宽度中英文测试通过。未测动态装卸、逐刻尾延迟或完整原版等价。
