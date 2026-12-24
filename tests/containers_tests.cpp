@@ -1071,11 +1071,27 @@ void testDispenserRegistryAndBehaviors() {
       if (e && !e->isRemoved() && e->typeName() == "minecraft:small_fireball") {
         auto *fb = dynamic_cast<SmallFireball *>(e.get());
         assert(fb != nullptr);
-        assert(fb->deltaMovement.x > 0.0);
+        // After the first move the projectile already crossed the glass
+        // contact plane half a block ahead of the dispense position.
+        assert(fb->deltaMovement.x > 0.85 && fb->deltaMovement.x < 1.16);
+        assert(fb->position.x > 12.0);
         checkedFireball = true;
       }
     }
     assert(checkedFireball);
+
+    // The constructor and shoot() use different RNG streams. Reproduce
+    // the three triangular samples from an independently seeded stream.
+    SmallFireball shot;
+    shot.getRandom().setSeed(12345);
+    Random expected(12345);
+    const auto noise = [&] {
+      const double first = expected.nextDouble();
+      return (first - expected.nextDouble()) * (0.0172275 * 6.6666665f);
+    };
+    const Vec3 velocity{noise(), noise(), -1.0 + noise()};
+    shot.shoot(w, 0, 0, -1, 1.0f, 6.6666665f);
+    assert((shot.deltaMovement - velocity).lengthSqr() < 1e-24);
   }
 
   // 13. Splash potion launches ThrownPotion preserving potionId.

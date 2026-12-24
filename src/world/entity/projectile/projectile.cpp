@@ -212,11 +212,12 @@ void Projectile::onInsideBubbleColumn(World &, bool dragDown) {
   resetFallDistance();
 }
 
-void Projectile::shoot(World &world, double dx, double dy, double dz,
+void Projectile::shoot(World &, double dx, double dy, double dz,
                        float velocity, float inaccuracy) {
+  // Projectile.getMovementToShoot (26.1) samples each axis independently.
   const auto triangleNoise = [&]() {
-    return (world.random.nextDouble() - world.random.nextDouble()) *
-           0.007499999832361937 * static_cast<double>(inaccuracy);
+    const double first = random_.nextDouble();
+    return (first - random_.nextDouble()) * (0.0172275 * inaccuracy);
   };
   const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
   Vec3 dir = len > 1.0e-7 ? Vec3{dx / len, dy / len, dz / len} : Vec3{};

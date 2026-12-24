@@ -2284,6 +2284,10 @@ ItemStack dispenseFireCharge(const DispenseSource &source, const Item &item,
   fireball->setItem(std::move(single));
   fireball->assignDirectionalMovement(
       dir, AbstractHurtingProjectile::kInitialAccelerationPower);
+  // ProjectileDispenseBehavior calls spawnProjectileUsingShoot after
+  // FireChargeItem.asProjectile. Keep the constructor's level RNG draws,
+  // then replace its initial velocity using the projectile's own spread.
+  fireball->shoot(source.world, step.x, step.y, step.z, 1.0f, 6.6666665f);
   source.world.addEntity(std::move(fireball));
   emitDispenseEvents(source.world, source.pos, source.facing,
                      LevelEvents::SOUND_BLAZE_FIREBALL);
