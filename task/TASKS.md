@@ -1641,3 +1641,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - `7de4acc` 对照 26.1 AbstractMinecart.tick/move/applyEffectsFromBlocks、OldMinecartBehavior.tick 及 AbstractMinecartContainer.applyNaturalSlowdown。entity_base.hpp、vehicle/minecart.hpp 与 minecart.cpp 统一首刻标志，运动后更新流体接触，旧版移动结束和行为刻末各在当前位置检查一次方块效果。grid_entities.hpp 同步轻量矿车的采样时序。调整 storage.cpp、world_entities.cpp、residency_persistence.cpp 及 storage_codec_benchmark.cpp 的首刻读写，保持 HasTicked 语义。
 - entity_tests、fixed_grid_differential_test、entity_codec_tests、storage_tests 和 world_chunk_manager_tests 覆盖含水弯道、下一刻限速、炼药锅回收与存档。WSL2 GCC 13 Release -O3 jemalloc，最终完整 CTest 197/197。弯道用例按原版轨迹修正初始加载为四辆车和一颗金粒。
 - 同机原版 26.1 裸端及 TUFF 各用独立含水投影副本，跳过展示框，触发第五层邻居更新，临时拉杆开机，无猪群、无手放 TNT 假人。前三辆矿车位置、速度、已占槽数和最后可见刻均逐刻一致。1,200 GT 内 60 路发射器每 8 GT 取样，9,000 对库存一致，报警灯均未亮。六层弹射活塞一致，但门底状态有差异。独立 132 GT 核查六个完整门洞，原版每门只开启一次，TUFF 每 6 GT 重开。此差异修复前已有，尚未定位原因。TUFF 关服仍有不支持持久化的实体，本次只验证在线行为。记录见 TickLab-Gold/Collection/Border/CartFix/CartFix.zip。
+
+## 2026-12-25 发射器火焰弹与边境猪收集六层点门时序
+
+- `b3b128c` 对照 26.1 FireChargeItem.asProjectile、ProjectileDispenseBehavior 和 Projectile.spawnProjectileUsingShoot。containers.cpp 保留构造时世界随机数消耗，再用速度 1 和散布 6.6666665 调用 shoot。projectile.cpp 对齐公共投射物的实体随机源和三角分布系数 0.0172275。containers_tests.cpp 覆盖首步速度、越过接触面与三轴确定性样本。WSL2 GCC 13 Release -O3 jemalloc，完整 CTest 197/197。仅火焰弹做了双端实机弹道对照，其他 shoot 调用方未逐个实机核查。
+- 原投影不改，另存副本将六层侦测器改为侧读相同脚手架，通过独立的一档中继器延迟 2 GT。原版 26.1 裸端与修复后 TUFF 每种时序各跑 1,200 GT。原时序六门各只开一次、持续 3 GT。延时版每 6 GT 完整开启 1 GT，自上而下 190、190、189、189、188、188 次。两种时序下两端逐刻探针一致。各端延时前后六路点火触发信号均后移 2 GT，熔岩、活塞等其他探针不变，分流器损坏灯未亮。
+- 测试副本省略展示框，刷新第五层并用临时旁路拉杆启动，无猪群、无手放 TNT 假人。TUFF 关服有 3 个区块未能卸载，仅核对在线行为。独立投影、改动坐标、逐刻 CSV 与日志见 TickLab-Gold/Collection/Border/FireFix/FireFix.zip。
