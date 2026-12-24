@@ -1668,3 +1668,11 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - docs/simulation.md、portal_tests.cpp 与 worldgen_scheduler_tests.cpp 覆盖空列卸载、常规读取、建门破门重建、冷门回读、单工作线程多轮突发命令。WSL2、GCC 13.3、Release -O3、jemalloc，完整 CTest 197/197。未声称与原版所有 POI、票据及并发时序等价。
 - 边境猪收集，原投影火焰弹延迟 2 GT，视距和模拟距离 3，地狱每刻 180 只，主世界抢夺 III，立即清除。各轮使用独立副本，预热 120 GT，计时 600 GT。无探针旧新新旧分别为 61.19、36.84、34.36、62.36 MSPT，均值 61.77 降至 35.60。只改世界端的单轮 37.62 MSPT。全进程缓冲请求 392612 降至 5610。独立 libc 探针每刻 pthread_cond_signal 调用约 1800 次降到 58 次。两次新版在线快照与第一轮旧版的目标区容器库存、冷却、物品和矿车一致，位置精度 0.01 格。第二轮旧版两个相邻漏斗间有一件 TNT 的差异。关服仍有三个区块未卸载，未做重启验证。复核包见 TickLab-Gold/Collection/Border/PigFull/PortalWorld/PortalWorld.zip。
 - 另用不入库的 TUFF RAII 计时副本与 Java Agent，对比 Minecraft 26.1 + Fabric Loader 0.20.1 + Lithium 0.24.7+mc26.1.2 + 猪灵立即移除测试模组。两端各 2 轮，四轮各 52 个标记对齐。整刻主线程墙钟均值 37.16 / 63.05 MSPT，传送门处理 2.64 / 11.01，物品合并 0.95 / 6.67，物品移动 3.66 / 2.78。TUFF 以世界处理待传送批次为界，Fabric 计入每次 Entity.handlePortal；按最内层计时，含等待和 GC，不含后台线程 CPU。各端共 1200 刻中超过 50 ms 的分别为 54、1043 刻。分项与逐刻数据见 PortalWorld/Stages/Stages.zip。未把探针轮与无探针轮混用。
+
+## 2026-12-25 物品移动与区块段碰撞候选复用
+
+- 实现提交 `8cb17ebb91f6b47dc1cb7d7d144d18412ce73584`。参考 26.1 的 Entity.java 中 collectColliders、collideWithShapes 及 BlockCollisions.java 的扩展边界和角点判定。保持实体、世界边界、方块及 Y 优先、较大水平分量优先的裁剪顺序，沿用 1e-7 容差。未做真实 26.1 服务端逐刻差分。
+- chunk_section.hpp、chunk_section.cpp、chunk_storage.cpp、residency_persistence.cpp 为区块段维护越界静态形状和移动活塞计数，覆盖单值、调色板、直接存储、共享和加载。在 world_entities.cpp 按相邻区段实际计数收窄外圈，读取状态前过滤三轴扩展角点。entity_base.cpp 中普通移动的三个轴共用扫掠候选，上台阶重新查询，超大范围仍逐轴裁剪以限制内存。轻量宿主不增加接口要求，见 docs/simulation.md。
+- section_cache_tests.cpp 增加区段更新、导入、跨边界和 1080 组逐轴对照，piston_tests.cpp 覆盖被活塞推出并跨区段的栅栏。WSL2、GCC 13.3、Release -O3、jemalloc，分阶段回归及完整 CTest 197/197。
+- 六层双维度边境猪收集，延迟 2 GT 的投影副本，视距与模拟距离 3，抢夺 III、死亡立即清除，每刻 180 只，预热 120 GT、计时 600 GT。与 d6e6a37 基线无探针旧新新旧为 37.22、33.57、34.41、38.02 MSPT，均值 37.62 降至 33.99。独立计时探针各两轮，物品每刻移动 2303.645 次，collide 从 3.272 降至 1.478 MSPT，含 collide 的物品移动从 3.820 降至 1.997 MSPT。独立计数每次移动主扫描格位 88.59 降至 20.67，三轴角点 19.52 降至 0，未触发超大扫掠回退。旧计数不含额外微位移判空，两端均不含脚下中心格预检。
+- 十轮每轮六层各到达 21600 只，共 129600，无报警或错层。主世界 r.0.0 的 1761 个地面物品实体和 510 辆矿车坐标、速度及物品栈一致，净存入 231084、地面 65162 金粒当量。20111 条容器记录中，cpNew1 和 cpProbeNew2 的 (25,119,63)、(25,119,64) 漏斗与首轮旧版相差一件 TNT 的分布，合计 418、冷却 7/3 不变。旧计时探针相同哈希的历史 movT1、movT2 也有两种分布，成因未确定。在线保存后比对，关服均有 unsaved=3，未验证重启。复核包见 TickLab-Gold/Collection/Border/PigFull/PortalWorld/CollisionP0/CollisionP0.zip。
