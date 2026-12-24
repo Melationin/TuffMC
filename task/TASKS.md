@@ -1676,3 +1676,12 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - section_cache_tests.cpp 增加区段更新、导入、跨边界和 1080 组逐轴对照，piston_tests.cpp 覆盖被活塞推出并跨区段的栅栏。WSL2、GCC 13.3、Release -O3、jemalloc，分阶段回归及完整 CTest 197/197。
 - 六层双维度边境猪收集，延迟 2 GT 的投影副本，视距与模拟距离 3，抢夺 III、死亡立即清除，每刻 180 只，预热 120 GT、计时 600 GT。与 d6e6a37 基线无探针旧新新旧为 37.22、33.57、34.41、38.02 MSPT，均值 37.62 降至 33.99。独立计时探针各两轮，物品每刻移动 2303.645 次，collide 从 3.272 降至 1.478 MSPT，含 collide 的物品移动从 3.820 降至 1.997 MSPT。独立计数每次移动主扫描格位 88.59 降至 20.67，三轴角点 19.52 降至 0，未触发超大扫掠回退。旧计数不含额外微位移判空，两端均不含脚下中心格预检。
 - 十轮每轮六层各到达 21600 只，共 129600，无报警或错层。主世界 r.0.0 的 1761 个地面物品实体和 510 辆矿车坐标、速度及物品栈一致，净存入 231084、地面 65162 金粒当量。20111 条容器记录中，cpNew1 和 cpProbeNew2 的 (25,119,63)、(25,119,64) 漏斗与首轮旧版相差一件 TNT 的分布，合计 418、冷却 7/3 不变。旧计时探针相同哈希的历史 movT1、movT2 也有两种分布，成因未确定。在线保存后比对，关服均有 unsaved=3，未验证重启。复核包见 TickLab-Gold/Collection/Border/PigFull/PortalWorld/CollisionP0/CollisionP0.zip。
+
+## 2026-12-25 合成器配方缓存与相邻漏斗监听
+
+- 以 8cb17eb / 2301844 碰撞版为基线。d792effa4b08b5548bd4f46d3c5df7713bf057c1 参考 26.1 RecipeCache.java、CraftingContainer.java 和 CrafterBlock.java，在 include/tuff/world/item/recipe.hpp、src/world/item/recipe.cpp 和 src/world/block/entity/containers.cpp 增加 10 项配方选择缓存。按配方表代次、裁剪后的格子形状、物品及组件匹配，记忆普通失配，重新生成结果，地图扩展检查外部数据，修复每次验证数量。不改变轻量宿主接口。
+- a8f9856c0cfa1f30dd35ddca5abb77b98c3eda9f 在 src/world/level/block_updates.cpp、chunk_storage.cpp 和 internal.hpp 保留同类同朝向同库存实例的合成器、投掷器、发射器脉冲监听，沿用原有唤醒与冷却跳过。容器替换、旋转、活塞移动、区块临时卸载和恢复仍使相关监听失效。
+- docs/simulation.md、tests/recipe_tests.cpp、tests/audit_fixes_be_tests.cpp 覆盖重载、动态匹配、组件、跨区块库存和空间监听等。WSL2、GCC 13.3、Release -O3、jemalloc，先完成缓存版专项 4/4、全量 CTest 197/197 及单独测量，再实施监听优化，专项 6/6、全量 197/197。
+- 六层双维度边境猪收集投影副本，延迟 2 GT 火焰弹、抢夺 III、死亡立即清除、视距和模拟距离 3、180 只/GT，预热 120 GT、计时 600 GT。五组无探针均值 33.380 → 32.481 → 31.790 MSPT。首组三版之间隔有开发和诊断，之后按 CBA、ABC、CBA、ABC 交替，后四组均值为 33.182 → 32.291 → 31.242。
+- 每版另测一轮独立探针。配方候选 176322.94 降至 22.42 次/GT，含空网格命中率 99.973%。监听拆除和完整重建从 1165.18、1163.925 次/GT 均降至 0。计时 600 GT 内锁定状态多 98 次空转，未锁定少 6 次，逐刻汇总的成功传输、推、拉和合成数量相同。
+- 18 轮每轮到达 129600 只，无报警，510 辆漏斗矿车和 1761 个物品实体位置、速度、物品栈一致，净存入 231084、地面 65162 金粒当量。20111 条库存记录中 4 轮有 (25,119,63) 与 (25,119,64) 分配一件 TNT 的差异，合计 418、冷却 7/3 不变。相同基线哈希历史已有两种分布，成因未查明。在线保存后核对，关服均有 unsaved=3，未验证重启或独立原版逐刻等价。复核包 TickLab-Gold/Collection/Border/PigFull/PortalWorld/CrafterHopper/CrafterHopper.zip 解压后复算八张表，哈希均一致。
