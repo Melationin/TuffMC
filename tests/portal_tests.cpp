@@ -1211,6 +1211,59 @@ void testPlayerPortalTransitionDelayAndDecay() {
   }
 }
 
+void testPortalSearchAfterEviction() {
+  PortalTestTempDir tmp("portal-search-eviction");
+  const auto dir = tmp.path / "region";
+  std::filesystem::create_directories(dir);
+  assert(region::writeChunkNbt(dir, 0, 0, makeFullAirChunkNbt({0, 0})).wrote);
+
+  World world(0, 256);
+  WorldChunkManager mgr(world, dir, 3, 10);
+  PortalForcer forcer(world, &mgr);
+  const Pos origin{8, 70, 8};
+  const WorldBorderBounds border{0, 16, 0, 16};
+  auto search = [&] {
+    return forcer.findClosestPortalPosition(origin, false, border);
+  };
+  auto release = [&] {
+    for (int n = 0; n < 500 && world.isChunkLoaded(0, 0); ++n) {
+      mgr.serverTick();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    assert(!world.isChunkLoaded(0, 0));
+  };
+
+  assert(!search());
+  assert(world.isChunkLoaded(0, 0));
+  release();
+  assert(!search());
+  assert(!world.isChunkLoaded(0, 0)); // No second temporary terrain ticket.
+
+  // Terrain reads must still load the column. Build a real gateway there,
+  // then evict it so a positive search has to reload and verify its blocks.
+  forcer.ensureAreaLoaded(origin, 0, false);
+  assert(world.isChunkLoaded(0, 0));
+  buildObsidianFrame(world, origin, PortalAxis::X, 2, 3);
+  assert(world.setBlock(origin, Blocks::FIRE.defaultState(), 3));
+  assert(search() == origin);
+  release();
+  assert(search() == origin);
+  assert(world.isChunkLoaded(0, 0));
+  assert(world.setBlock(origin, Blocks::AIR.defaultState(), 3));
+  assert(!search());
+  release();
+
+  // Re-establish the negative hint and change the POIs *before* eviction.
+  // A cache cleared only on installation would now miss the new portal.
+  assert(!search());
+  assert(world.isChunkLoaded(0, 0));
+  assert(world.setBlock(origin, Blocks::FIRE.defaultState(), 3));
+  assert(search() == origin);
+  release();
+  assert(search() == origin);
+  assert(mgr.close().complete);
+}
+
 void testPortalForcerEnsureAreaLoaded() {
   // 1. Direct PortalForcer::ensureAreaLoaded: loads only chunks within radius
   // and WorldBorderBounds (including negative chunk coordinates), without
@@ -1431,6 +1484,7 @@ int main() {
   testExitVelocityRotationAndPitchPreservation();
   testVehicleAndPassengerPortalRules();
   testPlayerPortalTransitionDelayAndDecay();
+  testPortalSearchAfterEviction();
   testPortalForcerEnsureAreaLoaded();
   testS5DP0NetherPortalUsesPoseDimensions();
   testS5DP0PortalIsEmptyRespectsFireTagOverrides();

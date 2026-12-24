@@ -1767,8 +1767,22 @@ void WorldGenScheduler::waitUntilStreamingIdle() {
 // ---------------------------------------------------------------------------
 
 void WorldGenScheduler::pushControlCommand(ControlCommand cmd) {
-  if (streamingShuttingDownAtomic_.load(std::memory_order_acquire)) return;
-  { std::lock_guard<std::mutex> lock(ctrlMutex_); ctrlQueue_.push_back(std::move(cmd)); controlPending_.store(true, std::memory_order_seq_cst); }
+  {
+    std::lock_guard<std::mutex> lock(ctrlMutex_);
+    if (streamingShuttingDownAtomic_.load(std::memory_order_seq_cst))
+      return;
+    const bool first = ctrlQueue_.empty();
+    ctrlQueue_.push_back(std::move(cmd));
+    // The consumer swaps the whole queue and clears pending under this lock.
+    // One notification covers all further appends until the next swap.
+    if (!first)
+      return;
+    controlPending_.store(true, std::memory_order_seq_cst);
+  }
+  // A running drainer rechecks pending after releasing its active flag.
+  if (controlDrainActive_.load(std::memory_order_seq_cst))
+    return;
+  // Synchronize with the worker's predicate-to-wait transition.
   { std::lock_guard<std::mutex> lock(queueMutex_); }
   queueCv_.notify_one();
 }

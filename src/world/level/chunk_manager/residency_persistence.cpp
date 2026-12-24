@@ -720,6 +720,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
   ChunkPersistenceState &fresh = holder->ensurePersistence();
   fresh = std::move(managed);
   managedHolders_.emplace(position, std::move(holder));
+  portalFreeColumns_.erase(position);
   const bool deferGeneratedLightDirty =
       loaded.generated && world_.lightingEnabled() && !loaded.isLightOn;
   if (loaded.generated) {
@@ -1151,6 +1152,7 @@ void WorldChunkManager::recordBlockEntityMutation(Pos pos) {
 }
 
 void WorldChunkManager::recordPoiMutation(int chunkX, int chunkZ) {
+  portalFreeColumns_.erase({chunkX, chunkZ});
   if (!accepting() || !poiStore_)
     return;
   const ChunkTicketPos position{chunkX, chunkZ};

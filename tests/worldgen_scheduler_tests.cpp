@@ -535,6 +535,36 @@ public:
   }
 };
 
+void testSingleWorkerControlBursts() {
+  StreamingDelayGenerator gen;
+  gen.delayMs.store(0);
+  WorldGenSchedulerConfig cfg;
+  cfg.threadCount = 1;
+  WorldGenScheduler sched(gen, 4242LL, nullptr, nullptr, cfg);
+  for (int round = 0; round < 8; ++round) {
+    const auto epoch = static_cast<std::uint64_t>(round + 1);
+    const ChunkTicketPos pos{round, 0};
+    // A submit at the tail of a burst must be consumed without a later
+    // producer, even if the worker has already started draining the burst.
+    for (int n = 0; n < 256; ++n)
+      sched.cancelDemand({n, 8}, true);
+    sched.submitDemand({pos, ChunkStatusId::Full, true, true, epoch, 0});
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(10);
+    for (;;) {
+      const auto done = sched.drainCompletedResidency();
+      if (!done.empty()) {
+        assert(done.size() == 1 && done[0].ok && done[0].pos == pos);
+        assert(done[0].epoch == epoch);
+        break;
+      }
+      assert(std::chrono::steady_clock::now() < deadline);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  sched.shutdownStreaming();
+}
+
 void testStreamingLowLatencyAndCancellation() {
   // Part A: Incremental low-latency completions before the full batch finishes.
   {
@@ -2016,6 +2046,7 @@ int main(int argc, char **argv) {
   testGenerationUsersProtoRetentionAndStructures(reg);
   testSpatial3x3MutualExclusionAndMultiColorParallelism();
   testFourDispatchInlineChaining(reg);
+  testSingleWorkerControlBursts();
   testStreamingLowLatencyAndCancellation();
   testParallelNbtEncodeSafety(reg);
   testCancelAndRearmWhileRunningDoesNotRace(reg);

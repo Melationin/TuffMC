@@ -534,10 +534,10 @@ Pos WorldBorderBounds::clampToBounds(Pos pos) const noexcept {
                        static_cast<double>(pos.z));
 }
 
-void PortalForcer::ensureAreaLoaded(Pos center, int blockRadius,
-                                    bool allowGenerate,
-                                    const WorldBorderBounds &border) const {
-  if (!chunkManager_ || blockRadius < 0)
+static void loadPortalArea(WorldChunkManager *manager, Pos center,
+                           int blockRadius, WorldChunkManager::AreaLoad mode,
+                           const WorldBorderBounds &border) {
+  if (!manager || blockRadius < 0)
     return;
   const double minX =
       std::max(static_cast<double>(center.x - blockRadius), std::floor(border.minX));
@@ -553,17 +553,15 @@ void PortalForcer::ensureAreaLoaded(Pos center, int blockRadius,
   const int maxCx = static_cast<int>(std::floor(maxX)) >> 4;
   const int minCz = static_cast<int>(std::floor(minZ)) >> 4;
   const int maxCz = static_cast<int>(std::floor(maxZ)) >> 4;
-  std::vector<ChunkTicketPos> chunks;
-  chunks.reserve(static_cast<std::size_t>(maxCx - minCx + 1) *
-                 static_cast<std::size_t>(maxCz - minCz + 1));
-  for (int cx = minCx; cx <= maxCx; ++cx) {
-    for (int cz = minCz; cz <= maxCz; ++cz) {
-      if (!world_.isChunkLoaded(cx, cz))
-        chunks.push_back({cx, cz});
-    }
-  }
-  if (!chunks.empty())
-    chunkManager_->ensureChunksLoadedSync(chunks, allowGenerate);
+  manager->ensureAreaLoadedSync({minCx, minCz}, {maxCx, maxCz}, mode);
+}
+
+void PortalForcer::ensureAreaLoaded(Pos center, int blockRadius,
+                                    bool allowGenerate,
+                                    const WorldBorderBounds &border) const {
+  using Mode = WorldChunkManager::AreaLoad;
+  loadPortalArea(chunkManager_, center, blockRadius,
+                 allowGenerate ? Mode::Generate : Mode::Existing, border);
 }
 
 bool PortalForcer::isChunkColumnLoaded(int x, int z) const noexcept {
@@ -623,7 +621,8 @@ std::optional<Pos> PortalForcer::findClosestPortalPosition(
   const int radius = toNether ? kNetherPortalRadius : kOverworldPortalRadius;
   // 26.1 PortalForcer.java:342 / PoiManager.ensureLoadedAndValid: ensure chunks
   // in search radius are loaded (from disk when WorldChunkManager is attached).
-  ensureAreaLoaded(approximateExitPos, radius, /*allowGenerate=*/false, border);
+  loadPortalArea(chunkManager_, approximateExitPos, radius,
+                 WorldChunkManager::AreaLoad::PortalSearch, border);
   const PoiPos center{approximateExitPos.x, approximateExitPos.y,
                       approximateExitPos.z};
   const std::optional<PoiPos> match = world_.pois().findClosestPortal(

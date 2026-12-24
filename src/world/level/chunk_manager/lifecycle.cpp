@@ -490,6 +490,44 @@ WorldChunkManager::removeDragonTicket(const ChunkTicketPos &position,
   return update;
 }
 
+void WorldChunkManager::ensureAreaLoadedSync(ChunkTicketPos min,
+                                             ChunkTicketPos max,
+                                             AreaLoad mode) {
+  if (!accepting())
+    return;
+  const bool search = mode == AreaLoad::PortalSearch;
+  std::vector<ChunkTicketPos> missing;
+  for (int cx = min.x; cx <= max.x; ++cx) {
+    for (int cz = min.z; cz <= max.z; ++cz) {
+      if (world_.isChunkLoaded(cx, cz))
+        continue;
+      if (search && portalFreeColumns_.contains({cx, cz}))
+        continue;
+      missing.push_back({cx, cz});
+    }
+  }
+  if (missing.empty())
+    return;
+  ensureChunksLoadedSync(missing, mode == AreaLoad::Generate);
+  if (!search)
+    return;
+
+  // PoiManager.ensureLoadedAndValid remembers checked columns. TUFF drops
+  // POIs with terrain, so only reuse verified negatives. A positive column
+  // still needs its blocks to validate the portal and calculate the exit.
+  for (const auto &pos : missing) {
+    if (!world_.isChunkLoaded(pos.x, pos.z) || !isManaged(pos))
+      continue; // Missing, failed and timed-out reads must remain retryable.
+    const auto *col = world_.pois().findColumn(pos.x, pos.z);
+    if (col && (col->typeMask & poiTypeMask(PoiTypeId::NetherPortal)))
+      continue;
+    // Bound memory for worlds with widely scattered portal traffic.
+    if (portalFreeColumns_.size() >= 4096)
+      portalFreeColumns_.clear();
+    portalFreeColumns_.insert(pos);
+  }
+}
+
 void WorldChunkManager::ensureChunksLoadedSync(
     std::span<const ChunkTicketPos> positions, bool allowGenerate) {
   if (!accepting() || positions.empty())

@@ -189,6 +189,9 @@ public:
   // 仅从磁盘加载既有区块（带 POI），缺失区块保持未加载以避免误触发大规模世界生成。
   void ensureChunksLoadedSync(std::span<const ChunkTicketPos> positions,
                               bool allowGenerate = false);
+  enum class AreaLoad { Existing, Generate, PortalSearch };
+  void ensureAreaLoadedSync(ChunkTicketPos min, ChunkTicketPos max,
+                            AreaLoad mode);
   // 排空一批已完成的加载/保存任务，推送光照发布通知，并启动待处理的脏块保存或
   // 已释放区块的淘汰。此方法绝不阻塞等待 I/O。
   void pump();
@@ -456,6 +459,8 @@ private:
   bool autoSaveEnabled_ = true;
   bool unpackingSavedTicks_ = false;
   phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> dirtyOffTerrainPois_;
+  // World thread only. A hint for portal lookup, never for terrain reads.
+  phmap::flat_hash_set<ChunkTicketPos, ChunkTicketPosHash> portalFreeColumns_;
   ChunkGenerationStats lastGenerationStats_;
   phmap::flat_hash_set<PlayerTicketId> ignoredSpectators_;
 };
