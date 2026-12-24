@@ -1609,3 +1609,10 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - `1dbe185` 更新 docs/benchmark.md、docs/ticklab/samples.csv、render.py 和五张图。TUFF v0.1.0-alpha.2（d99a40d）对比 Minecraft 26.1、Fabric Loader 0.20.1、Lithium 0.24.7，WSL2 同机串行运行专用服。沿用 TickLab 数据包、测试副本、窗口和游戏规则。依据各轮进程文件哈希、START/END 标记、游戏时间和 PASS 检查复核 320 个窗口，每端每场景连续五轮只取第 4、5 轮均值。世吞不复跑，图表及数据保留此前的单轮结果。
 - Fabric 首次 D4s 物品合计失败。整组复跑中 D4 两轮、D4s 一轮少 1 件，原因未定位。D4 采用首次通过的整组五轮，D4s 两端各开进程单测，分别五轮均为 27,648 件。原始尝试和重算脚本见 TickLab-26.1-warm5.zip。解压离线重算两份 CSV 逐字节一致，网站 74 个值和 SVG 柱长全部核对通过。
 - Release 增量构建完成，WSL2 CTest 197/197。无引擎修改。未检验长期稳态、逐刻尾延迟或完整原版等价，未分离 JIT、GC 和调度影响。
+
+## 2026-12-24 空漏斗与容器实体唤醒
+
+- `69beb74` 移除 entity_spatial_index.hpp、fixed_grid_world.hpp 和 containers.cpp 中按全世界实体为空提前返回的路径。保留按局部区段和实际查询结果过滤。containers.hpp/.cpp 复用输入、输出格订阅。entity_base.hpp/.cpp、entity_section_manager.hpp/.cpp、boat.cpp、minecart.cpp 在容器实体加入、移除、碰撞箱覆盖范围变化、可见性变化和库存改变时通知漏斗。补充 tests/containers_tests.cpp、docs/guide.md。
+- 对照 26.1 HopperBlockEntity.java 的 getContainerAt 和 getEntityContainer。方块容器优先，多个实体候选随机选取，失败后继续尝试。单个停靠容器无法转运时可休眠，可能少消耗 nextInt(1)。未验证全局 RNG 一致性或真实原版服务端差分。
+- WSL2 GCC 13.3 Release -O3 jemalloc 全量构建成功，CTest 197/197。覆盖跨区段和同格边缘移动、静止时加货和腾出输出空间、箱船移除、可见性及重叠候选重试。实测入口为 tuff_server --nogui。TickLab E4 共 8192 个启用漏斗，每组同进程 5 轮，预热 160 刻，取第 4、5 轮 640 刻窗口的平均 MSPT。
+- 依次列出 alpha.2、仅删除全局特判、事件版。无实体 0.305 / 0.835 / 0.052，远处单实体 0.840 / 0.795 / 0.056，512 辆空箱子矿车停靠 1.974 / 2.322 / 0.933。核对 45 个窗口、实体数、启用方块数、矿车位置和进程哈希。原始记录与复核脚本见 TickLab-E4-events.zip。没有测移动矿车吞吐、逐刻尾延迟或 Windows 性能。
