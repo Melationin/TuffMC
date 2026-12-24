@@ -1622,3 +1622,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - `dd525b7` 更新 docs/benchmark.md 和 docs/ticklab 下的 e4c.py、samples.csv、render.py、parked.svg。基于既有 TickLab E4 的布置和调度函数，前 512 个漏斗上方各停一辆空箱子矿车。按 e4_arm.mcfunction 和冲刺日志把原 E4 预热记录从 0 改为 160 刻，旧窗口计时不变。未修改模拟器。
 - WSL2 独立模板副本串行补测。每组同进程五轮，预热 160 刻，取 640 刻窗口第 4、5 轮均值。26.1 的 Alpha 2 为 1.648 MSPT，Fabric + Lithium 为 1.153。事件版 69beb74 为 0.582，单列诊断。网站 fde3568 另含 Horizon 4d72ee1 的 26.4.1 参考值 32.717。核对 20 个窗口、实际二进制、实体总数、停靠位置和漏斗启用数。日志与独立复核脚本见 E4c-results.zip。
 - Release 增量构建完成，CTest 197/197。重绘七张图，复核 340 行数据和新场景生成器。网站 1280、360 宽度中英文测试通过。未测动态装卸、逐刻尾延迟或完整原版等价。
+
+## 2026-12-24 主分支 TickLab 全套复测
+
+- `54ca8f8` 更新 docs/benchmark.md、docs/ticklab 的七份 SVG、samples.csv、w1-counts.csv 和 F1 分段与轮次数据。以事件唤醒实现 `69beb74`、26.1 HopperBlockEntity.java 源码对照及 TickLab 场景调度和校验函数为依据。未修改引擎、原存档或 Release。
+- 同机 WSL2 将 TUFF 32 个常规场景每项复测五轮，E4c 使用同一二进制的独立五轮。Fabric 26.1 + Lithium 沿用同条件记录，连续世吞采用网站 w3a-fab.log。核对实际运行文件 SHA-256、游戏时间、工作量和 340 行计时记录。新版 TUFF 的独立 1,000 刻、连续 3,000 刻世吞分别通过 15 和 39 项计数核验，F1 独立诊断重跑并复核。原始日志及重算程序见 TickLab-69beb74.zip。
+- Release 增量构建完成，完整 CTest 197/197 通过。离线重算五份 CSV 逐字节一致。未重新运行 Fabric 和 Horizon，未测逐刻尾延迟、世吞推进距离或完整地形等价性。
