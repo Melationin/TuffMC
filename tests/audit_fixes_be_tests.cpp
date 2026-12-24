@@ -588,9 +588,9 @@ void testAuditP15SleepingHopperObserverCleanup() {
   {
     World w;
     loadFlatArea(w);
-    const Pos dstPos{8, 64, 8};
-    const Pos hopA{7, 64, 8};
-    const Pos hopB{9, 64, 8};
+    const Pos dstPos{8, 72, 8};
+    const Pos hopA{7, 72, 8};
+    const Pos hopB{9, 72, 8};
     w.setBlock(dstPos, Blocks::CHEST.defaultState().with("facing", "north"), 3);
     w.setBlock(hopA, Blocks::HOPPER.defaultState().with("facing", "east"), 3);
     w.setBlock(hopB, Blocks::HOPPER.defaultState().with("facing", "west"), 3);
@@ -604,7 +604,28 @@ void testAuditP15SleepingHopperObserverCleanup() {
     assert(chest->watchers.size() == 2);
     assert(tickers.hopperBlockWatchersByPos_.at(dstPos).size() == 2);
 
+    // One broadcast wakes both. Repeated events leave the same subscriptions
+    // in place, and the next sleep re-arms the section.
+    assert(tickers.hopperItemWatchersBySection_.size() == 1);
+    const auto &section = tickers.hopperItemWatchersBySection_.begin()->second;
+    for (int i = 0; i < 12; ++i) {
+      assert(section.armed && section.hoppers.size() == 2);
+      w.wakeHopperItemWatchers({7.5, 73.05, 8.5});
+      w.wakeHopperItemWatchers({9.5, 73.05, 8.5});
+      assert(!section.armed && section.hoppers.size() == 2);
+      for (Pos p : {hopA, hopB})
+        assert(tickers.containerTickerSlots.at(p)->sleepMode ==
+               ContainerSleepMode::Active);
+      assert(chest->watchers.size() == 2);
+      assert(tickers.hopperBlockWatchersByPos_.at(dstPos).size() == 2);
+      tickN(w, 1);
+    }
+    chest->setChanged(w);
+    assert(chest->watchers.size() == 2);
+    assert(tickers.containerTickerSlots.at(hopA)->sleepMode ==
+           ContainerSleepMode::Active);
     w.removeBlock(hopA, false);
+    assert(section.hoppers.size() == 1);
     assert(chest->watchers.size() == 1);
     assert(chest->watchers[0].lock().get() == hopperBEntity.get());
     assert(tickers.hopperBlockWatchersByPos_.at(dstPos).size() == 1);
@@ -618,8 +639,8 @@ void testAuditP15SleepingHopperObserverCleanup() {
     assert(tickers.hopperItemWatchersBySection_.empty());
   }
 
-  // 2b) Leaving SleepIndefinite via registerContainerTicker (block state change)
-  //     and sleepOnlyCurrentTick cleans both container watchers and world maps.
+  // 2b) Rebinding the ticker invalidates dependencies. A cooldown skip
+  //     keeps them alive and cannot be cancelled by a watcher notification.
   {
     World w;
     loadFlatArea(w);
@@ -636,7 +657,7 @@ void testAuditP15SleepingHopperObserverCleanup() {
     assert(!tickers.hopperBlockWatchersByPos_.empty());
     assert(!tickers.hopperItemWatchersBySection_.empty());
 
-    // Transition out of SleepIndefinite via registerContainerTicker (block_updates.cpp:454).
+    // Explicit ticker replacement must release even a retained subscription.
     w.registerContainerTicker(hopPos, hopper);
     assert(chest->watchers.empty());
     assert(tickers.hopperBlockWatchersByPos_.empty());
@@ -647,9 +668,49 @@ void testAuditP15SleepingHopperObserverCleanup() {
     assert(chest->watchers.size() == 1);
     assert(!tickers.hopperBlockWatchersByPos_.empty());
     hopper->sleepOnlyCurrentTick(w);
+    chest->setChanged(w);
+    w.wakeHopperItemWatchers({11.5, 65.05, 8.5});
+    assert(tickers.containerTickerSlots.at(hopPos)->sleepMode ==
+           ContainerSleepMode::SleepUntil);
+    assert(chest->watchers.size() == 1);
+    assert(tickers.hopperBlockWatchersByPos_.at(dstPos).size() == 1);
+    tickN(w, 2);
+    for (const auto &entry : tickers.hopperItemWatchersBySection_)
+      assert(entry.second.armed);
+
+    hopper->setItem(0, itemStack(Items::APPLE, 1));
+    hopper->setChanged(w);
+    tickN(w, 1);
+    assert(chest->getItem(0).is(Items::APPLE));
+    assert(chest->watchers.size() == 1);
+    tickN(w, 10);
+    assert(chest->watchers.size() == 1);
+
+    // Turning away and covering the intake change the watched layout.
+    w.setBlock(hopPos, Blocks::HOPPER.defaultState().with("facing", "west"), 3);
+    tickN(w, 2);
     assert(chest->watchers.empty());
-    assert(tickers.hopperBlockWatchersByPos_.empty());
+    assert(!tickers.hopperBlockWatchersByPos_.contains(dstPos));
+    const Pos above = hopPos.relative(Direction::Up);
+    w.setBlock(above, Blocks::CHEST.defaultState(), 3);
+    tickN(w, 2);
+    auto source = chestEntityAt(w, above);
+    assert(source && source->watchers.size() == 1);
     assert(tickers.hopperItemWatchersBySection_.empty());
+
+    // Reattach an inventory at the same block state after an intervening sleep.
+    w.removeBlockEntity(above);
+    tickN(w, 2);
+    assert(source->watchers.empty());
+    auto replacement = std::make_shared<ChestBlockEntity>(above);
+    w.setBlockEntity(replacement);
+    tickN(w, 2);
+    assert(replacement->watchers.size() == 1);
+    w.removeBlock(above, false);
+    assert(replacement->watchers.empty());
+    tickN(w, 2);
+    assert(source->watchers.empty());
+    assert(tickers.hopperItemWatchersBySection_.size() == 2);
   }
 
   // 3) Managed chunk eviction clears sleeping hopper observers without waking.

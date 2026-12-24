@@ -157,7 +157,8 @@ std::uint64_t rehashEpoch_ = 1;
 | `containerEntities` / `containerTickerSlots` | [engine.hpp:412-413](../include/tuff/engine.hpp#L412-L413) | 漏斗/箱子每刻 | 放置 / 移除 |
 | `pistonEntities` / `pistonTickerSlots` | [engine.hpp:371-373](../include/tuff/engine.hpp#L371-L373) | 活塞推进 | 活塞动作 |
 | `comparatorSignals_` | [engine.hpp:815](../include/tuff/engine.hpp#L815) | 红石比较器更新 | 信号变化 |
-| `hopperBlockWatchersByPos_` | [engine.hpp:421](../include/tuff/engine.hpp#L421) | 漏斗拉取 | 注册 / 注销 |
+| `hopperBlockWatchersByPos_` | [block_entity_tickers.hpp](../include/tuff/world/level/block_entity_tickers.hpp) | 方块、容器或载具变化时查找相关漏斗 | 首次休眠时注册，监听位置的方块状态变化、容器更换、漏斗移除或卸载时解绑 |
+| `hopperItemWatchersBySection_` | [block_updates.cpp](../src/world/level/block_updates.cpp) | 掉落物事件按区段查找监听列表 | 普通唤醒保留列表，广播后清除 `armed` 标志，漏斗再次休眠时置回。依赖失效时解绑 |
 | `AttributeMap::instances_` | [attributes.hpp:368](../include/tuff/entity/attributes.hpp#L368) | 每刻（移动速度等） | 极少 |
 | `LivingEntity::activeEffects_` | [living_entity.hpp:227](../include/tuff/entity/living_entity.hpp#L227) | 每刻 | 罕见 |
 | 光照 `directChunks` / `versions` / `workerVersions` / `mainVersions` / `skyColumnSources` / `deferred*` / `latest*` / `lastReady*` / `persistedLightChunks` / `protocolBase*` | [service_impl.hpp:219-272](../src/light/service_impl.hpp#L219-L272) | 每次提交 / 传播 / 发布 | 仅生命周期事件 |
@@ -184,7 +185,6 @@ std::uint64_t rehashEpoch_ = 1;
 |---|---|---|
 | `entityCountsByChunk_` | [engine.hpp:753](../include/tuff/engine.hpp#L753) | 每次实体增删 `++/--`，卸载时读一次（[world_entities.cpp:178](../src/entity/world_entities.cpp#L178)） |
 | `containerPositionsByChunk_` / `pistonPositionsByChunk_` | [engine.hpp:418](../include/tuff/engine.hpp#L418)、[:754](../include/tuff/engine.hpp#L754) | 建时 `push_back`、拆时 `erase`，读只在卸载/存盘；把全表遍历换成 O(1) |
-| `hopperItemWatchersBySection_` | [engine.hpp:419-420](../include/tuff/engine.hpp#L419-L420) | 物品移动时写，漏斗查询时读 |
 | `BlockEventQueue::index` | [internal.hpp:668](../src/engine/internal.hpp#L668) | 每个方块事件 insert/erase，排空后基本为空 |
 | `sweptVisited` / `visitedBlocks` | [inside_block_effects.cpp:165](../src/entity/inside_block_effects.cpp#L165)、[:510](../src/entity/inside_block_effects.cpp#L510) | 每次实体移动的临时集 |
 | `piercingIgnoreIds_` | [projectiles.hpp:117](../include/tuff/entity/projectiles.hpp#L117) | 穿透箭的小集合 |

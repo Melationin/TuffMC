@@ -5,124 +5,23 @@
 
 #include <array>
 #include <cmath>
-#include <mutex>
 
 namespace tuff {
-namespace {
 
-struct HopperContainerWatcherRegistry {
-  std::mutex mutex;
-  FlatHashMap<const HopperBlockEntity *,
-              std::vector<std::weak_ptr<ContainerBlockEntity>>>
-      byHopper;
-};
 
-HopperContainerWatcherRegistry &hopperContainerWatcherRegistry() {
-  static HopperContainerWatcherRegistry reg;
-  return reg;
-}
-
-} // namespace
-
-void recordHopperContainerWatcher(
-    const HopperBlockEntity *hopper,
-    const std::shared_ptr<ContainerBlockEntity> &container) {
-  if (!hopper || !container)
+// A block change can replace either inventory, change the output direction,
+// or change whether item pickup is possible. Inventory changes alone cannot.
+static void invalidateHopperBlockWatchers(World &world, Pos pos) {
+  auto &byPos = world.blockEntityTickers().hopperBlockWatchersByPos_;
+  auto it = byPos.find(pos);
+  if (it == byPos.end())
     return;
-  auto &reg = hopperContainerWatcherRegistry();
-  std::lock_guard<std::mutex> lock(reg.mutex);
-  auto &list = reg.byHopper[hopper];
-  std::erase_if(list, [](const std::weak_ptr<ContainerBlockEntity> &w) {
-    auto locked = w.lock();
-    return !locked || locked->removed;
-  });
-  for (const auto &w : list) {
-    if (w.lock().get() == container.get())
-      return;
-  }
-  list.push_back(container);
-}
-
-void unregisterHopperSleepWatchers(World &world, Pos pos,
-                                   const HopperBlockEntity *hopper) {
-  auto pruneList =
-      [hopper](std::vector<std::weak_ptr<HopperBlockEntity>> &list) {
-        std::erase_if(list,
-                      [hopper](const std::weak_ptr<HopperBlockEntity> &weak) {
-                        auto locked = weak.lock();
-                        return !locked || locked->removed ||
-                               (hopper != nullptr && locked.get() == hopper);
-                      });
-      };
-
-  if (hopper != nullptr) {
-    std::vector<std::weak_ptr<ContainerBlockEntity>> watchedContainers;
-    {
-      auto &reg = hopperContainerWatcherRegistry();
-      std::lock_guard<std::mutex> lock(reg.mutex);
-      if (auto it = reg.byHopper.find(hopper); it != reg.byHopper.end()) {
-        watchedContainers = std::move(it->second);
-        reg.byHopper.erase(it);
-      }
-    }
-    for (const auto &weakContainer : watchedContainers) {
-      if (auto container = weakContainer.lock()) {
-        pruneList(container->watchers);
-      }
-    }
-  }
-
-  auto &tickers = world.blockEntityTickers();
-  auto &byPos = tickers.hopperBlockWatchersByPos_;
-  if (!byPos.empty()) {
-    const std::array<Pos, 7> watchedPositions = {
-        pos,
-        pos.relative(Direction::Up),
-        pos.relative(Direction::Down),
-        pos.relative(Direction::North),
-        pos.relative(Direction::South),
-        pos.relative(Direction::East),
-        pos.relative(Direction::West),
-    };
-    for (const Pos &p : watchedPositions) {
-      auto it = byPos.find(p);
-      if (it == byPos.end())
-        continue;
-      pruneList(it->second);
-      if (it->second.empty())
-        byPos.erase(it);
-    }
-  }
-
-  auto &bySection = tickers.hopperItemWatchersBySection_;
-  if (!bySection.empty()) {
-    const double minX = static_cast<double>(pos.x);
-    const double minY = static_cast<double>(pos.y) + 11.0 / 16.0;
-    const double minZ = static_cast<double>(pos.z);
-    const double maxX = static_cast<double>(pos.x) + 1.0;
-    const double maxY = static_cast<double>(pos.y) + 2.0;
-    const double maxZ = static_cast<double>(pos.z) + 1.0;
-    const int x0 = static_cast<int>(std::floor(minX - 2.0)) >> 4;
-    const int y0 = static_cast<int>(std::floor(minY - 4.0)) >> 4;
-    const int z0 = static_cast<int>(std::floor(minZ - 2.0)) >> 4;
-    const int x1 = static_cast<int>(std::floor(maxX + 2.0)) >> 4;
-    const int y1 = static_cast<int>(std::floor(maxY)) >> 4;
-    const int z1 = static_cast<int>(std::floor(maxZ + 2.0)) >> 4;
-    for (int sx = x0; sx <= x1; ++sx) {
-      for (int sy = y0; sy <= y1; ++sy) {
-        for (int sz = z0; sz <= z1; ++sz) {
-          const std::uint64_t key =
-              (static_cast<std::uint64_t>(sx) & 0x3FFFFFFull) << 38 |
-              (static_cast<std::uint64_t>(sz) & 0x3FFFFFFull) << 12 |
-              (static_cast<std::uint64_t>(sy) & 0xFFFull);
-          auto it = bySection.find(key);
-          if (it == bySection.end())
-            continue;
-          pruneList(it->second);
-          if (it->second.empty())
-            bySection.erase(it);
-        }
-      }
+  auto previous = std::move(it->second);
+  byPos.erase(it);
+  for (const auto &weak : previous) {
+    if (auto h = weak.lock(); h && !h->removed) {
+      h->wakeFromWatcher(world);
+      h->detachSleepWatchers(world);
     }
   }
 }
@@ -153,6 +52,9 @@ std::shared_ptr<BlockEntity> World::getBlockEntity(Pos pos) const {
 
 void World::registerBlockEntityForTicking(
     const std::shared_ptr<BlockEntity> &entity) {
+  // A newly loaded inventory can appear without a block state change.
+  if (entity)
+    invalidateHopperBlockWatchers(*this, entity->pos);
   sim::registerBlockEntityTicker(*this, entity, blockEntityTypeDesc,
                                  [this](GenericBlockEntityTicker entry) {
     auto &tickers = blockEntityTickers();
@@ -221,9 +123,8 @@ void World::removeBlockEntity(Pos pos) {
         cit != tickers.containerTickerSlots.end()) {
       if (cit->second && cit->second->entity &&
           cit->second->entity->type == BlockEntityType::Hopper) {
-        unregisterHopperSleepWatchers(
-            *this, pos,
-            static_cast<const HopperBlockEntity *>(cit->second->entity.get()));
+        static_cast<HopperBlockEntity *>(cit->second->entity.get())
+            ->detachSleepWatchers(*this);
       }
       cit->second->removed = true;
       tickers.containerTickerSlots.erase(cit);
@@ -384,6 +285,7 @@ void World::setContainerEntity(Pos pos,
   sim::detachReplaced(*this, current, entity, blockEntityTypeDesc);
   const BlockEntityTypeDesc &desc = blockEntityTypeDesc(entity->type);
   current = entity;
+  invalidateHopperBlockWatchers(*this, pos);
   if (registerTicker) {
     registerContainerTicker(pos, std::move(entity));
   } else if (desc.unregisterTicker) {
@@ -400,13 +302,10 @@ void World::registerContainerTicker(
   auto &tickers = blockEntityTickers();
   if (auto it = tickers.containerTickerSlots.find(pos);
       it != tickers.containerTickerSlots.end()) {
-    if (it->second &&
-        it->second->sleepMode == ContainerSleepMode::SleepIndefinite &&
-        it->second->entity &&
+    if (it->second && it->second->entity &&
         it->second->entity->type == BlockEntityType::Hopper) {
-      unregisterHopperSleepWatchers(
-          *this, pos,
-          static_cast<const HopperBlockEntity *>(it->second->entity.get()));
+      static_cast<HopperBlockEntity *>(it->second->entity.get())
+          ->detachSleepWatchers(*this);
     }
     it->second->entity = std::move(entity);
     it->second->sleepMode = ContainerSleepMode::Active;
@@ -463,9 +362,8 @@ void World::removeContainerEntity(Pos pos, bool dropContents, bool notify) {
       it != tickers.containerTickerSlots.end()) {
     if (it->second && it->second->entity &&
         it->second->entity->type == BlockEntityType::Hopper) {
-      unregisterHopperSleepWatchers(
-          *this, pos,
-          static_cast<const HopperBlockEntity *>(it->second->entity.get()));
+      static_cast<HopperBlockEntity *>(it->second->entity.get())
+          ->detachSleepWatchers(*this);
     }
     it->second->removed = true;
     tickers.containerTickerSlots.erase(it);
@@ -522,29 +420,18 @@ void World::watchHopperItemSection(
     const std::shared_ptr<HopperBlockEntity> &hopper) {
   if (!hopper || hopper->removed)
     return;
-  auto &list = blockEntityTickers().hopperItemWatchersBySection_[sectionKey];
-  std::erase_if(list, [](const std::weak_ptr<HopperBlockEntity> &w) {
-    auto locked = w.lock();
-    return !locked || locked->removed;
-  });
-  for (const auto &w : list) {
-    if (w.lock().get() == hopper.get())
-      return;
-  }
-  list.push_back(hopper);
+  auto &section = blockEntityTickers().hopperItemWatchersBySection_[sectionKey];
+  // The owning hopper registers each key once per layout.
+  section.hoppers.push_back(hopper);
+  section.armed = true;
 }
 
 void World::wakeHopperBlockWatchers(Pos pos) {
-  auto &watchersByPos = blockEntityTickers().hopperBlockWatchersByPos_;
-  auto it = watchersByPos.find(pos);
-  if (it == watchersByPos.end())
-    return;
-  auto watchers = std::move(it->second);
-  watchersByPos.erase(pos);
-  for (const auto &weak : watchers) {
-    if (auto h = weak.lock()) {
-      if (!h->removed)
-        h->wake(*this);
+  auto &byPos = blockEntityTickers().hopperBlockWatchersByPos_;
+  if (auto it = byPos.find(pos); it != byPos.end()) {
+    for (const auto &weak : it->second) {
+      if (auto h = weak.lock(); h && !h->removed)
+        h->wakeFromWatcher(*this);
     }
   }
 }
@@ -556,17 +443,14 @@ void World::wakeHopperItemWatchers(Vec3 pos) {
   const std::uint64_t key = (static_cast<std::uint64_t>(sx) & 0x3FFFFFFull) << 38 |
                             (static_cast<std::uint64_t>(sz) & 0x3FFFFFFull) << 12 |
                             (static_cast<std::uint64_t>(sy) & 0xFFFull);
-  auto &watchersBySection = blockEntityTickers().hopperItemWatchersBySection_;
-  auto it = watchersBySection.find(key);
-  if (it == watchersBySection.end())
+  auto &bySection = blockEntityTickers().hopperItemWatchersBySection_;
+  auto it = bySection.find(key);
+  if (it == bySection.end() || !it->second.armed)
     return;
-  auto watchers = std::move(it->second);
-  watchersBySection.erase(key);
-  for (const auto &weak : watchers) {
-    if (auto h = weak.lock()) {
-      if (!h->removed)
-        h->wake(*this);
-    }
+  it->second.armed = false;
+  for (const auto &weak : it->second.hoppers) {
+    if (auto h = weak.lock(); h && !h->removed)
+      h->wakeFromWatcher(*this);
   }
 }
 
@@ -793,7 +677,7 @@ struct WorldBlockMutationHooks {
         world.ensureBlockEntity(p, state);
     }
     if (old != state)
-      world.wakeHopperBlockWatchers(p);
+      invalidateHopperBlockWatchers(world, p);
   }
 
   void notifyBlockChanged(Pos p, const BlockState &state, int flags) const {

@@ -61,12 +61,6 @@ const nbt::Tag &itemPrototypeData();
 
 void restoreMobBucketData(World &world, Entity &entity, const ItemStack &stack);
 
-void recordHopperContainerWatcher(
-    const HopperBlockEntity *hopper,
-    const std::shared_ptr<ContainerBlockEntity> &container);
-void unregisterHopperSleepWatchers(World &world, Pos pos,
-                                   const HopperBlockEntity *hopper);
-
 namespace {
 
 inline double randomTriangle(Random &rng, double origin, double deviation) {
@@ -111,8 +105,8 @@ inline Aabb hopperSuckAabbWorld(Pos pos) {
   return sim::hopperSuckAabbWorldSim(pos);
 }
 
-void registerHopperSuckItemWatchers(World &world, Pos pos,
-                                    const std::shared_ptr<HopperBlockEntity> &hopper) {
+template <class Visit>
+void forEachHopperItemSection(Pos pos, Visit visit) {
   const Aabb box = hopperSuckAabbWorld(pos);
   const int x0 = static_cast<int>(std::floor(box.minX - 2.0)) >> 4;
   const int y0 = static_cast<int>(std::floor(box.minY - 4.0)) >> 4;
@@ -123,7 +117,7 @@ void registerHopperSuckItemWatchers(World &world, Pos pos,
   for (int sx = x0; sx <= x1; ++sx)
     for (int sy = y0; sy <= y1; ++sy)
       for (int sz = z0; sz <= z1; ++sz)
-        world.watchHopperItemSection(hopperSectionPosKey(sx, sy, sz), hopper);
+        visit(hopperSectionPosKey(sx, sy, sz));
 }
 
 bool doesAboveBlockBlockHopperSuck(World &world, Pos /*abovePos*/,
@@ -586,43 +580,49 @@ bool hopperTryMoveItems(World &world, Pos pos, const BlockState &state,
 void attachSleepWatchers(World &world, Pos pos,
                          const std::shared_ptr<HopperBlockEntity> &hopper,
                          bool enabled) {
+  if (hopper->watchersAttached) {
+    // A previous item event disarmed its section, but retained the links.
+    if (hopper->watchesItems) {
+      auto &sections = world.blockEntityTickers().hopperItemWatchersBySection_;
+      forEachHopperItemSection(pos, [&](std::uint64_t key) {
+        sections.at(key).armed = true;
+      });
+    }
+    return;
+  }
+  hopper->watchersAttached = true;
   world.watchHopperBlock(pos, hopper);
   if (!enabled)
     return;
 
-  hopper->addWatcher(hopper);
-  recordHopperContainerWatcher(hopper.get(), hopper);
-
+  auto watch = [&](const std::shared_ptr<ContainerBlockEntity> &container) {
+    if (container) {
+      container->addWatcher(hopper);
+      hopper->watchedContainers.push_back(container);
+    }
+  };
+  watch(hopper);
   const Pos destPos = pos.relative(hopper->facing);
   world.watchHopperBlock(destPos, hopper);
   ResolvedContainerView dest =
       resolveContainerView(world, destPos, true, false);
-  if (dest.first) {
-    dest.first->addWatcher(hopper);
-    recordHopperContainerWatcher(hopper.get(), dest.first);
-  }
-  if (dest.second) {
-    dest.second->addWatcher(hopper);
-    recordHopperContainerWatcher(hopper.get(), dest.second);
-  }
+  watch(dest.first);
+  watch(dest.second);
 
   const Pos abovePos = pos.relative(Direction::Up);
   world.watchHopperBlock(abovePos, hopper);
   ResolvedContainerView src =
       resolveContainerView(world, abovePos, true, false);
-  if (src.first) {
-    src.first->addWatcher(hopper);
-    recordHopperContainerWatcher(hopper.get(), src.first);
-  }
-  if (src.second) {
-    src.second->addWatcher(hopper);
-    recordHopperContainerWatcher(hopper.get(), src.second);
-  }
+  watch(src.first);
+  watch(src.second);
 
   const BlockState aboveState = world.getBlock(abovePos);
   if (!src.valid() && !aboveState.is(Blocks::COMPOSTER) &&
       !doesAboveBlockBlockHopperSuck(world, abovePos, aboveState)) {
-    registerHopperSuckItemWatchers(world, pos, hopper);
+    hopper->watchesItems = true;
+    forEachHopperItemSection(pos, [&](std::uint64_t key) {
+      world.watchHopperItemSection(key, hopper);
+    });
   }
 }
 
@@ -1100,14 +1100,20 @@ void ContainerBlockEntity::addWatcher(
 }
 
 void ContainerBlockEntity::wakeWatchers(World &world) {
-  if (watchers.empty())
-    return;
-  auto current = std::move(watchers);
+  for (const auto &weak : watchers) {
+    if (auto h = weak.lock(); h && !h->removed)
+      h->wakeFromWatcher(world);
+  }
+}
+
+void ContainerBlockEntity::invalidateWatchers(World &world) {
+  // Detaching a hopper also unlinks it from this inventory.
+  auto previous = std::move(watchers);
   watchers.clear();
-  for (const auto &weak : current) {
-    if (auto h = weak.lock()) {
-      if (!h->removed)
-        h->wake(world);
+  for (const auto &weak : previous) {
+    if (auto h = weak.lock(); h && !h->removed) {
+      h->wakeFromWatcher(world);
+      h->detachSleepWatchers(world);
     }
   }
 }
@@ -1204,12 +1210,59 @@ void HopperBlockEntity::setCooldown(World *world, int time) {
 void HopperBlockEntity::wake(World &world) {
   ContainerTickerSlot *slot = findActiveTickerSlot(world, pos);
   if (slot && slot->sleepMode != ContainerSleepMode::Active) {
-    const bool wasIndefinite =
-        slot->sleepMode == ContainerSleepMode::SleepIndefinite;
     slot->sleepMode = ContainerSleepMode::Active;
     ++world.diagnostics().containerTickStats.wakeups;
-    if (wasIndefinite)
-      unregisterHopperSleepWatchers(world, pos, this);
+  }
+}
+
+void HopperBlockEntity::wakeFromWatcher(World &world) {
+  // Retained subscriptions must not cancel a one-tick cooldown skip.
+  auto *slot = findActiveTickerSlot(world, pos);
+  if (slot && slot->entity.get() == this &&
+      slot->sleepMode == ContainerSleepMode::SleepIndefinite) {
+    slot->sleepMode = ContainerSleepMode::Active;
+    ++world.diagnostics().containerTickStats.wakeups;
+  }
+}
+
+void HopperBlockEntity::detachSleepWatchers(World &world) {
+  if (!watchersAttached)
+    return;
+  watchersAttached = false;
+  auto prune = [this](auto &list) {
+    std::erase_if(list, [this](const std::weak_ptr<HopperBlockEntity> &weak) {
+      auto h = weak.lock();
+      return !h || h->removed || h.get() == this;
+    });
+  };
+  for (const auto &weak : watchedContainers) {
+    if (auto container = weak.lock())
+      prune(container->watchers);
+  }
+  watchedContainers.clear();
+
+  auto &tickers = world.blockEntityTickers();
+  auto &byPos = tickers.hopperBlockWatchersByPos_;
+  // The hopper may already have turned, so its old output can be on any side.
+  for (Pos p : {pos, pos.relative(Direction::Up), pos.relative(Direction::Down),
+                pos.relative(Direction::North), pos.relative(Direction::South),
+                pos.relative(Direction::East), pos.relative(Direction::West)}) {
+    if (auto it = byPos.find(p); it != byPos.end()) {
+      prune(it->second);
+      if (it->second.empty())
+        byPos.erase(it);
+    }
+  }
+  if (watchesItems) {
+    auto &sections = tickers.hopperItemWatchersBySection_;
+    forEachHopperItemSection(pos, [&](std::uint64_t key) {
+      if (auto it = sections.find(key); it != sections.end()) {
+        prune(it->second.hoppers);
+        if (it->second.hoppers.empty())
+          sections.erase(it);
+      }
+    });
+    watchesItems = false;
   }
 }
 
@@ -1226,14 +1279,10 @@ void HopperBlockEntity::sleepOnlyCurrentTick(World &world) {
   ContainerTickerSlot *slot = findActiveTickerSlot(world, pos);
   if (!slot)
     return;
-  const bool wasIndefinite =
-      slot->sleepMode == ContainerSleepMode::SleepIndefinite;
-  if (wasIndefinite)
+  if (slot->sleepMode == ContainerSleepMode::SleepIndefinite)
     ++world.diagnostics().containerTickStats.wakeups;
   slot->sleepMode = ContainerSleepMode::SleepUntil;
   slot->wakeGameTime = world.gameTime() + 1;
-  if (wasIndefinite)
-    unregisterHopperSleepWatchers(world, pos, this);
 }
 
 // ---------------------------------------------------------------------------
@@ -1282,7 +1331,6 @@ void wakeHoppersForContainer(World &world, const Aabb &bounds,
   const auto &byPos = world.blockEntityTickers().hopperBlockWatchersByPos_;
   if (byPos.empty())
     return;
-  std::vector<std::shared_ptr<HopperBlockEntity>> pending;
   auto visit = [&](const Aabb &box, const Aabb *other) {
     for (int x = static_cast<int>(std::floor(box.minX)); x < box.maxX; ++x)
       for (int y = static_cast<int>(std::floor(box.minY)); y < box.maxY; ++y)
@@ -1301,16 +1349,13 @@ void wakeHoppersForContainer(World &world, const Aabb &bounds,
                  !hopper->isInventoryFull()) ||
                 (pos == hopper->pos.relative(hopper->facing) &&
                  !hopper->isEmpty()))
-              pending.push_back(std::move(hopper));
+              hopper->wakeFromWatcher(world);
           }
         }
   };
   visit(bounds, previous);
   if (previous)
     visit(*previous, &bounds);
-  // wake() unregisters the hopper from all lists, including the one visited.
-  for (auto &hopper : pending)
-    hopper->wake(world);
 }
 
 void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,

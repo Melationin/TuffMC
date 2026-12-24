@@ -37,9 +37,6 @@ namespace detail {
 const nbt::Tag &itemPrototypeData();
 } // namespace detail
 
-void unregisterHopperSleepWatchers(World &world, Pos pos,
-                                   const HopperBlockEntity *hopper);
-
 // 编译期验证：所有 BlockEntity 基类及 concrete 子类均无虚表（zero vtable / RTTI）。
 static_assert(!std::is_polymorphic_v<BlockEntity>);
 static_assert(!std::is_polymorphic_v<PistonMovingBlockEntity>);
@@ -608,7 +605,7 @@ void containerPreRemove(World &world, Pos pos, const BlockState &,
     dropContainerContents(world, pos, container);
   }
   container.removed = true;
-  container.wakeWatchers(world);
+  container.invalidateWatchers(world);
 }
 
 void furnacePreRemove(World &world, Pos pos, const BlockState &oldState,
@@ -628,7 +625,7 @@ void shulkerBoxPreRemove(World &world, Pos pos, const BlockState &,
   (void)pos;
   auto &container = static_cast<ContainerBlockEntity &>(be);
   container.removed = true;
-  container.wakeWatchers(world);
+  container.invalidateWatchers(world);
 }
 
 void trappedChestPreRemove(World &world, Pos pos, const BlockState &oldState,
@@ -639,13 +636,13 @@ void trappedChestPreRemove(World &world, Pos pos, const BlockState &oldState,
 }
 
 void containerOnDetach(World &world, BlockEntity &be) {
-  static_cast<ContainerBlockEntity &>(be).wakeWatchers(world);
+  static_cast<ContainerBlockEntity &>(be).invalidateWatchers(world);
 }
 
 void hopperOnDetach(World &world, BlockEntity &be) {
   auto &hopper = static_cast<HopperBlockEntity &>(be);
-  hopper.wakeWatchers(world);
-  unregisterHopperSleepWatchers(world, hopper.pos, &hopper);
+  hopper.invalidateWatchers(world);
+  hopper.detachSleepWatchers(world);
 }
 
 bool hopperUnregisterTicker(World &world, Pos pos) {
@@ -654,9 +651,8 @@ bool hopperUnregisterTicker(World &world, Pos pos) {
       it != tickers.containerTickerSlots.end()) {
     if (it->second && it->second->entity &&
         it->second->entity->type == BlockEntityType::Hopper) {
-      unregisterHopperSleepWatchers(
-          world, pos,
-          static_cast<const HopperBlockEntity *>(it->second->entity.get()));
+      static_cast<HopperBlockEntity *>(it->second->entity.get())
+          ->detachSleepWatchers(world);
     }
     it->second->removed = true;
     tickers.containerTickerSlots.erase(it);

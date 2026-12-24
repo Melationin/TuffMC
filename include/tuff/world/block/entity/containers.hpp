@@ -76,6 +76,7 @@ struct ContainerBlockEntity : BlockEntity {
   void setChanged(World &world);
   void addWatcher(const std::shared_ptr<HopperBlockEntity> &hopper);
   void wakeWatchers(World &world);
+  void invalidateWatchers(World &world);
 
 protected:
   ContainerBlockEntity(ContainerBlockEntity &&) noexcept = default;
@@ -242,6 +243,10 @@ struct HopperBlockEntity final
 
   // Several overlapping inventories require another random choice next tick.
   bool retryEntitySelection = false;
+  // Non-persistent links survive wake/sleep cycles, but not a layout change.
+  bool watchersAttached = false;
+  bool watchesItems = false;
+  std::vector<std::weak_ptr<ContainerBlockEntity>> watchedContainers;
   int cooldownTime = -1;
   std::int64_t tickedGameTime = 0;
   Direction facing = Direction::Down;
@@ -250,6 +255,8 @@ struct HopperBlockEntity final
   bool isOnCooldown() const { return cooldownTime > 0; }
   bool isOnCustomCooldown() const { return cooldownTime > 8; }
   void wake(World &world);
+  void wakeFromWatcher(World &world);
+  void detachSleepWatchers(World &world);
   void sleepIndefinite(World &world);
   void sleepOnlyCurrentTick(World &world);
 };

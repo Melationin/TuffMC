@@ -50,9 +50,12 @@ struct BlockEntityTickManager {
   std::vector<std::unique_ptr<ContainerTickerSlot>> pendingContainerTickers;
   bool tickingContainerBlockEntities = false;
   std::size_t currentContainerTickerIndex_ = 0;
-  phmap::flat_hash_map<std::uint64_t,
-                       std::vector<std::weak_ptr<HopperBlockEntity>>,
-                       ChunkKeyHash>
+  struct HopperItemWatchList {
+    std::vector<std::weak_ptr<HopperBlockEntity>> hoppers;
+    // False after broadcasting, until a subscriber goes back to sleep.
+    bool armed = false;
+  };
+  phmap::flat_hash_map<std::uint64_t, HopperItemWatchList, ChunkKeyHash>
       hopperItemWatchersBySection_;
   PosMap<std::vector<std::weak_ptr<HopperBlockEntity>>>
       hopperBlockWatchersByPos_;
