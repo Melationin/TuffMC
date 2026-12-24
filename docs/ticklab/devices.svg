@@ -20,85 +20,85 @@
 <path d="M840.0 70 V699" stroke="#dfe6ed"/>
 <text x="20" y="103" font-size="14" fill="#526379" font-weight="600" text-anchor="start">D1</text>
 <text x="80" y="103" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">空发射器</text>
-<rect x="252" y="82" width="146.932" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="94" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">1.999</text>
+<rect x="252" y="82" width="126.951" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="94" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">1.727</text>
 <rect x="252" y="101" width="212.596" height="13" rx="2" fill="#5059bf"/>
 <text x="918" y="113" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">2.892</text>
 <text x="20" y="155" font-size="14" fill="#526379" font-weight="600" text-anchor="start">D1s</text>
 <text x="80" y="155" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">空发射器错峰</text>
 <path d="M20 124 H920" stroke="#eef1f5"/>
-<rect x="252" y="134" width="152.896" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="146" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">2.080</text>
+<rect x="252" y="134" width="147.276" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="146" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">2.004</text>
 <rect x="252" y="153" width="210.067" height="13" rx="2" fill="#5059bf"/>
 <text x="918" y="165" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">2.858</text>
 <text x="20" y="207" font-size="14" fill="#526379" font-weight="600" text-anchor="start">D2</text>
 <text x="80" y="207" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">投掷入桶</text>
 <path d="M20 176 H920" stroke="#eef1f5"/>
-<rect x="252" y="186" width="145.698" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="198" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">1.982</text>
+<rect x="252" y="186" width="152.955" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="198" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">2.081</text>
 <rect x="252" y="205" width="228.038" height="13" rx="2" fill="#5059bf"/>
 <text x="918" y="217" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">3.103</text>
 <text x="20" y="259" font-size="14" fill="#526379" font-weight="600" text-anchor="start">D2s</text>
 <text x="80" y="259" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">投掷入桶错峰</text>
 <path d="M20 228 H920" stroke="#eef1f5"/>
-<rect x="252" y="238" width="167.859" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="250" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">2.284</text>
+<rect x="252" y="238" width="156.667" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="250" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">2.132</text>
 <rect x="252" y="257" width="271.522" height="13" rx="2" fill="#5059bf"/>
 <text x="918" y="269" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">3.694</text>
 <text x="20" y="311" font-size="14" fill="#526379" font-weight="600" text-anchor="start">D3</text>
 <text x="80" y="311" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">投掷入满桶</text>
 <path d="M20 280 H920" stroke="#eef1f5"/>
-<rect x="252" y="290" width="170.394" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="302" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">2.318</text>
+<rect x="252" y="290" width="145.769" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="302" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">1.983</text>
 <rect x="252" y="309" width="238.333" height="13" rx="2" fill="#5059bf"/>
 <text x="918" y="321" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">3.243</text>
 <text x="20" y="363" font-size="14" fill="#526379" font-weight="600" text-anchor="start">D3s</text>
 <text x="80" y="363" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">投掷入满桶错峰</text>
 <path d="M20 332 H920" stroke="#eef1f5"/>
-<rect x="252" y="342" width="183.898" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="354" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">2.502</text>
+<rect x="252" y="342" width="163.294" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="354" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">2.222</text>
 <rect x="252" y="361" width="238.208" height="13" rx="2" fill="#5059bf"/>
 <text x="918" y="373" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">3.241</text>
 <text x="20" y="415" font-size="14" fill="#526379" font-weight="600" text-anchor="start">D4</text>
 <text x="80" y="415" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">抛物开口槽</text>
 <path d="M20 384 H920" stroke="#eef1f5"/>
-<rect x="252" y="394" width="205.076" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="406" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">2.790</text>
+<rect x="252" y="394" width="200.213" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="406" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">2.724</text>
 <rect x="252" y="413" width="313.004" height="13" rx="2" fill="#5059bf"/>
 <text x="918" y="425" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">4.259</text>
 <text x="20" y="467" font-size="14" fill="#526379" font-weight="600" text-anchor="start">D4s</text>
 <text x="80" y="467" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">抛物开口槽错峰</text>
 <path d="M20 436 H920" stroke="#eef1f5"/>
-<rect x="252" y="446" width="207.326" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="458" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">2.821</text>
+<rect x="252" y="446" width="197.847" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="458" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">2.692</text>
 <rect x="252" y="465" width="416.308" height="13" rx="2" fill="#5059bf"/>
 <text x="918" y="477" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">5.664</text>
 <text x="20" y="519" font-size="14" fill="#526379" font-weight="600" text-anchor="start">D4c</text>
 <text x="80" y="519" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">抛物封闭槽</text>
 <path d="M20 488 H920" stroke="#eef1f5"/>
-<rect x="252" y="498" width="122.946" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="510" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">1.673</text>
+<rect x="252" y="498" width="115.183" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="510" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">1.567</text>
 <rect x="252" y="517" width="207.369" height="13" rx="2" fill="#5059bf"/>
 <text x="918" y="529" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">2.821</text>
 <text x="20" y="571" font-size="14" fill="#526379" font-weight="600" text-anchor="start">D4cs</text>
 <text x="80" y="571" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">抛物封闭槽错峰</text>
 <path d="M20 540 H920" stroke="#eef1f5"/>
-<rect x="252" y="550" width="119.244" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="562" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">1.622</text>
+<rect x="252" y="550" width="127.855" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="562" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">1.740</text>
 <rect x="252" y="569" width="245.847" height="13" rx="2" fill="#5059bf"/>
 <text x="918" y="581" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">3.345</text>
 <text x="20" y="623" font-size="14" fill="#526379" font-weight="600" text-anchor="start">D5</text>
 <text x="80" y="623" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">箭矢</text>
 <path d="M20 592 H920" stroke="#eef1f5"/>
-<rect x="252" y="602" width="292.532" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="614" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">3.980</text>
+<rect x="252" y="602" width="320.751" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="614" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">4.364</text>
 <rect x="252" y="621" width="487.277" height="13" rx="2" fill="#5059bf"/>
 <text x="918" y="633" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">6.630</text>
 <text x="20" y="675" font-size="14" fill="#526379" font-weight="600" text-anchor="start">D5s</text>
 <text x="80" y="675" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">箭矢错峰</text>
 <path d="M20 644 H920" stroke="#eef1f5"/>
-<rect x="252" y="654" width="288.113" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="666" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">3.920</text>
+<rect x="252" y="654" width="280.864" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="666" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">3.821</text>
 <rect x="252" y="673" width="499.263" height="13" rx="2" fill="#5059bf"/>
 <text x="918" y="685" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">6.793</text>
 </g>

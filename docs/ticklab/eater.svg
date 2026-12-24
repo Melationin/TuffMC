@@ -24,37 +24,37 @@
 <path d="M840.0 70 V335" stroke="#dfe6ed"/>
 <text x="20" y="103" font-size="14" fill="#526379" font-weight="600" text-anchor="start">W1</text>
 <text x="80" y="103" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">独立 1,000 刻</text>
-<rect x="252" y="82" width="58.890" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="94" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">3.005</text>
+<rect x="252" y="82" width="54.743" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="94" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">2.793</text>
 <rect x="252" y="101" width="247.242" height="13" rx="2" fill="#5059bf"/>
 <text x="918" y="113" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">12.614</text>
 <text x="20" y="155" font-size="14" fill="#526379" font-weight="600" text-anchor="start">W1-3k</text>
 <text x="80" y="155" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">连续 3,000 刻</text>
 <path d="M20 124 H920" stroke="#eef1f5"/>
-<rect x="252" y="134" width="121.949" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="146" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">6.222</text>
-<rect x="252" y="153" width="343.919" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="165" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">17.547</text>
+<rect x="252" y="134" width="116.905" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="146" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">5.965</text>
+<rect x="252" y="153" width="315.336" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="165" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">16.089</text>
 <text x="20" y="207" font-size="14" fill="#526379" font-weight="600" text-anchor="start">W1-A</text>
 <text x="80" y="207" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">第 1–1,000 刻</text>
 <path d="M20 176 H920" stroke="#eef1f5"/>
-<rect x="252" y="186" width="59.713" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="198" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">3.047</text>
-<rect x="252" y="205" width="229.372" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="217" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">11.703</text>
+<rect x="252" y="186" width="54.685" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="198" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">2.790</text>
+<rect x="252" y="205" width="186.738" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="217" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">9.527</text>
 <text x="20" y="259" font-size="14" fill="#526379" font-weight="600" text-anchor="start">W1-B</text>
 <text x="80" y="259" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">第 1,001–2,000 刻</text>
 <path d="M20 228 H920" stroke="#eef1f5"/>
-<rect x="252" y="238" width="154.049" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="250" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">7.860</text>
-<rect x="252" y="257" width="399.521" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="269" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">20.384</text>
+<rect x="252" y="238" width="145.725" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="250" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">7.435</text>
+<rect x="252" y="257" width="376.312" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="269" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">19.200</text>
 <text x="20" y="311" font-size="14" fill="#526379" font-weight="600" text-anchor="start">W1-C</text>
 <text x="80" y="311" font-size="16" fill="#1b2b42" font-weight="400" text-anchor="start">第 2,001–3,000 刻</text>
 <path d="M20 280 H920" stroke="#eef1f5"/>
-<rect x="252" y="290" width="152.085" height="13" rx="2" fill="#00796d"/>
-<text x="918" y="302" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">7.759</text>
-<rect x="252" y="309" width="402.863" height="13" rx="2" fill="#5059bf"/>
-<text x="918" y="321" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">20.554</text>
+<rect x="252" y="290" width="150.306" height="13" rx="2" fill="#00796d"/>
+<text x="918" y="302" font-size="16" fill="#00796d" font-weight="600" text-anchor="end">7.669</text>
+<rect x="252" y="309" width="382.958" height="13" rx="2" fill="#5059bf"/>
+<text x="918" y="321" font-size="16" fill="#5059bf" font-weight="600" text-anchor="end">19.539</text>
 </g>
 </svg>
