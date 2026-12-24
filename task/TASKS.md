@@ -1647,3 +1647,10 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - `b3b128c` 对照 26.1 FireChargeItem.asProjectile、ProjectileDispenseBehavior 和 Projectile.spawnProjectileUsingShoot。containers.cpp 保留构造时世界随机数消耗，再用速度 1 和散布 6.6666665 调用 shoot。projectile.cpp 对齐公共投射物的实体随机源和三角分布系数 0.0172275。containers_tests.cpp 覆盖首步速度、越过接触面与三轴确定性样本。WSL2 GCC 13 Release -O3 jemalloc，完整 CTest 197/197。仅火焰弹做了双端实机弹道对照，其他 shoot 调用方未逐个实机核查。
 - 原投影不改，另存副本将六层侦测器改为侧读相同脚手架，通过独立的一档中继器延迟 2 GT。原版 26.1 裸端与修复后 TUFF 每种时序各跑 1,200 GT。原时序六门各只开一次、持续 3 GT。延时版每 6 GT 完整开启 1 GT，自上而下 190、190、189、189、188、188 次。两种时序下两端逐刻探针一致。各端延时前后六路点火触发信号均后移 2 GT，熔岩、活塞等其他探针不变，分流器损坏灯未亮。
 - 测试副本省略展示框，刷新第五层并用临时旁路拉杆启动，无猪群、无手放 TNT 假人。TUFF 关服有 3 个区块未能卸载，仅核对在线行为。独立投影、改动坐标、逐刻 CSV 与日志见 TickLab-Gold/Collection/Border/FireFix/FireFix.zip。
+
+## 2026-12-25 漏斗矿车吸取与货物散落、可选死亡清理及边境猪收集 perf
+
+- `df4696a` 对照 26.1 MinecartHopper、HopperBlockEntity、AbstractMinecartContainer、VehicleEntity、Containers。minecart.cpp、containers.cpp/.hpp 修复向上吸取与近身回退、部分吸取及破车货物按方块位置拆分散落，车体物品仍在车辆位置掉落。living_entity.cpp/.hpp、world.hpp、server_main.cpp、toml_lite 与 effective_config 及 docs/server_guide.md 增加 simulation.immediate_mob_removal，默认关闭。启用后普通生物完成死亡事件、掉落与经验处理后立即结束死亡流程，死亡效果和粒子提前。玩家、末影龙和嘎枝除外。
+- entity_tests、entity_event_and_synched_data_stage1_tests、server_config_cli_eula_test 覆盖吸取、散落、死亡流程及配置。WSL2 GCC 13.3 Release -O3 jemalloc，完整 CTest 197/197。单路喂料与已有原版裸端 26.1 的 470 GT 探针对照，矿车装载、发射器和回收漏斗探针一致，散落实体存在性 at_48 有 48 GT 差异。未验证所有掉落轨迹等价。
+- i9-13980HX，真实 tuff_server --nogui，火焰弹延迟 2 GT 的六层投影测试副本，地狱每刻 180 只，主世界抢夺 III 数据包处死。预热 120 GT、计时 600 GT，停供 960 GT 另计。原实验包与合入版各一轮不采样和独立 perf。原实验包不采样 63.502 MSPT，合入版开启立即清理 67.000 MSPT。四轮均为 720 波共 129600 只到达，双维无残余猪灵，报警累计 0 GT，60 路发射器均有车。同版三次快照统计可重复，停供 960 GT 后库存黄金折金粒净增分别为 180534、178283，地面剩余 0、18。未验证无损，关服仍有三个区块无法卸载，未测重启。
+- perf cpu-clock:u 997 Hz DWARF 16 KiB。原实验包与合入版计时窗主线程用户态样本 28020、29401，掉落物更新 22.96% / 23.21%，方块计划刻 20.12% / 20.20%。拆除漏斗监听占 5.59% / 5.71%，绝大部分位于侦测器更新链。未改监听或传送路径，未作多轮配对和逐刻尾延迟推断。报告与符号化栈、库存、脚本、日志见 TickLab-Gold/Collection/Border/PigFull/MergedPerf/PigPerf.zip。
