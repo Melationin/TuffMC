@@ -11,6 +11,7 @@ CHARTS = [
     ("collection", "掉落与收集", 7, 7, "F1 F3 F4 F5 E5"),
     ("entities", "实体与乘载", 9, 6, "E1 E2 E2T0 E2T4 E3"),
     ("idle", "空载与空漏斗", 0.4, 4, "idle E4"),
+    ("parked", "空箱子矿车停靠", 2, 4, "E4c"),
     ("eater", "世吞 800 × 800", 30, 6, "W1 W1-3k W1-A W1-B W1-C"),
 ]
 ENGINES = [("tuff", "TUFF", "#00796d"), ("fab", "Fabric + Lithium", "#5059bf")]

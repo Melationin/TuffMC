@@ -2,9 +2,9 @@
 
 TickLab 通过专用服务端入口，在无人在线的世界里运行红石机器、收集系统和密集实体。它测量推进固定刻数需要多久，同时检查机器是否完成了预期工作。
 
-两端均运行 **Minecraft Java 版 26.1**。本轮复测 32 个场景，每端连续运行 5 轮，**只取第 4、5 轮的算术平均**。TUFF 在 30 项中耗时较低，Fabric + Lithium 在 2 项中耗时较低（F3、E4）。世吞保留此前的单轮结果，单独列示。
+两端均运行 **Minecraft Java 版 26.1**。常规测试共 33 个场景，每端连续运行 5 轮，**只取第 4、5 轮的算术平均**。TUFF 在 30 项中耗时较低，Fabric + Lithium 在 3 项中耗时较低（F3、E4、E4c）。世吞保留此前的单轮结果，单独列示。
 
-> 对照使用 [TUFF v0.1.0-alpha.2](https://github.com/Melationin/TuffMC/releases/tag/v0.1.0-alpha.2) 和 Fabric Loader 0.20.1 + [Lithium 0.24.7](https://modrinth.com/mod/lithium/version/Oqq8TOAV)。Fabric + Lithium 有 20 项的后两轮均值低于本次首轮。组内顺序和系统负载也会影响耗时，两轮均值不能证明 JVM 已进入稳态。这组数据不能预测长期运行或多人联机表现。
+> 对照使用 [TUFF v0.1.0-alpha.2](https://github.com/Melationin/TuffMC/releases/tag/v0.1.0-alpha.2) 和 Fabric Loader 0.20.1 + [Lithium 0.24.7](https://modrinth.com/mod/lithium/version/Oqq8TOAV)。Fabric + Lithium 有 21 项的后两轮均值低于本次首轮。组内顺序和系统负载也会影响耗时，两轮均值不能证明 JVM 已进入稳态。这组数据不能预测长期运行或多人联机表现。
 
 每张图从零起算，横轴是 **平均 MSPT**（毫秒/刻），柱越短越好。各图量程不同。每行上方为 TUFF，下方为 Fabric + Lithium。后缀 `s` 表示把同一批装置分成 8 个相位错峰激活。
 
@@ -84,9 +84,32 @@ E3 使用三个独立的 4 × 4 推挤区，每区 512 只关闭 AI 的苦力怕
 
 ## 空载与空漏斗
 
-空载预热 160 刻，计时 512 刻。E4 让 8,192 个空漏斗保持启用，直接计时 640 刻。TUFF 在 E4 每刻多用约 0.255 ms。此场景没有分解漏斗各阶段的耗时。
+空载预热 160 刻，计时 512 刻。E4 让 8,192 个空漏斗保持启用，预热 160 刻，计时 640 刻。TUFF 在 E4 每刻多用约 0.255 ms。此场景没有分解漏斗各阶段的耗时。
 
 ![空载平均 MSPT 为 0.003 和 0.027，空漏斗为 0.336 和 0.081](ticklab/idle.svg)
+
+### E4c 空箱子矿车停靠
+
+沿用 E4 的 64 组阵列，每组 128 个启用的空漏斗，下方各接一个木桶。在前 4 组的每个漏斗上方各停一辆空箱子矿车，共 512 辆。预热 160 刻后计时 640 刻。每轮开始和结束时核对总实体数和 512 个停靠位置，计时结束后另查 8,192 个漏斗的启用状态。
+
+![E4c 平均 MSPT，TUFF Alpha 2 为 1.648，Fabric + Lithium 为 1.153](ticklab/parked.svg)
+
+这项测量包含静止矿车自身的模拟开销。矿车没有货物，结果只反映待机成本，不能推算移动中的装卸吞吐量。
+
+<details>
+<summary>生成 E4c 数据包并复测</summary>
+
+仅在独立空白测试世界的副本中运行。[生成脚本](ticklab/e4c.py)生成的函数会清除非玩家实体并覆盖阵列区域。执行 `python3 docs/ticklab/e4c.py world/datapacks/ticklab-e4c`，再启动服务端。按下文的世界设置冻结刻循环，创建 `tl` 计分板并强加载 144 个区块。
+
+```mcfunction
+tick freeze
+scoreboard objectives add tl dummy
+forceload add 0 0 182 186
+```
+
+等待区块就绪后，在同一进程中重复以下步骤五轮。分别执行 `function tl:e4c_build0`、`function tl:e4c_build1` 和 `function tl:e4c_check`，确认输出 `ALIGNED_E4c_512`。执行 `function tl:e4c_arm` 和 `tick sprint 824`，仅计时 `START_E4c` 到 `END_E4c`。等待冲刺结束，确认 `PASS_E4c_enabled`，再执行一次位置检查，最后用 `function tl:e4c_clean` 清场。
+
+</details>
 
 ## 测量方法
 
@@ -110,6 +133,7 @@ Lithium 文件名带有 `+mc26.1.2`，其 Minecraft 依赖为 `~26.1`。核对 F
 | D | TUFF | D3 D3s |
 | E | Fabric + Lithium | D4 D4s D4c D4cs D5 D5s |
 | B | TUFF | R0 R2 R3 R3s R4 R4s R6 R1 |
+| G（独立补测） | Fabric + Lithium | E4c |
 
 Fabric 首次 E 组在 D4s 中断，B 组结束后复跑 E 组。D4c、D4cs、D5、D5s 的 Fabric 数据来自这次复跑。D4s 最后在两端独立运行，沿用相同的 44 区块强加载范围。
 
@@ -119,8 +143,8 @@ Fabric 首次 E 组在 D4s 中断，B 组结束后复跑 E 组。D4c、D4cs、D5
 
 ### 数据与复核
 
-- [计时记录](ticklab/samples.csv)包含 320 个复测窗口和此前的 10 行世吞记录。每行给出阵列倍数、预热刻数、窗口、起止时间、MSPT、日志名和检查项。`fab` 指 Fabric + Lithium，`round` 为轮次，`included=1` 表示纳入图表，`pid` 为进程号，`counts` 为额外记录的收集量。世吞保留单次结果，预热与进程号留空。
+- [计时记录](ticklab/samples.csv)包含 330 个复测窗口和此前的 10 行世吞记录。每行给出阵列倍数、预热刻数、窗口、起止时间、MSPT、日志名和检查项。`fab` 指 Fabric + Lithium，`round` 为轮次，`included=1` 表示纳入图表，`pid` 为进程号，`counts` 为额外记录的收集量或场景计数。世吞保留单次结果，预热与进程号留空。
 - [世吞检查点](ticklab/w1-counts.csv)保留连续 3,000 刻的两端计数。分段计时取切分标记，检查回显可能略晚。
-- 用 `python3 docs/ticklab/render.py` 从 CSV 校验计时窗口、取样轮次和进程号并重绘六张图。
+- 用 `python3 docs/ticklab/render.py` 从 CSV 校验计时窗口、取样轮次和进程号并重绘七张图。
 
 [返回首页](../README.md) · [使用与设计指南](guide.md)
