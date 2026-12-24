@@ -676,8 +676,16 @@ struct WorldBlockMutationHooks {
       if (!alreadyPresent)
         world.ensureBlockEntity(p, state);
     }
-    if (old != state)
+    if (old == state)
+      return;
+    // Hopper states have only FACING and ENABLED. Power changes neither
+    // the inventory at this position nor the positions watched by the hopper.
+    if (state.is(Blocks::HOPPER) && old.sameBlock(state) &&
+        old.getView("facing", "down") == state.getView("facing", "down")) {
+      world.wakeHopperBlockWatchers(p);
+    } else {
       invalidateHopperBlockWatchers(world, p);
+    }
   }
 
   void notifyBlockChanged(Pos p, const BlockState &state, int flags) const {

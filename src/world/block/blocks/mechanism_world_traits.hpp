@@ -227,7 +227,7 @@ template <> struct MechanismWorldTraits<World> {
 
   static void wakeHopper(World &w, Pos pos) {
     if (auto hopper = tuff::hopperEntityAt(w, pos))
-      hopper->wake(w);
+      hopper->wakeFromWatcher(w);
   }
 
   static void setCrafterTriggered(World &w, Pos pos, bool triggered) {

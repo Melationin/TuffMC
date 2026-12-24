@@ -244,7 +244,8 @@ struct HopperBlockEntity final
   // Several overlapping inventories require another random choice next tick.
   bool retryEntitySelection = false;
   // Non-persistent links survive wake/sleep cycles, but not a layout change.
-  bool watchersAttached = false;
+  enum class SleepLinks : std::uint8_t { None, SelfOnly, Full };
+  SleepLinks sleepLinks = SleepLinks::None;
   bool watchesItems = false;
   std::vector<std::weak_ptr<ContainerBlockEntity>> watchedContainers;
   int cooldownTime = -1;

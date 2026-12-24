@@ -580,7 +580,16 @@ bool hopperTryMoveItems(World &world, Pos pos, const BlockState &state,
 void attachSleepWatchers(World &world, Pos pos,
                          const std::shared_ptr<HopperBlockEntity> &hopper,
                          bool enabled) {
-  if (hopper->watchersAttached) {
+  using Links = HopperBlockEntity::SleepLinks;
+  if (hopper->sleepLinks == Links::None) {
+    world.watchHopperBlock(pos, hopper);
+    hopper->sleepLinks = Links::SelfOnly;
+  }
+  // A locked hopper may already have a complete layout. Keep it, but don't
+  // arm item sections until unlocked. First sleep while locked needs only self.
+  if (!enabled)
+    return;
+  if (hopper->sleepLinks == Links::Full) {
     // A previous item event disarmed its section, but retained the links.
     if (hopper->watchesItems) {
       auto &sections = world.blockEntityTickers().hopperItemWatchersBySection_;
@@ -590,10 +599,7 @@ void attachSleepWatchers(World &world, Pos pos,
     }
     return;
   }
-  hopper->watchersAttached = true;
-  world.watchHopperBlock(pos, hopper);
-  if (!enabled)
-    return;
+  hopper->sleepLinks = Links::Full;
 
   auto watch = [&](const std::shared_ptr<ContainerBlockEntity> &container) {
     if (container) {
@@ -1226,9 +1232,9 @@ void HopperBlockEntity::wakeFromWatcher(World &world) {
 }
 
 void HopperBlockEntity::detachSleepWatchers(World &world) {
-  if (!watchersAttached)
+  if (sleepLinks == SleepLinks::None)
     return;
-  watchersAttached = false;
+  sleepLinks = SleepLinks::None;
   auto prune = [this](auto &list) {
     std::erase_if(list, [this](const std::weak_ptr<HopperBlockEntity> &weak) {
       auto h = weak.lock();

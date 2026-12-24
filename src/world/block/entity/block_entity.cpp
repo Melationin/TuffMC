@@ -664,7 +664,17 @@ bool hopperUnregisterTicker(World &world, Pos pos) {
 void hopperOnBlockStateUpdated(World &world, Pos pos, const BlockState &state,
                                const std::shared_ptr<BlockEntity> &entity) {
   if (auto *h = blockEntityCast<HopperBlockEntity>(entity.get())) {
-    h->facing = directionFromString(state.getView("facing", "down"));
+    const Direction facing = directionFromString(state.getView("facing", "down"));
+    // Updating ENABLED on the same hopper does not replace its ticker.
+    // A real replacement or rotation must still release the old bindings.
+    if (h->facing == facing) {
+      const auto &slots = world.blockEntityTickers().containerTickerSlots;
+      auto it = slots.find(pos);
+      if (it != slots.end() && it->second && !it->second->removed &&
+          it->second->entity.get() == h)
+        return;
+    }
+    h->facing = facing;
     world.registerContainerTicker(
         pos, blockEntityCast<ContainerBlockEntity>(entity));
   }

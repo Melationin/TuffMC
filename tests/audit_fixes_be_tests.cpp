@@ -562,6 +562,100 @@ void testP2BeaconTagReloadAndSkeletonCleanup() {
   std::filesystem::remove_all(tempBase);
 }
 
+void testHopperPowerRetainsSleepLinks() {
+  using Links = HopperBlockEntity::SleepLinks;
+  World w;
+  loadFlatArea(w);
+  const Pos pos{8, 64, 8};
+  const Pos power = pos.relative(Direction::North);
+  const Pos dest = pos.relative(Direction::East);
+  const Pos above = pos.relative(Direction::Up);
+  const auto &tickers = w.blockEntityTickers();
+  const auto &byPos = tickers.hopperBlockWatchersByPos_;
+
+  // First sleep under power has no source, output or item subscription yet.
+  w.setBlock(power, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+  w.setBlock(dest, Blocks::CHEST.defaultState(), 3);
+  w.setBlock(pos, Blocks::HOPPER.defaultState().with("facing", "east"), 3);
+  auto hopper = hopperEntityAt(w, pos);
+  auto chest = chestEntityAt(w, dest);
+  tickN(w, 3);
+  assert(hopper && chest && hopper->sleepLinks == Links::SelfOnly);
+  assert(byPos.at(pos).size() == 1 && chest->watchers.empty());
+  assert(tickers.hopperItemWatchersBySection_.empty());
+  w.removeBlock(power, false);
+  tickN(w, 2);
+  auto checkLinks = [&] {
+    assert(hopper->sleepLinks == Links::Full);
+    assert(byPos.at(pos).size() == 1 && byPos.at(dest).size() == 1);
+    assert(byPos.at(above).size() == 1 && chest->watchers.size() == 1);
+    assert(!tickers.hopperItemWatchersBySection_.empty());
+    for (const auto &entry : tickers.hopperItemWatchersBySection_)
+      assert(entry.second.hoppers.size() == 1);
+  };
+  checkLinks();
+  for (int pulse = 0; pulse < 4; ++pulse) {
+    w.setBlock(power, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+    assert(w.getBlock(pos).getView("enabled") == "false");
+    checkLinks(); // before the ticker could rebuild anything
+    tickN(w, 2);
+    w.wakeHopperItemWatchers({8.5, 65.05, 8.5});
+    tickN(w, 1);
+    checkLinks();
+    w.removeBlock(power, false);
+    assert(w.getBlock(pos).getView("enabled") == "true");
+    checkLinks();
+    tickN(w, 2);
+    for (const auto &entry : tickers.hopperItemWatchersBySection_)
+      assert(entry.second.armed);
+  }
+
+  // Suppressed neighbor notifications must still wake the hopper on unlock.
+  w.setBlock(pos, w.getBlock(pos).with("enabled", "false"), 2);
+  hopper->setItem(0, itemStack(Items::APPLE, 1));
+  hopper->setChanged(w);
+  tickN(w, 3);
+  assert(chest->getItem(0).empty());
+  w.setBlock(pos, w.getBlock(pos).with("enabled", "true"), 2);
+  tickN(w, 1);
+  assert(chest->getItem(0).is(Items::APPLE));
+  tickN(w, 10);
+  checkLinks();
+
+  // Power updates cannot cancel a transfer's one-tick cooldown skip.
+  hopper->sleepOnlyCurrentTick(w);
+  w.setBlock(power, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+  w.removeBlock(power, false);
+  assert(tickers.containerTickerSlots.at(pos)->sleepMode ==
+         ContainerSleepMode::SleepUntil);
+  tickN(w, 3);
+
+  // An upstream hopper watching this position also keeps its output links.
+  const Pos upstream = pos.relative(Direction::West);
+  w.setBlock(upstream, Blocks::HOPPER.defaultState().with("facing", "east"), 3);
+  tickN(w, 3);
+  auto feeder = hopperEntityAt(w, upstream);
+  assert(feeder && byPos.at(pos).size() == 2);
+  w.setBlock(power, Blocks::REDSTONE_BLOCK.defaultState(), 3);
+  assert(feeder->sleepLinks == Links::Full && byPos.at(pos).size() == 2);
+  tickN(w, 2);
+  // Replacing a container while powered must still invalidate the old links.
+  w.removeBlock(dest, false);
+  assert(chest->watchers.empty());
+  assert(hopper->sleepLinks == Links::None);
+  tickN(w, 2);
+  assert(hopper->sleepLinks == Links::SelfOnly);
+  w.setBlock(above, Blocks::CHEST.defaultState(), 3);
+  w.removeBlock(power, false);
+  tickN(w, 3);
+  auto src = chestEntityAt(w, above);
+  assert(src && src->watchers.size() == 1 && !hopper->watchesItems);
+  src->setItem(0, itemStack(Items::APPLE, 1));
+  src->setChanged(w);
+  tickN(w, 1);
+  assert(hopper->getItem(0).is(Items::APPLE));
+}
+
 // ===========================================================================
 // P1-5 (Part B): Sleeping Hopper observer maps shrink to empty on remove/unload
 // ===========================================================================
@@ -825,6 +919,7 @@ int main() {
   testAudit8ContainerComponents();
   testAudit15SpawnerAndBeehive();
   testP2BeaconTagReloadAndSkeletonCleanup();
+  testHopperPowerRetainsSleepLinks();
   testAuditP15SleepingHopperObserverCleanup();
   std::cout << "audit_fixes_be_tests passed\n";
   return 0;
