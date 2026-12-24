@@ -1635,3 +1635,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - tests/audit_fixes_be_tests.cpp 增加共享区段反复唤醒、活动中拆除、单刻跳过、实际转运、转向和同位置重装容器检查。WSL2、i9-13980HX、GCC 13.3 Release -O3 jemalloc，完整构建通过，CTest 197/197。测试用独立副本，核对实际进程哈希。
 - 依次为旧 TUFF、新 TUFF、Fabric 26.1 + Lithium 0.24.7。每端每项同进程五轮，取第 4、5 轮窗口均值。抢夺 III 猪人塔每刻 180 只，8,640 个漏斗，48 刻后计时 96 刻，44.961 / 32.642 / 55.216 MSPT。E4c 停靠 512 辆空箱子矿车，160 刻后计时 640 刻，0.653 / 0.635 / 1.204 MSPT。
 - 连续 1,200 刻每端一轮，跳过 48 刻，旧版沿用同机同参数记录，44.134 / 31.915 / 54.172 MSPT。各端均击杀 216,000 只，排空后三种物品合计 875,097 件，计时结束时散落物实体数和中间库存有差异。复核脚本为部分 Fabric 裁剪区块补齐扇区末尾空白，逐块核对坐标并复算物品数。单独 perf 采样主线程漏斗与容器栈占比 43.82% → 22.64%。原始数据、补丁、校验程序见 TickLab-Hopper.zip。控制台时间含日志延迟，未验证引擎内部逐刻延迟、跨维或原版逐刻等价性。未推送或发布。
+
+## 2026-12-25 矿车流体状态与分流器回收时序
+
+- `7de4acc` 对照 26.1 AbstractMinecart.tick/move/applyEffectsFromBlocks、OldMinecartBehavior.tick 及 AbstractMinecartContainer.applyNaturalSlowdown。entity_base.hpp、vehicle/minecart.hpp 与 minecart.cpp 统一首刻标志，运动后更新流体接触，旧版移动结束和行为刻末各在当前位置检查一次方块效果。grid_entities.hpp 同步轻量矿车的采样时序。调整 storage.cpp、world_entities.cpp、residency_persistence.cpp 及 storage_codec_benchmark.cpp 的首刻读写，保持 HasTicked 语义。
+- entity_tests、fixed_grid_differential_test、entity_codec_tests、storage_tests 和 world_chunk_manager_tests 覆盖含水弯道、下一刻限速、炼药锅回收与存档。WSL2 GCC 13 Release -O3 jemalloc，最终完整 CTest 197/197。弯道用例按原版轨迹修正初始加载为四辆车和一颗金粒。
+- 同机原版 26.1 裸端及 TUFF 各用独立含水投影副本，跳过展示框，触发第五层邻居更新，临时拉杆开机，无猪群、无手放 TNT 假人。前三辆矿车位置、速度、已占槽数和最后可见刻均逐刻一致。1,200 GT 内 60 路发射器每 8 GT 取样，9,000 对库存一致，报警灯均未亮。六层弹射活塞一致，但门底状态有差异。独立 132 GT 核查六个完整门洞，原版每门只开启一次，TUFF 每 6 GT 重开。此差异修复前已有，尚未定位原因。TUFF 关服仍有不支持持久化的实体，本次只验证在线行为。记录见 TickLab-Gold/Collection/Border/CartFix/CartFix.zip。
