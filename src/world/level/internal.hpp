@@ -33,6 +33,9 @@
 
 
 namespace tuff {
+
+// The position may become inaccessible without a block write (soft unload).
+void invalidateHopperBlockWatchers(World &world, Pos pos);
 static_assert(sizeof(QueuedTick<Fluid>) == 40);
 namespace engine_internal {
 // 严格复刻原版 NeighborUpdater.UPDATE_ORDER（西、东、下、上、北、南）与 BlockBehaviour.UPDATE_SHAPE_ORDER（西、东、北、南、下、上）。

@@ -1494,6 +1494,11 @@ void World::loadChunk(int x, int z, bool registerLight) {
   slot.key = key;
   slot.chunk = &c;
   slot.valid = true;
+  // A neighbor may have gone back to sleep with no accessible inventory.
+  if (!wasLoaded && !blockEntityTickers().hopperBlockWatchersByPos_.empty()) {
+    for (const auto &[pos, entity] : c.blockEntities)
+      invalidateHopperBlockWatchers(*this, pos);
+  }
   // LevelTicks.addContainer: every ticking chunk owns exactly one tick
   // container in each queue. Reloading a chunk keeps the pending ticks it
   // already had.
@@ -1539,6 +1544,15 @@ void World::unloadChunk(int x, int z) {
     ++climbableBlockRevision_;
   bool wasLoaded = false;
   chunkMap_->unloadWorldChunk(x, z, wasLoaded);
+  // Soft unload keeps the block entities, so their normal detach hooks do
+  // not run. Invalidate both cross-border dependencies and the hopper's own
+  // position without changing its inventory or ticking order on reload.
+  if (wasLoaded && !blockEntityTickers().hopperBlockWatchersByPos_.empty()) {
+    if (auto *chunk = findChunkForBlockEntity(x, z)) {
+      for (const auto &[pos, entity] : chunk->blockEntities)
+        invalidateHopperBlockWatchers(*this, pos);
+    }
+  }
   if (gameEventDispatcher_)
     gameEventDispatcher_->clearChunkListeners(x, z);
   if (lightService_) {

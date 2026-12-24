@@ -11,7 +11,7 @@ namespace tuff {
 
 // A block change can replace either inventory, change the output direction,
 // or change whether item pickup is possible. Inventory changes alone cannot.
-static void invalidateHopperBlockWatchers(World &world, Pos pos) {
+void invalidateHopperBlockWatchers(World &world, Pos pos) {
   auto &byPos = world.blockEntityTickers().hopperBlockWatchersByPos_;
   auto it = byPos.find(pos);
   if (it == byPos.end())
@@ -454,10 +454,22 @@ void World::wakeHopperItemWatchers(Vec3 pos) {
   }
 }
 
+// TRIGGERED and CRAFTING do not change the sided inventory or the suction
+// volume. Keep this whitelist narrow: even a rotation must rebuild the links.
+static bool sameHopperInventoryLayout(BlockState old, BlockState state) {
+  if (!old.sameBlock(state))
+    return false;
+  if (state.is(Blocks::CRAFTER))
+    return old.getView("orientation") == state.getView("orientation");
+  return (state.is(Blocks::DROPPER) || state.is(Blocks::DISPENSER)) &&
+         old.getView("facing") == state.getView("facing");
+}
+
 struct WorldBlockMutationHooks {
   using Chunk = World::Chunk;
   using Section = World::Section;
   World &world;
+  std::weak_ptr<BlockEntity> previousInventory{};
 
   std::optional<BlockState> writeBlockState(Pos p, const BlockState &state) const {
     if (p.y < world.minY_ || p.y >= world.maxY_)
@@ -484,7 +496,7 @@ struct WorldBlockMutationHooks {
   BlockState getBlock(Pos p) const { return world.getBlock(p); }
 
   void onBlockReplaced(Pos p, const BlockState &old, const BlockState &state,
-                       int flags) const {
+                       int flags) {
     const int targetCx = world.chunkIndex(p.x);
     const int targetCz = world.chunkIndex(p.z);
     Chunk *changedChunk = world.chunkAt(targetCx, targetCz);
@@ -492,6 +504,15 @@ struct WorldBlockMutationHooks {
       return;
     const int targetSi = world.sectionIndex(p.y);
     Section &targetSection = changedChunk->sections[targetSi];
+    // Observers and onPlace can replace the entity reentrantly. Capture its
+    // identity before invoking them without extending its lifetime.
+    if (!(flags & BlockUpdateFlags::kMovedByPiston) &&
+        sameHopperInventoryLayout(old, state)) {
+      const auto it = changedChunk->blockEntities.find(p);
+      if (it != changedChunk->blockEntities.end() && it->second &&
+          !it->second->removed)
+        previousInventory = it->second;
+    }
     world.noteClimbableBlockChange(old, state);
     const std::uint64_t changedKey = world.chunkKey(targetCx, targetCz);
     if (targetSection.storagePtr() != nullptr)
@@ -658,6 +679,7 @@ struct WorldBlockMutationHooks {
     // 里已经建过 BE（chestOnPlace / furnaceOnPlace / hopperOnPlace ...），
     // 重复走 ensureBlockEntity 的「已存在」分支会再次触发 onBlockStateUpdated
     // （漏斗会重新注册 ticker），那样会动到既有更新顺序，因此必须跳过。
+    bool retainedInventory = false;
     const BlockEntityType stateBeType = blockEntityTypeForBlock(state);
     if (blockEntityTypeDesc(stateBeType).autoEnsureOnPlace()) {
       bool alreadyPresent = false;
@@ -669,6 +691,7 @@ struct WorldBlockMutationHooks {
           if (beIt != beChunk->blockEntities.end() && beIt->second &&
               !beIt->second->removed && beIt->second->type == stateBeType) {
             alreadyPresent = true;
+            retainedInventory = previousInventory.lock() == beIt->second;
             beIt->second->cachedState = state;
           }
         }
@@ -680,8 +703,11 @@ struct WorldBlockMutationHooks {
       return;
     // Hopper states have only FACING and ENABLED. Power changes neither
     // the inventory at this position nor the positions watched by the hopper.
-    if (state.is(Blocks::HOPPER) && old.sameBlock(state) &&
-        old.getView("facing", "down") == state.getView("facing", "down")) {
+    // Still deliver the ordinary wake (including writes without neighbor
+    // updates). wakeFromWatcher preserves the current-tick cooldown skip.
+    if (retainedInventory ||
+        (state.is(Blocks::HOPPER) && old.sameBlock(state) &&
+         old.getView("facing", "down") == state.getView("facing", "down"))) {
       world.wakeHopperBlockWatchers(p);
     } else {
       invalidateHopperBlockWatchers(world, p);

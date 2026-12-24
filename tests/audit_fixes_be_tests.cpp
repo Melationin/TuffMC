@@ -1,3 +1,4 @@
+#include "tuff/simulation/block_mutation.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
 #include "tuff/world/block/entity/containers.hpp"
@@ -562,6 +563,90 @@ void testP2BeaconTagReloadAndSkeletonCleanup() {
   std::filesystem::remove_all(tempBase);
 }
 
+void testHopperMachineLinks() {
+  using Links = HopperBlockEntity::SleepLinks;
+  using Sleep = ContainerSleepMode;
+  for (const auto machine : {Blocks::CRAFTER.defaultState(),
+                             Blocks::DROPPER.defaultState(),
+                             Blocks::DISPENSER.defaultState()}) {
+    World w;
+    loadFlatArea(w);
+    const Pos p{16, 64, 8};
+    const Pos feeder{15, 64, 8};
+    const Pos below{16, 63, 8};
+    w.setBlock(p, machine, 3);
+    w.setBlock(feeder, Blocks::HOPPER.defaultState().with("facing", "east"), 3);
+    w.setBlock(below, Blocks::HOPPER.defaultState(), 3);
+    const auto input = hopperEntityAt(w, feeder);
+    const auto output = hopperEntityAt(w, below);
+    const auto original = w.containerEntity(p);
+    const auto &tickers = w.blockEntityTickers();
+    tickN(w, 3);
+    auto check = [&] {
+      assert(w.containerEntity(p) == original && original->watchers.size() == 2);
+      assert(tickers.hopperBlockWatchersByPos_.at(p).size() == 2);
+      assert(input->sleepLinks == Links::Full && input->watchesItems);
+      assert(output->sleepLinks == Links::Full && !output->watchesItems);
+      assert(!tickers.hopperItemWatchersBySection_.empty());
+      for (const auto &[key, group] : tickers.hopperItemWatchersBySection_)
+        assert(group.hoppers.size() == 1 && group.hoppers.front().lock() == input);
+    };
+    check();
+    for (int i = 0; i < 4; ++i) {
+      auto next = w.getBlock(p).with("triggered", (i & 1) ? "false" : "true");
+      if (machine.is(Blocks::CRAFTER) && i >= 2)
+        next = next.with("crafting", (i & 1) ? "false" : "true");
+      assert(w.setBlock(p, next, 2));
+      check(); // before the next ticker could rebuild anything
+      assert(tickers.containerTickerSlots.at(feeder)->sleepMode == Sleep::Active);
+      assert(tickers.containerTickerSlots.at(below)->sleepMode == Sleep::Active);
+      tickN(w, 2);
+      check();
+    }
+    input->sleepOnlyCurrentTick(w);
+    w.setBlock(p, machine.with("triggered", "true"), 2);
+    assert(tickers.containerTickerSlots.at(feeder)->sleepMode == Sleep::SleepUntil);
+    check();
+    tickN(w, 2);
+    original->setItem(0, itemStack(Items::APPLE, 1));
+    original->setChanged(w);
+    tickN(w, 1);
+    assert(output->getItem(0).is(Items::APPLE));
+    tickN(w, 10);
+    check();
+    const auto rotated = machine.is(Blocks::CRAFTER)
+        ? machine.with("orientation", "east_up") : machine.with("facing", "east");
+    assert(w.setBlock(p, rotated, 2));
+    assert(original->watchers.empty() && input->sleepLinks == Links::None);
+    tickN(w, 2);
+    check();
+    w.setBlock(p, rotated.with("triggered", "true"),
+               2 | BlockUpdateFlags::kMovedByPiston);
+    assert(original->watchers.empty());
+    tickN(w, 2);
+    check();
+    w.removeBlockEntity(p);
+    assert(original->watchers.empty() && input->sleepLinks == Links::None);
+    w.ensureBlockEntity(p, w.getBlock(p));
+    tickN(w, 2);
+    const auto replacement = w.containerEntity(p);
+    assert(replacement && replacement != original && replacement->watchers.size() == 2);
+    w.unloadChunk(1, 0);
+    assert(replacement->watchers.empty() && input->sleepLinks == Links::None);
+    tickN(w, 2); // The feeder can sleep while its output is inaccessible.
+    assert(replacement->watchers.empty());
+    w.loadChunk(1, 0);
+    tickN(w, 2);
+    assert(replacement->watchers.size() == 2);
+    input->setItem(0, itemStack(Items::DIAMOND, 1));
+    input->setChanged(w);
+    tickN(w, 1);
+    assert(input->getItem(0).empty());
+    assert(replacement->getItem(0).is(Items::DIAMOND) ||
+           output->getItem(1).is(Items::DIAMOND));
+  }
+}
+
 void testHopperPowerRetainsSleepLinks() {
   using Links = HopperBlockEntity::SleepLinks;
   World w;
@@ -924,6 +1009,7 @@ int main() {
   testAudit8ContainerComponents();
   testAudit15SpawnerAndBeehive();
   testP2BeaconTagReloadAndSkeletonCleanup();
+  testHopperMachineLinks();
   testHopperPowerRetainsSleepLinks();
   testAuditP15SleepingHopperObserverCleanup();
   std::cout << "audit_fixes_be_tests passed\n";
