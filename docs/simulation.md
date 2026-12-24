@@ -155,6 +155,8 @@ int main() {
 - [block_entity_tick_pass.hpp](../include/tuff/simulation/block_entity_tick_pass.hpp) 按注册顺序合并待处理条目。遍历和末尾观察器中新注册的条目下一刻才执行。清理时先移除失效引用，再释放槽位，包括当刻注册后立即移除的槽位。宿主仍负责决定哪些方块实体可以运行。
 - [minecart_motion.hpp](../include/tuff/simulation/minecart_motion.hpp) 提供默认矿车的轨道定位、斜坡、制动、加速、脱轨和朝向计算。限速在沿轨移动前查询，阻力在移动后按新的浸水状况计算。固定网格只模拟普通空车。普通矿车相互推挤共用朝向和冲量算法，乘客、特殊矿车和实验性矿车行为仍由完整世界处理。
 - [collision_kernel.hpp](../include/tuff/simulation/collision_kernel.hpp) 通过 `BlockCollisionReader` 读取状态 ID 和碰撞形状。网格的占位检查与实体移动都能看到移动活塞当前进度对应的形状，并遵守活塞推挤时的临时穿透方向。
+- 完整 `World` 将越出方块边界的静态碰撞形状和移动活塞分别计入所在区块段。检查扫掠范围时包含相邻区块段，逐段判断是否要读取外圈。两轴外圈只检查移动活塞，三轴角点在读取状态前跳过。轻量宿主无需维护这两个计数。
+- 完整世界中的普通实体移动只收集一次扫掠范围内的方块碰撞盒。每个轴都先处理实体、世界边界，再用同一组方块候选裁剪，按 Y 轴和水平分量绝对值从大到小的顺序移动，水平分量相等时 X 优先。尝试上台阶时按新的范围重新收集。三个方向的扫掠长度各加一后相乘超过 4096 时，保留逐轴遍历，避免长距离斜向移动分配过大的候选列表。
 - [entity_motion.hpp](../include/tuff/simulation/entity_motion.hpp) 的 `sim::moveEntity` 接收宿主实体记录、位移、活塞标志和回调。它依次处理无物理移动、活塞限位、减速、碰撞、位置与接地更新、摔落、撞轴速度归零、落地效果和水平速度倍率。宿主负责提供碰撞查询、支撑方块、伤害、声音与事件，也负责同步空间索引和安排实体刻。
 - [entity_tracking.hpp](../include/tuff/simulation/entity_tracking.hpp) 的 `sim::syncEntitySection` 接收空间索引、实体、原区段桶和新旧区段键。实体提供 `position` 与 `boundingBox()`。同区段内同步包围盒和推挤使用的水平坐标，跨区段时解绑旧槽位并在目标区段末尾重新绑定。返回 `true` 表示建立了新绑定。区块可见性、计数、实体刻名单和区段变化通知由宿主管理。
 - [entity_queries.hpp](../include/tuff/simulation/entity_queries.hpp) 直接使用 `EntitySectionStorageOf<E, Traits>`。只读收集用 `sim::entitiesIn`，筛选函数不能修改索引。需要在遍历时移除实体，可用 `visitEntitiesInFlags` 或 `visitEntitiesOfTypes`，回调返回 `false` 会终止整个查询。多类型查询按区段和槽位顺序返回，重复指定类型不会重复访问同一槽位。进入区段后追加的槽位不参加本次区段遍历，尚未进入的区段按访问时的状态读取。若回调把实体移到稍后访问的区段，该实体可能再次命中。

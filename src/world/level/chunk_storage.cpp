@@ -2186,6 +2186,7 @@ void World::importSectionBlocks(
     std::uint16_t nonEmpty = 0;
     std::uint16_t tickingCount = 0;
     std::uint16_t fluidCount = 0;
+    sec.resetCollisionCounts();
     sec.resetRandomTickFilter(true);
     std::vector<std::pair<std::uint16_t, PoiTypeId>> poiFound;
     bool hasAnyPoi = false;
@@ -2198,6 +2199,7 @@ void World::importSectionBlocks(
               pi < palette.size() ? palette[pi] : BlockState::Id{0};
           typed->setIndexAt(static_cast<std::size_t>(i),
                             static_cast<std::uint16_t>(sid));
+          sec.noteImportedCollisionCell(sid);
           if (!BlockState::fromId(sid).isAir())
             ++nonEmpty;
           if (blockStateHasFluid(sid))
@@ -2234,6 +2236,7 @@ void World::importSectionBlocks(
         for (int i = 0; i < kLightVolume; ++i) {
           const std::uint16_t pi = indices[static_cast<std::size_t>(i)];
           typed->setIndexAt(static_cast<std::size_t>(i), pi);
+          sec.noteImportedCollisionCell(typed->palette[pi]);
           if (isNonAir[pi])
             ++nonEmpty;
           if (hasFluid[pi])

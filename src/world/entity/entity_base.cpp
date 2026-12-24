@@ -650,15 +650,30 @@ Vec3 Entity::collide(World &world, Vec3 movement) {
       (mx != 0.0 && std::abs(mx) < EPS) ||
       (my != 0.0 && std::abs(my) < EPS) ||
       (mz != 0.0 && std::abs(mz) < EPS);
-  if (hasSubEpsAxis && entityColliders.empty() &&
-      !world.hasBlockCollision(swept, this)) {
+  // Reuse the same swept shapes for Y and both horizontal axes. A long
+  // diagonal can enclose a huge mostly irrelevant cuboid, so keep the
+  // bounded-memory directional walk for exceptional sweeps.
+  const double cells = (swept.maxX - swept.minX + 1.0) *
+                       (swept.maxY - swept.minY + 1.0) *
+                       (swept.maxZ - swept.minZ + 1.0);
+  const bool sharedSweep = cells <= kLightVolume;
+  if (sharedSweep) {
+    world.collectCollisionBoxes(swept, movementColliders_, this);
+    if (entityColliders.empty() && movementColliders_.empty())
+      return {mx, my, mz};
+  } else if (hasSubEpsAxis && entityColliders.empty() &&
+             !world.hasBlockCollision(swept, this)) {
     return {mx, my, mz};
   }
 
   const float maxStep = maxUpStep();
   auto blockAxis = [&](int axis, const Aabb &curBox, double dist) {
-    return world.collideBlocksOnAxis(axis, curBox, dist, this);
+    if (!sharedSweep)
+      return world.collideBlocksOnAxis(axis, curBox, dist, this);
+    const double clipped = collideAxis(axis, curBox, movementColliders_, dist);
+    return std::abs(clipped) < EPS ? 0.0 : clipped;
   };
+  // The initial axes are resolved before step-up reuses the scratch vector.
   auto steps = [&](const Aabb &groundedBox, const Aabb &stepUpBox,
                    Vec3 movementStep) -> std::span<const ShapeBox> {
     const bool canSkip = entityColliders.empty() && !world.hasMovingPistons() &&

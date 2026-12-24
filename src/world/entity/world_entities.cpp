@@ -892,6 +892,15 @@ static_assert(EntityTickPassHooks<WorldEntityTickHooks, Entity>);
 void World::tickEntities() {
   runEntityTickPass(entityManager_->tickList(), WorldEntityTickHooks{*this});
 }
+// A one-face neighbour can reach the sweep with an oversized shape. Only
+// moving pistons can reach across an edge, and no block can reach a corner.
+// Test against the original shell, not the clipped section or height bounds.
+static int collisionShellLimit(const BlockSection &section, bool moving) {
+  if (moving && section.movingPistonCount)
+    return 2;
+  return section.oversizedCount ? 1 : 0;
+}
+
 template <class OnHit>
 bool World::visitBlockCollisions(const Aabb &box, double shrinkEps,
                                  OnHit &&onHit, const Entity *source) const {
@@ -905,21 +914,13 @@ bool World::visitBlockCollisions(const Aabb &box, double shrinkEps,
     }
     return ctx;
   };
-  // Without moving pistons, no block collision shape extends outside [x, x+1]
-  // in X/Z or below y; only fences/walls/gates extend upward to y + 1.5, which
-  // is covered by y0 - 1. When moving pistons are active, keep the full +/-1
-  // shell on all axes.
-  const int x0 = haveMovingPistons ? (floorToInt(box.minX - EPS) - 1)
-                                   : floorToInt(box.minX - EPS);
+  // Include adjacent sections before trimming each section independently.
+  const int x0 = floorToInt(box.minX - EPS) - 1;
   const int y0 = floorToInt(box.minY - EPS) - 1;
-  const int z0 = haveMovingPistons ? (floorToInt(box.minZ - EPS) - 1)
-                                   : floorToInt(box.minZ - EPS);
-  const int x1 = haveMovingPistons ? (floorToInt(box.maxX + EPS) + 1)
-                                   : floorToInt(box.maxX + EPS);
-  const int y1 = haveMovingPistons ? (floorToInt(box.maxY + EPS) + 1)
-                                   : floorToInt(box.maxY + EPS);
-  const int z1 = haveMovingPistons ? (floorToInt(box.maxZ + EPS) + 1)
-                                   : floorToInt(box.maxZ + EPS);
+  const int z0 = floorToInt(box.minZ - EPS) - 1;
+  const int x1 = floorToInt(box.maxX + EPS) + 1;
+  const int y1 = floorToInt(box.maxY + EPS) + 1;
+  const int z1 = floorToInt(box.maxZ + EPS) + 1;
   const int yClamped0 = std::max(y0, minY_);
   const int yClamped1 = std::min(y1, maxY_ - 1);
   if (yClamped0 > yClamped1)
@@ -933,8 +934,6 @@ bool World::visitBlockCollisions(const Aabb &box, double shrinkEps,
 
   auto processCell = [&](int x, int y, int z, BlockState::Id stateId,
                          int shellAxes) -> bool {
-    if (shellAxes == 3)
-      return true;
     const BlockCollisionKind kind = stateCollisionKindId(stateId);
     if (kind == BlockCollisionKind::Empty && !haveMovingPistons)
       return true;
@@ -1010,40 +1009,38 @@ bool World::visitBlockCollisions(const Aabb &box, double shrinkEps,
 
   for (int cx = cx0; cx <= cx1; ++cx) {
     const int baseX = cx * 16;
-    const int lx0 = std::max(0, x0 - baseX);
-    const int lx1 = std::min(15, x1 - baseX);
     for (int cz = cz0; cz <= cz1; ++cz) {
       const Chunk *chunk = chunkAtCached(cx, cz);
       if (!chunk || !chunk->loaded)
         continue;
       const int baseZ = cz * 16;
-      const int lz0 = std::max(0, z0 - baseZ);
-      const int lz1 = std::min(15, z1 - baseZ);
       for (int secIdx = sec0; secIdx <= sec1; ++secIdx) {
         const Section &sec = chunk->sections[static_cast<std::size_t>(secIdx)];
         if (sec.hasOnlyAir())
           continue;
         const int baseY = minY_ + secIdx * 16;
-        const int ly0 = std::max(0, yClamped0 - baseY);
-        const int ly1 = std::min(15, yClamped1 - baseY);
+        const int limit = collisionShellLimit(sec, haveMovingPistons);
+        const int trim = (limit == 0);
+        const int lx0 = std::max(0, x0 + trim - baseX);
+        const int lx1 = std::min(15, x1 - trim - baseX);
+        const int ly0 = std::max(0, y0 + trim - baseY);
+        const int ly1 = std::min(15, std::min(maxY_ - 1, y1 - trim) - baseY);
+        const int lz0 = std::max(0, z0 + trim - baseZ);
+        const int lz1 = std::min(15, z1 - trim - baseZ);
+        if (lx0 > lx1 || ly0 > ly1 || lz0 > lz1)
+          continue;
         if (!sec.storagePtr()) {
-          const BlockState::Id singleId = sec.singleValue();
-          const BlockCollisionKind kind = stateCollisionKindId(singleId);
-          if (kind == BlockCollisionKind::Empty && !haveMovingPistons)
-            continue;
+          const BlockState::Id id = sec.singleValue();
           for (int lx = lx0; lx <= lx1; ++lx) {
             const int x = baseX + lx;
-            const int sx = haveMovingPistons ? int(x == x0 || x == x1) : 0;
+            const int sx = int(x == x0 || x == x1);
             for (int ly = ly0; ly <= ly1; ++ly) {
               const int y = baseY + ly;
-              const int sxy =
-                  sx + (haveMovingPistons ? int(y == y0 || y == y1)
-                                          : int(y == y0));
+              const int sxy = sx + int(y == y0 || y == y1);
               for (int lz = lz0; lz <= lz1; ++lz) {
                 const int z = baseZ + lz;
-                const int shellAxes =
-                    haveMovingPistons ? (sxy + int(z == z0 || z == z1)) : sxy;
-                if (!processCell(x, y, z, singleId, shellAxes))
+                const int shell = sxy + int(z == z0 || z == z1);
+                if (shell <= limit && !processCell(x, y, z, id, shell))
                   return true;
               }
             }
@@ -1054,25 +1051,21 @@ bool World::visitBlockCollisions(const Aabb &box, double shrinkEps,
             visitSectionStorage(sec.storagePtr(), [&](const auto *blk) -> bool {
               for (int ly = ly0; ly <= ly1; ++ly) {
                 const int y = baseY + ly;
-                const int sy = haveMovingPistons ? int(y == y0 || y == y1)
-                                                 : int(y == y0);
-                const int yOffset = ly << 8;
+                const int sy = int(y == y0 || y == y1);
                 for (int lz = lz0; lz <= lz1; ++lz) {
                   const int z = baseZ + lz;
-                  const int syz =
-                      haveMovingPistons ? (sy + int(z == z0 || z == z1)) : sy;
-                  const int rowOffset = yOffset | (lz << 4);
+                  const int syz = sy + int(z == z0 || z == z1);
+                  if (syz > limit)
+                    continue;
+                  const int rowOffset = (ly << 8) | (lz << 4);
                   for (int lx = lx0; lx <= lx1; ++lx) {
                     const int x = baseX + lx;
+                    const int shell = syz + int(x == x0 || x == x1);
+                    if (shell > limit)
+                      continue;
                     const BlockState::Id stateId =
                         blk->valueAt(static_cast<std::size_t>(rowOffset | lx));
-                    if (stateId == 0)
-                      continue;
-                    const int shellAxes =
-                        haveMovingPistons
-                            ? (syz + int(x == x0 || x == x1))
-                            : syz;
-                    if (!processCell(x, y, z, stateId, shellAxes))
+                    if (stateId && !processCell(x, y, z, stateId, shell))
                       return true;
                   }
                 }
@@ -1194,7 +1187,7 @@ double World::collideBlocksOnAxis(int axis, const Aabb &box, double distance,
   };
 
   auto testCell = [&](int x, int y, int z, BlockState::Id id, int shellAxes) {
-    if (id == 0 || shellAxes == 3)
+    if (id == 0)
       return;
     const BlockCollisionKind kind = stateCollisionKindId(id);
     if (kind == BlockCollisionKind::FullCube) {
@@ -1273,6 +1266,7 @@ double World::collideBlocksOnAxis(int axis, const Aabb &box, double distance,
             curY = positive ? (secBaseY + 16) : (secBaseY - 1);
             continue;
           }
+          const int limit = collisionShellLimit(sec, haveMovingPistons);
           const int lyStart = curY - secBaseY;
           const int lyStop = positive
                                  ? std::min(15, std::min(aEnd, maxY_ - 1) - secBaseY)
@@ -1290,8 +1284,11 @@ double World::collideBlocksOnAxis(int axis, const Aabb &box, double distance,
               const int rowOff = yOff | (lz << 4);
               for (int lx = lx0; lx <= lx1; ++lx) {
                 const int x = baseX + lx;
+                const int shell = syz + int(x == t1_0 || x == t1_1);
+                if (shell > limit)
+                  continue;
                 const BlockState::Id id = readSectionCell(sec, rowOff | lx);
-                testCell(x, y, z, id, syz + int(x == t1_0 || x == t1_1));
+                testCell(x, y, z, id, shell);
                 if (std::abs(distance) < EPS)
                   return 0.0;
               }
@@ -1339,6 +1336,7 @@ double World::collideBlocksOnAxis(int axis, const Aabb &box, double distance,
         const Section &sec = chunk->sections[static_cast<std::size_t>(secIdx)];
         if (sec.hasOnlyAir())
           continue;
+        const int limit = collisionShellLimit(sec, haveMovingPistons);
         const int baseY = minY_ + secIdx * 16;
         const int ly0 = std::max(0, yClamped0 - baseY);
         const int ly1 = std::min(15, yClamped1 - baseY);
@@ -1358,9 +1356,12 @@ double World::collideBlocksOnAxis(int axis, const Aabb &box, double distance,
               const int otherCoord = baseOther + lo;
               const int x = (axis == 0) ? a : otherCoord;
               const int z = (axis == 0) ? otherCoord : a;
+              const int shell = say + int(otherCoord == other0 || otherCoord == other1);
+              if (shell > limit)
+                continue;
               const int cell = yOff | ((z & 15) << 4) | (x & 15);
               const BlockState::Id id = readSectionCell(sec, cell);
-              testCell(x, y, z, id, say + int(otherCoord == other0 || otherCoord == other1));
+              testCell(x, y, z, id, shell);
               if (std::abs(distance) < EPS)
                 return 0.0;
             }

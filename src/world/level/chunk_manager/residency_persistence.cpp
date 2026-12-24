@@ -310,6 +310,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
     section.tickingBlockCount = 0;
     section.fluidCount = 0;
     section.resetRandomTickFilter(true);
+    section.resetCollisionCounts();
     if (packed.palette.size() == 1) {
       const BlockState::Id id = packed.palette.front().state.id();
       section.setSingleValue(id);
@@ -345,6 +346,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
             }
             const BlockState::Id sid = packed.palette[value].state.id();
             block->setIndexAt(i, static_cast<std::uint16_t>(sid));
+            section.noteImportedCollisionCell(packed.palette[value].state.id());
             if (!packed.palette[value].state.isAir())
               ++nonEmpty;
             if (paletteFluid[value])
@@ -372,6 +374,7 @@ bool WorldChunkManager::installLoaded(LifecycleLoadedChunk &&loaded) {
               return;
             }
             block->setIndexAt(i, static_cast<std::uint16_t>(value));
+            section.noteImportedCollisionCell(packed.palette[value].state.id());
             if (!packed.palette[value].state.isAir())
               ++nonEmpty;
             if (paletteFluid[value])

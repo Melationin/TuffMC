@@ -1,3 +1,4 @@
+#include "tuff/simulation/collision_kernel.hpp"
 #include "tuff/world/chunk/local_section_cache.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/fluid/fluid.hpp"
@@ -213,8 +214,60 @@ void explosionGridStaysInsideSectionCacheWindow() {
     fail("negative control: the pre-fix window unexpectedly covers the grid edge");
 }
 
+void collisionShellTracksMutations() {
+  const auto stone = Blocks::STONE.defaultState().id();
+  const auto fence = Blocks::OAK_FENCE.defaultState().id();
+  const auto piston = Blocks::MOVING_PISTON.defaultState().id();
+  BlockSection section;
+  section.setSingleValue(fence);
+  section.nonEmpty = kLightVolume;
+  section.initSingleRandomTick(fence);
+  section.set(1, piston);
+  auto copy = section.share();
+  section.set(1, stone);
+  if (copy.movingPistonCount != 1 || section.movingPistonCount != 0 ||
+      section.oversizedCount != kLightVolume - 1)
+    fail("uniform section and shared copy must track shell changes independently");
+
+  World world;
+  loadChunks(world, -1, 0);
+  BlockSection promoted;
+  for (int i = 0; i < 300; ++i) {
+    promoted.set(i, static_cast<BlockState::Id>(i + 1));
+    promoted.set(500, fence);
+    promoted.set(501, piston);
+    if (promoted.oversizedCount == 0 || promoted.movingPistonCount != 1)
+      fail("palette growth must retain both shell counters");
+    promoted.set(500, stone);
+    promoted.set(501, stone);
+  }
+  for (int i = 0; i < 300; ++i)
+    promoted.set(i, stone);
+  promoted.compact();
+  if (promoted.needsCollisionShell())
+    fail("direct storage must clear the final special cell before compaction");
+
+  std::array<BlockState::Id, 3> palette{Blocks::AIR.defaultState().id(), fence, piston};
+  std::array<std::uint16_t, kLightVolume> indices{};
+  indices[15 * 256 + 15] = 1;
+  indices[2] = 2;
+  world.importSectionBlocks(-1, 0, 3, palette, indices);
+  const Pos pos{-1, 63, 0};
+  const auto *sec = world.loadedSectionAt(pos);
+  const Aabb above{-0.6, 64.2, 0.4, -0.4, 64.45, 0.6};
+  if (!sec || sec->movingPistonCount != 1 || !sec->oversizedCount ||
+      !world.hasBlockCollision(above))
+    fail("a fence in the section below must protrude into the query");
+  indices.fill(0);
+  world.importSectionBlocks(-1, 0, 3, palette, indices);
+  sec = world.loadedSectionAt(pos);
+  if ((sec && sec->needsCollisionShell()) || world.hasBlockCollision(above))
+    fail("replacing a section must clear shell counts");
+}
+
 class ProbeEntity final : public Entity {
 public:
+  using Entity::collide;
   ProbeEntity() : Entity("minecraft:player") {}
   float maxUpStep() const override { return 0.0f; }
   bool canBeCollidedWith() const override { return false; }
@@ -223,6 +276,40 @@ public:
   }
   void tick(World &world) override { (void)world; }
 };
+
+void sharedSweepMatchesDirectionalClipping() {
+  World world;
+  loadChunks(world, -1, 0);
+  ProbeEntity probe;
+  world.rawSetBlock({-1, 63, 0}, Blocks::OAK_FENCE.defaultState());
+  world.rawSetBlock({0, 64, -1}, Blocks::STONE.defaultState());
+  world.rawSetBlock({0, 64, 0}, Blocks::OAK_SLAB.defaultState());
+  for (double x : {-1.25, -0.5, 0.25, 0.75}) {
+    for (double y : {63.9, 64.5, 64.50000005, 65.0, 65.125}) {
+      for (double z : {-0.75, 0.25, 1.125}) {
+        probe.setPos(x, y, z);
+        for (double dx : {-0.8, 0.35, 0.9}) {
+          for (double dz : {-0.9, 0.35, 0.8}) {
+            for (double dy : {-0.75, 0.3}) {
+              const Vec3 delta{dx, dy, dz};
+              auto axis = [&](int a, const Aabb &box, double d) {
+                return world.collideBlocksOnAxis(a, box, d, &probe);
+              };
+              auto noSteps = [](const Aabb &, const Aabb &, Vec3) {
+                return std::span<const ShapeBox>{};
+              };
+              const auto ref = resolveCollisionAxes(probe.boundingBox(), delta,
+                  dy, 0.0f, false, {}, axis, noSteps);
+              const auto got = probe.collide(world, delta);
+              if (ref.x != got.x || ref.y != got.y || ref.z != got.z)
+                fail("shared swept shapes must preserve directional clipping");
+            }
+          }
+        }
+      }
+    }
+  }
+}
 
 // 实体碰撞的“全空气直接返回”依赖跨区块的区段窗口：如果窗口只填了起点所在区块，
 // 实体就会直接穿过区块边界另一侧的实心方块。
@@ -707,6 +794,8 @@ int main() {
   readParityAcrossChunkBoundaries();
   allAirInBoxIsSoundAndSectionExact();
   explosionGridStaysInsideSectionCacheWindow();
+  collisionShellTracksMutations();
+  sharedSweepMatchesDirectionalClipping();
   collideSeesAcrossChunkBoundaries();
   explosionGridMatchesSlowPath();
   readsStayLiveAcrossWritesAndGrowth();

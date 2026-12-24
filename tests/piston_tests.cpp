@@ -121,6 +121,22 @@ void slimePistonBounce() {
   require(item->position.x < 1.99,
           "item keeps the slime velocity on the next entity tick");
 }
+void movingFenceAcrossSectionEdges() {
+  World w;
+  setup(w);
+  const Pos p{0, 63, 0};
+  put(w, p, block("moving_piston").with("facing", "east"));
+  // At extension progress zero the fence is one block west. Its upper
+  // half crosses y=64, so the source cell is on two shell axes (X and Y).
+  w.setPistonEntity(p, std::make_shared<PistonMovingBlockEntity>(
+      PistonMovingBlockEntity{p, block("oak_fence"), Direction::East, true, false}));
+  const Aabb above{-0.6, 64.2, 0.4, -0.4, 64.4, 0.6};
+  require(w.hasBlockCollision(above), "moving fence must reach the diagonal section");
+  const auto falling = above.move(0.0, 0.5, 0.0);
+  require(close(w.collideBlocksOnAxis(1, falling, -0.5), -0.2),
+          "diagonal moving fence must clip a falling body");
+}
+
 void movingPistonStageOrder() {
   World w;
   setup(w);
@@ -762,6 +778,7 @@ int main() {
     carpetDuplicator();
     mossAndStoneBricks();
     slimePistonBounce();
+    movingFenceAcrossSectionEdges();
     movingPistonStageOrder();
     extension();
     pulse();

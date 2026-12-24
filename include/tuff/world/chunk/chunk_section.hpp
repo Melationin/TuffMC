@@ -180,9 +180,24 @@ public:
   RandomTickFilter randomTickFilter{};
   std::int8_t sectionY() const noexcept { return sectionY_; }
   void setSectionY(std::int8_t y) noexcept { sectionY_ = y; }
-  // 最近一次成功写入的 (状态 id, 调色板索引) 记忆：地形填充连续写同一状态时
-  // 跳过调色板线性查找。只在索引仍指向同一状态时使用，扩容/追加都不会移动已有索引。
-  std::uint32_t lastPaletteState = 0;
+  // The cached index is verified against the palette on every hit; use the
+  // former duplicate state id's four bytes for exact collision shell counts.
+  std::uint16_t oversizedCount = 0;
+  std::uint16_t movingPistonCount = 0;
+  bool needsCollisionShell() const noexcept {
+    return oversizedCount != 0 || movingPistonCount != 0;
+  }
+  void resetCollisionCounts() noexcept {
+    oversizedCount = movingPistonCount = 0;
+  }
+  static bool isMovingPistonId(BlockState::Id id) noexcept {
+    return id - Blocks::MOVING_PISTON.firstState() <
+           Blocks::MOVING_PISTON.stateCount();
+  }
+  void noteImportedCollisionCell(BlockState::Id id) {
+    oversizedCount += stateCollisionKindId(id) == BlockCollisionKind::Oversized;
+    movingPistonCount += isMovingPistonId(id);
+  }
   std::uint16_t lastPaletteIndex = 0;
   bool lastPaletteValid = false;
   BlockPalettedContainer blocks;
@@ -196,7 +211,12 @@ public:
   BlockSection &operator=(BlockSection &&) noexcept = default;
 
   BlockState::Id singleValue() const noexcept { return blocks.singleValue(); }
-  void setSingleValue(BlockState::Id id) noexcept { blocks.setSingleValue(id); }
+  void setSingleValue(BlockState::Id id) {
+    blocks.setSingleValue(id);
+    oversizedCount = stateCollisionKindId(id) == BlockCollisionKind::Oversized
+                         ? kLightVolume : 0;
+    movingPistonCount = isMovingPistonId(id) ? kLightVolume : 0;
+  }
   const SectionStorage *storagePtr() const noexcept { return blocks.storage(); }
   SectionStorage *storagePtrMut() noexcept { return blocks.storageMut(); }
   const std::shared_ptr<SectionStorage> &storageShared() const noexcept {

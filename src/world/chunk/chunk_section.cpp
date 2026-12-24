@@ -247,6 +247,10 @@ void BlockSection::onRandomTickCellChanged(int index, bool becameTicking) {
 
 void BlockSection::updateCounters(int index, BlockState::Id previous,
                                   BlockState::Id state) {
+  // Cross-shape changes can leave the air, fluid and tick flags unchanged.
+  oversizedCount += (stateCollisionKindId(state) == BlockCollisionKind::Oversized)
+                  - (stateCollisionKindId(previous) == BlockCollisionKind::Oversized);
+  movingPistonCount += isMovingPistonId(state) - isMovingPistonId(previous);
   const std::uint8_t prevF = blockStateFastFlags(previous);
   const std::uint8_t nextF = blockStateFastFlags(state);
   const std::uint8_t diff = static_cast<std::uint8_t>(
@@ -353,7 +357,8 @@ BlockSection BlockSection::share() const {
   out.setSectionY(sectionY_);
   out.randomTickFilterValid = randomTickFilterValid;
   out.randomTickFilter = randomTickFilter;
-  out.lastPaletteState = lastPaletteState;
+  out.oversizedCount = oversizedCount;
+  out.movingPistonCount = movingPistonCount;
   out.lastPaletteIndex = lastPaletteIndex;
   out.lastPaletteValid = lastPaletteValid;
   out.blocks = blocks;
@@ -381,7 +386,7 @@ BlockState::Id BlockSection::set(int index, BlockState::Id state, bool compact,
     auto *s8 = static_cast<SectionStorage8 *>(base);
     std::uint16_t targetIdx = 0;
     bool haveTarget = false;
-    if (lastPaletteValid && lastPaletteState == state &&
+    if (lastPaletteValid &&
         lastPaletteIndex < s8->paletteSize &&
         s8->palette[lastPaletteIndex] == state) [[likely]] {
       targetIdx = lastPaletteIndex;
@@ -406,7 +411,6 @@ BlockState::Id BlockSection::set(int index, BlockState::Id state, bool compact,
         haveTarget = true;
       }
       if (haveTarget) {
-        lastPaletteState = state;
         lastPaletteIndex = targetIdx;
         lastPaletteValid = true;
       }
@@ -422,30 +426,7 @@ BlockState::Id BlockSection::set(int index, BlockState::Id state, bool compact,
         if (previous == state)
           return previous;
         bytes[cell] = static_cast<std::uint8_t>(targetIdx);
-        const std::uint8_t prevF = blockStateFastFlags(previous);
-        const std::uint8_t nextF = blockStateFastFlags(state);
-        const std::uint8_t diff = static_cast<std::uint8_t>(
-            (prevF ^ nextF) & detail::kStateFlagSectionCounterMask);
-        if (diff != 0) {
-          if (diff & detail::kStateFlagNonAir) {
-            const std::uint16_t nextNonEmpty =
-                (nextF & detail::kStateFlagNonAir)
-                    ? static_cast<std::uint16_t>(nonEmpty + 1)
-                    : static_cast<std::uint16_t>(nonEmpty - 1);
-            std::atomic_ref<std::uint16_t>(nonEmpty).store(
-                nextNonEmpty, std::memory_order_relaxed);
-          }
-          if (diff & detail::kStateFlagRandomTick) {
-            onRandomTickCellChanged(
-                index, (nextF & detail::kStateFlagRandomTick) != 0);
-          }
-          if (diff & detail::kStateFlagHasFluid) {
-            if (nextF & detail::kStateFlagHasFluid)
-              ++fluidCount;
-            else
-              --fluidCount;
-          }
-        }
+        updateCounters(index, previous, state);
         return previous;
       } else {
         prevIdx = s8->indexAt(cell);
