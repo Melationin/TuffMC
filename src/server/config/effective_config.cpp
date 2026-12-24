@@ -400,6 +400,9 @@ std::string EffectiveConfig::formatConfigReport(
           propertiesWriteMode.source, propertiesWriteMode.origin);
   pushRow(rows, "compat.unknown_datapack_policy", unknownDatapackPolicy.value,
           unknownDatapackPolicy.source, unknownDatapackPolicy.origin);
+  pushRow(rows, "simulation.immediate_mob_removal",
+          fmtBool(immediateMobRemoval.value), immediateMobRemoval.source,
+          immediateMobRemoval.origin);
   pushRow(rows, "compat.safe_mode", fmtBool(safeMode.value), safeMode.source,
           safeMode.origin);
   pushRow(rows, "logging.level", loggingLevel.value, loggingLevel.source,
@@ -710,6 +713,7 @@ EffectiveConfigResult resolveEffectiveConfig(const EffectiveConfigInput &input) 
                                  t.compatPropertiesWriteMode->origin};
     }
     applyTomlStr(t.compatUnknownDatapackPolicy, cfg.unknownDatapackPolicy);
+    applyTomlBool(t.immediateMobRemoval, cfg.immediateMobRemoval);
     applyTomlBool(t.compatSafeMode, cfg.safeMode);
     applyTomlStr(t.loggingLevel, cfg.loggingLevel);
     applyTomlStr(t.loggingDir, cfg.loggingDir);
@@ -907,6 +911,8 @@ EffectiveConfigResult resolveEffectiveConfig(const EffectiveConfigInput &input) 
       !applyTomlEnvInt("backup", "keep", 0, 10000, cfg.backupKeep) ||
       !applyTomlEnvEnum("compat", "unknown_datapack_policy",
                         {"read-only", "refuse"}, cfg.unknownDatapackPolicy) ||
+      !applyTomlEnvBool("simulation", "immediate_mob_removal",
+                        cfg.immediateMobRemoval) ||
       !applyTomlEnvBool("compat", "safe_mode", cfg.safeMode) ||
       !applyTomlEnvEnum("logging", "level",
                         {"trace", "debug", "info", "warn", "error"},

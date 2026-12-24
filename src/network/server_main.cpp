@@ -2404,6 +2404,16 @@ int runServer(int argc, char **argv) {
       loadBlockTagsInto(*standaloneWorld);
     }
     World &world = worldSet ? *primaryTicketedLevel->world : *standaloneWorld;
+    if (effectiveConfig && effectiveConfig->immediateMobRemoval.value) {
+      if (worldSet) {
+        for (const auto &level : worldSet->levels())
+          if (level && level->world)
+            level->world->immediateMobRemoval = true;
+      } else {
+        world.immediateMobRemoval = true;
+      }
+      serverLogger->info("ServerMain", "Immediate mob removal enabled");
+    }
     if (!schematicPath.empty()) {
       if (!options.chunks.empty())
         throw ProtocolError(

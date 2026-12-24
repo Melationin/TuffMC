@@ -849,6 +849,8 @@ public:
   // 置位期间，运动方向匹配的移动活塞在碰撞查询中对被推动实体忽略其已移动状态的碰撞形状。
   std::optional<Direction> pistonNoClip;
   // 26.1 游戏规则运行时快照（由 `ServerWorldSet` / `/gamerule` 注入，保持按值访问零间接开销）。
+  // Runtime-only simulation option. Never persisted as a vanilla game rule.
+  bool immediateMobRemoval = false;
   WorldGameRules rules{};
   void applyGameRules(const WorldGameRules &r) noexcept { rules = r; }
   // 26.1 ServerLevel.emptyTime / resetEmptyTime：空维度停跑门控（默认关闭以保持离线无玩家单测兼容）。

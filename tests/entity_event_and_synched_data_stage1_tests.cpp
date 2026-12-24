@@ -236,10 +236,24 @@ void testEntityEventCallSites() {
   CHECK(zombie->hurtServer(world, DamageSource::fromKind(DamageKind::GenericKill),
                            100.0f));
   CHECK(containsEvent(events, zombie->id, EntityEvent::Death));
-  for (int i = 0; i < 20; ++i)
+  for (int i = 0; i < 19; ++i)
     zombie->baseTick(world);
+  CHECK(!zombie->isRemoved());
+  zombie->baseTick(world);
   CHECK(containsEvent(events, zombie->id, EntityEvent::Poof));
   CHECK(zombie->isRemoved());
+
+  world.immediateMobRemoval = true;
+  auto piglin = createMob(world, "minecraft:zombified_piglin");
+  CHECK(piglin != nullptr);
+  piglin->setPos(4.5, 64.0, 4.5);
+  world.addEntity(piglin);
+  events.clear();
+  CHECK(piglin->hurtServer(world, DamageSource::fromKind(DamageKind::GenericKill),
+                           100.0f));
+  CHECK(containsEvent(events, piglin->id, EntityEvent::Death));
+  CHECK(containsEvent(events, piglin->id, EntityEvent::Poof));
+  CHECK(piglin->isRemoved());
 
   // 3. ServerPlayer::die (3) & completeUsingItem (9, SelfOnly).
   events.clear();
@@ -256,6 +270,9 @@ void testEntityEventCallSites() {
   player->die(world, DamageSource::fromKind(DamageKind::Generic));
   CHECK(containsEvent(events, player->id, EntityEvent::Death,
                       EntityEventScope::TrackingAndSelf));
+
+  CHECK(!player->isRemoved());
+  world.immediateMobRemoval = false;
 
   // 4. Mob::spawnAnim & SilverfishMergeWithStone (20).
   events.clear();

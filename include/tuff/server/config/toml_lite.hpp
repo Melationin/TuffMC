@@ -68,6 +68,9 @@ struct TuffTomlConfig {
   std::optional<TomlEntry> backupBeforeForceUpgrade;
   std::optional<TomlEntry> backupKeep;
 
+  // [simulation]
+  std::optional<TomlEntry> immediateMobRemoval;
+
   // [compat]
   std::optional<TomlEntry> compatPropertiesWriteMode;
   std::optional<TomlEntry> compatUnknownDatapackPolicy;

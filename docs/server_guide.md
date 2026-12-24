@@ -238,6 +238,10 @@ before_force_upgrade = true
 # 保留最近 N 份备份
 keep = 5
 
+[simulation]
+# 普通生物死亡时是否跳过 20 游戏刻的死亡动画
+immediate_mob_removal = false
+
 [compat]
 # preserve = 保留 server.properties 注释、顺序与未知键；vanilla = 按原版 Properties.store 排序重写
 properties_write_mode = "preserve"
@@ -270,6 +274,8 @@ timeout_s = 60
 
 也可通过 `TUFF_STORAGE_PRESERVE_BLOCK_STATE_NBT=true` 启用上述扩展标签保留功能。该选项只影响从磁盘载入后重新打包的区段，无法恢复之前已丢失的数据。
 
+启用 `simulation.immediate_mob_removal` 后，服务端在所有维度中照常处理死亡事件、战利品和经验，随后立即执行普通生物的移除逻辑。死亡时触发的状态效果和消失粒子也会提前，命令可观察到的实体存续时间会改变。玩家、末影龙和嘎枝保留各自的死亡流程。默认关闭，修改后重启服务端生效。此选项不写入存档。直接使用 C++ 模拟时可为每个世界设置 `world.immediateMobRemoval`。
+
 ### 3.4 `TUFF_*` 环境变量映射表
 
 环境变量的优先级仅次于 CLI 命令行参数，高于 `tuff.toml` 与 `server.properties`：
@@ -291,6 +297,7 @@ timeout_s = 60
 | **引擎键覆盖** | `TUFF_<SECTION>_<KEY>` | `TUFF_THREADS_WORLDGEN=8` | 覆盖 `tuff.toml` `[threads] worldgen` |
 | | | `TUFF_THREADS_LIGHT=1` | 覆盖 `tuff.toml` `[threads] light` |
 | | | `TUFF_LOGGING_LEVEL=debug` | 覆盖 `tuff.toml` `[logging] level` |
+| | | `TUFF_SIMULATION_IMMEDIATE_MOB_REMOVAL=true` | 覆盖 `[simulation] immediate_mob_removal` |
 | | | `TUFF_COMPAT_SAFE_MODE=true` | 覆盖 `tuff.toml` `[compat] safe_mode` |
 | | | `TUFF_SHUTDOWN_TIMEOUT_S=90` | 覆盖 `tuff.toml` `[shutdown] timeout_s` |
 

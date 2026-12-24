@@ -280,6 +280,7 @@ bool canChestsConnect(const BlockState &a, const BlockState &b);
 // 世界生命周期集成接口：由方块放置回调、存档导入与 World::tick 调用。
 void ensureContainerBlockEntity(World &world, Pos pos, const BlockState &state);
 void dropContainerContents(World &world, Pos pos, ContainerBlockEntity &entity);
+void dropContainerStack(World &world, Pos pos, ItemStack stack);
 void tickContainerBlockEntities(World &world);
 
 // 发射器物品行为注册表（对应原版 `DispenserBlock.DISPENSER_REGISTRY` 与

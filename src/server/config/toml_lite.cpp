@@ -272,6 +272,7 @@ const std::vector<SchemaField> &tuffTomlSchema() {
       {"backup", "keep", ExpectedType::Int64},
       {"compat", "properties_write_mode", ExpectedType::String},
       {"compat", "unknown_datapack_policy", ExpectedType::String},
+      {"simulation", "immediate_mob_removal", ExpectedType::Bool},
       {"compat", "safe_mode", ExpectedType::Bool},
       {"logging", "level", ExpectedType::String},
       {"logging", "dir", ExpectedType::String},
@@ -291,7 +292,7 @@ const std::vector<SchemaField> &tuffTomlSchema() {
 const std::vector<std::string_view> &validSections() {
   static const std::vector<std::string_view> kSections = {
       "paths",  "threads", "memory",  "storage",  "backup",
-      "compat", "logging", "console", "watchdog", "shutdown",
+      "simulation", "compat", "logging", "console", "watchdog", "shutdown",
   };
   return kSections;
 }
@@ -555,6 +556,9 @@ std::string defaultTuffTomlTemplate() {
          "before_force_upgrade = true     # --forceUpgrade 前强制备份\n"
          "keep = 5                        # 保留最近 N 份\n"
          "\n"
+         "[simulation]\n"
+         "immediate_mob_removal = false       # Skip the regular mob death animation after drops\n"
+         "\n"
          "[compat]\n"
          "properties_write_mode = \"preserve\"  # preserve=保留注释与未知键；vanilla=按原版 Properties.store 重写\n"
          "unknown_datapack_policy = \"read-only\" # read-only | refuse\n"
@@ -748,6 +752,9 @@ TuffTomlLoadResult parseTuffToml(std::string_view text,
           }
           out.config.backupKeep = entry;
         }
+      } else if (section == "simulation") {
+        if (key == "immediate_mob_removal")
+          out.config.immediateMobRemoval = entry;
       } else if (section == "compat") {
         if (key == "properties_write_mode") {
           const std::string &v = *entry.asString();

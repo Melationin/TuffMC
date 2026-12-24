@@ -1901,12 +1901,14 @@ void LivingEntity::triggerOnDeathMobEffects(World &world) {
 }
 
 void LivingEntity::tickDeath(World &world) {
-  ++deathTime;
-  if (deathTime >= 20 && !isRemoved()) {
-    triggerOnDeathMobEffects(world);
-    world.broadcastEntityEvent(*this, EntityEvent::Poof);
-    discard();
-  }
+  if (++deathTime >= 20 && !isRemoved())
+    finishDeath(world);
+}
+
+void LivingEntity::finishDeath(World &world) {
+  triggerOnDeathMobEffects(world);
+  world.broadcastEntityEvent(*this, EntityEvent::Poof);
+  discard();
 }
 
 bool LivingEntity::shouldDropLoot(const World &world) const {
@@ -2188,6 +2190,11 @@ void LivingEntity::die(World &world, const DamageSource &source) {
     world.broadcastEntityEvent(*this, EntityEvent::Death);
   }
   setPose(Pose::Dying);
+  // Keep the player respawn path and mobs with custom death sequences intact.
+  if (world.immediateMobRemoval && !isRemoved() && dynamic_cast<Mob *>(this) &&
+      typeName() != "minecraft:ender_dragon" && typeName() != "minecraft:creaking") {
+    finishDeath(world);
+  }
 }
 
 void LivingEntity::tickEffects(World &world) {

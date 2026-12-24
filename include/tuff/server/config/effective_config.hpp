@@ -125,6 +125,7 @@ struct EffectiveConfig {
       "builtin:26.1"};
   Setting<std::string> unknownDatapackPolicy{
       "read-only", ConfigSource::BuiltinDefault, "builtin:26.1"};
+  Setting<bool> immediateMobRemoval{false, ConfigSource::BuiltinDefault, "builtin:tuff"};
   Setting<bool> safeMode{false, ConfigSource::BuiltinDefault, "builtin:26.1"};
   Setting<std::string> loggingLevel{"info", ConfigSource::BuiltinDefault,
                                     "builtin:26.1"};

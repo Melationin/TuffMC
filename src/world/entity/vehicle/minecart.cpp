@@ -1,5 +1,6 @@
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/simulation/minecart_motion.hpp"
+#include "tuff/simulation/containers/hopper_core.hpp"
 #include "world/entity/internal.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
@@ -970,12 +971,15 @@ Vec3 AbstractMinecartContainer::naturalSlowdown(World &, Vec3 movement) {
 }
 
 void AbstractMinecartContainer::onDestroyDrop(World &world) {
-  Minecart::onDestroyDrop(world);
   if (!world.rules.entityDrops)
     return;
-  for (const auto &s : items_)
-    if (!s.empty())
-      spawnAtLocation(world, s);
+  // Containers.dropContents scatters cargo inside the block. Only the cart
+  // itself drops at the exact vehicle position, which may straddle an edge.
+  const Pos pos = blockPosition();
+  for (auto &stack : items_)
+    if (!stack.empty())
+      dropContainerStack(world, pos, std::exchange(stack, ItemStack{}));
+  Minecart::onDestroyDrop(world);
 }
 
 MinecartChest::MinecartChest(World &world, Vec3 pos)
@@ -1013,6 +1017,29 @@ bool MinecartHopper::suckInItems(World &world) {
   const Pos abovePos{static_cast<int>(std::floor(position.x)),
                      static_cast<int>(std::floor(position.y + 1.0 + 0.5)),
                      static_cast<int>(std::floor(position.z))};
+  const auto collect = [&](const Aabb &box) {
+    bool consumed = false;
+    world.forEachEntityInFlags(
+        box, static_cast<std::uint8_t>(EntitySectionFlag::Item),
+        [&](Entity &e) {
+          if (!e.isItemEntity() || e.isRemoved())
+            return true;
+          auto &item = static_cast<ItemEntity &>(e);
+          if (item.item.empty())
+            return true;
+          ItemStack remaining = addItemToContainer(world, item.item);
+          if (!remaining.empty()) {
+            // Partial transfers do not consume the cart's pickup for this tick.
+            if (remaining.count != item.item.count)
+              item.item = std::move(remaining);
+            return true;
+          }
+          item.discard();
+          consumed = true;
+          return false;
+        });
+    return consumed;
+  };
   if (ResolvedContainerView src =
           resolveContainerView(world, abovePos, true, true);
       src.valid()) {
@@ -1034,53 +1061,26 @@ bool MinecartHopper::suckInItems(World &world) {
       be.setItem(localSlot, original);
       return false;
     };
-    if (src.first && !src.second &&
-        AbstractFurnaceBlockEntity::matchesType(src.first->type)) {
-      static constexpr std::array<int, 2> kFurnaceSlotsForDown{2, 1};
-      for (int slot : kFurnaceSlotsForDown) {
-        if (tryTakeSlot(slot))
-          return true;
-      }
-      return false;
-    }
-    if (src.first && !src.second &&
-        src.first->type == BlockEntityType::BrewingStand) {
-      static constexpr std::array<int, 4> kBrewingSlotsForDown{0, 1, 2, 3};
-      for (int slot : kBrewingSlotsForDown) {
-        if (tryTakeSlot(slot))
-          return true;
-      }
-      return false;
-    }
-    const int size = src.size();
-    for (int i = 0; i < size; ++i) {
-      if (tryTakeSlot(i))
+    if (!src.second && AbstractFurnaceBlockEntity::matchesType(src.first->type)) {
+      if (tryTakeSlot(2) || tryTakeSlot(1))
         return true;
+    } else {
+      const int size = !src.second && src.first->type == BlockEntityType::BrewingStand
+                           ? 4
+                           : src.size();
+      for (int i = 0; i < size; ++i)
+        if (tryTakeSlot(i))
+          return true;
     }
-    return false;
+  } else {
+    // MinecartHopper.getLevelY adds 0.5. Unlike a stationary hopper, a cart
+    // can collect through the solid block above it (e.g. an ice stream).
+    constexpr Aabb intake = sim::hopperSuckAabbWorldSim({0, 0, 0});
+    if (collect(intake.move(position.x - 0.5, position.y, position.z - 0.5)))
+      return true;
   }
-  const Aabb suckBox = boundingBox().inflate(0.25, 0.0, 0.25);
-  bool sucked = false;
-  world.forEachEntityInFlags(
-      suckBox, static_cast<std::uint8_t>(EntitySectionFlag::Item),
-      [&](Entity &e) -> bool {
-        if (!e.isItemEntity() || e.isRemoved())
-          return true;
-        auto &itemEnt = static_cast<ItemEntity &>(e);
-        if (itemEnt.item.empty())
-          return true;
-        ItemStack rem = addItemToContainer(world, itemEnt.item);
-        if (rem.count != itemEnt.item.count) {
-          if (rem.empty())
-            itemEnt.discard();
-          else
-            itemEnt.item = rem;
-          sucked = true;
-          return false;
-        }
-        return true;
-      });
-  return sucked;
+  // The local pickup also runs when a container above yielded no item.
+  return collect(boundingBox().inflate(0.25, 0.0, 0.25));
 }
 
 MinecartTNT::MinecartTNT(World &world, Vec3 pos)

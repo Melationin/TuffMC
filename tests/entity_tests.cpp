@@ -650,6 +650,59 @@ void minecartFluidTiming() {
           "next tick uses the cached water speed cap and drag");
 }
 
+void minecartIntakeAndCargo() {
+  World world;
+  world.loadChunk(0, 0);
+  world.rawSetBlock({4, 63, 4}, defaultState("stone"));
+  world.rawSetBlock({4, 64, 4}, defaultState("rail"));
+  world.rawSetBlock({4, 65, 4}, defaultState("blue_ice"));
+  auto cart = std::make_shared<MinecartHopper>(world, Vec3{4.5, 64.0625, 4.5});
+  world.addEntity(cart);
+  auto spawn = [&](Vec3 pos, int n) {
+    auto item = std::make_shared<ItemEntity>(
+        world, pos, itemStack("minecraft:gold_nugget", n), Vec3{});
+    world.addEntity(item);
+    return item;
+  };
+  auto beside = spawn({4.5, 64.2, 4.5}, 1);
+  auto above = spawn({4.5, 66.0, 4.5}, 63);
+  auto high = spawn({4.5, 66.2, 4.5}, 2);
+  cart->tick(world);
+  require(above->isRemoved() && !beside->isRemoved() && !high->isRemoved() &&
+              cart->getContainerItem(0).count == 63,
+          "cart prioritizes one stack through ice over local pickup");
+  cart->tick(world);
+  require(beside->isRemoved() && !high->isRemoved() &&
+              cart->getContainerItem(0).count == 64,
+          "cart picks up locally only after the upper intake misses");
+
+  World recovery;
+  recovery.loadChunk(0, 0);
+  recovery.setSeed(12345);
+  auto loaded = std::make_shared<MinecartHopper>(
+      recovery, Vec3{4.49, 65.92, 4.99});
+  loaded->setContainerItem(4, itemStack("minecraft:gold_nugget", 63));
+  recovery.addEntity(loaded);
+  loaded->hurt(recovery, DamageKind::Generic, 100.0f);
+  int cargo = 0, carts = 0;
+  for (std::size_t i = 0; auto *drop = itemAt(recovery, i); ++i) {
+    if (drop->item.id() == "minecraft:hopper_minecart") {
+      ++carts;
+      require(close(drop->position.z, 4.99), "cart crosses return hopper edge");
+    } else {
+      require(drop->item.id() == "minecraft:gold_nugget" &&
+                  drop->item.count > 0 && drop->item.count <= 30 &&
+                  drop->boundingBox().maxZ <= 5.0 &&
+                  drop->boundingBox().minZ >= 4.0,
+              "cargo scatters in stacks inside its block");
+      cargo += drop->item.count;
+    }
+  }
+  require(loaded->isRemoved() && loaded->getContainerItem(4).empty() &&
+              carts == 1 && cargo == 63,
+          "destroying the cart preserves every nugget exactly once");
+}
+
 void minecartCauldronTiming() {
   World world;
   world.loadChunk(0, 0);
@@ -2108,6 +2161,7 @@ int main() {
     sandPistonCompletion();
     minecartFall();
     minecartFluidTiming();
+    minecartIntakeAndCargo();
     minecartCauldronTiming();
     railMovement();
     poweredRail();

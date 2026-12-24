@@ -1310,6 +1310,11 @@ void ensureContainerBlockEntity(World &world, Pos pos,
     world.ensureBlockEntity(pos, state);
 }
 
+void dropContainerStack(World &world, Pos pos, ItemStack stack) {
+  sim::ContainerWorldTraits<World>::dropItemStackScattered(world, pos,
+                                                          std::move(stack));
+}
+
 void dropContainerContents(World &world, Pos pos,
                            ContainerBlockEntity &entity) {
   sim::dropContainerContentsT<World, sim::ContainerWorldTraits<World>>(

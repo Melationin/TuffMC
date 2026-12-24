@@ -367,6 +367,7 @@ public:
 protected:
   void onSyncedDataUpdated(std::uint8_t id) override;
   virtual void tickDeath(World &world);
+  void finishDeath(World &world);
   virtual void dropAllDeathLoot(World &world, const DamageSource &source);
   virtual void dropEquipment(World &world) { (void)world; }
   virtual void dropExperience(World &world, Entity *killer);

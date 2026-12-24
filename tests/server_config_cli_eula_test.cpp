@@ -204,6 +204,11 @@ void testTomlLiteAndValidation(const std::filesystem::path &dir) {
   const auto tmplRes = parseTuffToml(tmpl, "tuff.toml");
   require(tmplRes.ok, "default tuff.toml template parses cleanly: " + tmplRes.error);
   require(tmplRes.warnings.empty(), "default tuff.toml has zero warnings");
+  require(tmplRes.config.immediateMobRemoval &&
+              !*tmplRes.config.immediateMobRemoval->asBool(),
+          "immediate mob removal is opt-in");
+  require(!parseTuffToml("[simulation]\nimmediate_mob_removal = 1\n").ok,
+          "immediate mob removal requires a boolean");
   require(tmplRes.config.storagePreserveBlockStateNbt &&
               !*tmplRes.config.storagePreserveBlockStateNbt->asBool(),
           "block state extension preservation is opt-in");
@@ -310,7 +315,9 @@ void testEffectiveConfigPrecedence() {
       "[compat]\n"
       "safe_mode = false\n"
       "[storage]\n"
-      "preserve_block_state_nbt = true\n";
+      "preserve_block_state_nbt = true\n"
+      "[simulation]\n"
+      "immediate_mob_removal = true\n";
   const auto tomlRes = parseTuffToml(tomlText, "tuff.toml");
   require(tomlRes.ok, "toml parse ok for precedence test");
 
@@ -374,9 +381,16 @@ void testEffectiveConfigPrecedence() {
   require(cfg.preserveBlockStateNbt.value &&
               cfg.preserveBlockStateNbt.source == ConfigSource::TuffToml,
           "storage.preserve_block_state_nbt is read from TOML");
+  require(cfg.immediateMobRemoval.value &&
+              cfg.immediateMobRemoval.source == ConfigSource::TuffToml,
+          "immediate mob removal enabled by TOML");
+  env["TUFF_SIMULATION_IMMEDIATE_MOB_REMOVAL"] = "false";
   env["TUFF_STORAGE_PRESERVE_BLOCK_STATE_NBT"] = "false";
   input.envOverrides = env;
   const auto overridden = resolveEffectiveConfig(input);
+  require(overridden.ok && !overridden.config.immediateMobRemoval.value &&
+              overridden.config.immediateMobRemoval.source == ConfigSource::Env,
+          "environment overrides immediate mob removal");
   require(overridden.ok && !overridden.config.preserveBlockStateNbt.value &&
               overridden.config.preserveBlockStateNbt.source == ConfigSource::Env,
           "environment overrides block state preservation");
