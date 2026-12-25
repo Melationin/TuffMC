@@ -50,8 +50,11 @@ inline constexpr bool isItemStackMergable(bool removed, int pickupDelay,
 // Spawn and chain reaction use the caller's random source.
 template <class Random>
 Vec3 initialTntMotion(Random &random) {
-  const double angle = random.nextDouble() * std::numbers::pi * 2.0;
-  return {-std::sin(angle) * 0.02, 0.2, -std::cos(angle) * 0.02};
+  // PrimedTnt rounds the full turn and the upward impulse to float.
+  // The random sample, angle and trigonometry stay in double precision.
+  constexpr float fullTurn = static_cast<float>(std::numbers::pi * 2.0);
+  const double angle = random.nextDouble() * fullTurn;
+  return {-std::sin(angle) * 0.02, 0.2F, -std::cos(angle) * 0.02};
 }
 
 template <class Random>

@@ -778,6 +778,22 @@ void testIndependentItemsAndTnt() {
     int nextInt(int bound) { return bound - 1; }
   } random;
   assert(initialTntMotion(random).z == -0.02);
+  // Java 26.1 PrimedTnt with a fixed sample. At half a turn the float
+  // rounding of 2*pi produces a small but nonzero X velocity.
+  struct FixedSample {
+    double value;
+    int draws = 0;
+    double nextDouble() { ++draws; return value; }
+  } half{0.5}, sample{0.7318635901975455};
+  const Vec3 aHalfTurn = initialTntMotion(half);
+  assert(half.draws == 1);
+  assert(std::abs(aHalfTurn.x - 1.7484556000744949e-9) < 1e-20);
+  assert(aHalfTurn.y == 0.20000000298023224);
+  assert(std::abs(aHalfTurn.z - 0.019999999999999924) < 1e-16);
+  const Vec3 sampled = initialTntMotion(sample);
+  assert(sample.draws == 1);
+  assert(std::abs(sampled.x - 0.019870284645363376) < 1e-16);
+  assert(std::abs(sampled.z - 0.0022741565716186867) < 1e-16);
   assert(chainedTntFuse(random, 80) == 29);
   assert(approx(tntExplosionCenter({1,2,3}, 0.98).y, 2.06125));
 }
