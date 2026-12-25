@@ -874,6 +874,12 @@ int main() {
   gridFallingCases();
   {
     FixedGridWorld<16, 16> grid(0, 16);
+    // A TNT resting against x=64 must not overlap the adjacent moving slime.
+    auto tnt = GridEntity::makePrimedTnt({64.5, 139.0, 776.5}, {});
+    assert(tnt.width == 0.98F && tnt.height == 0.98F);
+    tnt.setPos(64.0 + tnt.width * 0.5, 139.0, 776.5);
+    assert(tnt.boundingBox().minX == 64.0);
+
     auto e = GridEntity::makePrimedTnt({4.5, 6.0, 4.5}, {});
     e.move(grid, {0.00001, 0, 0});
     assert(std::abs(e.position.x - 4.50001) < 1e-12);

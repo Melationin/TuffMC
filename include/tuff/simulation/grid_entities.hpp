@@ -272,8 +272,9 @@ struct GridEntity {
   static GridEntity makePrimedTnt(Vec3 pos, Vec3 motion, int fuseTicks = 80) {
     GridEntity e;
     e.kind = GridEntityKind::PrimedTnt;
-    e.width = 0.98;
-    e.height = 0.98;
+    // Match EntityType.TNT float rounding at moving slime block boundaries.
+    e.width = 0.98F;
+    e.height = 0.98F;
     e.eyeHeightVal = 0.15;
     e.fuse = fuseTicks;
     e.blockState = Blocks::TNT.defaultState();
