@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 286" width="940" height="286" role="img">
+<title>F8 六层猪人塔，600 刻平均 MSPT</title>
+<rect width="100%" height="100%" fill="white" rx="12"/>
+<g font-family="Segoe UI, Microsoft YaHei, sans-serif" fill="#1b2b42" font-size="16">
+<text x="20" y="33" font-weight="700" font-size="21">F8 六层猪人塔</text>
+<text x="252" y="32" fill="#526379">平均 MSPT · 越低越好</text>
+<text x="918" y="32" text-anchor="end">预热 120 刻 · 计时 600 刻 · 各 1 轮</text>
+<path d="M252 72v202" stroke="#e2e8ef"/>
+<text x="252" y="64" text-anchor="middle" fill="#526379">0</text>
+<path d="M336 72v202" stroke="#e2e8ef"/>
+<text x="336" y="64" text-anchor="middle" fill="#526379">100</text>
+<path d="M420 72v202" stroke="#e2e8ef"/>
+<text x="420" y="64" text-anchor="middle" fill="#526379">200</text>
+<path d="M504 72v202" stroke="#e2e8ef"/>
+<text x="504" y="64" text-anchor="middle" fill="#526379">300</text>
+<path d="M588 72v202" stroke="#e2e8ef"/>
+<text x="588" y="64" text-anchor="middle" fill="#526379">400</text>
+<path d="M672 72v202" stroke="#e2e8ef"/>
+<text x="672" y="64" text-anchor="middle" fill="#526379">500</text>
+<path d="M756 72v202" stroke="#e2e8ef"/>
+<text x="756" y="64" text-anchor="middle" fill="#526379">600</text>
+<path d="M840 72v202" stroke="#e2e8ef"/>
+<text x="840" y="64" text-anchor="middle" fill="#526379">700</text>
+<text x="20" y="96" font-weight="600">TUFF</text>
+<text x="20" y="114" fill="#526379" font-size="13">26.1 · a8f9856</text>
+<rect x="252" y="89" width="23.585" height="18" rx="3" fill="#00796d"/>
+<text x="918" y="104" text-anchor="end" font-weight="600">28.08</text>
+<text x="20" y="146" font-weight="600">Fabric + Lithium</text>
+<text x="20" y="164" fill="#526379" font-size="13">26.1 · 0.24.7</text>
+<rect x="252" y="139" width="48.391" height="18" rx="3" fill="#5059bf"/>
+<text x="918" y="154" text-anchor="end" font-weight="600">57.61</text>
+<text x="20" y="196" font-weight="600">Calcite</text>
+<text x="20" y="214" fill="#526379" font-size="13">26.4.1 · fb3ffea</text>
+<rect x="252" y="189" width="312.820" height="18" rx="3" fill="#b46919"/>
+<text x="918" y="204" text-anchor="end" font-weight="600">372.40</text>
+<text x="20" y="246" font-weight="600">Horizon</text>
+<text x="20" y="264" fill="#526379" font-size="13">26.4.1 · 4d72ee1</text>
+<rect x="252" y="239" width="545.084" height="18" rx="3" fill="#7952b3"/>
+<text x="918" y="254" text-anchor="end" font-weight="600">648.91</text>
+</g></svg>

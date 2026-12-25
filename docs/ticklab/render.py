@@ -1,8 +1,11 @@
 """Rebuild the TickLab charts from the archived window measurements."""
 
+import argparse
 import csv
 from pathlib import Path
 from xml.sax.saxutils import escape
+
+import f8_results
 
 ROOT = Path(__file__).resolve().parent
 CHARTS = [
@@ -85,7 +88,11 @@ def load_samples():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--website", type=Path, help="Also export F8 data to a TuffMC-Website checkout")
+    args = parser.parse_args()
     samples = load_samples()
     for filename, title, limit, divisions, codes in CHARTS:
         content = chart(title, limit, divisions, codes.split(), samples)
         (ROOT / (filename + ".svg")).write_bytes(content.encode("utf-8"))
+    f8_results.render(args.website)
