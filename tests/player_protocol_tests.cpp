@@ -1,3 +1,4 @@
+#include "tuff/world/entity/projectiles.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/network/outbox.hpp"
 #include "tuff/network/session.hpp"
@@ -1888,9 +1889,10 @@ int main(int argc, char **argv) {
                           static_cast<int>(
                               std::floor(req.transition.position.z))}
                     : req.transition.exitPortalPos;
-            req.targetChunkManager->addPortalTicket(
-                ChunkTicketPos{ticketBlockPos.x >> 4, ticketBlockPos.z >> 4},
-                PortalForcer::kTicketRadius);
+            if (req.transition.addPortalTicket)
+              req.targetChunkManager->addPortalTicket(
+                  ChunkTicketPos{ticketBlockPos.x >> 4, ticketBlockPos.z >> 4},
+                  PortalForcer::kTicketRadius);
             const ChunkTicketPos targetCenter{
                 static_cast<int>(std::floor(req.transition.position.x)) >> 4,
                 static_cast<int>(std::floor(req.transition.position.z)) >> 4};
@@ -2149,7 +2151,7 @@ int main(int argc, char **argv) {
         sawBackCreativeAbilities = true;
       } else if (p.id == playerPosPktId) {
         Reader r(p.payload);
-        (void)r.varInt();
+        tpIdSent = r.varInt();
         (void)r.f64();
         (void)r.f64();
         (void)r.f64();
@@ -2162,6 +2164,35 @@ int main(int argc, char **argv) {
       }
     }
     assert(sawBackRespawn && sawBackCreativeAbilities && sawBackPos);
+
+    // A pearl left in the Nether must move the session, not just the entity.
+    Writer backAck;
+    backAck.varInt(tpIdSent);
+    portalSession.receive(frame(data.packet("play", "serverbound",
+                                          "accept_teleportation"), backAck.data));
+    portalSession.setGameMode(0);
+    auto traveler = portalSession.playerEntity();
+    traveler->setDeltaMovement(0.25, 0.125, -0.25);
+    const float hp = traveler->health();
+    auto pearl = std::make_shared<ThrownEnderpearl>();
+    pearl->setOwnerUuid(traveler->uuid);
+    pearl->setPos(3.5, 70.0, 1.5);
+    pearl->setOldPosAndRot();
+    nether.addEntity(pearl);
+    pearl->hitTargetOrDeflectSelf(nether, BlockHitResult{});
+    assert(&portalSession.world() == &nether);
+    assert(portalSession.playerEntity() == traveler && traveler->id == 4242);
+    assert(traveler->health() == hp - 5 && traveler->deltaMovement.y == 0.125);
+    assert(!owMgr->ticketSources().players().contains(4242));
+    assert(netherMgr->ticketSources().players().contains(4242));
+    bool pearlRespawn = false;
+    for (const auto &packet : drainPackets(portalSession))
+      if (packet.id == respawnPktId) {
+        Reader reader(packet.payload);
+        (void)reader.varInt();
+        pearlRespawn = reader.string() == "minecraft:the_nether";
+      }
+    assert(pearlRespawn);
   }
 
   testBatch2SyncAndCombat(data);

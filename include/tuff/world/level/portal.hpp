@@ -191,6 +191,7 @@ struct PortalTransitionResult {
   std::optional<float> absoluteYaw;
   std::optional<float> absolutePitch;
   bool showEndCredits = false;
+  bool addPortalTicket = true;
 };
 
 // 在线玩家跨维度传送的会话层接管请求：

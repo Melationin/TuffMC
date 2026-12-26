@@ -1431,6 +1431,7 @@ public:
       world->observers().blockEntitySyncObserver = {};
       world->observers().blockUpdatesBroadcastObserver = {};
       world->observers().entityTrackingBroadcastObserver = {};
+      world->observers().findConnectedPlayer = {};
       world->observers().entityAddedObserver = {};
       world->observers().entityRemovedObserver = {};
       world->observers().entityTakenObserver = {};
@@ -3178,6 +3179,17 @@ int runServer(int argc, char **argv) {
             flushConnection(c);
           }
       };
+      targetWorld.observers().findConnectedPlayer =
+          [&](const auto &uuid) -> std::shared_ptr<Entity> {
+        for (const auto &c : connections) {
+          if (!isConnectionActive(*c) || !c->session || c->session->closed())
+            continue;
+          auto player = c->session->playerEntity();
+          if (player && player->uuid == uuid)
+            return player;
+        }
+        return {};
+      };
       targetWorld.observers().entityAddedObserver = [&, wp](const Entity &entity) {
         assertMainThread("entityAddedObserver");
         for (auto &c : connections)
@@ -3667,9 +3679,10 @@ int runServer(int argc, char **argv) {
                             static_cast<int>(
                                 std::floor(req.transition.position.z))}
                       : req.transition.exitPortalPos;
-              req.targetChunkManager->addPortalTicket(
-                  ChunkTicketPos{ticketBlockPos.x >> 4, ticketBlockPos.z >> 4},
-                  PortalForcer::kTicketRadius);
+              if (req.transition.addPortalTicket)
+                req.targetChunkManager->addPortalTicket(
+                    ChunkTicketPos{ticketBlockPos.x >> 4, ticketBlockPos.z >> 4},
+                    PortalForcer::kTicketRadius);
               const ChunkTicketPos targetCenter{
                   static_cast<int>(std::floor(req.transition.position.x)) >> 4,
                   static_cast<int>(std::floor(req.transition.position.z)) >> 4};

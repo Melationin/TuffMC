@@ -189,6 +189,8 @@ Entity *Projectile::getOwner(World &world) const {
   if (ownerUuid_ == std::array<std::int32_t, 4>{})
     return nullptr;
   auto owner = world.entitySectionManager().findByUuid(ownerUuid_);
+  if (!owner && world.observers().findEntityInOtherDimensions)
+    owner = world.observers().findEntityInOtherDimensions(ownerUuid_);
   if (!owner || owner->isRemoved())
     return nullptr;
   ownerCache_ = owner;
@@ -1427,10 +1429,13 @@ void ThrownEnderpearl::teleportOwnerOnHit(World &world) {
   if (Entity *owner = getOwner(world);
       owner && !owner->isRemoved() && owner->isAlive()) {
     auto *living = dynamic_cast<LivingEntity *>(owner);
-    if (!living || !living->isSleeping()) {
+    const bool crossDimension = owner->lastWorldPtr() != &world;
+    if (crossDimension ? owner->canUsePortal(true)
+                       : (!living || !living->isSleeping())) {
       const Vec3 teleportPos = oldPosition;
       const Vec3 prev = owner->position;
-      if (auto *player = dynamic_cast<ServerPlayer *>(owner)) {
+      auto *player = dynamic_cast<ServerPlayer *>(owner);
+      if (player) {
         if (world.random.nextFloat() < 0.05f &&
             world.difficulty != Difficulty::Peaceful &&
             world.rules.spawnMobs && world.rules.spawnMonsters) {
@@ -1448,27 +1453,27 @@ void ThrownEnderpearl::teleportOwnerOnHit(World &world) {
         if (isOnPortalCooldown()) {
           player->setPortalCooldown();
         }
-        if (player->isPassenger()) {
-          player->stopRiding();
+      }
+      if (owner->isPassenger())
+        owner->stopRiding();
+      if (crossDimension) {
+        const auto &transfer = world.observers().transferPearlOwner;
+        if (!transfer || !transfer(*owner, teleportPos)) {
+          discard();
+          return;
         }
-        player->setPos(teleportPos);
-        player->resetFallDistance();
-        player->resetCurrentImpulseContext();
+      } else {
+        owner->setPos(teleportPos);
+      }
+      owner->resetFallDistance();
+      if (living)
+        living->resetCurrentImpulseContext();
+      if (player)
         player->hurtServer(
             world, DamageSource::fromKind(DamageKind::EnderPearl, nullptr, this),
             5.0f);
-        world.synchronizeEntityAfterMove(*player, prev);
-      } else {
-        if (owner->isPassenger()) {
-          owner->stopRiding();
-        }
-        owner->setPos(teleportPos);
-        owner->resetFallDistance();
-        if (living) {
-          living->resetCurrentImpulseContext();
-        }
+      if (!crossDimension)
         world.synchronizeEntityAfterMove(*owner, prev);
-      }
       world.playSound("minecraft:entity.player.teleport", SoundSource::Players,
                       teleportPos, 1.0f, 1.0f);
     }
@@ -1499,12 +1504,23 @@ void ThrownEnderpearl::tick(World &world) {
   // ThrownEnderpearl.java:159-177 also considers a retained dead player
   // for the death rule and ticket renewal, never for hit teleportation.
   auto *owner = getOwner(world);
-  auto retained = owner ? nullptr : ownerCache_.lock();
-  if (retained && retained->lastWorldPtr() == &world && !retained->isAlive())
+  std::shared_ptr<Entity> retained;
+  if (!owner && ownerUuid_ != std::array<std::int32_t, 4>{}) {
+    const auto &connected = world.observers().findConnectedPlayer;
+    if (connected) {
+      retained = connected(ownerUuid_);
+    } else {
+      // Standalone simulations have no sessions or disconnect notifications.
+      retained = ownerCache_.lock();
+      if (retained && (retained->lastWorldPtr() != &world || retained->isAlive()))
+        retained.reset();
+    }
     owner = retained.get();
+  }
   auto *player = dynamic_cast<ServerPlayer *>(owner);
   if (player && !player->isAlive() && !player->wonGame &&
-      world.rules.enderPearlsVanishOnDeath) {
+      (player->lastWorldPtr() ? player->lastWorldPtr() : &world)
+          ->rules.enderPearlsVanishOnDeath) {
     discard();
     return;
   }

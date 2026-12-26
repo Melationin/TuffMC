@@ -28,8 +28,16 @@ struct SystemChatBroadcast;
 struct TitleBroadcast;
 class World;
 class WorldBorder;
+struct Vec3;
 
 struct WorldObservers {
+  using EntityLookup = std::function<std::shared_ptr<Entity>(
+      const std::array<std::int32_t, 4> &)>;
+  EntityLookup findEntityInOtherDimensions;
+  // Unlike the entity index, a session can retain a dead player until respawn.
+  EntityLookup findConnectedPlayer;
+  std::function<bool(Entity &, const Vec3 &)> transferPearlOwner;
+
   std::function<void(World &)> blockEntityTicker;
   // 位于 `Level.sendBlockUpdated` / `doBlockEvent` 处的只读观测钩子（供网络广播使用）。
   // 消费方严禁在这些回调内部反向修改模拟状态。

@@ -1,5 +1,6 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/level/portal.hpp"
+#include "tuff/world/level/world_observers.hpp"
 
 #include "tuff/core/nbt.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
@@ -148,6 +149,55 @@ ServerWorldSet makeOverworldAndEndWorlds() {
   worlds.levels().push_back(std::move(owLevel));
   worlds.levels().push_back(std::move(endLevel));
   return worlds;
+}
+
+void testProjectileDimensionLookup() {
+  auto worlds = makeOverworldAndEndWorlds();
+  worlds.bindClockReaders();
+  auto &ow = *worlds.levels()[0]->world;
+  auto &end = *worlds.levels()[1]->world;
+  auto player = std::make_shared<ServerPlayer>(ow, Vec3{2, 70, 2}, "Pearl");
+  player->creative = false;
+  player->spectator = false;
+  ow.addEntity(player);
+  player->setDeltaMovement(0.25, 0.1, -0.5);
+  auto pearl = std::make_shared<ThrownEnderpearl>();
+  pearl->setOwnerUuid(player->uuid);
+  pearl->setPos(5, 80, 5);
+  pearl->setOldPosAndRot();
+  end.addEntity(pearl);
+  assert(pearl->getOwner(end) == player.get());
+  assert(pearl->getOwner(end) == player.get());
+  const auto hp = player->health();
+  pearl->hitTargetOrDeflectSelf(end, BlockHitResult{});
+  assert(pearl->isRemoved());
+  assert(!ow.hasEntityUuid(player->uuid) && end.hasEntityUuid(player->uuid));
+  assert(player->lastWorldPtr() == &end && player->position.y == 80);
+  assert(player->deltaMovement.x == 0.25 && player->deltaMovement.z == -0.5);
+  assert(player->health() == hp - 5);
+
+  // A UUID-only pearl has no cached reference to the removed player.
+  auto orphan = std::make_shared<ThrownEnderpearl>();
+  orphan->setOwnerUuid(player->uuid);
+  orphan->setPos(4, 90, 4);
+  ow.addEntity(orphan);
+  player->discard();
+  ow.rules.enderPearlsVanishOnDeath = false;
+  end.rules.enderPearlsVanishOnDeath = true;
+  bool connected = false;
+  ow.observers().findConnectedPlayer = [&](const auto &uuid) {
+    return connected && uuid == player->uuid ? player : nullptr;
+  };
+  orphan->tick(ow);
+  assert(!orphan->isRemoved());
+  connected = true;
+  assert(!orphan->getOwner(ow));
+  player->wonGame = true;
+  orphan->tick(ow);
+  assert(!orphan->isRemoved());
+  player->wonGame = false;
+  orphan->tick(ow);
+  assert(orphan->isRemoved());
 }
 
 void testTypedPortalProcessSwitchingAndInstantTransition() {
@@ -887,6 +937,7 @@ void testEndPortalVelocityRotationAndExitSemantics() {
 } // namespace
 
 int main() {
+  testProjectileDimensionLookup();
   testTypedPortalProcessSwitchingAndInstantTransition();
   testEndPortalPlatformGenerationAndDropBlocks();
   testEndPortalColdEndChunkLoaderAndCustomDimension();

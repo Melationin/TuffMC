@@ -2,6 +2,8 @@
 
 #include "tuff/commands/command.hpp"
 #include "tuff/core/hash.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/level/datapack_state.hpp"
 #include "tuff/world/level/end_dragon_fight.hpp"
@@ -300,6 +302,58 @@ void loadLootStructureChunk(World &world, ChunkTicketPos position,
 
 void ServerWorldSet::bindClockReader(World &world) {
   std::weak_ptr<ServerWorldSet *> weakSelf = selfHandle_;
+  world.observers().findEntityInOtherDimensions =
+      [weakSelf, &world](const auto &uuid) -> std::shared_ptr<Entity> {
+    const auto handle = weakSelf.lock();
+    if (!handle || !*handle)
+      return {};
+    for (const auto &level : (*handle)->levels_) {
+      if (!level || !level->world || level->world.get() == &world)
+        continue;
+      auto entity = level->world->entitySectionManager().findByUuid(uuid);
+      if (entity && !entity->isRemoved())
+        return entity;
+    }
+    return {};
+  };
+  world.observers().transferPearlOwner =
+      [weakSelf, &world](Entity &entity, const Vec3 &pos) {
+    const auto handle = weakSelf.lock();
+    auto *source = entity.lastWorldPtr();
+    if (!handle || !*handle || !source || source == &world ||
+        world.hasEntityUuid(entity.uuid))
+      return false;
+    auto &server = **handle;
+    auto *from = server.find(source->dimensionId());
+    auto *to = server.find(world.dimensionId());
+    if (!from || !to || from->world.get() != source || to->world.get() != &world)
+      return false;
+    auto owned = source->entitySectionManager().findByUuid(entity.uuid);
+    if (owned.get() != &entity)
+      return false;
+    if (entity.isPlayer() && server.playerPortalTransferHandler_) {
+      PortalTransitionResult transition;
+      transition.targetDimensionId = world.dimensionId();
+      transition.position = pos;
+      transition.deltaMovement = entity.deltaMovement;
+      transition.addPortalTicket = false;
+      return server.playerPortalTransferHandler_(
+                 {*source, world, from->chunkManager.get(), to->chunkManager.get(),
+                  owned, transition}) &&
+             entity.lastWorldPtr() == &world && entity.isRegisteredInWorld();
+    }
+    const auto previous = entity.position;
+    if (!source->detachEntityForDimensionTransfer(owned))
+      return false;
+    entity.setPos(pos);
+    if (!world.addEntity(owned)) {
+      entity.setPos(previous);
+      source->addEntity(owned);
+      return false;
+    }
+    entity.setOldPosAndRot();
+    return true;
+  };
   world.setClockTimeReader(
       [weakSelf](std::string_view clockId) -> std::optional<std::int64_t> {
         const auto owner = weakSelf.lock();
