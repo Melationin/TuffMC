@@ -895,6 +895,72 @@ void testBottleAndJukeboxVibrations() {
   CHECK(sawEvent(GameEventId::BlockChange, jukebox));
 }
 
+void testProjectileOwnerResolution() {
+  World world;
+  world.loadChunk(0, 0);
+  auto owner = makePlayer(world, {1.5, 64.0, 1.5});
+  const auto uuid = owner->uuid;
+  const int id = owner->id;
+  ThrownEnderpearl pearl;
+  pearl.setOwner(owner.get());
+  CHECK(pearl.getOwner(world) == owner.get());
+  owner->discard();
+  auto unrelated = std::make_shared<Snowball>();
+  CHECK(world.addEntityWithId(unrelated, id) != nullptr);
+  CHECK(!pearl.getOwner(world));
+  auto replacement = std::make_shared<Snowball>();
+  replacement->uuid = uuid;
+  CHECK(world.addEntity(replacement) != nullptr);
+  CHECK(replacement->id != id);
+  CHECK(pearl.getOwner(world) == replacement.get());
+  CHECK(pearl.ownerId() == replacement->id);
+  CHECK(world.detachEntityForDimensionTransfer(replacement));
+  CHECK(!pearl.getOwner(world));
+  World destination;
+  destination.loadChunk(0, 0);
+  CHECK(destination.addEntity(replacement) != nullptr);
+  CHECK(pearl.getOwner(destination) == replacement.get());
+  CHECK(!pearl.getOwner(world));
+  pearl.setOwnerUuid(unrelated->uuid);
+  CHECK(pearl.getOwner(world) == unrelated.get());
+  pearl.setOwner(nullptr);
+  CHECK(!pearl.getOwner(world));
+}
+
+void testThrowMotion() {
+  for (bool grounded : {false, true}) {
+    World world;
+    loadFloor(world);
+    auto player = makePlayer(world, {4.5, 64.0, 4.5});
+    ItemUseParams params;
+    params.player = player.get();
+    params.eyePos = player->eyePosition();
+    player->applyClientMovement(world, {4.75, 64.375, 4.375}, 0, 0, grounded);
+    for (const auto *item : {&Items::EGG, &Items::ENDER_PEARL, &Items::SNOWBALL,
+                            &Items::EXPERIENCE_BOTTLE, &Items::WIND_CHARGE,
+                            &Items::SPLASH_POTION, &Items::LINGERING_POTION}) {
+      ItemStack stack = itemStack(*item);
+      CHECK(useItemInAir(world, stack, params).consumesAction());
+      const auto *p = dynamic_cast<Projectile *>(world.entities.back().get());
+      CHECK(p && p->getOwner(world) == player.get());
+      Vec3 origin = player->eyePosition();
+      if (item != &Items::WIND_CHARGE)
+        origin.y -= 0.1f;
+      CHECK((p->position - origin).lengthSqr() < 1e-12);
+      const bool potion = item == &Items::SPLASH_POTION || item == &Items::LINGERING_POTION;
+      const double speed = potion ? 0.5 : item == &Items::EXPERIENCE_BOTTLE ? 0.7 : 1.5;
+      // At zero pitch the -20 degree offset affects Y before normalization.
+      const double rise = speed < 1 ? 0.3420201433 : 0;
+      const double z = speed / std::sqrt(1 + rise * rise);
+      const Vec3 expected{0.25, rise * z + (grounded ? 0 : 0.375), z - 0.125};
+      const Vec3 diff = p->deltaMovement - expected;
+      const double bound = speed * 0.01723;
+      CHECK(std::abs(diff.x) < bound && std::abs(diff.y) < bound &&
+            std::abs(diff.z) < bound);
+    }
+  }
+}
+
 void testLaunchSounds() {
   World world;
   loadFloor(world);
@@ -913,6 +979,9 @@ void testLaunchSounds() {
       {Items::EGG, "minecraft:entity.egg.throw", SoundSource::Players},
       {Items::ENDER_PEARL, "minecraft:entity.ender_pearl.throw", SoundSource::Neutral},
       {Items::WIND_CHARGE, "minecraft:entity.wind_charge.throw", SoundSource::Neutral},
+      {Items::EXPERIENCE_BOTTLE, "minecraft:entity.experience_bottle.throw", SoundSource::Neutral},
+      {Items::SPLASH_POTION, "minecraft:entity.splash_potion.throw", SoundSource::Players},
+      {Items::LINGERING_POTION, "minecraft:entity.lingering_potion.throw", SoundSource::Neutral},
   };
   for (const auto &[item, soundId, source] : cases) {
     cap.clear();
@@ -3643,6 +3712,8 @@ int main(int argc, char **argv) {
   testBlockItemFeedback();
   testEntityItemFeedbackAndBoatGuard();
   testBottleAndJukeboxVibrations();
+  testProjectileOwnerResolution();
+  testThrowMotion();
   testLaunchSounds();
   testSignApplicatorEditLock();
   testShieldBlockingAndAxeDisable();

@@ -9,6 +9,7 @@
 #include "tuff/core/hash.hpp"
 #include "tuff/world/entity/mob_effects.hpp"
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -20,7 +21,11 @@ public:
   explicit Projectile(std::string typeName);
 
   void setOwner(const Entity *owner);
-  void setOwnerUuid(const std::array<std::int32_t, 4> &id) { ownerUuid_ = id; }
+  void setOwnerUuid(const std::array<std::int32_t, 4> &id) {
+    ownerCache_.reset();
+    ownerId_ = 0;
+    ownerUuid_ = id;
+  }
   Entity *getOwner(World &world) const;
   Entity *getEffectSource(World &world);
   int ownerId() const noexcept { return ownerId_; }
@@ -83,7 +88,8 @@ protected:
   virtual void onHitEntity(World &world, const EntityHitResult &hit);
 
   /// 同时保存运行时 `ownerId_` 与持久化 `ownerUuid_`，使发射者查找既能在本会话 O(1) 命中，也能跨存档恢复。
-  int ownerId_ = 0;
+  mutable std::weak_ptr<Entity> ownerCache_;
+  mutable int ownerId_ = 0;
   std::array<std::int32_t, 4> ownerUuid_{};
   /// 标记弹射物是否已完全飞离发射者碰撞箱，避免发射瞬间立刻击中自身。
   bool leftOwner_ = false;

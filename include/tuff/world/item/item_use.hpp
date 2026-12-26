@@ -41,6 +41,8 @@ struct ItemUseOnParams {
 
 // 封装手持物品在空中/非指定方块上右键使用的玩家状态与射线参数。
 struct ItemUseParams {
+  Vec3 projectileOrigin(bool atEyeHeight = false) const;
+
   Vec3 eyePos{};
   float yaw = 0.0f;
   float pitch = 0.0f;

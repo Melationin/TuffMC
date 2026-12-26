@@ -151,7 +151,7 @@ void EntitySectionManager::clearChunkVisibility(int chunkX, int chunkZ) {
 bool EntitySectionManager::registerEntity(Entity &entity) {
   if (entity.isRemoved())
     return false;
-  if (!knownUuids_.insert(entity.uuid).second)
+  if (!entitiesByUuid_.emplace(entity.uuid, entity.weak_from_this()).second)
     return false;
   if (entity.sectionBucket_ != nullptr) {
     const std::uint64_t oldKey = entity.entitySection;
@@ -260,7 +260,7 @@ void EntitySectionManager::onEntityRemove(Entity &entity) {
     }
   }
   tickList_.remove(entity.id);
-  knownUuids_.erase(entity.uuid);
+  entitiesByUuid_.erase(entity.uuid);
   pendingEntitySweep_ = true;
   if (world_ != nullptr) {
     if (world_->observers().managedEntityMutationObserver && !entity.isPlayer()) {
@@ -284,7 +284,7 @@ void EntitySectionManager::detachEntity(Entity &entity) {
     }
   }
   tickList_.remove(entity.id);
-  knownUuids_.erase(entity.uuid);
+  entitiesByUuid_.erase(entity.uuid);
 }
 
 void EntitySectionManager::updateEntity(Entity &entity) {

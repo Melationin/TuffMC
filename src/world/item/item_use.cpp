@@ -52,6 +52,13 @@
 
 namespace tuff {
 
+Vec3 ItemUseParams::projectileOrigin(bool atEyeHeight) const {
+  Vec3 origin = player ? player->eyePosition() : eyePos;
+  if (!atEyeHeight)
+    origin.y -= 0.1f;
+  return origin;
+}
+
 namespace {
 const detail::GameplayBindingsAutoRegister kGameplayBindings;
 } // namespace
@@ -1060,6 +1067,9 @@ ItemUseResult throwableUse(World &world, const Item &, ItemStack &stack,
   else if constexpr (std::is_same_v<ProjT, ThrownEnderpearl>)
     playThrowableLaunchSound(world, params, "minecraft:entity.ender_pearl.throw",
                              SoundSource::Neutral);
+  else if constexpr (std::is_same_v<ProjT, ThrownExperienceBottle>)
+    playThrowableLaunchSound(world, params, "minecraft:entity.experience_bottle.throw",
+                             SoundSource::Neutral);
   auto proj = std::make_shared<ProjT>();
   if constexpr (std::is_base_of_v<ThrowableItemProjectile, ProjT>) {
     proj->item = stack;
@@ -1068,8 +1078,9 @@ ItemUseResult throwableUse(World &world, const Item &, ItemStack &stack,
   proj->syncDataFields();
   if (params.player)
     proj->setOwner(params.player);
-  proj->setPos(params.eyePos);
-  proj->shootFromRotation(world, params.pitch, params.yaw, 0.0f, Power, 1.0f);
+  proj->setPos(params.projectileOrigin(std::is_same_v<ProjT, WindCharge>));
+  constexpr float roll = std::is_same_v<ProjT, ThrownExperienceBottle> ? -20.0f : 0.0f;
+  proj->shootFromRotation(world, params.pitch, params.yaw, roll, Power, 1.0f);
   world.addEntity(std::move(proj));
   if constexpr (std::is_same_v<ProjT, WindCharge>)
     playThrowableLaunchSound(world, params, "minecraft:entity.wind_charge.throw",
@@ -1704,13 +1715,15 @@ ItemUseResult potionUseOn(World &world, const Item &, ItemStack &stack,
 
 ItemUseResult splashPotionUse(World &world, const Item &, ItemStack &stack,
                               const ItemUseParams &params) {
+  playThrowableLaunchSound(world, params, "minecraft:entity.splash_potion.throw",
+                           SoundSource::Players);
   ItemStack single = stack;
   single.count = 1;
   auto proj = std::make_shared<ThrownPotion>(std::move(single));
   proj->syncDataFields();
   if (params.player)
     proj->setOwner(params.player);
-  proj->setPos(params.eyePos);
+  proj->setPos(params.projectileOrigin());
   proj->shootFromRotation(world, params.pitch, params.yaw, -20.0f, 0.5f, 1.0f);
   world.addEntity(std::move(proj));
   shrinkOne(stack, params.creative);
@@ -1721,13 +1734,15 @@ ItemUseResult splashPotionUse(World &world, const Item &, ItemStack &stack,
 
 ItemUseResult lingeringPotionUse(World &world, const Item &, ItemStack &stack,
                                  const ItemUseParams &params) {
+  playThrowableLaunchSound(world, params, "minecraft:entity.lingering_potion.throw",
+                           SoundSource::Neutral);
   ItemStack single = stack;
   single.count = 1;
   auto proj = std::make_shared<ThrownLingeringPotion>(std::move(single));
   proj->syncDataFields();
   if (params.player)
     proj->setOwner(params.player);
-  proj->setPos(params.eyePos);
+  proj->setPos(params.projectileOrigin());
   proj->shootFromRotation(world, params.pitch, params.yaw, -20.0f, 0.5f, 1.0f);
   world.addEntity(std::move(proj));
   shrinkOne(stack, params.creative);
@@ -1946,7 +1961,7 @@ ItemUseResult bowReleaseUsing(World &world, const Item &, ItemStack &stack,
   if (params.player)
     arrow->setOwner(params.player);
   arrow->setFiredFromWeapon(stack);
-  arrow->setPos(params.eyePos - Vec3{0.0, 0.1, 0.0});
+  arrow->setPos(params.projectileOrigin());
   arrow->shootFromRotation(world, params.pitch, params.yaw, 0.0f,
                            power * 3.0f, 1.0f);
   arrow->setCritArrow(power == 1.0f);
@@ -2072,7 +2087,7 @@ ItemUseResult crossbowUse(World &world, const Item &, ItemStack &stack,
       if (params.player)
         arrow->setOwner(params.player);
       arrow->setFiredFromWeapon(weaponCopy);
-      arrow->setPos(params.eyePos - Vec3{0.0, 0.1, 0.0});
+      arrow->setPos(params.projectileOrigin());
       arrow->shoot(world, dir.x, dir.y, dir.z, power, 1.0f);
       arrow->setCritArrow(true);
       arrow->setPierceLevel(pierce);

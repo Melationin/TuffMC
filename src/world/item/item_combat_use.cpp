@@ -166,7 +166,7 @@ ItemUseResult tridentReleaseUsingFull(World &world, const Item &,
     trident->setOwner(params.player);
   trident->setPickupItemStack(thrownWeapon);
   trident->setFiredFromWeapon(std::move(thrownWeapon));
-  trident->setPos(params.eyePos);
+  trident->setPos(params.projectileOrigin());
   trident->shootFromRotation(world, params.pitch, params.yaw, 0.0f, 2.5f, 1.0f);
   trident->pickup = params.creative ? AbstractArrow::Pickup::CreativeOnly
                                     : AbstractArrow::Pickup::Allowed;

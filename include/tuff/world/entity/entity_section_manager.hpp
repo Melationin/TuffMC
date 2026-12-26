@@ -12,6 +12,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 namespace tuff {
 
@@ -69,7 +70,11 @@ public:
   const EntityTickList &tickList() const noexcept { return tickList_; }
 
   bool hasUuid(const std::array<std::int32_t, 4> &uuid) const noexcept {
-    return knownUuids_.contains(uuid);
+    return entitiesByUuid_.contains(uuid);
+  }
+  std::shared_ptr<Entity> findByUuid(const std::array<std::int32_t, 4> &uuid) const {
+    auto it = entitiesByUuid_.find(uuid);
+    return it == entitiesByUuid_.end() ? nullptr : it->second.lock();
   }
   bool hasNonPlayerEntitiesInChunk(std::uint64_t chunkKey) const noexcept {
     return entityCountsByChunk_.contains(chunkKey);
@@ -117,7 +122,8 @@ private:
   World *world_ = nullptr;
   EntitySectionStorage storage_;
   EntityTickList tickList_;
-  phmap::flat_hash_set<std::array<std::int32_t, 4>, EntityUuidHash> knownUuids_;
+  phmap::flat_hash_map<std::array<std::int32_t, 4>, std::weak_ptr<Entity>,
+                       EntityUuidHash> entitiesByUuid_;
   phmap::flat_hash_map<std::uint64_t, std::size_t, ChunkKeyHash>
       entityCountsByChunk_;
   bool pendingEntitySweep_ = false;

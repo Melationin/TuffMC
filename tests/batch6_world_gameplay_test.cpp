@@ -613,13 +613,20 @@ void testProjectileGameRules() {
   owner->kill(world);
   B6_CHECK(!owner->isAlive());
 
+  int renewals = 0;
+  world.observers().enderPearlTicketObserver = [&](int, int) -> std::int64_t {
+    ++renewals;
+    return 40;
+  };
   world.rules.enderPearlsVanishOnDeath = false;
   pearl1->tick(world);
+  B6_CHECK(renewals == 1);
   B6_CHECK(!pearl1->isRemoved());
 
   world.rules.enderPearlsVanishOnDeath = true;
   pearl2->tick(world);
   B6_CHECK(pearl2->isRemoved());
+  B6_CHECK(renewals == 1);
 }
 
 void testSpectatorsGenerateChunks() {

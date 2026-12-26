@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/projectiles.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
@@ -172,26 +173,27 @@ std::optional<std::string> chickenVariantFromEggStack(const ItemStack &stack) {
 Projectile::Projectile(std::string typeName) : Entity(std::move(typeName)) {}
 
 void Projectile::setOwner(const Entity *owner) {
-  if (owner) {
-    ownerId_ = owner->id;
-    ownerUuid_ = owner->uuid;
-  } else {
-    ownerId_ = 0;
-    ownerUuid_ = {};
-  }
+  ownerCache_ = owner ? std::const_pointer_cast<Entity>(owner->weak_from_this().lock())
+                      : nullptr;
+  ownerId_ = owner ? owner->id : 0;
+  ownerUuid_ = owner ? owner->uuid : std::array<std::int32_t, 4>{};
 }
 
 Entity *Projectile::getOwner(World &world) const {
-  if (ownerId_ == 0 && ownerUuid_ == std::array<std::int32_t, 4>{})
+  if (auto cached = ownerCache_.lock(); cached && !cached->isRemoved() &&
+      cached->uuid == ownerUuid_ && cached->isRegisteredInWorld() &&
+      cached->lastWorldPtr() == &world)
+    return cached.get();
+
+  ownerId_ = 0;
+  if (ownerUuid_ == std::array<std::int32_t, 4>{})
     return nullptr;
-  for (const auto &e : world.entities) {
-    if (!e || e->isRemoved())
-      continue;
-    if ((ownerId_ != 0 && e->id == ownerId_) ||
-        (ownerUuid_ != std::array<std::int32_t, 4>{} && e->uuid == ownerUuid_))
-      return e.get();
-  }
-  return nullptr;
+  auto owner = world.entitySectionManager().findByUuid(ownerUuid_);
+  if (!owner || owner->isRemoved())
+    return nullptr;
+  ownerCache_ = owner;
+  ownerId_ = owner->id;
+  return owner.get();
 }
 
 Entity *Projectile::getEffectSource(World &world) {
@@ -240,6 +242,12 @@ void Projectile::shootFromRotation(World &world, float p, float y, float roll,
   const double yy = -std::sin((p + roll) * degToRad);
   const double z = std::cos(y * degToRad) * std::cos(p * degToRad);
   shoot(world, x, yy, z, velocity, inaccuracy);
+  if (auto *source = getOwner(world)) {
+    const auto *player = dynamic_cast<const ServerPlayer *>(source);
+    const Vec3 motion = player ? player->knownMovement() : source->deltaMovement;
+    setDeltaMovement(deltaMovement + Vec3{motion.x, source->onGround ? 0.0 : motion.y,
+                                          motion.z});
+  }
 }
 
 void Projectile::updateRotation() {
@@ -278,9 +286,7 @@ bool Projectile::canHitEntity(const Entity &target) const {
     // root vehicle tree until the projectile has left the vehicle tree.
     const Entity &root = target.getRootVehicle();
     const bool sameVehicleTree = anyInVehicleTree(root, [&](const Entity &e) {
-      return (ownerId_ != 0 && e.id == ownerId_) ||
-             (ownerUuid_ != std::array<std::int32_t, 4>{} &&
-              e.uuid == ownerUuid_);
+      return e.uuid == ownerUuid_;
     });
     if (sameVehicleTree)
       return false;
@@ -1049,7 +1055,6 @@ bool ThrownTrident::shouldDespawnOnLife() const {
 
 bool ThrownTrident::tryPickup(ServerPlayer &player) {
   const bool owned =
-      (ownerId_ != 0 && player.id == ownerId_) ||
       (ownerUuid_ != std::array<std::int32_t, 4>{} && player.uuid == ownerUuid_);
   ItemStack pickupItem =
       !pickupItemStack().empty()
@@ -1079,7 +1084,6 @@ bool ThrownTrident::tryPickup(ServerPlayer &player) {
 
 void ThrownTrident::playerTouch(World &world, ServerPlayer &player) {
   const bool owned =
-      (ownerId_ != 0 && player.id == ownerId_) ||
       (ownerUuid_ != std::array<std::int32_t, 4>{} && player.uuid == ownerUuid_);
   const bool noOwner =
       ownerId_ == 0 && ownerUuid_ == std::array<std::int32_t, 4>{};
@@ -1492,23 +1496,15 @@ void ThrownEnderpearl::onHitEntity(World &world, const EntityHitResult &hit) {
 void ThrownEnderpearl::tick(World &world) {
   const int prevCx = static_cast<int>(std::floor(position.x)) >> 4;
   const int prevCz = static_cast<int>(std::floor(position.z)) >> 4;
-  ServerPlayer *deadOrLiveOwner = nullptr;
-  if (ownerId_ != 0 || ownerUuid_ != std::array<std::int32_t, 4>{}) {
-    for (const auto &e : world.entities) {
-      if (!e)
-        continue;
-      if ((ownerId_ != 0 && e->id == ownerId_) ||
-          (ownerUuid_ != std::array<std::int32_t, 4>{} &&
-           e->uuid == ownerUuid_)) {
-        if (auto *sp = dynamic_cast<ServerPlayer *>(e.get())) {
-          deadOrLiveOwner = sp;
-          break;
-        }
-      }
-    }
-  }
-  if (deadOrLiveOwner && !deadOrLiveOwner->isAlive() &&
-      !deadOrLiveOwner->wonGame && world.rules.enderPearlsVanishOnDeath) {
+  // ThrownEnderpearl.java:159-177 also considers a retained dead player
+  // for the death rule and ticket renewal, never for hit teleportation.
+  auto *owner = getOwner(world);
+  auto retained = owner ? nullptr : ownerCache_.lock();
+  if (retained && retained->lastWorldPtr() == &world && !retained->isAlive())
+    owner = retained.get();
+  auto *player = dynamic_cast<ServerPlayer *>(owner);
+  if (player && !player->isAlive() && !player->wonGame &&
+      world.rules.enderPearlsVanishOnDeath) {
     discard();
     return;
   }
@@ -1521,7 +1517,7 @@ void ThrownEnderpearl::tick(World &world) {
   const int cx = static_cast<int>(std::floor(position.x)) >> 4;
   const int cz = static_cast<int>(std::floor(position.z)) >> 4;
   const bool chunkChanged = cx != prevCx || cz != prevCz;
-  if ((--ticketTimer_ <= 0 || chunkChanged) && deadOrLiveOwner != nullptr) {
+  if ((--ticketTimer_ <= 0 || chunkChanged) && player != nullptr) {
     lastTicketChunkX_ = cx;
     lastTicketChunkZ_ = cz;
     hasTicketChunk_ = true;
