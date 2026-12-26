@@ -1,3 +1,4 @@
+#include "tuff/world/entity/mob/ender_dragon.hpp"
 #include "network/session_internal.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/network/protocol_sync.hpp"
@@ -1416,6 +1417,10 @@ void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
 }
 
 bool Session::isEntityVisibleToViewer(const Entity &e) const {
+  // ChunkMap.addEntity: the client constructs all eight parts from the parent.
+  if (e.typeName() == "minecraft:ender_dragon" &&
+      dynamic_cast<const EnderDragonPart *>(&e))
+    return false;
   // Matches 26.1 ChunkMap.TrackedEntity.updatePlayer (ChunkMap.java:1379-1399)
   // and ServerPlayer.broadcastToPlayer (ServerPlayer.java:1161-1167).
   const bool viewerIsSpectator =

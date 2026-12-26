@@ -4,6 +4,7 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/block_drops.hpp"
 #include "tuff/world/entity/ai/control/look_control.hpp"
+#include "tuff/world/entity/ai/goal/target_goals.hpp"
 #include "tuff/world/entity/area_effect_cloud.hpp"
 #include "tuff/world/entity/decorative_entities.hpp"
 #include "tuff/world/entity/player.hpp"
@@ -12,6 +13,7 @@
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/level/end_dragon_fight.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/levelgen/value_providers.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -65,11 +67,14 @@ Pos podiumMotionBlockingPos(World &world, Pos fightOrigin) {
 
 ServerPlayer *findNearestSurvivalPlayer(World &world, Vec3 pos, double maxRange,
                                         bool checkLineOfSight,
-                                        const Mob *sightFrom = nullptr,
+                                        Mob *source = nullptr,
                                         double maxAbsYDiff = -1.0) {
+  auto conditions = TargetingConditions::forCombat();
+  conditions.setRange(maxRange);
+  // Dragon phases bypass Mob's normal sensing-cache reset in serverAiStep.
+  conditions.ignoreLineOfSight();
   ServerPlayer *best = nullptr;
-  double bestDistSqr =
-      maxRange > 0.0 ? maxRange * maxRange : std::numeric_limits<double>::max();
+  double bestDistSqr = std::numeric_limits<double>::max();
   for (Entity *ent : world.players()) {
     auto *player = dynamic_cast<ServerPlayer *>(ent);
     if (!player || player->isRemoved() || !player->isAlive() ||
@@ -83,14 +88,26 @@ ServerPlayer *findNearestSurvivalPlayer(World &world, Vec3 pos, double maxRange,
     const double dSq = player->distanceToSqr(pos);
     if (dSq >= bestDistSqr)
       continue;
-    if (checkLineOfSight && sightFrom &&
-        !sightFrom->hasLineOfSight(world, *player)) {
+    if (!conditions.test(world, source, *player))
+      continue;
+    if (checkLineOfSight && source &&
+        !source->hasLineOfSight(world, *player)) {
       continue;
     }
     best = player;
     bestDistSqr = dSq;
   }
   return best;
+}
+
+ServerPlayer *nearestPodiumPlayer(World &world, Pos egg, EnderDragon &dragon) {
+  return findNearestSurvivalPlayer(
+      world, Vec3{double(egg.x), double(egg.y), double(egg.z)}, -1.0, false,
+      &dragon);
+}
+
+int firstFlightNode(const EndDragonFight *fight) {
+  return !fight || fight->aliveCrystals() == 0 ? 12 : 0;
 }
 
 // ===========================================================================
@@ -183,9 +200,7 @@ private:
         return;
       }
 
-      ServerPlayer *nearest = findNearestSurvivalPlayer(
-          world, Vec3{egg.x + 0.5, static_cast<double>(egg.y), egg.z + 0.5},
-          -1.0, false);
+      ServerPlayer *nearest = nearestPodiumPlayer(world, egg, dragon_);
       const double distSqr =
           nearest ? distToCenterSqr(egg, nearest->position) / 512.0 : 64.0;
       if (nearest &&
@@ -441,9 +456,7 @@ private:
     if (!currentPath_.has_value() || currentPath_->isDone()) {
       const int currentNodeIndex = dragon_.findClosestNode(world);
       const Pos egg = podiumEggHeightPos(world, dragon_.fightOrigin());
-      ServerPlayer *nearest = findNearestSurvivalPlayer(
-          world, Vec3{egg.x + 0.5, static_cast<double>(egg.y), egg.z + 0.5},
-          128.0, true, &dragon_);
+      ServerPlayer *nearest = nearestPodiumPlayer(world, egg, dragon_);
       int targetNodeIndex = 0;
       if (nearest) {
         Vec3 aim{nearest->position.x, 0.0, nearest->position.z};
@@ -1414,7 +1427,7 @@ void EnderDragon::onCrystalDestroyed(World &world, EndCrystal &crystal, Pos pos,
     player = dynamic_cast<ServerPlayer *>(source.causingEntity);
   } else {
     player = findNearestSurvivalPlayer(
-        world, Vec3{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5}, 64.0, false);
+        world, Vec3{double(pos.x), double(pos.y), double(pos.z)}, 64.0, false);
   }
   if (nearestCrystal_.lock().get() == &crystal) {
     const DamageSource expSrc = DamageSource::fromKind(
@@ -1431,25 +1444,14 @@ void EnderDragon::ensureNodes(World &world) {
     return;
   nodesInitialized_ = true;
   for (int i = 0; i < 24; ++i) {
-    int yAdjustment = 5;
-    int nodeX = 0;
-    int nodeZ = 0;
-    if (i < 12) {
-      const float angle = 2.0f * (-kPiF + (kPiF / 12.0f) * static_cast<float>(i));
-      nodeX = floorInt(60.0f * std::cos(angle));
-      nodeZ = floorInt(60.0f * std::sin(angle));
-    } else if (i < 20) {
-      const int mult = i - 12;
-      const float angle = 2.0f * (-kPiF + (kPiF / 8.0f) * static_cast<float>(mult));
-      nodeX = floorInt(40.0f * std::cos(angle));
-      nodeZ = floorInt(40.0f * std::sin(angle));
-      yAdjustment += 10;
-    } else {
-      const int mult = i - 20;
-      const float angle = 2.0f * (-kPiF + (kPiF / 4.0f) * static_cast<float>(mult));
-      nodeX = floorInt(20.0f * std::cos(angle));
-      nodeZ = floorInt(20.0f * std::sin(angle));
-    }
+    const int ringSize = i < 12 ? 12 : (i < 20 ? 8 : 4);
+    const int offset = i < 12 ? i : (i < 20 ? i - 12 : i - 20);
+    const float radius = i < 12 ? 60.0f : (i < 20 ? 40.0f : 20.0f);
+    const int yAdjustment = ringSize == 8 ? 15 : 5;
+    const float step = static_cast<float>(kPi / ringSize);
+    const float angle = 2.0f * (-kPiF + step * static_cast<float>(offset));
+    const int nodeX = floorInt(radius * worldgen::worldgen_math::minecraftCos(angle));
+    const int nodeZ = floorInt(radius * worldgen::worldgen_math::minecraftSin(angle));
     const int hmY =
         world.height(HeightmapType::MotionBlockingNoLeaves, nodeX, nodeZ) + 1;
     const int nodeY = std::max(73, hmY + yAdjustment);
@@ -1469,13 +1471,14 @@ int EnderDragon::findClosestNode(World &world) {
 
 int EnderDragon::findClosestNode(World &world, double x, double y, double z) {
   ensureNodes(world);
-  float closestDist = std::numeric_limits<float>::max();
+  float closestDist = 10000.0f;
   int closestIndex = 0;
-  for (int i = 0; i < 24; ++i) {
+  const Pos block{floorInt(x), floorInt(y), floorInt(z)};
+  for (int i = firstFlightNode(dragonFight_); i < 24; ++i) {
     const FlightNode &node = nodes_[static_cast<std::size_t>(i)];
-    const float dx = static_cast<float>(node.x) - static_cast<float>(x);
-    const float dy = static_cast<float>(node.y) - static_cast<float>(y);
-    const float dz = static_cast<float>(node.z) - static_cast<float>(z);
+    const float dx = static_cast<float>(node.x - block.x);
+    const float dy = static_cast<float>(node.y - block.y);
+    const float dz = static_cast<float>(node.z - block.z);
     const float dSq = dx * dx + dy * dy + dz * dz;
     if (dSq < closestDist) {
       closestDist = dSq;
@@ -1517,6 +1520,7 @@ EnderDragon::findPath(World &world, int startIndex, int endIndex,
   std::vector<int> openSet{startIndex};
   from.heapIdx = 0;
   int closestIdx = startIndex;
+  const int neighborStart = firstFlightNode(dragonFight_);
 
   while (!openSet.empty()) {
     std::size_t bestPos = 0;
@@ -1540,7 +1544,6 @@ EnderDragon::findPath(World &world, int startIndex, int endIndex,
     if (nodeDist(openNode, to) < nodeDist(nodes_[static_cast<std::size_t>(closestIdx)], to))
       closestIdx = openIdx;
 
-    const int neighborStart = openIdx < 12 ? 0 : 12;
     for (int i = neighborStart; i < 24; ++i) {
       if ((nodeAdjacency_[static_cast<std::size_t>(openIdx)] & (1 << i)) == 0)
         continue;
@@ -1561,12 +1564,10 @@ EnderDragon::findPath(World &world, int startIndex, int endIndex,
     }
   }
 
-  FlightPath path;
-  if (closestIdx == startIndex) {
-    if (!finalNodePos.has_value())
-      return std::nullopt;
-  }
+  if (closestIdx == startIndex && startIndex != endIndex)
+    return std::nullopt;
 
+  FlightPath path;
   int cur = closestIdx;
   while (cur >= 0) {
     const FlightNode &n = nodes_[static_cast<std::size_t>(cur)];
@@ -1574,10 +1575,8 @@ EnderDragon::findPath(World &world, int startIndex, int endIndex,
     cur = n.cameFrom;
   }
   std::reverse(path.nodes.begin(), path.nodes.end());
-  if (finalNodePos.has_value() && closestIdx != startIndex)
+  if (finalNodePos.has_value())
     path.nodes.push_back(*finalNodePos);
-  if (closestIdx == startIndex && !finalNodePos.has_value())
-    return std::nullopt;
   return path;
 }
 

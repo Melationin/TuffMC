@@ -8,12 +8,14 @@
 #include "tuff/world/chunk/storage.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/mob/ender_dragon.hpp"
 #include "tuff/world/entity/mob/overworld_monsters.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/npc/merchant_offers.hpp"
 #include "tuff/world/entity/vehicle/boat.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/potion.hpp"
+#include "tuff/world/level/end_dragon_fight.hpp"
 #include "tuff/world/level/map_data.hpp"
 #include "tuff/world/level/portal.hpp"
 #include "tuff/world/level/server_worlds.hpp"
@@ -604,6 +606,78 @@ void testBatch2DeathKeepInventoryAndRespawn(const ProtocolData &data) {
     }
   }
   assert(sawRespawnKeep);
+}
+
+void testDragonTrackingAndAttack(const ProtocolData &data) {
+  World world;
+  for (int x = -9; x <= 9; ++x)
+    for (int z = -9; z <= 9; ++z)
+      world.loadChunk(x, z);
+  std::vector<Session *> sessions;
+  wireObservers(world, sessions);
+  ServerOptions opts;
+  opts.spawn = {4.5, 64.0, 4.5};
+  opts.playerId = world.allocateEntityId();
+  opts.spawnPlayerEntity = true;
+  opts.chunks.clear();
+  for (int x = -1; x <= 1; ++x)
+    for (int z = -1; z <= 1; ++z)
+      opts.chunks.push_back({x, z});
+  Session session(world, data, opts);
+  sessions.push_back(&session);
+  joinPlayer(session, data, "DragonTester");
+  session.setGameMode(0);
+  (void)drainPackets(session);
+  const int add = data.packet("play", "clientbound", "add_entity");
+  const int dragonType = data.registry.entityTypeId("minecraft:ender_dragon");
+  auto spawns = [&] {
+    std::vector<int> ids;
+    session.broadcastEntities();
+    for (const auto &packet : drainPackets(session)) {
+      if (packet.id != add)
+        continue;
+      Reader r(packet.payload);
+      const int id = r.varInt();
+      (void)r.raw(16);
+      if (r.varInt() == dragonType)
+        ids.push_back(id);
+    }
+    return ids;
+  };
+  auto &fight = world.ensureDragonFight();
+  fight.tick(world);
+  std::shared_ptr<EnderDragon> dragon;
+  for (const auto &entity : world.entities)
+    if (auto d = std::dynamic_pointer_cast<EnderDragon>(entity))
+      dragon = d;
+  assert(dragon && dragon->spawnReason() == EntitySpawnReason::Event);
+  assert(dragon->yaw == dragon->getYHeadRot() && dragon->yaw == dragon->oldYaw);
+  assert(dragon->currentPhaseId() == EnderDragonPhaseId::HoldingPattern);
+  assert(spawns() == std::vector<int>{dragon->id});
+  world.tick();
+  assert(spawns().empty());
+  int next = dragon->id;
+  for (auto *part : dragon->subEntities()) {
+    assert(part->id == ++next);
+    session.entityAdded(*part);
+  }
+  assert(spawns().empty());
+  auto attack = [&](int id) {
+    Writer out;
+    out.varInt(id);
+    session.receive(frame(data.packet("play", "serverbound", "attack"), out.data));
+  };
+  const auto hp = dragon->health();
+  attack(dragon->head().id);
+  assert(dragon->health() == hp); // Out of reach.
+  dragon->head().setPos(session.playerEntity()->eyePosition());
+  attack(dragon->head().id);
+  assert(dragon->health() < hp);
+  auto second = std::make_shared<EnderDragon>();
+  second->setPos(5, 90, 5);
+  world.addEntity(second);
+  assert(spawns() == std::vector<int>{second->id});
+  sessions.clear();
 }
 
 void testBatch2AdventureBedAndConsumables(const ProtocolData &data) {
@@ -2198,6 +2272,7 @@ int main(int argc, char **argv) {
   testBatch2SyncAndCombat(data);
   testBatch2DeathKeepInventoryAndRespawn(data);
   testBatch2AdventureBedAndConsumables(data);
+  testDragonTrackingAndAttack(data);
 
   // Batch 3: Vehicles (move_vehicle, paddle_boat, pick_item_from_entity),
   // arm swing broadcast, Villager trading, 2x2/3x3 CraftingMenu, and FurnaceMenu.

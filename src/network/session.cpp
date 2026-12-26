@@ -1,3 +1,4 @@
+#include "tuff/world/entity/mob/ender_dragon.hpp"
 #include "tuff/world/entity/decoration/hanging.hpp"
 #include "network/session_internal.hpp"
 #include "tuff/network/protocol_sync.hpp"
@@ -237,6 +238,24 @@ int mountChestSlotCount(const AbstractChestedHorse *horse) {
   return horse && horse->hasChest()
              ? static_cast<int>(horse->chestInventory().size())
              : 0;
+}
+
+// Keep the parent alive if an attack mutates the world's entity list.
+static std::shared_ptr<Entity> entityOrPart(World &world, int id) {
+  for (const auto &entity : world.entities) {
+    if (!entity || entity->isRemoved())
+      continue;
+    if (entity->id == id)
+      return entity;
+    if (entity->typeName() != "minecraft:ender_dragon")
+      continue;
+    if (auto *dragon = dynamic_cast<EnderDragon *>(entity.get())) {
+      for (auto *part : dragon->subEntities())
+        if (part->id == id && !part->isRemoved())
+          return std::shared_ptr<Entity>(entity, part);
+    }
+  }
+  return {};
 }
 
 } // namespace session_detail
@@ -2395,18 +2414,13 @@ void Session::play(int id, Reader &in) {
       throw ProtocolError("bad attack");
     if (!playerEntity_ || playerEntity_->isRemoved() || teleportPending_)
       return;
-    for (const auto &ptr : world_->entities) {
-      if (ptr && ptr->id == targetId && ptr->isAlive() &&
-          ptr.get() != playerEntity_.get()) {
-        if (!playerEntity_->isWithinEntityInteractionRange(*ptr, 3.0))
-          return;
-        if (ptr->isSpectator())
-          return;
-        syncHeldEquipment();
-        (void)playerEntity_->attack(*world_, *ptr);
-        return;
-      }
-    }
+    const auto target = entityOrPart(*world_, targetId);
+    if (!target || !target->isAlive() || target.get() == playerEntity_.get() ||
+        target->isSpectator() ||
+        !playerEntity_->isWithinEntityInteractionRange(*target, 3.0))
+      return;
+    syncHeldEquipment();
+    (void)playerEntity_->attack(*world_, *target);
   } else if (is("chat")) {
     handleChatPacket(in);
   } else if (is("chat_command")) {

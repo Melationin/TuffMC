@@ -490,17 +490,22 @@ std::shared_ptr<EnderDragon> EndDragonFight::createNewDragon(World &world) {
   if (!dragon)
     return nullptr;
 
+  dragon->setSpawnReason(EntitySpawnReason::Event);
   dragon->setDragonFight(this);
   dragon->setFightOrigin(origin_);
   dragon->phaseManager().setPhase(EnderDragonPhaseId::HoldingPattern);
   dragon->setPos(static_cast<double>(spawnBlock.x),
                  static_cast<double>(spawnBlock.y),
                  static_cast<double>(spawnBlock.z));
-  dragon->oldPosition = dragon->position;
   dragon->yaw = world.random.nextFloat() * 360.0f;
-  dragon->oldYaw = dragon->yaw;
+  dragon->pitch = 0.0f;
+  dragon->setOldPosAndRot();
+  dragon->setYHeadRot(dragon->yaw);
+  dragon->yHeadRotO = dragon->yaw;
+  dragon->yBodyRot = dragon->yBodyRotO = dragon->yaw;
   dragon->syncDataFields();
-  world.addEntity(dragon);
+  if (!world.addEntity(dragon))
+    return nullptr;
   dragonUuid_ = dragon->uuid;
   setDirty();
   return dragon;

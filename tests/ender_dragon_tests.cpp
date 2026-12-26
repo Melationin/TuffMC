@@ -292,6 +292,64 @@ void testDragonFireballAndStrafePhase() {
   ED_CHECK(d2->dragonDeathTime() == 42);
 }
 
+void testFlightNodeSelectionAndPaths() {
+  World world;
+  loadArenaArea(world, -6, 6);
+  EndDragonFight fight;
+  EnderDragon dragon;
+  dragon.setDragonFight(&fight);
+  ED_CHECK(dragon.findClosestNode(world, 60, 73, 0) == 12);
+  ED_CHECK(!dragon.findPath(world, 12, 0, std::nullopt));
+  ED_CHECK(!dragon.findPath(world, 12, 0, Pos{1, 64, 2}));
+  auto same = dragon.findPath(world, 12, 12, std::nullopt);
+  ED_CHECK(same && same->nodes.size() == 1);
+  const Pos podium{0, 65, 0};
+  auto landing = dragon.findPath(world, 12, 12, podium);
+  ED_CHECK(landing && landing->nodes.size() == 2 && landing->nodes.back() == podium);
+
+  const auto spike = endSpikesForSeed(world.randomSequenceSeed()).front();
+  auto crystal = std::make_shared<EndCrystal>(
+      world, Vec3{spike.centerX + 0.5, spike.height + 1.0, spike.centerZ + 0.5});
+  world.addEntity(crystal);
+  fight.updateCrystalCount(world);
+  ED_CHECK(fight.aliveCrystals() == 1);
+  ED_CHECK(dragon.findClosestNode(world, 60, 73, 0) == 0);
+  auto outward = dragon.findPath(world, 12, 0, std::nullopt);
+  ED_CHECK(outward && outward->nodes.back().x == 60);
+  crystal->discard();
+  fight.updateCrystalCount(world);
+  ED_CHECK(dragon.findClosestNode(world, 60, 73, 0) == 12);
+}
+
+void testLandingApproachTargeting() {
+  World world;
+  world.rules.spawnMobs = false;
+  loadArenaArea(world, -10, 10);
+  world.setBlock({0, 64, 0}, Blocks::BEDROCK.defaultState(), 18);
+  world.primeHeightmaps();
+  auto dragon = std::make_shared<EnderDragon>();
+  dragon->setPos(-40, 73, 0);
+  world.addEntity(dragon);
+  auto player = makeSurvivalPlayer(world, {140, 65, 0});
+  world.addEntity(player);
+  // A distant player east of the podium makes the dragon approach from
+  // the west, where it already is. The only remaining waypoint is the egg.
+  auto approach = [&] {
+    dragon->phaseManager().setPhase(EnderDragonPhaseId::HoldingPattern);
+    dragon->phaseManager().setPhase(EnderDragonPhaseId::LandingApproach);
+    dragon->phaseManager().currentPhase().doServerTick(world);
+    return dragon->currentPhaseId();
+  };
+  ED_CHECK(approach() == EnderDragonPhaseId::Landing);
+  player->setPos(10, 65, 0);
+  for (int y = 60; y < 90; ++y)
+    world.setBlock({-10, y, 0}, Blocks::OBSIDIAN.defaultState(), 18);
+  ED_CHECK(!dragon->hasLineOfSight(world, *player));
+  ED_CHECK(approach() == EnderDragonPhaseId::Landing);
+  player->creative = true;
+  ED_CHECK(approach() == EnderDragonPhaseId::LandingApproach);
+}
+
 void testFightFirstKillSecondKillRespawnAndPersistence() {
   World world(endDimensionType(), 65536, "minecraft:the_end");
   world.rules.spawnMobs = false;
@@ -576,6 +634,8 @@ void testS5DP0DragonRespawnSummonedPortalScanAndArenaReadiness() {
 } // namespace
 
 int main() {
+  testFlightNodeSelectionAndPaths();
+  testLandingApproachTargeting();
   testAll88MobsSupportedAndBaseTraits();
   testPartsDamageScalingAndSittingDefense();
   testCrystalHealingDestructionAndWallBreaking();
