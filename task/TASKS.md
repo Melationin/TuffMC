@@ -1699,3 +1699,10 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 改动文件为 include/tuff/world/entity/entity_section_manager.hpp、include/tuff/world/entity/projectile/projectile.hpp、include/tuff/world/item/item_use.hpp、src/world/entity/entity_section_manager.cpp、src/world/entity/projectile/projectile.cpp、src/world/item/item_combat_use.cpp、src/world/item/item_use.cpp、tests/batch6_world_gameplay_test.cpp、tests/item_behaviors_tests.cpp。
 - WSL Release O2 + jemalloc，开启 TUFF_BUILD_TESTS 和 TUFF_FAST_TEST_COMPILE，完整 CTest 197/197 通过（32.83 秒）。覆盖地面及空中投掷、物品声音、ID 复用、UUID 恢复、维度摘除及死亡规则。
 - 未运行真实 26.1 服务端差分或性能测量。UUID 查询仅限传入世界，死亡玩家回退依赖仍存活的对象引用，未实现全服玩家列表及跨维度自动解析。
+
+## 跨维度投掷物归属与珍珠死亡回退（99b74650f509d6c51784169fff33b1636f463cd8）
+
+- 对照 26.1 EntityReference.java、Projectile.java、ThrownEnderpearl.java。世界内 UUID 查询失败时查同一服务端的其他维度，珍珠死亡规则可查未断开的会话并按主人世界判定。跨维命中通过玩家会话或模拟实体迁移，避免传送门加载票。
+- 修改 include/tuff/world/level/portal.hpp、include/tuff/world/level/world_observers.hpp、src/network/server_main.cpp、src/world/entity/projectile/projectile.cpp、src/world/level/server_worlds.cpp、tests/end_portal_and_gateway_tests.cpp、tests/player_protocol_tests.cpp。
+- WSL Release O2、jemalloc、TUFF_FAST_TEST_COMPILE，完整 CTest 197/197（50.60 秒）。覆盖 UUID 恢复、断线和死亡回退、wonGame、跨维玩家伤害、速度、切维包、ID 与区块视图票。
+- 回退用模拟在线查询，协议测试使用进程内 Session，未跑外部客户端或真实 26.1 差分。独立 World 无服务端时只回退到同世界留存的死亡玩家。未测性能。
