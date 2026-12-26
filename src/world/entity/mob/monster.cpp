@@ -793,12 +793,12 @@ Creeper::Creeper(std::string_view typeId) : Monster(typeId) {
 void Creeper::registerGoals() {
   goalSelector().addGoal(1, std::make_unique<FloatGoal>(*this));
   goalSelector().addGoal(2, std::make_unique<SwellGoal>(*this));
-  goalSelector().addGoal(
-      3, std::make_unique<AvoidEntityGoal>(
-             *this,
-             std::initializer_list<EntityTypeId>{EntityTypeId::Ocelot,
-                                                 EntityTypeId::Cat},
-             6.0f, 1.0, 1.2));
+  // Same priority and MOVE flag: the ocelot goal gets first refusal.
+  for (const auto type : {EntityTypeId::Ocelot, EntityTypeId::Cat}) {
+    goalSelector().addGoal(
+        3, std::make_unique<AvoidEntityGoal>(
+               *this, std::initializer_list<EntityTypeId>{type}, 6.0f, 1.0, 1.2));
+  }
   goalSelector().addGoal(4, std::make_unique<MeleeAttackGoal>(*this, 1.0, false));
   goalSelector().addGoal(
       5, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 0.8));

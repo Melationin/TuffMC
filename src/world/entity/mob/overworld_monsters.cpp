@@ -184,7 +184,7 @@ public:
 
   bool canContinueToUse(World &world) override {
     if (const auto pending = pendingTarget_.lock()) {
-      if (!startAggroConditions_.test(world, &enderman_, *pending))
+      if (!startAggroConditions_.selector(*pending, world))
         return false;
       enderman_.lookAt(*pending, 10.0f, 10.0f);
       return true;

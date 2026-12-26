@@ -524,6 +524,7 @@ void testRaidLifecycleAndPersistence() {
 
   // Kill all waves until Victory (3 base + 1 bonus = 4 groups).
   int safety = 0;
+  int lastSpawn = -1;
   while (!raid->isVictory() && safety < 2500) {
     for (const auto &r : raid->getAllRaiders()) {
       r->hurtServer(world,
@@ -533,7 +534,13 @@ void testRaidLifecycleAndPersistence() {
     }
     world.tick();
     ++safety;
+    if (raid->groupsSpawned() == 4 && lastSpawn < 0) {
+      lastSpawn = safety;
+      IAR_CHECK(raid->getTotalRaidersAlive() > 0);
+      IAR_CHECK(raid->postRaidTicks() == 1);
+    }
   }
+  IAR_CHECK(lastSpawn >= 0 && safety - lastSpawn == 40);
   IAR_CHECK(raid->isVictory());
   IAR_CHECK(raid->groupsSpawned() == 4);
   const MobEffectInstance *hotv =

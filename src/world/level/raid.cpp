@@ -749,7 +749,8 @@ void Raid::tick(World &world) {
       }
     }
 
-    if (isStarted() && !hasMoreWaves() && getTotalRaidersAlive() == 0) {
+    // Vanilla uses the count from before updateRaiders and wave spawning.
+    if (isStarted() && !hasMoreWaves() && raidersAlive == 0) {
       if (postRaidTicks_ < kPostRaidTickLimit) {
         ++postRaidTicks_;
       } else {

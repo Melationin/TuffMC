@@ -22,6 +22,30 @@
 namespace tuff {
 namespace {
 
+class ClimbOnTopOfPowderSnowGoal final : public Goal {
+public:
+  explicit ClimbOnTopOfPowderSnowGoal(Mob &mob) : mob_(mob) {
+    setFlags(Goal::Flag::Jump);
+  }
+
+  bool canUse(World &world) override {
+    if (!(mob_.wasInPowderSnow || mob_.isInPowderSnow) ||
+        !mob_.tagBundle().hasTag(mob_.typeName(),
+                                EntityTypeTag::PowderSnowWalkableMobs))
+      return false;
+    const Pos above = mob_.blockPosition().relative(Direction::Up);
+    const auto state = world.getBlock(above);
+    return state.is(Blocks::POWDER_SNOW) ||
+           collisionShape(world, above, state).empty();
+  }
+
+  bool requiresUpdateEveryTick() const override { return true; }
+  void tick(World &) override { mob_.jumpControl().jump(); }
+
+private:
+  Mob &mob_;
+};
+
 constexpr float kPiF = static_cast<float>(std::numbers::pi);
 constexpr double kCoveredArmorBonus = 20.0;
 
@@ -745,7 +769,8 @@ Endermite::Endermite(std::string_view typeId) : Monster(typeId) {
 
 void Endermite::registerGoals() {
   goalSelector().addGoal(1, std::make_unique<FloatGoal>(*this));
-  // TODO: ClimbOnTopOfPowderSnowGoal
+  goalSelector().addGoal(
+      1, std::make_unique<ClimbOnTopOfPowderSnowGoal>(*this));
   goalSelector().addGoal(2, std::make_unique<MeleeAttackGoal>(*this, 1.0, false));
   goalSelector().addGoal(
       3, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));

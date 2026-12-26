@@ -250,6 +250,7 @@ Aabb NearestAttackableTargetGoal::getTargetSearchArea(
 
 void NearestAttackableTargetGoal::findTarget(World &world) {
   target_.reset();
+  const Vec3 eye = mob_.eyePosition();
   TargetingConditions conditions = targetConditions_;
   conditions.setRange(getFollowDistance());
 
@@ -275,7 +276,7 @@ void NearestAttackableTargetGoal::findTarget(World &world) {
           if (!conditions.test(world, &mob_, *sp)) {
             return;
           }
-          const double dSqr = mob_.distanceToSqr(*sp);
+          const double dSqr = sp->distanceToSqr(eye);
           if (dSqr < bestDistSqr) {
             if (auto shared = std::dynamic_pointer_cast<LivingEntity>(
                     sp->weak_from_this().lock())) {
@@ -299,7 +300,7 @@ void NearestAttackableTargetGoal::findTarget(World &world) {
     if (!conditions.test(world, &mob_, *living)) {
       continue;
     }
-    const double dSqr = mob_.distanceToSqr(*living);
+    const double dSqr = living->distanceToSqr(eye);
     if (dSqr < bestDistSqr) {
       if (auto shared = std::dynamic_pointer_cast<LivingEntity>(
               living->weak_from_this().lock())) {

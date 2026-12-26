@@ -309,33 +309,29 @@ public:
   }
 
   void start(World &world) override {
+    auto &random = ghast_.getRandom();
+    const auto draw = [&]() {
+      const auto offset = [&]() {
+        return (random.nextFloat() * 2.0f - 1.0f) * 16.0f;
+      };
+      return Vec3{ghast_.position.x + offset(), ghast_.position.y + offset(),
+                  ghast_.position.z + offset()};
+    };
+    // Ordinary ghasts use distanceToBlocks == 0. MoveControl checks the path.
     for (int attempt = 0; attempt < 64; ++attempt) {
-      const double tx = ghast_.position.x +
-                        (world.random.nextFloat() * 2.0f - 1.0f) * 16.0;
-      const double ty = ghast_.position.y +
-                        (world.random.nextFloat() * 2.0f - 1.0f) * 8.0;
-      const double tz = ghast_.position.z +
-                        (world.random.nextFloat() * 2.0f - 1.0f) * 16.0;
-      const Vec3 candidate{tx, ty, tz};
-      if (ghast_.hasHome() && !ghast_.isWithinHome(candidate)) {
-        continue;
+      const auto target = draw();
+      if (!ghast_.hasHome() || ghast_.isWithinHome(target)) {
+        ghast_.moveControl().setWantedPosition(target.x, target.y, target.z, 1.0);
+        return;
       }
-      const Pos bp{static_cast<int>(std::floor(tx)),
-                   static_cast<int>(std::floor(ty)),
-                   static_cast<int>(std::floor(tz))};
-      if (world.isLoaded(bp) && !isAirState(world.getBlock(bp))) {
-        continue;
-      }
-      ghast_.moveControl().setWantedPosition(tx, ty, tz, 1.0);
-      return;
     }
-    const double fx =
-        ghast_.position.x + (world.random.nextFloat() * 2.0f - 1.0f) * 16.0;
-    const double fy =
-        ghast_.position.y + (world.random.nextFloat() * 2.0f - 1.0f) * 8.0;
-    const double fz =
-        ghast_.position.z + (world.random.nextFloat() * 2.0f - 1.0f) * 16.0;
-    ghast_.moveControl().setWantedPosition(fx, fy, fz, 1.0);
+    auto target = draw();
+    const int height = world.getHeight(HeightmapType::MotionBlocking,
+                                       static_cast<int>(std::floor(target.x)),
+                                       static_cast<int>(std::floor(target.z)));
+    if (height < std::floor(target.y) && height > world.minY())
+      target.y = ghast_.position.y - std::abs(ghast_.position.y - target.y);
+    ghast_.moveControl().setWantedPosition(target.x, target.y, target.z, 1.0);
   }
 
 private:
