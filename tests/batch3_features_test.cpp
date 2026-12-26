@@ -337,6 +337,66 @@ int main(int argc, char **argv) {
 
   // 6. SimpleBlockFeature: ceiling spore_blossom, closed_eyeblossom scheduleTick, pale_moss_vegetation, waterlogged small_dripleaf
   {
+    // The predicate and actual feature must agree, even in dark water columns.
+    for (const Block *mushroom : {&Blocks::BROWN_MUSHROOM, &Blocks::RED_MUSHROOM}) {
+      RegionFixture fx(owGen, kSeed);
+      const Pos pos{8, 63, 8};
+      BlockPredicate pred;
+      pred.kind = BlockPredicate::Kind::WouldSurvive;
+      pred.matchState = mushroom->defaultState();
+      ConfiguredFeature cf;
+      cf.kind = ConfiguredFeature::Kind::SimpleBlock;
+      cf.stateProvider.kind = BlockStateProvider::Kind::Simple;
+      cf.stateProvider.simpleState = pred.matchState;
+      XoroshiroRandomSource rng(kSeed + 599);
+      fx.region->setSkyLightEnabled(false);
+      for (const Block *base : {&Blocks::WATER, &Blocks::GLASS, mushroom}) {
+        fx.setWorld(8, 62, 8, base->defaultState());
+        assert(!pred.test(*fx.region, pos));
+        assert(!cf.place(*fx.region, owGen, kSeed, rng, pos));
+        assert(fx.center().getBlockState(8, 63, 8).isAir());
+      }
+      fx.setWorld(8, 62, 8, Blocks::STONE.defaultState());
+      assert(pred.test(*fx.region, pos));
+      fx.region->setSkyLightEnabled(true);
+      assert(!pred.test(*fx.region, pos));
+      fx.setWorld(8, 62, 8, Blocks::MYCELIUM.defaultState());
+      assert(pred.test(*fx.region, pos));
+      assert(cf.place(*fx.region, owGen, kSeed, rng, pos));
+      assert(fx.center().getBlockState(8, 63, 8).is(*mushroom));
+    }
+    {
+      RegionFixture fx(owGen, kSeed);
+      BlockPredicate pred;
+      pred.kind = BlockPredicate::Kind::WouldSurvive;
+      auto survives = [&](const BlockState &state) {
+        pred.matchState = state;
+        return pred.test(*fx.region, Pos{8, 64, 8});
+      };
+      fx.setWorld(8, 63, 8, Blocks::SAND.defaultState());
+      assert(survives(Blocks::CACTUS.defaultState()));
+      fx.setWorld(9, 64, 8, Blocks::STONE.defaultState());
+      assert(!survives(Blocks::CACTUS.defaultState()));
+      fx.setWorld(9, 64, 8, Blocks::LAVA.defaultState());
+      assert(!survives(Blocks::CACTUS.defaultState()));
+      fx.setWorld(9, 64, 8, Blocks::AIR.defaultState());
+      fx.setWorld(8, 65, 8, Blocks::WATER.defaultState());
+      assert(!survives(Blocks::CACTUS.defaultState()));
+      assert(!survives(Blocks::SUGAR_CANE.defaultState()));
+      fx.setWorld(9, 63, 8, Blocks::FROSTED_ICE.defaultState());
+      assert(survives(Blocks::SUGAR_CANE.defaultState()));
+      fx.setWorld(8, 63, 8, Blocks::STONE.defaultState());
+      assert(survives(Blocks::LEAF_LITTER.defaultState()));
+      assert(!survives(Blocks::SHORT_GRASS.defaultState()));
+      assert(!survives(Blocks::TALL_SEAGRASS.defaultState()));
+      fx.setWorld(8, 64, 8, Blocks::WATER.defaultState());
+      assert(survives(Blocks::TALL_SEAGRASS.defaultState()));
+      const auto upper = Blocks::TALL_SEAGRASS.defaultState().with("half", "upper");
+      assert(!survives(upper));
+      fx.setWorld(8, 63, 8, Blocks::TALL_SEAGRASS.defaultState());
+      assert(survives(upper));
+    }
+
     // 6a. spore_blossom
     const ConfiguredFeature *sporeCf =
         reg.findConfiguredFeature("minecraft:spore_blossom");

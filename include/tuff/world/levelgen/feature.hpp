@@ -44,6 +44,7 @@ using PlacedFeaturePtr = std::shared_ptr<const PlacedFeature>;
 class FeatureBlockAccess {
 public:
   virtual ~FeatureBlockAccess() = default;
+  virtual int maxLocalRawBrightness(Pos pos) const = 0;
   virtual int minY() const noexcept = 0;
   virtual int maxY() const noexcept = 0;
   virtual BlockState getBlockState(int x, int y, int z) const noexcept = 0;
@@ -715,6 +716,8 @@ void regionScheduleFluidTick(WorldGenRegion &region, int x, int y, int z,
                              const Fluid &fluid, int delay = 0);
 bool blockMatchesFaceSturdyUp(const BlockState &state) noexcept;
 bool isBlockSolidState(const BlockState &state);
+bool survivesPlacement(const WorldGenRegion &region, const BlockState &state,
+                       Pos pos);
 } // namespace feature_detail
 
 bool placeExtraConfiguredFeature(const ConfiguredFeature &cf,

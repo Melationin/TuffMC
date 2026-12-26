@@ -1005,6 +1005,9 @@ class DirectWorldFeatureAccess final : public worldgen::FeatureBlockAccess {
 public:
   explicit DirectWorldFeatureAccess(World &world) noexcept : world_(world) {}
   int minY() const noexcept override { return world_.minY(); }
+  int maxLocalRawBrightness(Pos pos) const override {
+    return world_.maxLocalRawBrightness(pos);
+  }
   int maxY() const noexcept override { return world_.maxY(); }
   BlockState getBlockState(int x, int y, int z) const noexcept override {
     return world_.getBlock({x, y, z});

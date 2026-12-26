@@ -55,6 +55,9 @@ public:
   explicit WorldGenRegionAccess(WorldGenRegion &region) noexcept
       : region_(region) {}
   int minY() const noexcept override { return region_.minY(); }
+  int maxLocalRawBrightness(Pos pos) const override {
+    return region_.maxLocalRawBrightness(pos);
+  }
   int maxY() const noexcept override { return region_.maxY(); }
   BlockState getBlockState(int x, int y, int z) const noexcept override {
     return feature_detail::regionGetBlockState(region_, x, y, z);
@@ -82,6 +85,9 @@ class LiveWorldFeatureAccess final : public FeatureBlockAccess {
 public:
   explicit LiveWorldFeatureAccess(World &world) noexcept : world_(world) {}
   int minY() const noexcept override { return world_.minY(); }
+  int maxLocalRawBrightness(Pos pos) const override {
+    return world_.maxLocalRawBrightness(pos);
+  }
   int maxY() const noexcept override { return world_.maxY(); }
   BlockState getBlockState(int x, int y, int z) const noexcept override {
     return world_.getBlock({x, y, z});

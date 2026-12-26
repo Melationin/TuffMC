@@ -285,12 +285,7 @@ bool placeSeagrass(const ConfiguredFeature &cf, WorldGenRegion &region,
     const bool isTall = rng.nextDouble() < static_cast<double>(cf.probability);
     const BlockState state = isTall ? Blocks::TALL_SEAGRASS.defaultState()
                                     : Blocks::SEAGRASS.defaultState();
-    const BlockState below = getBlock(region, posBelow(grassPos));
-    const bool canSurvive =
-        isFullFaceSturdy(below, Direction::Up) &&
-        !region.hasTag(below, BlockTag::CannotSupportSeagrass) &&
-        isWaterSource(region, grassPos);
-    if (canSurvive) {
+    if (feature_detail::survivesPlacement(region, state, grassPos)) {
       if (isTall) {
         const BlockState upperState = state.with("half", "upper");
         const Pos above = posAbove(grassPos);
@@ -327,8 +322,8 @@ bool placeBamboo(const ConfiguredFeature &cf, WorldGenRegion &region,
   int placed = 0;
   Pos bambooPos = origin;
   if (getBlock(region, bambooPos).isAir()) {
-    const BlockState below = getBlock(region, posBelow(bambooPos));
-    if (region.hasTag(below, BlockTag::SupportsBamboo)) {
+    if (feature_detail::survivesPlacement(region, Blocks::BAMBOO.defaultState(),
+                                          bambooPos)) {
       const int height = rng.nextInt(12) + 5;
       if (rng.nextFloat() < cf.probability) {
         const int r = rng.nextInt(4) + 1;
@@ -2191,10 +2186,7 @@ bool placeKelp(WorldGenRegion &region, RandomSource &rng, Pos origin) {
     const int height = 1 + rng.nextInt(10);
 
     auto canSurviveKelp = [&](Pos p) {
-      const BlockState below = getBlock(region, posBelow(p));
-      return !region.hasTag(below, BlockTag::CannotSupportKelp) &&
-             (below.is(Blocks::KELP) || below.is(Blocks::KELP_PLANT) ||
-              isFullFaceSturdy(below, Direction::Up));
+      return feature_detail::survivesPlacement(region, Blocks::KELP.defaultState(), p);
     };
 
     for (int h = 0; h <= height; ++h) {
@@ -2739,7 +2731,8 @@ bool placeRootSystem(const ConfiguredFeature &cf, WorldGenRegion &region,
           BlockState st = *stOpt;
           if (st.hasProperty("waterlogged") && isWaterAt(region, wp))
             st = st.with("waterlogged", "true");
-          if (isFullFaceSturdy(getBlock(region, posAbove(wp)), Direction::Down))
+          if (feature_detail::survivesPlacement(region, st, wp) &&
+              isFullFaceSturdy(getBlock(region, posAbove(wp)), Direction::Down))
             setBlock(region, wp, st, 2);
         }
       }
@@ -3190,12 +3183,8 @@ bool placeSeaPickle(const ConfiguredFeature &cf, WorldGenRegion &region,
     const BlockState pickleState =
         Blocks::SEA_PICKLE.defaultState().with("pickles",
                                                std::to_string(pickles));
-    const BlockState below = getBlock(region, posBelow(picklePos));
-    const auto &bcs = collisionShape(below);
-    const bool hasUpFace = std::any_of(
-        bcs.begin(), bcs.end(), [](const auto &box) { return box.y1 >= 16.0; });
-    const bool mayPlace = hasUpFace || isFullFaceSturdy(below, Direction::Up);
-    if (getBlock(region, picklePos).is(Blocks::WATER) && mayPlace) {
+    if (getBlock(region, picklePos).is(Blocks::WATER) &&
+        feature_detail::survivesPlacement(region, pickleState, picklePos)) {
       setBlock(region, picklePos, pickleState, 2);
       ++placed;
     }

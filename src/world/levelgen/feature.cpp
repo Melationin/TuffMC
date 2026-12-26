@@ -3,6 +3,7 @@
 #include "tuff/core/json.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/block_tags.hpp"
+#include "tuff/world/block/random_tick.hpp"
 #include "tuff/world/level/chunk_map.hpp"
 #include "tuff/world/levelgen/chunk_generator.hpp"
 #include "tuff/world/levelgen/noise_chunk_generator.hpp"
@@ -265,6 +266,9 @@ public:
   explicit ConstWorldGenRegionAccess(const WorldGenRegion &region) noexcept
       : region_(region) {}
   int minY() const noexcept override { return region_.minY(); }
+  int maxLocalRawBrightness(Pos pos) const override {
+    return region_.maxLocalRawBrightness(pos);
+  }
   int maxY() const noexcept override { return region_.maxY(); }
   BlockState getBlockState(int x, int y, int z) const noexcept override {
     return feature_detail::regionGetBlockState(region_, x, y, z);
@@ -286,9 +290,51 @@ private:
   const WorldGenRegion &region_;
 };
 
+bool isDoublePlant(const BlockState &state) {
+  return state.is(Blocks::TALL_GRASS) || state.is(Blocks::LARGE_FERN) ||
+         state.is(Blocks::TALL_SEAGRASS) || state.is(Blocks::SMALL_DRIPLEAF) ||
+         state.is(Blocks::SUNFLOWER) || state.is(Blocks::LILAC) ||
+         state.is(Blocks::PEONY) || state.is(Blocks::ROSE_BUSH) ||
+         state.is(Blocks::PITCHER_PLANT);
+}
+
 bool canSurvivePlacement(const FeatureBlockAccess &region,
                          const BlockState &state, Pos pos) {
   const BlockState below = region.getBlockState(pos.x, pos.y - 1, pos.z);
+  if (state.is(Blocks::RED_MUSHROOM) || state.is(Blocks::BROWN_MUSHROOM)) {
+    return region.hasTag(below, BlockTag::OverridesMushroomLightRequirement) ||
+           (isSolidRenderState(below) && region.maxLocalRawBrightness(pos) < 13);
+  }
+  if (isDoublePlant(state) && state.getView("half") == "upper")
+    return below.is(state.block()) && below.getView("half") == "lower";
+  // Fruit blocks have no substrate requirement. Their patches use a separate
+  // placement filter, unlike stems.
+  if (state.is(Blocks::MELON) || state.is(Blocks::PUMPKIN))
+    return true;
+  if (state.is(Blocks::MOSS_CARPET))
+    return !below.isAir();
+  if (state.is(Blocks::LEAF_LITTER))
+    return faceSturdy(below, Direction::Up, SupportType::Full);
+  if (state.is(Blocks::HANGING_ROOTS))
+    return faceSturdy(region.getBlockState(pos.x, pos.y + 1, pos.z),
+                      Direction::Down, SupportType::Full);
+  if (state.is(Blocks::BAMBOO) || state.is(Blocks::BAMBOO_SAPLING))
+    return region.hasTag(below, BlockTag::SupportsBamboo);
+  if (state.is(Blocks::MANGROVE_PROPAGULE)) {
+    if (state.getView("hanging") == "true")
+      return region.hasTag(region.getBlockState(pos.x, pos.y + 1, pos.z),
+                           BlockTag::SupportsHangingMangrovePropagule);
+    return region.hasTag(below, BlockTag::SupportsMangrovePropagule);
+  }
+  if (state.is(Blocks::BIG_DRIPLEAF))
+    return below.is(Blocks::BIG_DRIPLEAF) || below.is(Blocks::BIG_DRIPLEAF_STEM) ||
+           region.hasTag(below, BlockTag::SupportsBigDripleaf);
+  if (state.is(Blocks::BIG_DRIPLEAF_STEM)) {
+    const auto above = region.getBlockState(pos.x, pos.y + 1, pos.z);
+    return (below.is(Blocks::BIG_DRIPLEAF_STEM) ||
+            region.hasTag(below, BlockTag::SupportsBigDripleaf)) &&
+           (above.is(Blocks::BIG_DRIPLEAF_STEM) || above.is(Blocks::BIG_DRIPLEAF));
+  }
   if (state.is(Blocks::SPORE_BLOSSOM)) {
     const BlockState above = region.getBlockState(pos.x, pos.y + 1, pos.z);
     return faceSturdy(above, Direction::Down, SupportType::Center) &&
@@ -299,7 +345,6 @@ bool canSurvivePlacement(const FeatureBlockAccess &region,
   if (state.is(Blocks::PALE_HANGING_MOSS)) {
     const BlockState above = region.getBlockState(pos.x, pos.y + 1, pos.z);
     return above.is(Blocks::PALE_HANGING_MOSS) ||
-           above.is(Blocks::PALE_OAK_LEAVES) ||
            faceSturdy(above, Direction::Down, SupportType::Full);
   }
   if (state.is(Blocks::CAVE_VINES) || state.is(Blocks::CAVE_VINES_PLANT)) {
@@ -308,25 +353,42 @@ bool canSurvivePlacement(const FeatureBlockAccess &region,
            above.is(Blocks::CAVE_VINES_PLANT) ||
            faceSturdy(above, Direction::Down, SupportType::Full);
   }
+  if (state.is(Blocks::WEEPING_VINES) || state.is(Blocks::WEEPING_VINES_PLANT)) {
+    const auto above = region.getBlockState(pos.x, pos.y + 1, pos.z);
+    return above.is(Blocks::WEEPING_VINES) || above.is(Blocks::WEEPING_VINES_PLANT) ||
+           faceSturdy(above, Direction::Down, SupportType::Full);
+  }
+  if (state.is(Blocks::TWISTING_VINES) || state.is(Blocks::TWISTING_VINES_PLANT))
+    return below.is(Blocks::TWISTING_VINES) || below.is(Blocks::TWISTING_VINES_PLANT) ||
+           faceSturdy(below, Direction::Up, SupportType::Full);
   if (state.is(Blocks::SUGAR_CANE)) {
     if (below.is(Blocks::SUGAR_CANE))
       return true;
-    if (!region.hasTag(below, BlockTag::Dirt) &&
-        !region.hasTag(below, BlockTag::Sand)) {
+    if (!region.hasTag(below, BlockTag::SupportsSugarCane)) {
       return false;
     }
     for (Direction d : {Direction::North, Direction::South, Direction::West,
                         Direction::East}) {
       const Pos adj = pos.relative(d);
-      if (region.getFluidState(adj.x, adj.y - 1, adj.z).is(Fluids::water())) {
+      if (region.getFluidState(adj.x, adj.y - 1, adj.z).getType().isSame(Fluids::water()) ||
+          region.hasTag(region.getBlockState(adj.x, adj.y - 1, adj.z),
+                        BlockTag::SupportsSugarCaneAdjacently)) {
         return true;
       }
     }
     return false;
   }
   if (state.is(Blocks::CACTUS)) {
-    return below.is(Blocks::CACTUS) ||
-           region.hasTag(below, BlockTag::SupportsCactus);
+    for (Direction d : {Direction::North, Direction::South, Direction::West,
+                        Direction::East}) {
+      const Pos p = pos.relative(d);
+      if (feature_detail::isBlockSolidState(region.getBlockState(p.x, p.y, p.z)) ||
+          region.getFluidState(p.x, p.y, p.z).getType().isSame(Fluids::lava()))
+        return false;
+    }
+    return (below.is(Blocks::CACTUS) ||
+            region.hasTag(below, BlockTag::SupportsCactus)) &&
+           !region.getBlockState(pos.x, pos.y + 1, pos.z).block().isLiquid();
   }
   if (state.is(Blocks::CACTUS_FLOWER)) {
     return region.hasTag(below, BlockTag::SupportOverrideCactusFlower) ||
@@ -346,10 +408,6 @@ bool canSurvivePlacement(const FeatureBlockAccess &region,
            atFluid.isEmpty();
   }
   if (state.is(Blocks::SMALL_DRIPLEAF)) {
-    if (state.hasProperty("half") && state.getView("half") == "upper") {
-      return below.is(Blocks::SMALL_DRIPLEAF) &&
-             below.getView("half") == "lower";
-    }
     return region.hasTag(below, BlockTag::SupportsSmallDripleaf) ||
            (region.getFluidState(pos.x, pos.y, pos.z)
                 .isSourceOfType(Fluids::water()) &&
@@ -362,9 +420,24 @@ bool canSurvivePlacement(const FeatureBlockAccess &region,
     }
     return !below.isAir();
   }
-  if (state.is(Blocks::SEAGRASS) || state.is(Blocks::TALL_SEAGRASS) ||
-      state.is(Blocks::KELP) || state.is(Blocks::KELP_PLANT)) {
-    return isFaceSturdyUpApprox(below);
+  if (state.is(Blocks::SEAGRASS) || state.is(Blocks::TALL_SEAGRASS)) {
+    if (state.is(Blocks::TALL_SEAGRASS)) {
+      const auto fluid = region.getFluidState(pos.x, pos.y, pos.z);
+      if (!fluid.getType().isSame(Fluids::water()) || !fluid.isFull())
+        return false;
+    }
+    return !region.hasTag(below, BlockTag::CannotSupportSeagrass) &&
+           faceSturdy(below, Direction::Up, SupportType::Full);
+  }
+  if (state.is(Blocks::KELP) || state.is(Blocks::KELP_PLANT))
+    return !region.hasTag(below, BlockTag::CannotSupportKelp) &&
+           (below.is(Blocks::KELP) || below.is(Blocks::KELP_PLANT) ||
+            faceSturdy(below, Direction::Up, SupportType::Full));
+  if (state.is(Blocks::SEA_PICKLE)) {
+    const auto &shape = collisionShape(below);
+    return std::any_of(shape.begin(), shape.end(),
+                       [](const auto &box) { return box.y1 >= 16.0; }) ||
+           faceSturdy(below, Direction::Up, SupportType::Full);
   }
   if (state.is(Blocks::DEAD_BUSH) || state.is(Blocks::SHORT_DRY_GRASS) ||
       state.is(Blocks::TALL_DRY_GRASS)) {
@@ -376,16 +449,21 @@ bool canSurvivePlacement(const FeatureBlockAccess &region,
       state.is(Blocks::FERN) || state.is(Blocks::LARGE_FERN) ||
       state.is(Blocks::SWEET_BERRY_BUSH) || state.is(Blocks::BUSH) ||
       state.is(Blocks::FIREFLY_BUSH) || state.is(Blocks::WILDFLOWERS) ||
-      state.is(Blocks::PINK_PETALS) || state.is(Blocks::LEAF_LITTER)) {
+      state.is(Blocks::PINK_PETALS)) {
     return region.hasTag(below, BlockTag::SupportsVegetation);
   }
-  if (state.is(Blocks::CRIMSON_ROOTS) || state.is(Blocks::WARPED_ROOTS) ||
-      state.is(Blocks::NETHER_SPROUTS) || state.is(Blocks::CRIMSON_FUNGUS) ||
-      state.is(Blocks::WARPED_FUNGUS)) {
-    return region.hasTag(below, BlockTag::Nylium) ||
-           below.is(Blocks::SOUL_SOIL) ||
-           region.hasTag(below, BlockTag::Dirt);
-  }
+  if (state.is(Blocks::CRIMSON_ROOTS))
+    return region.hasTag(below, BlockTag::SupportsCrimsonRoots);
+  if (state.is(Blocks::WARPED_ROOTS))
+    return region.hasTag(below, BlockTag::SupportsWarpedRoots);
+  if (state.is(Blocks::NETHER_SPROUTS))
+    return region.hasTag(below, BlockTag::SupportsNetherSprouts);
+  if (state.is(Blocks::CRIMSON_FUNGUS))
+    return region.hasTag(below, BlockTag::SupportsCrimsonFungus);
+  if (state.is(Blocks::WARPED_FUNGUS))
+    return region.hasTag(below, BlockTag::SupportsWarpedFungus);
+  if (state.is(Blocks::NETHER_WART))
+    return region.hasTag(below, BlockTag::SupportsNetherWart);
   if (state.is(Blocks::SOUL_FIRE)) {
     return region.hasTag(below, BlockTag::SoulFireBaseBlocks);
   }
@@ -412,12 +490,6 @@ bool canSurvivePlacement(const FeatureBlockAccess &region,
            (below.is(Blocks::SNOW) && below.getView("layers") == "8");
   }
   return !below.isAir();
-}
-
-bool canSurvivePlacement(const WorldGenRegion &region, const BlockState &state,
-                         Pos pos) {
-  ConstWorldGenRegionAccess access(region);
-  return canSurvivePlacement(access, state, pos);
 }
 
 bool biomeShouldFreeze(const WorldgenRegistries &reg, std::string_view biomeId,
@@ -462,7 +534,7 @@ bool biomeShouldSnow(const WorldgenRegistries &reg, std::string_view biomeId,
     return false;
   const BlockState s = safeGetBlockState(region, pos.x, pos.y, pos.z);
   return (s.isAir() || s.is(Blocks::SNOW)) &&
-         canSurvivePlacement(region, Blocks::SNOW.defaultState(), pos);
+         feature_detail::survivesPlacement(region, Blocks::SNOW.defaultState(), pos);
 }
 
 void placeMossyCarpetAt(WorldGenRegion &region, Pos pos, RandomSource &rng,
@@ -1289,6 +1361,12 @@ bool placeOreCore(const ConfiguredFeature &feat, WorldGenRegion &region,
 
 } // namespace
 
+bool feature_detail::survivesPlacement(const WorldGenRegion &region,
+                                       const BlockState &state, Pos pos) {
+  ConstWorldGenRegionAccess access(region);
+  return canSurvivePlacement(access, state, pos);
+}
+
 bool BlockPredicate::test(const FeatureBlockAccess &region, Pos pos) const {
   const Pos p{pos.x + offset.x, pos.y + offset.y, pos.z + offset.z};
   switch (kind) {
@@ -1636,7 +1714,7 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
     if (!stOpt)
       return false;
     const BlockState st = *stOpt;
-    if (!canSurvivePlacement(region, st, origin))
+    if (!feature_detail::survivesPlacement(region, st, origin))
       return false;
     auto copyWaterloggedFrom = [&](Pos p, BlockState s) {
       if (s.hasProperty("waterlogged")) {
@@ -1646,7 +1724,7 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
       }
       return s;
     };
-    if (st.hasProperty("half")) {
+    if (isDoublePlant(st)) {
       if (!safeGetBlockState(region, origin.x, origin.y + 1, origin.z).isAir())
         return false;
       safeSetBlockState(region, origin.x, origin.y, origin.z,
@@ -2020,7 +2098,7 @@ bool ConfiguredFeature::place(WorldGenRegion &region,
       const BlockState st = stateProvider.getState(rng, fp);
       if (fp.y > region.minY() &&
           safeGetBlockState(region, fp.x, fp.y, fp.z).isAir() &&
-          canSurvivePlacement(region, st, fp)) {
+          feature_detail::survivesPlacement(region, st, fp)) {
         safeSetBlockState(region, fp.x, fp.y, fp.z, st, 2);
         ++placed;
       }
