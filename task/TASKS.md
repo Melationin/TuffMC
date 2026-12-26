@@ -1761,3 +1761,8 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 本地代码提交 `60056b4`，起点 `8b59107`。对照 Java Sensor、TargetingConditions、NeutralMob、HarvestFarmland、WorkAtComposter、UseBonemeal、GoAndGiveItemsToTarget、Guardian、ElderGuardian、Zombie、Drowned、IronGolem、PiglinAi、Raider 和服务端实体标签。
 - 改动 include 与 src 的 world/entity 下 ai/brain、ai/goal、mob 及对应测试。逐项变更与回归见 [实体说明](../docs/entities.md#261-生物-ai-的-14-项-p0-回归)。WSL GCC 13.3 Release、jemalloc 全量 CTest 197/197，9 组重复各 5 次通过。896 个构建输入路径与主仓归一换行后相符。
 - 新建原版世界验证守卫者、僵尸、史莱姆场景和悦灵。A/B 复用旧 Java 日志并重跑 TUFF。未验证全部生物的真实服务端差分。游泳轨迹、自然回拾和全局愤怒仍有差异，未展开 P1/P2、投影世界或性能测试。未推送。
+
+## 26.1 守卫者复核与生物 AI A–D 的 P1
+
+- 代码 `35837bc`，基线 `5670d22`。依据 Guardian、Mth、LevelReader、NeutralMob、TargetGoal、FlyNodeEvaluator、Zombie、Shulker、HoglinAi、Raider 等 26.1 源码及官方运行样本。修改实体控制、导航、目标、容器行为、蛛网、射线、袭击生成及对应回归。完整清单见 [逐项记录](../docs/mob-ai-p1.md)。
+- WSL GCC 13.3 Release -O3、jemalloc 增量构建，CTest 198/198。守卫者受控 44 GT 与原版位置速度逐刻一致，双端验证求援、入队和疣猪兽攻击间隔。未验证全部自然轨迹与首次攻击时刻，未展开 P2、Viewer、Windows 或性能测试。
