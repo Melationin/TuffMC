@@ -1743,3 +1743,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - `b2859a2` 对照 26.1 SimpleBlockFeature、MushroomBlock 等放置和存活条件，调整 levelgen/feature、feature_extra、tree_feature、命令适配器及 batch3_features 测试。
 - `4622586` 对照 26.1 Player、DamageSource、FallingBlockEntity 和 ClientboundLevelChunkPacketData 等行为，合并实体伤害与同步、玩家移动、配方书、跨维度与区块方块实体信息等变更，范围见该提交的文件清单。
 - WSL 隔离副本 GCC Release -O3、jemalloc、Ninja，补齐本地 26.1 数据表后完整 CTest 197/197 通过（31.22 s）。本次合并回归未对所有功能逐一进行真实原版服务端差分。
+
+## 26.1 方块差分回归与探测铁轨检查
+
+- 本地代码提交 `bfd4621`。依据 BlockDataAccessor.setData 与 BlockEntity.setChanged，在 scoreboard_and_data_commands.cpp 写回方块实体后通知比较器，区分容器已有的 setChanged 与非容器。RailState.place 对应 rail_core.hpp 的默认方向后移。BucketItem.emptyContents 对应 dispenser_core.hpp 的含水容器放桶成功判定，保留原有流体调度条件。
+- 新增 command_tests、redstone_components_tests、containers_tests 的运行时断言。WSL Release -O3、jemalloc 全量 CTest 197/197 通过。重新执行原差分探针，对照先前 26.1 服务端同布局记录。箱子、木桶、漏斗信号 1/1/3，四类铁轨保持水平，发射已含水半砖留下空桶。Viewer 另仓用相同内核，投影没有命令系统，验证实际编辑入口。投影 4/4 通过，MinGW 实时预览通过。
+- 探测铁轨为检查项。新建 26.1 服务端世界与 World 比较空矿车入轨、装货、移走，漏斗/箱子两种车各测直读、隔石头读，20 个时点共 80 个读数一致。投影世界静止装货后的周期通知缺失，独立探针补发通知后匹配。本次未修改这条探测铁轨通知路径，未扩展至其他审查项。
