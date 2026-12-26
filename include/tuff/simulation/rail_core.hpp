@@ -138,20 +138,22 @@ public:
         }
       }
     }
-    if (!shape)
-      shape = defaultShape;
-    if (*shape == RailShape::NorthSouth) {
+    // RailState.place checks slopes only for a direction selected by
+    // connections. A rejected high rail cannot turn the fallback into a ramp.
+    if (shape == RailShape::NorthSouth) {
       if (isRailInWorld(world_, world_.getBlock(north.relative(Direction::Up))))
         shape = RailShape::AscendingNorth;
       if (isRailInWorld(world_, world_.getBlock(south.relative(Direction::Up))))
         shape = RailShape::AscendingSouth;
     }
-    if (*shape == RailShape::EastWest) {
+    if (shape == RailShape::EastWest) {
       if (isRailInWorld(world_, world_.getBlock(east.relative(Direction::Up))))
         shape = RailShape::AscendingEast;
       if (isRailInWorld(world_, world_.getBlock(west.relative(Direction::Up))))
         shape = RailShape::AscendingWest;
     }
+    if (!shape)
+      shape = defaultShape;
     updateConnections(*shape);
     state_ = state_.with(PropertyKind::Shape, static_cast<std::uint8_t>(*shape));
     if (first || world_.getBlock(pos_) != state_) {

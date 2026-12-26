@@ -506,6 +506,33 @@ void testButtonsCopperBulbAndPistons() {
           "piston head extended via redstone wire");
 }
 
+void testRailSlopeRequiresConnection() {
+  for (const Block *rail : {&Blocks::RAIL, &Blocks::POWERED_RAIL,
+                            &Blocks::ACTIVATOR_RAIL, &Blocks::DETECTOR_RAIL}) {
+    for (bool crossing : {true, false}) {
+      World w;
+      w.loadChunk(0, 0);
+      const Pos low{7, 64, 7};
+      w.setBlock({7, 63, 7}, Blocks::STONE.defaultState());
+      // A high east-west line already has both connections. A single
+      // high north-south rail can accept the slope.
+      for (int x = 6; x <= 8; ++x) {
+        if (!crossing && x != 7)
+          continue;
+        w.setBlock({x, 64, 6}, Blocks::STONE.defaultState());
+        w.setBlock({x, 65, 6}, Blocks::RAIL.defaultState().with(
+                                   "shape", crossing ? "east_west" : "north_south"));
+      }
+      w.setBlock(low, rail->defaultState().with("shape", "north_south"));
+      for (int i = 0; i < 5; ++i)
+        w.tick();
+      const auto shape = w.getBlock(low).getView("shape");
+      require(shape == (crossing ? "north_south" : "ascending_north"),
+              "high rail must accept the connection before selecting a slope");
+    }
+  }
+}
+
 void testRailTJunctionSignalSources() {
   // RailBlock.updateState (RailBlock.java:29-33): any block with
   // defaultBlockState().isSignalSource() switches a 3-connection normal rail.
@@ -1259,6 +1286,7 @@ int main() {
   testRepeaterDelaysPulseLengthAndLocking();
   testComparatorCompareSubtractAndAnalogRead();
   testButtonsCopperBulbAndPistons();
+  testRailSlopeRequiresConnection();
   testRailTJunctionSignalSources();
   testS3Batch1ParityFixes();
   testS3Batch2AParityFixes();

@@ -337,6 +337,26 @@ void testTrappedChestBarrelAndPistonUnpushable() {
   assert(w.getBlock({21, 64, 14}).is(Blocks::PISTON_HEAD));
 }
 
+void testDispenserWaterloggedSlab() {
+  for (bool wet : {false, true}) {
+    World w;
+    w.loadChunk(0, 0);
+    const Pos source{7, 66, 3}, target{8, 66, 3};
+    w.setBlock(source, Blocks::DISPENSER.defaultState().with("facing", "east"));
+    w.setBlock(target, Blocks::STONE_SLAB.defaultState().with("type", "bottom")
+                           .with("waterlogged", wet ? "true" : "false"));
+    auto disp = dispenserEntityAt(w, source);
+    disp->setItem(0, itemStack("water_bucket", 1));
+    disp->setChanged(w);
+    w.setBlock({6, 66, 3}, Blocks::REDSTONE_BLOCK.defaultState());
+    tickN(w, 4);
+    assert(w.getBlock(target).is(Blocks::STONE_SLAB));
+    assert(w.getBlock(target).getView("waterlogged") == "true");
+    assert(disp->getItem(0).is(Items::BUCKET));
+    assert(countItemEntities(w) == 0);
+  }
+}
+
 void testDispenserAndDropper() {
   World w;
   setupPlatform(w);
@@ -3000,6 +3020,7 @@ int main() {
   testLateChestComparator();
   testChestsDoubleChestsAndComparator();
   testTrappedChestBarrelAndPistonUnpushable();
+  testDispenserWaterloggedSlab();
   testDispenserAndDropper();
   testHopperTransferLockChainAndComposter();
   testLithiumSleepingTickerAndWakeups();

@@ -534,12 +534,12 @@ inline bool tryPlaceFluidFromBucketWithHookT(W &world, Pos target,
     return true;
   }
   if (canContainer) {
-    if (fluid_sim::placeLiquidT(world, target, s,
-                                FluidState(Fluids::water(), 8, false))) {
-      onPlaced();
-      return true;
-    }
-    return false;
+    // BucketItem.emptyContents consumes the bucket even if an eligible
+    // container is already waterlogged. Only placeLiquid schedules fluid.
+    fluid_sim::placeLiquidT(world, target, s,
+                            FluidState(Fluids::water(), 8, false));
+    onPlaced();
+    return true;
   }
   if (!s.isAir() && !isLiquidBlock(s))
     world.updateOrDestroy(target, s, airState(), 3, 512);

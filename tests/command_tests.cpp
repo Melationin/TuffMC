@@ -1556,6 +1556,42 @@ struct NullChunkStore final : RawChunkStore {
   }
 };
 
+void testDataMergeComparator() {
+  Dispatcher dispatcher;
+  registerVanillaCommands(dispatcher);
+  for (const char *block : {"chest", "barrel", "hopper", "command_block"}) {
+    World world;
+    world.loadChunk(0, 0);
+    Source src;
+    src.permissionLevel = 4;
+    src.world = &world;
+    Context ctx;
+    ctx.world = &world;
+    auto run = [&](const std::string &line) {
+      require(dispatcher.run(line, src, ctx) == 1, "data comparator setup");
+    };
+    run("setblock 8 63 7 stone");
+    run(std::string("setblock 7 64 7 ") + block);
+    run("setblock 8 64 7 comparator[facing=west]");
+    for (int i = 0; i < 6; ++i)
+      world.tick();
+    const bool command = std::string_view(block) == "command_block";
+    run(command ? "data merge block 7 64 7 {SuccessCount:3}"
+                : R"(data merge block 7 64 7 {Items:[{Slot:0b,id:"minecraft:stone",count:64}]})");
+    world.tick();
+    require(world.comparatorOutput({8, 64, 7}) == 0, "retain comparator delay");
+    world.tick();
+    const int expected = command || std::string_view(block) == "hopper" ? 3 : 1;
+    require(world.comparatorOutput({8, 64, 7}) == expected,
+            "data merge must notify the comparator without a neighbor change");
+    run(command ? "data merge block 7 64 7 {SuccessCount:0}"
+                : "data merge block 7 64 7 {Items:[]}");
+    world.tick();
+    world.tick();
+    require(world.comparatorOutput({8, 64, 7}) == 0, "data merge clears output");
+  }
+}
+
 void testWorldBlockAndAudioVisualCommands() {
   Dispatcher dispatcher;
   registerVanillaCommands(dispatcher);
@@ -3422,6 +3458,7 @@ int main() {
     testEntitySelectorsAndNbt();
     testBlockItemParticleAndEnumInputs();
     testFluentBuilderRedirectForkAndSuggestions();
+    testDataMergeComparator();
     testWorldBlockAndAudioVisualCommands();
     testEntityInventoryMessagingAndExecuteCommands();
     testMigratedCommandsWithRealSelectors();

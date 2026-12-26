@@ -717,7 +717,16 @@ struct DataAccessor {
         errKey = "commands.data.block.invalid";
         return false;
       }
-      world->setBlockEntity(std::move(be));
+      world->setBlockEntity(be);
+      // BlockDataAccessor.setData calls setChanged before the client update.
+      // Container mutation also wakes listeners and already notifies comparators.
+      if (auto *container = blockEntityCast<ContainerBlockEntity>(be.get())) {
+        container->setChanged(*world);
+      } else {
+        if (desc.notifyMutation)
+          desc.notifyMutation(*world, blockPos);
+        world->updateNeighbourForOutputSignal(blockPos, state.block());
+      }
       world->notifyBlockEntityUpdate(blockPos);
       return true;
     }
