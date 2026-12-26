@@ -16,6 +16,7 @@
 #include "tuff/world/item/item_special_use.hpp"
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/item/item_wire_codec.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/map_data.hpp"
 #include "tuff/world/level/world_border.hpp"
 #include <algorithm>
@@ -618,13 +619,7 @@ Entity *Session::findOpenVehicle() const {
   for (const auto &e : world_->entities) {
     if (!e || e->id != eid || e->isRemoved() || !e->isAlive())
       continue;
-    const double maxReach = playerEntity_->creative ? 9.0 : 7.0;
-    const Aabb &box = e->boundingBox();
-    const Vec3 eye = playerEntity_->eyePosition();
-    const double dx = std::max({box.minX - eye.x, eye.x - box.maxX, 0.0});
-    const double dy = std::max({box.minY - eye.y, eye.y - box.maxY, 0.0});
-    const double dz = std::max({box.minZ - eye.z, eye.z - box.maxZ, 0.0});
-    if (dx * dx + dy * dy + dz * dz >= maxReach * maxReach)
+    if (!playerEntity_->isWithinEntityInteractionRange(*e, 4.0))
       return nullptr;
     if (openContainer_->isMountMenu) {
       const auto *horse = dynamic_cast<const AbstractHorse *>(e.get());
@@ -641,12 +636,11 @@ Entity *Session::findOpenVehicle() const {
   return nullptr;
 }
 
-bool Session::openVehicleInventory() {
+bool Session::openVehicleInventory(std::shared_ptr<Entity> veh) {
   if (phase_ != Phase::Play || !world_ || !playerEntity_ ||
       playerEntity_->isRemoved()) {
     return false;
   }
-  std::shared_ptr<Entity> veh = playerEntity_->getVehicle();
   if (!veh || veh->isRemoved() || !veh->isAlive())
     return false;
 
@@ -681,14 +675,17 @@ bool Session::openVehicleInventory() {
 
   if (auto *ce = dynamic_cast<ContainerEntity *>(veh.get());
       ce && (dynamic_cast<ChestBoat *>(veh.get()) ||
-             dynamic_cast<MinecartChest *>(veh.get()))) {
+             dynamic_cast<AbstractMinecartContainer *>(veh.get()))) {
     closeCurrentContainer(false);
     const int cid = nextContainerId_;
     nextContainerId_ = (nextContainerId_ % 100) + 1;
 
     OpenContainer opened;
     opened.containerId = cid;
-    opened.menuTypeId = 2; // MenuType.GENERIC_9x3
+    const bool hopper = dynamic_cast<MinecartHopper *>(veh.get()) != nullptr;
+    opened.type = hopper ? BlockEntityType::Hopper : BlockEntityType::Chest;
+    opened.menuTypeId =
+        blockEntityTypeDesc(opened.type).menuTypeId(ce->containerSize());
     opened.slotCount = ce->containerSize();
     opened.stateId = 1;
     opened.isVehicleInventoryMenu = true;
@@ -703,10 +700,15 @@ bool Session::openVehicleInventory() {
       title = "Minecart with Chest";
     Writer openOut;
     openOut.varInt(cid);
-    openOut.varInt(2);
-    nbtText(openOut, title);
+    openOut.varInt(openContainer_->menuTypeId);
+    nbtText(openOut, hopper ? "Minecart with Hopper" : title);
     send("open_screen", std::move(openOut));
     sendVehicleInventoryContent();
+    if (!hopper) {
+      world_->gameEvent(GameEventId::ContainerOpen, veh->position,
+                        GameEventContext::of(playerEntity_.get()));
+      PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, true);
+    }
     return true;
   }
   return false;
@@ -741,8 +743,12 @@ void Session::sendVehicleInventoryContent() {
     }
   } else {
     const auto *ce = dynamic_cast<const ContainerEntity *>(veh);
-    for (int i = 0; i < ext; ++i)
-      stack(out, ce ? ce->getContainerItem(i) : ItemStack{});
+    auto &snapshot = openContainer_->vehicleContents;
+    snapshot.resize(ext);
+    for (int i = 0; i < ext; ++i) {
+      snapshot[i] = ce->getContainerItem(i);
+      stack(out, snapshot[i]);
+    }
   }
   for (int i = 9; i <= 35; ++i)
     stack(out, inventory_[i]);
@@ -757,13 +763,38 @@ void Session::syncVehicleInventoryContainer() {
       phase_ != Phase::Play) {
     return;
   }
-  if (!findOpenVehicle())
+  auto *vehicle = findOpenVehicle();
+  if (!vehicle) {
     closeVehicleInventoryContainer(true);
+    return;
+  }
+  // Hoppers and other players can mutate an open cart between clicks.
+  if (auto *cargo = dynamic_cast<ContainerEntity *>(vehicle)) {
+    const auto &sent = openContainer_->vehicleContents;
+    for (int i = 0; i < cargo->containerSize(); ++i) {
+      if (sent[i] != cargo->getContainerItem(i)) {
+        ++openContainer_->stateId;
+        sendVehicleInventoryContent();
+        break;
+      }
+    }
+  }
 }
 
 void Session::closeVehicleInventoryContainer(bool notifyClient) {
   if (!openContainer_ || !openContainer_->isVehicleInventoryMenu)
     return;
+  // Do not reapply the menu's reach check here: walking away closes it too.
+  if (world_ && playerEntity_ && !openContainer_->isMountMenu &&
+      openContainer_->type == BlockEntityType::Chest) {
+    for (const auto &e : world_->entities) {
+      if (e && e->id == openContainer_->vehicleEntityId) {
+        world_->gameEvent(GameEventId::ContainerClose, e->position,
+                          GameEventContext::of(playerEntity_.get()));
+        break;
+      }
+    }
+  }
   const int cid = openContainer_->containerId;
   openContainer_.reset();
   bundleSelectedItems_.clear();
@@ -835,6 +866,10 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
     return;
   }
 
+  if (playerEntity_->isSpectator()) {
+    sendVehicleInventoryContent();
+    return;
+  }
   const bool isMount = openContainer_->isMountMenu;
   auto *horse = isMount ? static_cast<AbstractHorse *>(veh) : nullptr;
   auto *chested =

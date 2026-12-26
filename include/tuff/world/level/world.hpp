@@ -1283,6 +1283,11 @@ private:
   // 对应原版 `PersistentEntitySectionManager` + `EntitySectionStorage` + `EntityTickList`：
   // 通过 `unique_ptr` 持有以保证 `World` 移动构造/赋值时地址稳定，实体 `levelCallback_` 无需逐个重绑。
   std::unique_ptr<EntitySectionManager> entityManager_;
+  // ServerLevel.navigatingMobs: accessible mobs only, independent of ticking.
+  // Weak ownership keeps unload/removal and reentrant notifications safe.
+  std::map<Entity *, std::weak_ptr<Entity>> navigatingMobs_;
+  void setNavigationTracked(Entity &entity, bool tracked);
+  void notifyNavigationBlockChanged(Pos pos, BlockState old, BlockState state);
   PlayerSpatialGrid playerGrid_;
   bool visitEntitiesInFlags(const Aabb &box, std::uint8_t anyFlagsMask,
                             void *ctx, bool (*callback)(void *, Entity &)) const;

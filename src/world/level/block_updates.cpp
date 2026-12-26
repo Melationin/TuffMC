@@ -3,11 +3,63 @@
 #include "tuff/simulation/containers/hopper_core.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/entity/mob_base.hpp"
+#include "tuff/world/entity/ai/navigation/path_navigation.hpp"
+#include "tuff/world/entity/ai/navigation/navigation_collision.hpp"
 
 #include <array>
 #include <cmath>
 
 namespace tuff {
+
+void World::setNavigationTracked(Entity &entity, bool tracked) {
+  if (!tracked) {
+    navigatingMobs_.erase(&entity);
+  } else if (dynamic_cast<Mob *>(&entity)) {
+    navigatingMobs_.insert_or_assign(&entity, entity.weak_from_this());
+  }
+}
+
+void World::notifyNavigationBlockChanged(Pos pos, BlockState old,
+                                         BlockState state) {
+  if (navigatingMobs_.empty())
+    return;
+  // Match ServerLevel.sendBlockUpdated: both shapes are queried AFTER the
+  // write, using the empty collision context, including moving pistons.
+  if (!navigation_detail::collisionShapesDiffer(
+          collisionShape(*this, pos, old), collisionShape(*this, pos, state)))
+    return;
+
+  struct Candidate {
+    std::shared_ptr<Entity> owner;
+    PathNavigation *navigation;
+  };
+  std::vector<Candidate> candidates;
+  for (const auto &entry : navigatingMobs_) {
+    const auto &weak = entry.second;
+    auto owner = weak.lock();
+    if (!owner || owner->isRemoved())
+      continue;
+    auto &mob = static_cast<Mob &>(*owner);
+    // No navigation/path exists yet; do not initialize idle mobs' entire AI
+    // merely because a nearby redstone device updated a block.
+    if (!mob.isAiInitialized())
+      continue;
+    auto &navigation = mob.navigation();
+    if (navigation.shouldRecomputePath(pos))
+      candidates.push_back({std::move(owner), &navigation});
+  }
+  // No registry iterator survives a callback. Each invocation owns its own
+  // snapshot, so recursive block writes cannot corrupt outer iteration. Keep
+  // owners alive, but skip removal, hiding, transfer, or navigation replacement
+  // performed by an earlier callback before dereferencing its saved pointer.
+  for (const auto &candidate : candidates) {
+    auto &mob = static_cast<Mob &>(*candidate.owner);
+    if (!mob.isRemoved() && navigatingMobs_.contains(&mob) &&
+        &mob.navigation() == candidate.navigation)
+      candidate.navigation->recomputePath(*this);
+  }
+}
 
 // Sleeping hoppers already subscribe to both chest halves. Recheck them
 // when a comparator appears, without registering eight more listeners.
@@ -485,6 +537,7 @@ struct WorldBlockMutationHooks {
   using Section = World::Section;
   World &world;
   std::weak_ptr<BlockEntity> previousInventory{};
+  mutable BlockState previousState{};
 
   std::optional<BlockState> writeBlockState(Pos p, const BlockState &state) const {
     if (p.y < world.minY_ || p.y >= world.maxY_)
@@ -503,6 +556,7 @@ struct WorldBlockMutationHooks {
                                : BlockState::fromId(targetSection.get(localIndex));
     if (old == state)
       return std::nullopt;
+    previousState = old;
     targetSection.set(localIndex, state.id(), /*compact=*/true,
                       world.directResizeMutex(*changedChunk));
     return old;
@@ -734,6 +788,7 @@ struct WorldBlockMutationHooks {
   void notifyBlockChanged(Pos p, const BlockState &state, int flags) const {
     if (world.observers().blockUpdateObserver)
       world.observers().blockUpdateObserver(p, state, flags);
+    world.notifyNavigationBlockChanged(p, previousState, state);
   }
 
   void updateNeighborsAt(Pos p, const Block &block) const {

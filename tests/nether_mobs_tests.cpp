@@ -13,6 +13,7 @@
 #include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
+#include "../src/world/entity/mob/zombie_turtle_egg_goal.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1264,7 +1265,203 @@ void testWardenTargetingAngerAndSonicBoom() {
   N1_CHECK(target->sonicSource.bypassesEnchantments);
 }
 
+void testZombieTurtleEggRegistrationAndNavigation() {
+  // Exercise the normal factory/goal-selector entry point for every Zombie
+  // family member (Drowned and ZombifiedPiglin register their own C++ goals).
+  for (const char *type : {"minecraft:zombie", "minecraft:husk",
+                           "minecraft:zombie_villager", "minecraft:drowned",
+                           "minecraft:zombified_piglin"}) {
+    World world;
+    fillFloor(world, Blocks::STONE.defaultState(), -8, 8, 63, -8, 8);
+    world.setBlock({4, 64, 0}, Blocks::TURTLE_EGG.defaultState(), 18);
+    auto mob = createMob(world, type);
+    N1_CHECK(mob != nullptr);
+    mob->setPos({0.5, 64.0, 0.5});
+    mob->onGround = true;
+    int eggGoals = 0;
+    Goal *eggGoal = nullptr;
+    for (const auto &wrapped : mob->goalSelector().availableGoals()) {
+      if (dynamic_cast<ZombieAttackTurtleEggGoal *>(wrapped->getGoal())) {
+        ++eggGoals;
+        eggGoal = wrapped->getGoal();
+        N1_CHECK(wrapped->getPriority() == 4);
+        N1_CHECK(eggGoal->requiresUpdateEveryTick());
+        N1_CHECK(eggGoal->hasFlag(Goal::Flag::Move));
+        N1_CHECK(eggGoal->hasFlag(Goal::Flag::Jump));
+        N1_CHECK(!eggGoal->hasFlag(Goal::Flag::Target));
+      }
+    }
+    N1_CHECK(eggGoals == 1 && eggGoal);
+    mob->goalSelector().tick(world);
+    bool running = false;
+    for (const auto &wrapped : mob->goalSelector().availableGoals())
+      if (wrapped->getGoal() == eggGoal)
+        running = wrapped->isRunning();
+    N1_CHECK(running);
+    const auto target = mob->navigation().getTargetPos();
+    N1_CHECK(target.has_value() && target->x == 4 && target->z == 0);
+    N1_CHECK(mob->navigation().getPath() != nullptr);
+    N1_CHECK(mob->getTarget() == nullptr); // block attraction is not anger
+    world.setBlock({4, 65, 0}, Blocks::STONE.defaultState(), 18);
+    N1_CHECK(!eggGoal->canContinueToUse(world));
+  }
+}
+
+void testZombieTurtleEggStompTimingAndEffects() {
+  World world;
+  fillFloor(world, Blocks::STONE.defaultState(), -4, 4, 63, -4, 4);
+  const Pos egg{0, 64, 0};
+  world.setBlock(egg, Blocks::TURTLE_EGG.defaultState().with("eggs", "4"), 18);
+  auto mob = createMob(world, "minecraft:zombified_piglin");
+  auto *zombie = dynamic_cast<PathfinderMob *>(mob.get());
+  N1_CHECK(zombie);
+  mob->setPos({0.5, 65.0, 0.5});
+  mob->onGround = true;
+  ZombieAttackTurtleEggGoal goal(*zombie);
+  int progress = 0, breaks = 0, items = 0, poofs = 0, gameEvents = 0;
+  world.observers().soundObserver = [&](const SoundBroadcast &event) {
+    if (event.soundId == "minecraft:entity.zombie.destroy_egg") {
+      ++progress;
+      N1_CHECK(event.source == SoundSource::Hostile && event.volume == 0.5f);
+    } else if (event.soundId == "minecraft:entity.turtle.egg_break") {
+      ++breaks;
+      N1_CHECK(event.source == SoundSource::Blocks && event.volume == 0.7f);
+    }
+    N1_CHECK(event.pitch >= 0.9f && event.pitch < 1.1f);
+  };
+  world.observers().particleObserver = [&](const ParticleBroadcast &event) {
+    if (event.particleId == "minecraft:item") {
+      ++items;
+      N1_CHECK(event.count == 3);
+      const auto *payload = std::get_if<ItemParticlePayload>(&event.payload);
+      N1_CHECK(payload && payload->item.is(Items::EGG));
+    } else if (event.particleId == "minecraft:poof") {
+      ++poofs;
+      N1_CHECK(event.count == 1);
+    }
+  };
+  world.observers().gameEventObserver =
+      [&](GameEventId, Vec3, const GameEventContext &) { ++gameEvents; };
+  N1_CHECK(goal.canUse(world));
+  goal.start(world);
+  // Vanilla does not recheck this rule after entry.
+  world.rules.mobGriefing = false;
+  N1_CHECK(goal.canContinueToUse(world));
+  // No world/physics tick here: isolate the goal's >60 counter from random
+  // TurtleEggBlock step/fall destruction and actual bouncing.
+  mob->deltaMovement = {0.125, 0.0, -0.125};
+  for (int i = 0; i <= 60; ++i) {
+    goal.tick(world);
+    N1_CHECK(world.getBlock(egg).get("eggs") == "4");
+    N1_CHECK(mob->deltaMovement.y == (i % 2 == 0 ? -0.3 : 0.3));
+    N1_CHECK(mob->deltaMovement.x == 0.125 && mob->deltaMovement.z == -0.125);
+  }
+  N1_CHECK(items == 60 && progress == 11 && breaks == 0 && poofs == 0);
+  goal.tick(world); // counter=61: remove all four eggs, no drops/game event
+  N1_CHECK(world.getBlock(egg).isAir());
+  N1_CHECK(items == 61 && progress == 11 && breaks == 1 && poofs == 20);
+  N1_CHECK(gameEvents == 0 && world.entities.empty());
+  N1_CHECK(!goal.canContinueToUse(world));
+  goal.stop(world);
+  N1_CHECK(mob->fallDistance == 1.0);
+}
+
+void testZombieTurtleEggSearchAndCooldown() {
+  World world;
+  loadArea(world, -32, 32, -32, 32);
+  auto mob = createMob(world, "minecraft:zombie");
+  auto *zombie = dynamic_cast<PathfinderMob *>(mob.get());
+  N1_CHECK(zombie);
+  mob->setPos({0.5, 65.0, 0.5});
+  const Pos egg{0, 64, 0};
+  const auto canFind = [&] {
+    ZombieAttackTurtleEggGoal fresh(*zombie);
+    return fresh.canUse(world);
+  };
+  world.setBlock(egg, Blocks::TURTLE_EGG.defaultState(), 18);
+  world.rules.mobGriefing = false;
+  N1_CHECK(!canFind());
+  world.rules.mobGriefing = true;
+  N1_CHECK(canFind());
+  for (int height : {1, 2}) {
+    const Pos above = egg.offset(0, height, 0);
+    // Even non-solid, non-air blocks invalidate the two-block clearance.
+    world.setBlock(above, Blocks::WATER.defaultState(), 18);
+    N1_CHECK(!canFind());
+    world.setBlock(above, Blocks::AIR.defaultState(), 18);
+  }
+  mob->setHomeTo({10, 64, 0}, 2);
+  N1_CHECK(!canFind());
+  mob->clearHome();
+  ZombieAttackTurtleEggGoal cooldown(*zombie);
+  N1_CHECK(cooldown.canUse(world));
+  for (int i = 0; i < 10; ++i)
+    N1_CHECK(!cooldown.canUse(world));
+  N1_CHECK(cooldown.canUse(world));
+  world.setBlock(egg, Blocks::AIR.defaultState(), 18);
+  // Horizontal ring 23 is included, ring 24 excluded.
+  for (int x : {23, 24}) {
+    const Pos candidate{x, 64, 0};
+    world.setBlock(candidate, Blocks::TURTLE_EGG.defaultState(), 18);
+    N1_CHECK(canFind() == (x == 23));
+    world.setBlock(candidate, Blocks::AIR.defaultState(), 18);
+  }
+  // Alternating Y scan is -1,0,-2,1,-3,2,-4 relative to the mob's block Y.
+  for (int dy : {-5, -4, -3, -2, -1, 0, 1, 2, 3}) {
+    const Pos candidate{0, 65 + dy, 0};
+    world.setBlock(candidate, Blocks::TURTLE_EGG.defaultState(), 18);
+    N1_CHECK(canFind() == (dy >= -4 && dy <= 2));
+    world.setBlock(candidate, Blocks::AIR.defaultState(), 18);
+  }
+  // Failed searches use reducedTickDelay(200+nextInt(200)), not a scan per tick.
+  ZombieAttackTurtleEggGoal missing(*zombie);
+  N1_CHECK(!missing.canUse(world));
+  world.setBlock(egg, Blocks::TURTLE_EGG.defaultState(), 18);
+  for (int i = 0; i < 100; ++i)
+    N1_CHECK(!missing.canUse(world));
+  bool found = false;
+  for (int i = 0; i <= 100 && !found; ++i)
+    found = missing.canUse(world);
+  N1_CHECK(found);
+
+  // Y layers precede horizontal distance: an egg 23 blocks away in the
+  // initial layer wins over a nearby egg in the next layer.
+  world.setBlock(egg, Blocks::AIR.defaultState(), 18);
+  world.setBlock({23, 64, 0}, Blocks::TURTLE_EGG.defaultState(), 18);
+  world.setBlock({0, 65, 0}, Blocks::TURTLE_EGG.defaultState(), 18);
+  ZombieAttackTurtleEggGoal ordered(*zombie);
+  N1_CHECK(ordered.canUse(world));
+  ordered.start(world);
+  world.setBlock({23, 64, 0}, Blocks::AIR.defaultState(), 18);
+  N1_CHECK(!ordered.canContinueToUse(world));
+  world.setBlock({0, 65, 0}, Blocks::AIR.defaultState(), 18);
+
+  // No chunk loads from a failed search near a residency boundary.
+  World unloaded;
+  unloaded.loadChunk(0, 0);
+  mob->setPos({15.5, 65.0, 0.5});
+  ZombieAttackTurtleEggGoal noLoad(*zombie);
+  N1_CHECK(!noLoad.canUse(unloaded));
+  N1_CHECK(!unloaded.isChunkLoaded(1, 0));
+
+  // Unreachable goals time out on the 1201st goal tick, rather than using a
+  // wall clock or assuming that finding an egg implies a successful path.
+  mob->setPos({0.5, 65.0, 0.5});
+  world.setBlock({4, 64, 0}, Blocks::TURTLE_EGG.defaultState(), 18);
+  ZombieAttackTurtleEggGoal timeout(*zombie);
+  N1_CHECK(timeout.canUse(world));
+  timeout.start(world);
+  for (int i = 0; i < 1200; ++i)
+    timeout.tick(world);
+  N1_CHECK(timeout.canContinueToUse(world));
+  timeout.tick(world);
+  N1_CHECK(!timeout.canContinueToUse(world));
+}
+
 void testHostileAuditRegressions() {
+  testZombieTurtleEggRegistrationAndNavigation();
+  testZombieTurtleEggStompTimingAndEffects();
+  testZombieTurtleEggSearchAndCooldown();
   testHostileConversions();
   testCreeperCloudAndSlimeSplit();
   testOffhandBowAndSlimeContact();

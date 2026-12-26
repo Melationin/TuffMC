@@ -716,6 +716,137 @@ void testIronGolemSummoning() {
 }
 
 // ===========================================================================
+// IronGolem's spawn obstruction differs deliberately from Mob's liquid test.
+// Source: 26.1 IronGolem.checkSpawnObstruction / NaturalSpawner.
+void testIronGolemSpawnObstruction() {
+  World world(-64, 320);
+  buildFloor(world);
+  auto golem = createMob(world, "minecraft:iron_golem");
+  require(dynamic_cast<IronGolem *>(golem.get()) != nullptr,
+          "spawn obstruction test must use an IronGolem through Mob dispatch");
+  golem->setPos({8.5, 64.0, 8.5});
+  const Pos feet{8, 64, 8};
+  const Pos below{8, 63, 8};
+  require(golem->checkSpawnObstruction(world), "dry stone platform must pass");
+
+  for (const char *level : {"0", "1", "7", "8"}) {
+    world.rawSetBlock(feet, Blocks::WATER.defaultState().with("level", level));
+    require(golem->checkSpawnObstruction(world),
+            "feet water, including flowing/falling water, must pass");
+  }
+  auto ordinaryMob = createMob(world, "minecraft:zombie");
+  ordinaryMob->setPos(golem->position);
+  require(!ordinaryMob->checkSpawnObstruction(world),
+          "ordinary mobs must retain their liquid obstruction rule");
+  for (int dy : {1, 2}) {
+    const Pos above{feet.x, feet.y + dy, feet.z};
+    world.rawSetBlock(above, Blocks::WATER.defaultState());
+    require(!golem->checkSpawnObstruction(world),
+            "water in either of the two upper cells must fail");
+    world.rawSetBlock(above, Blocks::AIR.defaultState());
+  }
+
+  for (const Block *blocked : {&Blocks::STONE, &Blocks::REDSTONE_WIRE,
+                               &Blocks::LAVA, &Blocks::WITHER_ROSE,
+                               &Blocks::RAIL}) {
+    world.rawSetBlock(feet, blocked->defaultState());
+    require(!golem->checkSpawnObstruction(world),
+            "feet must retain solid/signal/dangerous/prevent-spawn predicates: " +
+                blocked->name());
+  }
+  world.rawSetBlock(feet, Blocks::WATER.defaultState());
+  for (int dy : {1, 2}) {
+    const Pos above{feet.x, feet.y + dy, feet.z};
+    for (const Block *blocked : {&Blocks::STONE, &Blocks::REDSTONE_WIRE,
+                                 &Blocks::LAVA, &Blocks::WITHER_ROSE,
+                                 &Blocks::RAIL}) {
+      world.rawSetBlock(above, blocked->defaultState());
+      require(!golem->checkSpawnObstruction(world),
+              "upper cells must retain all empty-spawn predicates");
+    }
+    world.rawSetBlock(above, Blocks::AIR.defaultState());
+  }
+
+  for (const Block *unsupported : {&Blocks::AIR, &Blocks::SOUL_SAND,
+                                   &Blocks::MUD}) {
+    world.rawSetBlock(below, unsupported->defaultState());
+    require(!golem->checkSpawnObstruction(world),
+            "support must have a full collision face at the upper boundary");
+  }
+  world.rawSetBlock(below, Blocks::STONE_SLAB.defaultState().with("type", "bottom"));
+  require(!golem->checkSpawnObstruction(world), "bottom slab must fail support");
+  world.rawSetBlock(below, Blocks::STONE_SLAB.defaultState().with("type", "top"));
+  require(golem->checkSpawnObstruction(world), "top slab must support spawning");
+  world.rawSetBlock(below, Blocks::OAK_LEAVES.defaultState());
+  require(golem->checkSpawnObstruction(world),
+          "full leaves collision face must pass despite non-sturdy block support");
+  world.rawSetBlock(below, Blocks::STONE.defaultState());
+
+  world.rawSetBlock(feet, Blocks::STONE_SLAB.defaultState()
+                                .with("type", "bottom")
+                                .with("waterlogged", "true"));
+  require(golem->checkSpawnObstruction(world),
+          "feet fluid override must also apply to waterlogged partial blocks");
+  require(!world.noCollision(golem->boundingBox()),
+          "caller AABB check must still reject an intersecting partial block");
+  world.rawSetBlock(feet, Blocks::WATER.defaultState());
+
+  // Peripheral fluid in the wide AABB is not a central-column spawn veto.
+  world.rawSetBlock(Pos{9, 65, 8}, Blocks::WATER.defaultState());
+  require(golem->checkSpawnObstruction(world), "off-column water must pass");
+  auto blocker = createMob(world, "minecraft:iron_golem");
+  blocker->setPos(golem->position);
+  blocker->blocksBuilding = true;
+  world.addEntity(blocker);
+  require(!golem->checkSpawnObstruction(world), "blocking entity must veto spawn");
+  blocker->blocksBuilding = false;
+  require(golem->checkSpawnObstruction(world), "non-blocking entity must not veto");
+  blocker->blocksBuilding = true;
+  blocker->discard();
+  require(golem->checkSpawnObstruction(world), "removed entity must not veto");
+  std::cout << "IronGolem spawn obstruction (26.1 shallow water) ok\n";
+}
+
+void testIronGolemSummoningInShallowWater() {
+  World world(-64, 320);
+  buildFloor(world);
+  world.setGameTime(100);
+  // Cover every XZ candidate in the caller's +/-8 search around (8,64,8).
+  // rawSetBlock keeps the input fixed without advancing fluid simulation.
+  for (int x = 0; x <= 16; ++x) {
+    for (int z = 0; z <= 16; ++z) {
+      world.rawSetBlock(Pos{x, 64, z},
+                        Blocks::WATER.defaultState().with("level", "3"));
+    }
+  }
+  std::vector<std::shared_ptr<Villager>> villagers;
+  for (int i = 0; i < 3; ++i) {
+    auto v = spawnVillager(world, {8.5 + i * 0.5, 64.0, 8.5});
+    v->ensureAiInitialized();
+    v->brain().setMemory(MemoryModuleType::LastSlept, world.gameTime());
+    villagers.push_back(std::move(v));
+  }
+  require(villagers[0]->spawnGolemIfNeeded(world, world.gameTime(), 3),
+          "villager summoning entry point must spawn on a shallow-water platform");
+  int count = 0;
+  for (const auto &entity : world.entities) {
+    if (const auto *g = dynamic_cast<const IronGolem *>(entity.get())) {
+      ++count;
+      require(!g->isPlayerCreated() && g->blockPosition().y == 64 &&
+                  world.getBlock(g->blockPosition()).is(Blocks::WATER),
+              "summoned golem must stand in the water layer and not be player-created");
+    }
+  }
+  require(count == 1, "water platform must produce exactly one golem");
+  for (const auto &v : villagers) {
+    require(v->brain().hasMemoryValue(MemoryModuleType::GolemDetectedRecently),
+            "water-platform summoning must notify nearby villagers");
+    require(!v->spawnGolemIfNeeded(world, world.gameTime(), 3),
+            "recent detection must prevent duplicate water-platform summons");
+  }
+  std::cout << "IronGolem villager summoning in shallow water ok\n";
+}
+
 // 8. Trading, Level-Up & Reputation
 // ===========================================================================
 void testTradingLevelUpAndReputation() {
@@ -1346,6 +1477,8 @@ int main() {
     testCourtshipRequiresVisiblePartner();
     testBreedingAndFoodSharing();
     testIronGolemSummoning();
+    testIronGolemSpawnObstruction();
+    testIronGolemSummoningInShallowWater();
     testTradingLevelUpAndReputation();
     testZombieVillagerCuring();
     testNbtRoundtrip();

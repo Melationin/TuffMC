@@ -18,6 +18,7 @@
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/spawning/spawn_placement.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/levelgen/noise_router.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
@@ -62,6 +63,32 @@ bool canSnowLayerSurvive(World &world, Pos snowPos) {
 IronGolem::IronGolem(std::string_view typeId) : PathfinderMob(typeId) {
   entityData_.define(kDataFlagsId, EntityDataSerializer::Byte, std::int8_t{0});
   attributes_.setBaseValue(AttributeId::KnockbackResistance, 1.0);
+}
+
+bool IronGolem::checkSpawnObstruction(World &world) const {
+  // 26.1 IronGolem.checkSpawnObstruction: entityCanStandOn uses the
+  // entity-context collision face, not the block's general support shape.
+  const Pos pos = blockPosition();
+  const Pos below = pos.relative(Direction::Down);
+  if (!sturdyShape(collisionShape(world, below, world.getBlock(below),
+                                  CollisionContext::of(this)),
+                   Direction::Up, SupportType::Full)) {
+    return false;
+  }
+  for (int i = 1; i < 3; ++i) {
+    const Pos above{pos.x, pos.y + i, pos.z};
+    const BlockState state = world.getBlock(above);
+    if (!isValidEmptySpawnBlock(world, above, state, fluidStateOf(state),
+                               type())) {
+      return false;
+    }
+  }
+  // Vanilla deliberately supplies EMPTY at the feet: shallow water is valid.
+  // Retain the block predicates (including dangerous blocks), and only check
+  // blocking entities here; the summoning caller checks the full spawn AABB.
+  return isValidEmptySpawnBlock(world, pos, world.getBlock(pos), FluidState{},
+                               type()) &&
+         isSpawnUnobstructed(world);
 }
 
 void IronGolem::registerGoals() {

@@ -17,6 +17,7 @@
 #include "tuff/world/level/player_data_storage.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
+#include "zombie_turtle_egg_goal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -218,6 +219,7 @@ Zombie::Zombie(std::string_view typeId) : Monster(typeId) {
 
 void Zombie::registerGoals() {
   Monster::registerGoals();
+  goalSelector().addGoal(4, std::make_unique<ZombieAttackTurtleEggGoal>(*this));
   // 对齐 26.1 `Zombie.addBehaviourGoals()`（`Zombie.java:125-127`）：
   // 主动攻击村民/流浪商人（mustSee=false）、铁傀儡（mustSee=true）与陆地幼体海龟。
   targetSelector().addGoal(
@@ -240,7 +242,7 @@ void Zombie::registerGoals() {
                return e.typeName() == "minecraft:turtle" && mob != nullptr &&
                       mob->isBaby() && !e.isInWater();
              }));
-  // TODO: BreakDoorGoal (when canBreakDoors), ZombieAttackTurtleEggGoal, MoveThroughVillageGoal
+  // TODO: BreakDoorGoal (when canBreakDoors), MoveThroughVillageGoal
 }
 
 void Zombie::setAge(int newAge) {
@@ -1060,6 +1062,7 @@ SpawnGroupData Drowned::finalizeSpawn(World &world, SpawnGroupData groupData,
 }
 
 void Drowned::registerGoals() {
+  goalSelector().addGoal(4, std::make_unique<ZombieAttackTurtleEggGoal>(*this));
   goalSelector().addGoal(1, std::make_unique<DrownedGoToWaterGoal>(*this));
   goalSelector().addGoal(2, std::make_unique<DrownedTridentAttackGoal>(*this));
   goalSelector().addGoal(2, std::make_unique<DrownedAttackGoal>(*this));

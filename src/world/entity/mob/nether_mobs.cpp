@@ -11,6 +11,7 @@
 #include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/level/world.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
+#include "zombie_turtle_egg_goal.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -771,6 +772,7 @@ ZombifiedPiglin::ZombifiedPiglin(std::string_view typeId) : Zombie(typeId) {
 }
 
 void ZombifiedPiglin::registerGoals() {
+  goalSelector().addGoal(4, std::make_unique<ZombieAttackTurtleEggGoal>(*this));
   goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
   goalSelector().addGoal(2, std::make_unique<MeleeAttackGoal>(*this, 1.0, false));
   goalSelector().addGoal(

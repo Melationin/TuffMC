@@ -652,7 +652,7 @@ private:
   void unregisterAdminBroadcast();
   void closeCurrentContainer(bool notifyClient);
   Entity *findOpenVehicle() const;
-  bool openVehicleInventory();
+  bool openVehicleInventory(std::shared_ptr<Entity> vehicle);
   void sendVehicleInventoryContent();
   void syncVehicleInventoryContainer();
   void closeVehicleInventoryContainer(bool notifyClient);
@@ -817,6 +817,7 @@ private:
     bool isVehicleInventoryMenu = false;
     bool isMountMenu = false;
     int vehicleEntityId = 0;
+    std::vector<ItemStack> vehicleContents;
     int mountInventoryColumns = 0;
     int lastLecternPage = -1;
     std::array<int, 3> lastBeaconData{{-1, -1, -1}};

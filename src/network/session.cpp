@@ -1981,6 +1981,32 @@ void Session::playerInteract(Reader &in) {
       if (!playerEntity_->isWithinEntityInteractionRange(*target, 3.0))
         return;
       syncHeldEquipment();
+      // The clicked entity need not be a mount. Container minecarts
+      // are never rideable, and both interaction hands can open them.
+      if (auto *boat = dynamic_cast<ChestBoat *>(target.get());
+          dynamic_cast<AbstractMinecartContainer *>(target.get()) ||
+          (boat && (secondary || !boat->canAddPassenger(*playerEntity_)))) {
+        if (!playerEntity_->spectator)
+          (void)openVehicleInventory(target);
+        return;
+      }
+      if (auto *horse = dynamic_cast<AbstractHorse *>(target.get());
+          horse && secondary && !horse->isVehicle() && !horse->isBaby() &&
+          horse->isTamed() && !playerEntity_->spectator) {
+        (void)openVehicleInventory(target);
+        return;
+      }
+      if (auto *cart = dynamic_cast<MinecartFurnace *>(target.get())) {
+        auto fuel = inventory_[handSlot];
+        if (!playerEntity_->spectator && !fuel.empty() &&
+            cart->addFuel(playerEntity_->position, std::string(fuel.id())) &&
+            !playerEntity_->creative) {
+          if (--fuel.count == 0)
+            fuel = {};
+          setSlot(handSlot, std::move(fuel));
+        }
+        return;
+      }
       auto *piglin = dynamic_cast<Piglin *>(target.get());
       bool entityHandled = false;
       auto tryInteractAt = [&](auto &targetRef) -> bool {
@@ -2644,7 +2670,7 @@ void Session::play(int id, Reader &in) {
           horse->clearStanding();
         }
       } else if (action == 5) {
-        (void)openVehicleInventory();
+        (void)openVehicleInventory(playerEntity_->getVehicle());
       } else if (action == 6) {
         if (playerEntity_->isAlive()) {
           if (!playerEntity_->tryToStartFallFlying(*world_))

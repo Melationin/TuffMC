@@ -121,6 +121,9 @@ void EntitySectionManager::syncChunkEntitiesTicking(
           // of chunk section visibility.
           if (entity->isPlayer())
             continue;
+          if (accessibilityChanged && world_)
+            world_->setNavigationTracked(
+                *entity, isEntitySectionAccessible(chunkVisibility(chunkX, chunkZ)));
           if (accessibilityChanged && world_ && entity->isContainerVehicle_)
             wakeHoppersForContainer(*world_, entity->boundingBox());
           if (shouldTick) {
@@ -166,6 +169,9 @@ bool EntitySectionManager::registerEntity(Entity &entity) {
   const int chunkZ = sectionKeyZ(sectionKey);
   storage_.addEntity(entity, sectionKey);
   entity.levelCallback_ = this;
+  if (world_)
+    world_->setNavigationTracked(
+        entity, isEntitySectionAccessible(chunkVisibility(chunkX, chunkZ)));
   entity.isContainerVehicle_ =
       entity.isVehicleEntity() && dynamic_cast<ContainerEntity *>(&entity);
   if (entity.isContainerVehicle_)
@@ -226,6 +232,10 @@ void EntitySectionManager::onEntityMove(Entity &entity,
   const int oldChunkZ = sectionKeyZ(oldSectionKey);
   const int newChunkX = sectionKeyX(newSectionKey);
   const int newChunkZ = sectionKeyZ(newSectionKey);
+  if (world_ && !entity.isRemoved() &&
+      (!hadBucket || oldChunkX != newChunkX || oldChunkZ != newChunkZ))
+    world_->setNavigationTracked(
+        entity, isEntitySectionAccessible(chunkVisibility(newChunkX, newChunkZ)));
   if (!entity.isPlayer()) {
     if (!hadBucket) {
       ++entityCountsByChunk_[entityColumnKey(newChunkX, newChunkZ)];
@@ -249,6 +259,8 @@ void EntitySectionManager::onEntityMove(Entity &entity,
 }
 
 void EntitySectionManager::onEntityRemove(Entity &entity) {
+  if (world_)
+    world_->setNavigationTracked(entity, false);
   if (entity.isContainerVehicle_)
     onContainerChanged(entity);
   if (entity.sectionBucket_ != nullptr) {
@@ -272,6 +284,8 @@ void EntitySectionManager::onEntityRemove(Entity &entity) {
 }
 
 void EntitySectionManager::detachEntity(Entity &entity) {
+  if (world_)
+    world_->setNavigationTracked(entity, false);
   if (entity.isContainerVehicle_)
     onContainerChanged(entity);
   entity.levelCallback_ = nullptr;

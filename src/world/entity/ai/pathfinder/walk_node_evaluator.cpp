@@ -15,7 +15,8 @@ namespace tuff {
 namespace {
 
 constexpr std::array<Direction, 4> kHorizontalDirections = {
-    Direction::South, Direction::West, Direction::North, Direction::East};
+    // Direction.Plane.HORIZONTAL iteration order, not get2DDataValue().
+    Direction::North, Direction::East, Direction::South, Direction::West};
 
 constexpr int stepX(Direction d) noexcept {
   switch (d) {

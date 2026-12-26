@@ -634,6 +634,7 @@ World::World(World &&other) noexcept
       randValue_(other.randValue_),
       customSpawners_(std::move(other.customSpawners_)),
       entityManager_(std::move(other.entityManager_)),
+      navigatingMobs_(std::move(other.navigatingMobs_)),
       playerGrid_(std::move(other.playerGrid_)),
       minY_(other.minY_),
       maxY_(other.maxY_),

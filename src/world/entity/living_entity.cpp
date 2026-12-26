@@ -2468,6 +2468,10 @@ void LivingEntity::aiStep(World &world) {
     m.y = 0.0;
   deltaMovement = m;
 
+  // LivingEntity.aiStep applies friction to the previous inputs. MoveControl
+  // then supplies this tick's undamped navigation input during serverAiStep.
+  xxa *= 0.98f;
+  zza *= 0.98f;
   if (!isAlive()) {
     jumping = false;
     xxa = 0.0f;
@@ -2496,8 +2500,6 @@ void LivingEntity::aiStep(World &world) {
     noJumpDelay = 0;
   }
 
-  xxa *= 0.98f;
-  zza *= 0.98f;
   const Vec3 travelInput{static_cast<double>(xxa), static_cast<double>(yya),
                          static_cast<double>(zza)};
   if (hasEffect(MobEffectId::SlowFalling) ||

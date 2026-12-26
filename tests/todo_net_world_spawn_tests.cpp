@@ -461,19 +461,18 @@ void testMountJumpAndOpenInventory(const ProtocolData &data) {
           "ChestBoat container slot persisted");
   sp->stopRiding();
 
-  // 4. MinecartChest: action 5 opens generic_9x3 & saves contents.
-  auto cart = std::make_shared<MinecartChest>(world, Vec3{10.5, 64.0, 4.5});
+  // Container minecarts are clicked directly, never mounted.
+  auto cart = std::make_shared<MinecartChest>(world, sp->position + Vec3{2, 0, 0});
   world.addEntity(cart);
-  require(sp->startRiding(*cart, true), "player rides chest_minecart");
   (void)drainPackets(session);
-  sendPlayerCommand(session, data, sp->id, 5, 0);
+  sendInteractEntity(session, data, cart->id);
   bool sawCartOpen = false;
   for (const auto &pkt : drainPackets(session)) {
     if (pkt.id == openScreenId)
       sawCartOpen = true;
   }
   require(sawCartOpen && session.openContainerId() > 0,
-          "OPEN_INVENTORY on MinecartChest sends open_screen");
+          "right click on MinecartChest sends open_screen");
   const int cartCid = session.openContainerId();
   session.setGameMode(1);
   cw = {};
@@ -491,7 +490,104 @@ void testMountJumpAndOpenInventory(const ProtocolData &data) {
   require(cart->getContainerItem(0).is(Items::DIAMOND) &&
               cart->getContainerItem(0).count == 2,
           "MinecartChest container slot persisted");
-  sp->stopRiding();
+  require(!sp->getVehicle(), "cart never mounted");
+}
+
+void testDirectVehicleUse(const ProtocolData &data) {
+  World world;
+  prepareFlatStoneWorld(world, 0, 63);
+  ServerOptions opts;
+  opts.spawn = {4.5, 64.0, 4.5};
+  opts.chunks = {{0, 0}};
+  opts.viewDistance = 2;
+  opts.playerId = 103;
+  opts.spawnPlayerEntity = true;
+  Session s(world, data, opts);
+  joinPlayer(s, data, "UseCart");
+  s.setGameMode(0);
+  auto player = s.playerEntity();
+  const Vec3 pos{6.5, 64.0, 4.5};
+  auto hopper = std::make_shared<MinecartHopper>(world, pos);
+  hopper->setContainerItem(4, itemStack("minecraft:diamond", 3));
+  auto chest = std::make_shared<MinecartChest>(world, pos);
+  auto boat = std::make_shared<ChestBoat>(world, pos);
+  auto raft = std::make_shared<ChestRaft>(world, pos);
+  auto mule = std::make_shared<Mule>();
+  mule->setPos(pos);
+  mule->setTamed(true);
+  mule->setChest(true);
+  for (const auto &e : std::vector<std::shared_ptr<Entity>>{
+           hopper, chest, boat, raft, mule})
+    world.addEntity(e);
+  auto open = [&](Entity &e, bool shift, int type, int slots, int hand = 0) {
+    (void)drainPackets(s);
+    sendInteractEntity(s, data, e.id, hand, shift);
+    int cid = s.openContainerId();
+    require(cid > 0 && !player->getVehicle(), "direct menu, no forced ride");
+    bool opened = false, contents = false;
+    for (const auto &pkt : drainPackets(s)) {
+      Reader r(pkt.payload);
+      if (pkt.id == data.packet("play", "clientbound",
+                                slots == 17 ? "mount_screen_open" : "open_screen")) {
+        opened = r.varInt() == cid && r.varInt() == type;
+      } else if (pkt.id == data.packet("play", "clientbound", "container_set_content") &&
+                 r.varInt() == cid) {
+        (void)r.varInt();
+        contents = r.varInt() == slots + 36;
+      }
+    }
+    require(opened && contents, "vanilla menu type and slot count");
+    return cid;
+  };
+  for (bool shift : {false, true}) {
+    sendCloseContainer(s, data, open(*chest, shift, 2, 27));
+    sendCloseContainer(s, data, open(*hopper, shift, 16, 5));
+  }
+  sendCloseContainer(s, data, open(*boat, true, 2, 27));
+  sendCloseContainer(s, data, open(*raft, true, 2, 27));
+  sendCloseContainer(s, data, open(*mule, true, 5, 17));
+  int cid = open(*hopper, false, 16, 5, 1);
+  sendClick(s, data, cid, 4, 0, 0);
+  sendClick(s, data, cid, 2, 0, 0);
+  sendCloseContainer(s, data, cid);
+  require(hopper->getContainerItem(4).empty() &&
+          hopper->getContainerItem(2).count == 3, "hopper cargo writes persist");
+  cid = open(*hopper, false, 16, 5);
+  hopper->setContainerItem(0, itemStack("minecraft:stone", 4));
+  s.tick();
+  bool refreshed = false;
+  for (const auto &pkt : drainPackets(s)) {
+    if (pkt.id != data.packet("play", "clientbound", "container_set_content"))
+      continue;
+    Reader r(pkt.payload);
+    if (r.varInt() == cid && r.varInt() > 1 && r.varInt() == 41 &&
+        r.varInt() == 4)
+      refreshed = true;
+  }
+  require(refreshed, "external hopper transfer refreshes the menu");
+  hopper->setPos({14.5,64,4.5});
+  s.tick();
+  require(!s.openContainerId(), "cart moving out of range closes the menu");
+  sendInteractEntity(s, data, hopper->id);
+  require(!s.openContainerId(), "remote cart cannot be opened");
+  auto furnace = std::make_shared<MinecartFurnace>(world, pos);
+  world.addEntity(furnace);
+  s.setGameMode(1);
+  Writer cw;
+  cw.i16(36);
+  cw.varInt(2);
+  cw.varInt(data.registry.itemId("minecraft:coal"));
+  cw.varInt(0);
+  cw.varInt(0);
+  s.receive(framePacket(data.packet("play","serverbound","set_creative_mode_slot"), cw.data));
+  sendInteractEntity(s, data, furnace->id);
+  require(furnace->fuel == 3600 && s.inventory()[0].count == 2, "creative fuel");
+  s.setGameMode(0);
+  sendInteractEntity(s, data, furnace->id);
+  require(furnace->fuel == 7200 && s.inventory()[0].count == 1, "survival fuel");
+  furnace->fuel = 30000;
+  sendInteractEntity(s, data, furnace->id);
+  require(furnace->fuel == 30000 && s.inventory()[0].count == 1, "fuel limit");
 }
 
 void testOpCommandBroadcast(const ProtocolData &data) {
@@ -1178,6 +1274,7 @@ int main(int argc, char **argv) {
   testBlockInteractionRange(data);
   testWanderingTraderRightClickTrading(data);
   testMountJumpAndOpenInventory(data);
+    testDirectVehicleUse(data);
   testOpCommandBroadcast(data);
   testWorldTimeSkyDarkenMoonAndPoiSpawners(regs);
   testWorldGenEntitiesAndDungeonLoot(regs);

@@ -8,9 +8,14 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
+#include "tuff/world/entity/ai/navigation/ground_path_navigation.hpp"
+#include "tuff/world/entity/ai/navigation/navigation_collision.hpp"
+#include "tuff/world/entity/ai/goal/goal_selector.hpp"
 
 #include <cassert>
 #include <cmath>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <vector>
@@ -385,6 +390,223 @@ void testSurroundedTermination() {
   assert(path->getEndNode()->asBlockPos() == (Pos{0, 64, 0}));
 }
 
+class ObstacleTestNavigation final : public GroundPathNavigation {
+public:
+  explicit ObstacleTestNavigation(Mob &mob) : GroundPathNavigation(mob) {}
+  int replans = 0;
+  std::function<void()> onReplan;
+  std::unique_ptr<Path> createPath(World &world, Pos pos, int accuracy) override {
+    ++replans;
+    if (onReplan) {
+      auto callback = std::move(onReplan);
+      onReplan = {};
+      callback();
+    }
+    return GroundPathNavigation::createPath(world, pos, accuracy);
+  }
+};
+
+class ObstacleTestMob final : public Mob {
+public:
+  ObstacleTestMob() : Mob("minecraft:zombie") {}
+protected:
+  std::unique_ptr<PathNavigation> createNavigation() override {
+    return std::make_unique<ObstacleTestNavigation>(*this);
+  }
+};
+
+// 26.1 ServerLevel: one moveTo, two same-tick writes. Verify actual travel,
+// including tie-breaking between the two equally short routes.
+void testPigDetourTrace() {
+  World w;
+  fillFloor(w, Blocks::STONE.defaultState(), -8, 24, 63, -8, 24);
+  w.setGameTime(32);
+  auto pig = createMob(w, "minecraft:pig");
+  pig->setPos({2.5, 64, 8.5});
+  pig->onGround = true;
+  w.addEntity(pig);
+  pig->ensureAiInitialized();
+  pig->goalSelector().clear(w);
+  pig->targetSelector().clear(w);
+  auto &nav = pig->navigation();
+  assert(nav.moveTo(w, 12.5, 64, 8.5, 1.0));
+  for (int gt = 33; gt <= 109; ++gt) {
+    w.tick();
+    if (gt == 34) {
+      w.setBlock({7, 64, 8}, Blocks::STONE.defaultState(), 3);
+      w.setBlock({7, 65, 8}, Blocks::STONE.defaultState(), 3);
+    }
+    if (gt == 34 || gt == 54 || gt == 55) {
+      const Pos expected = gt < 55 ? Pos{7, 65, 8} : Pos{7, 64, 9};
+      const auto &nodes = nav.getPath()->nodes();
+      assert(std::any_of(nodes.begin(), nodes.end(), [&](const Node &node) {
+        return Pos{node.x, node.y, node.z} == expected;
+      }));
+    }
+    if (gt == 84) {
+      assert(std::abs(pig->position.x - 8.035889) < 0.001);
+      assert(std::abs(pig->position.z - 9.491974) < 0.001);
+    }
+    assert(nav.isDone() == (gt == 109));
+  }
+}
+
+void testDynamicNavigationObstacles() {
+  World world;
+  fillFloor(world, Blocks::STONE.defaultState(), -5, 24, 63, -5, 5);
+  auto mob = std::make_shared<ObstacleTestMob>();
+  mob->setPos({0.5, 64, 0.5});
+  mob->onGround = true;
+  world.addEntity(mob);
+  auto &nav = static_cast<ObstacleTestNavigation &>(mob->navigation());
+  assert(nav.moveTo(world, 10, 64, 0, 0, 1));
+  assert(nav.getPath()->canReach());
+  world.setGameTime(100);
+  int count = nav.replans;
+  // A newly closed passage must trigger a real new path, before AI next ticks.
+  world.setBlock({3, 64, 0}, Blocks::STONE.defaultState(), 18);
+  assert(nav.replans == ++count);
+  world.setGameTime(121);
+  world.setBlock({3, 65, 0}, Blocks::STONE.defaultState(), 18);
+  assert(nav.replans == ++count);
+  assert(nav.getPath() && nav.getPath()->canReach());
+  for (const Node &node : nav.getPath()->nodes())
+    assert(!(node.x == 3 && node.y == 64 && node.z == 0));
+
+  world.setGameTime(142);
+  world.setBlock({3, 64, 0}, Blocks::DIRT.defaultState(), 18);
+  assert(nav.replans == count); // different block, identical collision volume
+  world.setBlock({23, 64, 0}, Blocks::STONE.defaultState(), 18);
+  assert(nav.replans == count); // outside Java's remaining-path sphere
+  world.setBlock({3, 64, 0}, Blocks::AIR.defaultState(), 16);
+  assert(nav.replans == count); // UPDATE_CLIENTS is required
+  world.setBlock({3, 65, 0}, Blocks::AIR.defaultState(), 18);
+  assert(nav.replans == ++count);
+  // Same-tick changes coalesce through vanilla's delayed recomputation flag.
+  world.setBlock({3, 64, 0}, Blocks::STONE.defaultState(), 18);
+  world.setBlock({3, 65, 0}, Blocks::STONE.defaultState(), 18);
+  assert(nav.replans == count);
+  world.setGameTime(163);
+  nav.tick(world);
+  assert(nav.replans == ++count);
+
+  auto &manager = world.entitySectionManager();
+  manager.updateChunkVisibility(0, 0, EntitySectionVisibility::Hidden);
+  world.setGameTime(184);
+  world.setBlock({3, 65, 0}, Blocks::AIR.defaultState(), 18);
+  assert(nav.replans == count);
+  manager.updateChunkVisibility(0, 0, EntitySectionVisibility::Tracked);
+  world.setBlock({3, 65, 0}, Blocks::STONE.defaultState(), 18);
+  assert(nav.replans == ++count); // tracked but non-ticking also participates
+
+  world.setGameTime(205);
+  nav.onReplan = [&] {
+    // A recursive write must not invalidate registry/snapshot iteration.
+    world.setBlock({4, 65, 0}, Blocks::STONE.defaultState(), 18);
+  };
+  world.setBlock({3, 65, 0}, Blocks::AIR.defaultState(), 18);
+  assert(nav.replans >= count + 1);
+  count = nav.replans;
+  manager.detachEntity(*mob); // unload/transfer removes the registration
+  world.setGameTime(226);
+  world.setBlock({3, 65, 0}, Blocks::STONE.defaultState(), 18);
+  assert(nav.replans == count);
+  assert(manager.registerEntity(*mob));
+
+  World moved(std::move(world)); // registry follows entity-manager ownership
+  moved.setBlock({3, 65, 0}, Blocks::AIR.defaultState(), 18);
+  assert(nav.replans == ++count);
+  moved.removeEntity(mob);
+  moved.setGameTime(247);
+  moved.setBlock({3, 65, 0}, Blocks::STONE.defaultState(), 18);
+  assert(nav.replans == count);
+}
+
+void testNavigationCollisionVolumes() {
+  using navigation_detail::collisionShapesDiffer;
+  const VoxelShape cube{{0, 0, 0, 16, 16, 16}};
+  const VoxelShape split{{8, 0, 0, 16, 16, 16}, {0, 0, 0, 8, 16, 16}};
+  assert(!collisionShapesDiffer(cube, split));
+  assert(!collisionShapesDiffer(split, cube));
+  assert(collisionShapesDiffer(cube, {}));
+  assert(collisionShapesDiffer({}, cube));
+  assert(!collisionShapesDiffer({}, {}));
+  assert(collisionShapesDiffer(cube, VoxelShape{{0, 0, 0, 16, 8, 16}}));
+  assert(!collisionShapesDiffer(cube,
+      VoxelShape{{0, 0, 0, 16 - 8.0e-7, 16, 16}}));
+  assert(collisionShapesDiffer(cube,
+      VoxelShape{{0, 0, 0, 16 - 32.0e-7, 16, 16}}));
+}
+
+void testNavigationPropertiesAndSectionBoundaries() {
+  World world;
+  fillFloor(world, Blocks::STONE.defaultState(), -20, 20, 63, -5, 5);
+  auto mob = std::make_shared<ObstacleTestMob>();
+  mob->setPos({-0.5, 64, 0.5}); // negative chunk boundary
+  mob->onGround = true;
+  world.addEntity(mob);
+  const auto closed = Blocks::OAK_FENCE_GATE.defaultState().with("open", "false");
+  world.setBlock({3, 64, 0}, closed, 16);
+  auto &nav = static_cast<ObstacleTestNavigation &>(mob->navigation());
+  assert(nav.moveTo(world, 10, 64, 0, 0, 1));
+  int count = nav.replans;
+  world.setGameTime(100);
+  const auto open = closed.with("open", "true");
+  world.setBlock({3, 64, 0}, open, 18);
+  assert(nav.replans == ++count); // same block, changed collision shape
+  world.setGameTime(121);
+  world.setBlock({3, 64, 0}, open.with("powered", "true"), 18);
+  assert(nav.replans == count); // same block, unchanged collision shape
+
+  auto &manager = world.entitySectionManager();
+  manager.updateChunkVisibility(0, 0, EntitySectionVisibility::Hidden);
+  mob->setPos({0.5, 64, 0.5});
+  world.setBlock({3, 64, 0}, closed, 18);
+  assert(nav.replans == count);
+  mob->setPos({-0.5, 64, 0.5});
+  world.setBlock({3, 64, 0}, open, 18);
+  assert(nav.replans == ++count);
+
+  world.setGameTime(142);
+  nav.getPath()->setNextNodeIndex(nav.getPath()->getNodeCount());
+  world.setBlock({3, 64, 0}, closed, 18);
+  assert(nav.replans == count); // completed path
+  nav.stop();
+  world.setBlock({3, 64, 0}, open, 18);
+  assert(nav.replans == count); // stopped navigation
+
+  auto idle = std::make_shared<ObstacleTestMob>();
+  idle->setPos({-1.5, 64, 0.5});
+  world.addEntity(idle);
+  assert(!idle->isAiInitialized());
+  world.setBlock({3, 64, 0}, closed, 18);
+  assert(!idle->isAiInitialized());
+}
+
+void testNavigationReentrantRemoval() {
+  World world;
+  fillFloor(world, Blocks::STONE.defaultState(), -5, 16, 63, -5, 5);
+  auto first = std::make_shared<ObstacleTestMob>();
+  auto second = std::make_shared<ObstacleTestMob>();
+  for (const auto &mob : {first, second}) {
+    mob->setPos({0.5, 64, 0.5});
+    mob->onGround = true;
+    world.addEntity(mob);
+    assert(mob->navigation().moveTo(world, 10, 64, 0, 0, 1));
+  }
+  auto &a = static_cast<ObstacleTestNavigation &>(first->navigation());
+  auto &b = static_cast<ObstacleTestNavigation &>(second->navigation());
+  const int before = a.replans + b.replans;
+  // Whichever pointer sorts first removes the other candidate. Selection must
+  // finish before callbacks, and the removed candidate must not be called.
+  a.onReplan = [&] { world.removeEntity(second); };
+  b.onReplan = [&] { world.removeEntity(first); };
+  world.setGameTime(100);
+  world.setBlock({3, 64, 0}, Blocks::STONE.defaultState(), 18);
+  assert(a.replans + b.replans == before + 1);
+  assert(first->isRemoved() != second->isRemoved());
+}
+
 } // namespace
 
 int main() {
@@ -397,6 +619,11 @@ int main() {
   testFenceBlocking();
   testOpenTrapdoorMobFarmPath();
   testSurroundedTermination();
+  testNavigationCollisionVolumes();
+  testDynamicNavigationObstacles();
+  testPigDetourTrace();
+  testNavigationPropertiesAndSectionBoundaries();
+  testNavigationReentrantRemoval();
   std::cout << "All pathfinder_tests passed!\n";
   return 0;
 }

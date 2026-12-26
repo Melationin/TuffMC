@@ -930,8 +930,9 @@ bool Villager::spawnGolemIfNeeded(World &world, std::int64_t gameTime,
                   static_cast<double>(spawnPos->y),
                   static_cast<double>(spawnPos->z) + 0.5);
     golem->oldPosition = golem->position;
-    if (!world.noCollision(golem->boundingBox()) ||
-        !golem->checkSpawnObstruction(world)) {
+    // Villager.spawnGolemIfNeeded passes checkCollisions=false to SpawnUtil.
+    // Only the central column and blocking entities veto the placement.
+    if (!golem->checkSpawnObstruction(world)) {
       continue;
     }
 

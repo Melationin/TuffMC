@@ -93,6 +93,7 @@ public:
   bool causeFallDamage(World &world, double distance, float damageMultiplier,
                        DamageKind kind) override;
   bool canBreatheUnderwater() const override { return true; }
+  bool checkSpawnObstruction(World &world) const override;
   bool canAttack(World &world, const LivingEntity &target) const override;
   bool canAttack(const LivingEntity &target) const override;
   bool doHurtTarget(World &world, Entity &target) override;
