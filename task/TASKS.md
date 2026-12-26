@@ -1712,3 +1712,34 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 对照 Java 26.1 ChunkMap、ServerGamePacketListenerImpl、EnderDragonFight、EnderDragon、DragonLandingApproachPhase 与 DragonHoldingPatternPhase。部件保留空间查询和攻击判定，排除独立网络追踪。修正生成朝向、事件生成原因、水晶决定的寻路范围、同节点终点和祭坛选人。
 - 文件 src/network/session.cpp、src/network/session_tracking.cpp、src/world/entity/mob/ender_dragon.cpp、src/world/level/end_dragon_fight.cpp、tests/ender_dragon_tests.cpp、tests/player_protocol_tests.cpp。
 - WSL Release O2 + jemalloc，完整 CTest 197/197 通过（57.26 秒）。进程内 Session 775 实验中每龙从 9 个生成包降至 1 个，覆盖远近攻击。零颗和一颗水晶各运行 1200 tick，验证外圈可达性。无外部客户端渲染或原版逐刻差分。独立 worktree 验证，未合入并行工作目录。
+
+
+## 漏斗矿车从大箱子吸取时的比较器通知
+
+- 在 a6d9a72 上修改 src/world/entity/vehicle/minecart.cpp 和 tests/containers_tests.cpp。按 26.1 的 MinecartHopper、HopperBlockEntity.tryTakeInItemFromSlot、BaseContainerBlockEntity 和 CompoundContainer.setChanged 对齐。即使矿车满载也尝试从箱子取物，取出时通知该半箱，成功后通知整个容器，失败回填单件时再通知取物侧。保留其他容器的满载提前返回。
+- 原版 26.1 独立服务端两轮各 12 组，矿车运行一刻后禁用，连续六刻读取左右比较器 OutputSignal，核对两侧槽 0 与矿车五槽。两轮原版数据一致，TUFF 和 TuffViewer 的动态 litematicWorld 均匹配。回归覆盖空箱、满载、部分填充、物品不兼容、单双侧库存、遮挡和成功取走最后一件。
+- 复用 a6d9a72 的独立 WSL Release 构建副本，完整 CTest 197/197 通过。TuffViewer 的投影测试 4/4 通过。未核对内部通知次数、其他容器或运行中的大型投影。未推送。
+
+## 玩家疾跑、游泳和配方书自动选材
+
+- 对照 26.1 ServerGamePacketListenerImpl、Entity、Player 和 Inventory。修改 session.cpp 的疾跑包处理、entity_base_tick.hpp 及 Entity 和 ServerPlayer 的游泳入口、session_progression.cpp 的选材检查，补充 batch4_net_chat_auth、batch5_weapons_leash 和 batch6_progression_live 测试。
+- 独立 WSL GCC/Ninja 构建 tuff_server（-O0，测试开启断言）。玩家协议、物理、实体、骑乘、配方、配方书及 batch3_features 等定向 CTest 10/10 通过。未做完整 CTest、原版实机差分或 P1 修复，未提交。
+
+## 末影珍珠传送与末地门区块同步
+
+- 对照 26.1 ThrownEnderpearl、Relative、ClientboundLevelChunkPacketData.BlockEntityInfo 与 LevelChunk.replaceWithPacketData。修改 player.hpp、projectile.cpp、session.hpp、session.cpp、session_gameplay_and_peers.cpp 和 player_protocol_tests.cpp。命中后通过回调发送位置并保留相对旋转和速度，等待有效确认。WSL 构建和 player_protocol、entity_stage2 通过。
+- chunk_storage.cpp 在完整区块中保留空标签方块实体。block_entity_tests.cpp 覆盖末地门完整包解码、箱子空标签及增量更新。独立 WSL 构建 tuff_server，block_entity、block_entity_registry、player_protocol 通过。3×3 探针整区块方块实体数由 0 恢复为 9。未做客户端画面验证或全量 CTest，未提交。
+
+
+## 普通漏斗从箱子吸取的比较器通知和休眠
+
+- 以 a6d9a72 和上轮矿车修复为基线，对照 Java 26.1 HopperBlockEntity.tryMoveItems、tryTakeInItemFromSlot、BaseContainerBlockEntity 和 CompoundContainer。修改 hopper_core.hpp、container_world_traits.hpp、containers.hpp / .cpp、block_updates.cpp、internal.hpp、chunk_storage.cpp 及 containers_tests.cpp、standalone_transfers_test.cpp。先输出再检查满载。取出时通知取物侧，插入成功通知完整容器，失败时只在回填单件时再通知取物侧。
+- 参考 Lithium 的比较器休眠条件。有物品的参与半箱在水平轴向一至两格内存在比较器时，失败拉取后继续运行。此判定保守覆盖中间方块和朝向变化。新放置或重新加载比较器时，通过箱子已有的监听唤醒漏斗。未实现失败尝试的更新模式缓存。
+- 本机原版 26.1 服务端在独立存档运行，普通漏斗 12 组各 6 GT，之前 7 组信号不一致，修复后双侧信号和最终库存均一致。再做 2 组延后放置、遮挡与解除遮挡，各 11 GT 输出一致，拆除比较器后两端恢复休眠。WSL 独立构建 CTest 197/197。TuffViewer 的 litematicWorld 使用构建目录中的共享头文件补丁，4/4 通过，本地新内核直连和实时预览冒烟通过。未对照原版内部回调次数或测量性能，未推送。
+
+## 合并回归与提交记录
+
+- `f90ab81` 普通漏斗与漏斗矿车从箱子抽取时的比较器更新与唤醒。范围含 hopper_core、containers、minecart、区块加载与相应测试。26.1 依据和实测见上文，未增加比较器位置缓存。
+- `b2859a2` 对照 26.1 SimpleBlockFeature、MushroomBlock 等放置和存活条件，调整 levelgen/feature、feature_extra、tree_feature、命令适配器及 batch3_features 测试。
+- `4622586` 对照 26.1 Player、DamageSource、FallingBlockEntity 和 ClientboundLevelChunkPacketData 等行为，合并实体伤害与同步、玩家移动、配方书、跨维度与区块方块实体信息等变更，范围见该提交的文件清单。
+- WSL 隔离副本 GCC Release -O3、jemalloc、Ninja，补齐本地 26.1 数据表后完整 CTest 197/197 通过（31.22 s）。本次合并回归未对所有功能逐一进行真实原版服务端差分。
