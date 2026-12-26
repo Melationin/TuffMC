@@ -1749,3 +1749,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 本地代码提交 `bfd4621`。依据 BlockDataAccessor.setData 与 BlockEntity.setChanged，在 scoreboard_and_data_commands.cpp 写回方块实体后通知比较器，区分容器已有的 setChanged 与非容器。RailState.place 对应 rail_core.hpp 的默认方向后移。BucketItem.emptyContents 对应 dispenser_core.hpp 的含水容器放桶成功判定，保留原有流体调度条件。
 - 新增 command_tests、redstone_components_tests、containers_tests 的运行时断言。WSL Release -O3、jemalloc 全量 CTest 197/197 通过。重新执行原差分探针，对照先前 26.1 服务端同布局记录。箱子、木桶、漏斗信号 1/1/3，四类铁轨保持水平，发射已含水半砖留下空桶。Viewer 另仓用相同内核，投影没有命令系统，验证实际编辑入口。投影 4/4 通过，MinGW 实时预览通过。
 - 探测铁轨为检查项。新建 26.1 服务端世界与 World 比较空矿车入轨、装货、移走，漏斗/箱子两种车各测直读、隔石头读，20 个时点共 80 个读数一致。投影世界静止装货后的周期通知缺失，独立探针补发通知后匹配。本次未修改这条探测铁轨通知路径，未扩展至其他审查项。
+
+## 26.1 载具交互、村民召唤、海龟蛋和动态寻路
+
+- 本地代码提交 `1515372`。参考各载具 interact、Villager、IronGolem、RemoveBlockGoal、ServerLevel 和 PathNavigation。改动 network/session 与 session_gameplay_and_peers、mob 下 golems/villager/monster/nether_mobs 和新增的 zombie_turtle_egg_goal，接入 entity_section_manager、chunk_storage、block_updates 的导航通知，校正 walk_node_evaluator 顺序和 living_entity 输入时机。
+- todo_net_world_spawn、villager_ai、nether_mobs、pathfinder 增加行为回归。WSL GCC Release -O3、jemalloc 全量 CTest 197/197。真实 26.1 协议、生成和导航实测条件及差异见 docs/entities.md。没有验证图形客户端、全 AI 等价或性能。
+- 投影世界单独提交于 TuffViewer `46fba4e`，MinGW CTest 4/4 和 Vulkan live_smoke 通过。仅有本轮所需的载具编辑、召唤、破蛋和地面寻路，未移入完整 World。匹配原版玻璃隔间后第 111 刻仍提前清空海龟蛋。
