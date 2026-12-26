@@ -1755,3 +1755,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 本地代码提交 `1515372`。参考各载具 interact、Villager、IronGolem、RemoveBlockGoal、ServerLevel 和 PathNavigation。改动 network/session 与 session_gameplay_and_peers、mob 下 golems/villager/monster/nether_mobs 和新增的 zombie_turtle_egg_goal，接入 entity_section_manager、chunk_storage、block_updates 的导航通知，校正 walk_node_evaluator 顺序和 living_entity 输入时机。
 - todo_net_world_spawn、villager_ai、nether_mobs、pathfinder 增加行为回归。WSL GCC Release -O3、jemalloc 全量 CTest 197/197。真实 26.1 协议、生成和导航实测条件及差异见 docs/entities.md。没有验证图形客户端、全 AI 等价或性能。
 - 投影世界单独提交于 TuffViewer `46fba4e`，MinGW CTest 4/4 和 Vulkan live_smoke 通过。仅有本轮所需的载具编辑、召唤、破蛋和地面寻路，未移入完整 World。匹配原版玻璃隔间后第 111 刻仍提前清空海龟蛋。
+
+## 26.1 生物 AI A–D 的 14 项 P0
+
+- 本地代码提交 `60056b4`，起点 `8b59107`。对照 Java Sensor、TargetingConditions、NeutralMob、HarvestFarmland、WorkAtComposter、UseBonemeal、GoAndGiveItemsToTarget、Guardian、ElderGuardian、Zombie、Drowned、IronGolem、PiglinAi、Raider 和服务端实体标签。
+- 改动 include 与 src 的 world/entity 下 ai/brain、ai/goal、mob 及对应测试。逐项变更与回归见 [实体说明](../docs/entities.md#261-生物-ai-的-14-项-p0-回归)。WSL GCC 13.3 Release、jemalloc 全量 CTest 197/197，9 组重复各 5 次通过。896 个构建输入路径与主仓归一换行后相符。
+- 新建原版世界验证守卫者、僵尸、史莱姆场景和悦灵。A/B 复用旧 Java 日志并重跑 TUFF。未验证全部生物的真实服务端差分。游泳轨迹、自然回拾和全局愤怒仍有差异，未展开 P1/P2、投影世界或性能测试。未推送。
