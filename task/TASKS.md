@@ -1692,3 +1692,10 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 更新 docs/benchmark.md。docs/ticklab 下新增 f8.md、f8.py、f8_world.py、f8_results.py、f8-runs.csv、f8-segments.csv 和 pig-farm.svg，扩展 render.py 导出网站数据。网站 index.html、app.js、styles.css 和 data 下的三份 F8 数据提供中英文图表与下载。
 - 同源码 WSL 增量构建及完整 CTest 197/197 通过，25.58 秒。四端实测数据包和新脚本输出逐文件一致，区域文件与实测模板逐字节一致。核对 50 段与全程、工作量、文档表格、八张 SVG 和本地链接，三组错误输入均被拒绝。Chrome 1280 和 360 像素下中英文分类、分段、公开直达链接和下载均通过，线上 CSV、JS 与导出内容一致。
 - 本次未改引擎、未重跑四端、未分发存档和投影。保留旧模板导入时多出的 925 个方块。版本、经验球、矿车与 TNT 终态有差异，未拆分其耗时，未测逐刻延迟或重启持久化。
+
+## 投掷物发射与归属查询（9956d3e2d93cdeef18cdd75e096fd0b45d7775c1）
+
+- 按 26.1 Projectile.java、EntityReference.java、ThrowableItemProjectile.java、AbstractArrow.java、ThrownEnderpearl.java 和对应物品 use 方法调整手投位置、速度继承、经验瓶角度、药水及经验瓶声音。用弱引用和世界 UUID 索引解析归属，避免复用旧 ID 及每刻遍历实体。保留死亡玩家的珍珠规则和续票判断。
+- 改动文件为 include/tuff/world/entity/entity_section_manager.hpp、include/tuff/world/entity/projectile/projectile.hpp、include/tuff/world/item/item_use.hpp、src/world/entity/entity_section_manager.cpp、src/world/entity/projectile/projectile.cpp、src/world/item/item_combat_use.cpp、src/world/item/item_use.cpp、tests/batch6_world_gameplay_test.cpp、tests/item_behaviors_tests.cpp。
+- WSL Release O2 + jemalloc，开启 TUFF_BUILD_TESTS 和 TUFF_FAST_TEST_COMPILE，完整 CTest 197/197 通过（32.83 秒）。覆盖地面及空中投掷、物品声音、ID 复用、UUID 恢复、维度摘除及死亡规则。
+- 未运行真实 26.1 服务端差分或性能测量。UUID 查询仅限传入世界，死亡玩家回退依赖仍存活的对象引用，未实现全服玩家列表及跨维度自动解析。
