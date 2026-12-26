@@ -1,3 +1,4 @@
+#include "raid_spawn.hpp"
 #include "tuff/world/level/raid.hpp"
 
 #include "tuff/world/block/block.hpp"
@@ -473,17 +474,10 @@ std::optional<Pos> Raid::findRandomSpawnPos(World &world, int maxTries) {
   for (int i = 0; i < maxTries; ++i) {
     const float angle =
         startAngle + static_cast<float>(kPi) * static_cast<float>(i) / 8.0f;
-    const int farInt = static_cast<int>(std::floor(howFar));
-    const int jitterX =
-        farInt > 0 ? world.random.nextInt(3) * farInt : 0;
-    const int jitterZ =
-        farInt > 0 ? world.random.nextInt(3) * farInt : 0;
-    const int spawnX =
-        center_.x + static_cast<int>(std::floor(std::cos(angle) * 32.0f * howFar)) +
-        jitterX;
-    const int spawnZ =
-        center_.z + static_cast<int>(std::floor(std::sin(angle) * 32.0f * howFar)) +
-        jitterZ;
+    const Pos candidate =
+        raid_detail::candidate(center_, angle, howFar, world.random);
+    const int spawnX = candidate.x;
+    const int spawnZ = candidate.z;
     if (!world.isChunkLoaded(spawnX >> 4, spawnZ >> 4))
       continue;
     const int spawnY = world.height(HeightmapType::WorldSurface, spawnX, spawnZ) + 1;

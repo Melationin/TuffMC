@@ -42,6 +42,8 @@ public:
   static constexpr std::uint8_t kDataDrownedConversionId = 18;
 
   explicit Zombie(std::string_view typeId);
+  bool canBreakDoors() const noexcept { return canBreakDoors_; }
+  void setCanBreakDoors(bool enabled);
 
   void tick(World &world) override;
   void aiStep(World &world) override;
@@ -67,6 +69,7 @@ protected:
 
 private:
   bool convertsInWater() const;
+  bool canBreakDoors_ = false;
   int inWaterTime_ = 0;
   int drownedConversionTime_ = -1;
 };

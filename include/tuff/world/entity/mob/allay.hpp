@@ -105,6 +105,7 @@ private:
 
   Brain brain_;
   ItemStack inventorySlot_;
+  bool followingDeposit_ = false;
   std::optional<Pos> jukeboxPos_;
   std::int64_t duplicationCooldown_ = 0;
   VibrationData vibrationData_{};

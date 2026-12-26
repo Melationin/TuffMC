@@ -141,7 +141,7 @@ bool RandomStrollGoal::canUse(World &world) {
       return false;
     }
     const int delay = reducedTickDelay(interval_);
-    if (delay > 0 && world.random.nextInt(delay) != 0) {
+    if (delay > 0 && mob_.getRandom().nextInt(delay) != 0) {
       return false;
     }
   }

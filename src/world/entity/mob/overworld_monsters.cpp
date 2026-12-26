@@ -1,3 +1,5 @@
+#include "world/entity/block_clip.hpp"
+#include "universal_anger_goal.hpp"
 #include "tuff/world/entity/mob/overworld_monsters.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/block_tags.hpp"
@@ -325,8 +327,8 @@ public:
     const Vec3 to{static_cast<double>(xt) + 0.5,
                   static_cast<double>(yt) + 0.5,
                   static_cast<double>(zt) + 0.5};
-    const BlockHitResult hit = world.clipBlock(from, to, false);
-    const bool reachable = (hit.hit && hit.pos == pos) || !hit.hit;
+    const BlockHitResult hit = clipBlockOutline(world, from, to);
+    const bool reachable = hit.pos == pos;
     if (reachable && world.removeBlock(pos, false)) {
       world.gameEvent(GameEventId::BlockDestroy, pos,
                       GameEventContext::of(&enderman_, state));
@@ -678,6 +680,8 @@ void Enderman::registerGoals() {
              false, [](const LivingEntity &e, World &) {
                return e.typeName() == "minecraft:endermite";
              }));
+  targetSelector().addGoal(
+      4, std::make_unique<ResetUniversalAngerGoal<Enderman>>(*this, false));
 }
 
 bool Enderman::requiresCustomPersistence() const {

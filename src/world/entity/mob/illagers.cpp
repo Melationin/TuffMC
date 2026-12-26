@@ -1,3 +1,4 @@
+#include "tuff/world/entity/ai/util/random_pos.hpp"
 #include "tuff/world/entity/mob/illagers.hpp"
 
 #include "tuff/core/shapes.hpp"
@@ -43,23 +44,33 @@ constexpr double kPi = std::numbers::pi;
 constexpr float kDegToRad = static_cast<float>(kPi / 180.0);
 constexpr float kRadToDeg = static_cast<float>(180.0 / kPi);
 
-bool isRaidTargetVillagerOrGolem(const LivingEntity &e) noexcept {
-  return dynamic_cast<const AbstractVillager *>(&e) != nullptr ||
-         e.typeName() == "minecraft:iron_golem";
-}
-
 void addIllagerStandardTargets(Mob &mob) {
-  mob.targetSelector().addGoal(
-      1, std::make_unique<HurtByTargetGoal>(static_cast<PathfinderMob &>(mob)));
-  mob.targetSelector().addGoal(
-      2, std::make_unique<NearestAttackableTargetGoal>(
-             mob, NearestAttackableTargetGoal::TargetClass::Player, true));
-  mob.targetSelector().addGoal(
-      3, std::make_unique<NearestAttackableTargetGoal>(
-             mob, NearestAttackableTargetGoal::TargetClass::Living, 10, true,
-             false, [](const LivingEntity &e, World &) {
-               return isRaidTargetVillagerOrGolem(e);
-             }));
+  using Nearest = NearestAttackableTargetGoal;
+  const bool ravager = dynamic_cast<Ravager *>(&mob) != nullptr;
+  const bool illusioner = dynamic_cast<Illusioner *>(&mob) != nullptr;
+  const bool caster = illusioner || dynamic_cast<Evoker *>(&mob);
+  const bool seeVillager = ravager || dynamic_cast<Vindicator *>(&mob);
+  const int base = ravager ? 2 : 1;
+  mob.targetSelector().addGoal(base,
+                               std::make_unique<HurtByTargetGoal>(
+                                   static_cast<PathfinderMob &>(mob), true));
+  auto add = [&](int priority, Nearest::TargetClass kind, bool sight,
+                 int memory, TargetingConditions::Selector filter) {
+    auto goal = std::make_unique<Nearest>(mob, kind, 10, sight, false,
+                                          std::move(filter));
+    goal->setUnseenMemoryTicks(memory);
+    mob.targetSelector().addGoal(priority, std::move(goal));
+  };
+  add(base + 1, Nearest::TargetClass::Player, true, caster ? 300 : 60, {});
+  add(base + 2, Nearest::TargetClass::Living, seeVillager, caster ? 300 : 60,
+      [](const LivingEntity &e, World &) {
+        auto *villager = dynamic_cast<const AbstractVillager *>(&e);
+        return villager && !villager->isBaby();
+      });
+  add(base + 2, Nearest::TargetClass::Living, !caster, illusioner ? 300 : 60,
+      [](const LivingEntity &e, World &) {
+        return e.typeName() == "minecraft:iron_golem";
+      });
 }
 
 ItemStack makeEnchantedItem(const Item &item, std::string_view enchId,
@@ -259,8 +270,9 @@ public:
   }
 
   bool canUse(World &world) override {
-    return !mob_.getTarget() && !mob_.isVehicle() && mob_.hasActiveRaid() &&
-           mob_.currentRaid() != nullptr && !mob_.currentRaid()->isOver() &&
+    return !mob_.getTarget() && !mob_.getControllingPassenger() &&
+           mob_.hasActiveRaid() && mob_.currentRaid() != nullptr &&
+           !mob_.currentRaid()->isOver() &&
            !world.isVillage(mob_.blockPosition());
   }
 
@@ -290,7 +302,10 @@ public:
     }
     if (mob_.navigation().isDone()) {
       const Pos c = mob_.currentRaid()->center();
-      mob_.navigation().moveTo(world, c.x, c.y, c.z, 1.0);
+      if (const auto step = DefaultRandomPos::getPosTowards(
+              world, mob_, 15, 4, {c.x + .5, double(c.y), c.z + .5},
+              std::numbers::pi_v<float> / 2))
+        mob_.navigation().moveTo(world, step->x, step->y, step->z, 1.0);
     }
   }
 
@@ -340,29 +355,26 @@ public:
         mob_.currentRaid()->isOver() || mob_.getTarget()) {
       return false;
     }
-    std::vector<PoiMatch> homes;
     const Pos bp = mob_.blockPosition();
-    world.pois().collectInRange(PoiPos{bp.x, bp.y, bp.z}, 48,
-                                poiTypeMask(PoiTypeId::Home), PoiOccupancy::Any,
-                                homes);
-    for (const PoiMatch &m : homes) {
-      const Pos p{m.pos.x, m.pos.y, m.pos.z};
-      if (std::find(visited_.begin(), visited_.end(), p) == visited_.end()) {
-        poiPos_ = p;
-        return true;
-      }
-    }
-    return false;
+    const auto home = world.pois().getRandom(
+        {bp.x, bp.y, bp.z}, 48, poiTypeMask(PoiTypeId::Home), PoiOccupancy::Any,
+        mob_.getRandom(), [this](PoiPos p) {
+          return std::find(visited_.begin(), visited_.end(),
+                           Pos{p.x, p.y, p.z}) == visited_.end();
+        });
+    if (!home)
+      return false;
+    poiPos_ = {home->x, home->y, home->z};
+    return true;
   }
 
   bool canContinueToUse(World &) override {
-    if (mob_.navigation().isDone() || mob_.getTarget() || stuck_)
+    if (mob_.navigation().isDone() || stuck_)
       return false;
     const double r =
         static_cast<double>(mob_.dimensions().width) + distanceToPoi_;
-    return mob_.distanceToSqr(Vec3{poiPos_.x + 0.5,
-                                   static_cast<double>(poiPos_.y),
-                                   poiPos_.z + 0.5}) > r * r;
+    return mob_.distanceToSqr(Vec3{poiPos_.x + 0.5, poiPos_.y + 0.5,
+                                   poiPos_.z + 0.5}) >= r * r;
   }
 
   void start(World &world) override {
@@ -372,11 +384,26 @@ public:
     stuck_ = false;
   }
 
+  void tick(World &world) override {
+    if (!mob_.navigation().isDone())
+      return;
+    const Vec3 dest{poiPos_.x + .5, double(poiPos_.y), poiPos_.z + .5};
+    auto step = DefaultRandomPos::getPosTowards(world, mob_, 16, 7, dest,
+                                                std::numbers::pi / 10);
+    if (!step)
+      step = DefaultRandomPos::getPosTowards(world, mob_, 8, 7, dest,
+                                             std::numbers::pi_v<float> / 2);
+    if (!step) {
+      stuck_ = true;
+      return;
+    }
+    mob_.navigation().moveTo(world, step->x, step->y, step->z, speedModifier_);
+  }
+
   void stop(World &) override {
     const double r = static_cast<double>(distanceToPoi_);
-    if (mob_.distanceToSqr(Vec3{poiPos_.x + 0.5,
-                                static_cast<double>(poiPos_.y),
-                                poiPos_.z + 0.5}) <= r * r) {
+    if (mob_.distanceToSqr(
+            Vec3{poiPos_.x + 0.5, poiPos_.y + 0.5, poiPos_.z + 0.5}) < r * r) {
       visited_.push_back(poiPos_);
     }
   }
@@ -1293,7 +1320,6 @@ PatrollingMonster::PatrollingMonster(std::string_view typeId)
     : Monster(typeId) {}
 
 void PatrollingMonster::registerGoals() {
-  Monster::registerGoals();
   goalSelector().addGoal(
       4, std::make_unique<LongDistancePatrolGoal>(*this, 0.7, 0.595));
 }
@@ -1993,7 +2019,7 @@ void Vex::registerGoals() {
   goalSelector().addGoal(4, std::make_unique<VexChargeAttackGoal>(*this));
   goalSelector().addGoal(8, std::make_unique<VexRandomMoveGoal>(*this));
   goalSelector().addGoal(9, std::make_unique<LookAtPlayerGoal>(*this, 3.0f));
-  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this));
+  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this, true));
   targetSelector().addGoal(2, std::make_unique<VexCopyOwnerTargetGoal>(*this));
   targetSelector().addGoal(
       3, std::make_unique<NearestAttackableTargetGoal>(

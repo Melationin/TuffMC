@@ -1,3 +1,5 @@
+#include "world/entity/block_clip.hpp"
+#include "world/entity/ai/pathfinder/fly_node_evaluator.hpp"
 #include "tuff/world/entity/mob/allay.hpp"
 #include "tuff/core/flat_hash_map.hpp"
 #include "tuff/world/block/block.hpp"
@@ -72,36 +74,37 @@ bool itemTagged(const ItemStack &stack, std::string_view tag) {
   return !stack.empty() && stack.item() != nullptr && stack.item()->hasTag(tag);
 }
 
-class AllayFlyNodeEvaluator final : public WalkNodeEvaluator {
-public:
-  void prepare(World &world, const Mob &mob,
-               const PathfindingMalusTable *malus = nullptr) override {
-    WalkNodeEvaluator::prepare(world, mob, malus);
-    setCanPassDoors(false);
-    setCanOpenDoors(false);
-    setCanFloat(true);
-  }
-};
-
 class AllayFlyingPathNavigation final : public PathNavigation {
 public:
   explicit AllayFlyingPathNavigation(Mob &mob) : PathNavigation(mob) {
     ensurePathFinder();
+    setCanOpenDoors(false);
+    setCanFloat(true);
+    setRequiredPathLength(48.0f);
   }
 
   bool canNavigateGround() const noexcept override { return false; }
 
 protected:
   std::unique_ptr<PathFinder> createPathFinder(int maxVisitedNodes) override {
-    auto evaluator = std::make_unique<AllayFlyNodeEvaluator>();
+    auto evaluator = std::make_unique<FlyNodeEvaluator>();
     nodeEvaluator_ = evaluator.get();
     return std::make_unique<PathFinder>(std::move(evaluator), maxVisitedNodes);
   }
 
-  bool canUpdatePath() const override { return true; }
+  bool canUpdatePath() const override {
+    return (canFloat() && (mob_.isInWater() || mob_.isInLava())) ||
+           !mob_.isPassenger();
+  }
+  double getGroundY(World &, const Vec3 &target) const override {
+    return target.y;
+  }
   Vec3 getTempMobPos(World &) const override { return mob_.position; }
-  bool canMoveDirectly(const Vec3 &, const Vec3 &) const override {
-    return false;
+  bool canMoveDirectly(const Vec3 &from, const Vec3 &to) const override {
+    auto *world = mob_.lastWorldPtr();
+    return world && clearFlightSegment(
+                        *world, from,
+                        {to.x, to.y + mob_.dimensions().height * 0.5, to.z});
   }
 };
 
@@ -130,17 +133,17 @@ public:
       brain_->eraseMemory(MemoryModuleType::NearestVisibleWantedItem);
       return;
     }
-    const Aabb box = allay->boundingBox().inflate(32.0);
+    const Aabb box = allay->boundingBox().inflate(32.0, 16.0, 32.0);
     std::shared_ptr<ItemEntity> best;
-    double bestDistSq = 32.0 * 32.0 + 1.0;
+    double bestDistSq = 32.0 * 32.0;
     for (Entity *e : world.entitiesIn(box)) {
       auto *ie = dynamic_cast<ItemEntity *>(e);
-      if (!ie || ie->isRemoved() || ie->item.empty() || ie->pickupDelay > 0)
+      if (!ie || ie->isRemoved() || ie->item.empty())
         continue;
       if (!allay->wantsToPickUp(world, ie->item))
         continue;
       const double dSq = allay->distanceToSqr(*ie);
-      if (dSq < bestDistSq) {
+      if (dSq < bestDistSq && allay->hasLineOfSight(world, *ie)) {
         if (auto sp = std::dynamic_pointer_cast<ItemEntity>(
                 ie->weak_from_this().lock())) {
           bestDistSq = dSq;
@@ -191,11 +194,8 @@ protected:
       return;
     }
     allay->lookControl().setLookAt(*target, 30.0f, 30.0f);
-    allay->moveControl().setWantedPosition(target->position.x,
-                                           target->position.y,
-                                           target->position.z, 1.75);
     allay->navigation().moveTo(world, target->position.x, target->position.y,
-                               target->position.z, 1.75);
+                               target->position.z, 0, 1.75);
   }
 };
 
@@ -678,6 +678,31 @@ void Allay::customServerAiStep(World &world) {
   static constexpr std::array<Activity, 1> kActivities{Activity::Idle};
   brain_.setActiveActivityToFirstValid(kActivities);
   (void)validLikedNoteblock(world);
+  // StayCloseToTarget yields to wanted items and to active delivery.
+  if (inventorySlot_.empty() &&
+      !brain_.hasMemoryValue(MemoryModuleType::NearestVisibleWantedItem)) {
+    Pos block{};
+    const auto deposit = getItemDepositPosition(world, block);
+    const auto here = blockPosition();
+    const int distance = std::abs(block.x - here.x) +
+                         std::abs(block.y - here.y) +
+                         std::abs(block.z - here.z);
+    if (deposit &&
+        (followingDeposit_ ||
+         (*deposit - position).lengthSqr() >= 16.0 * 16.0) &&
+        distance > 4) {
+      lookControl().setLookAt(deposit->x, deposit->y, deposit->z, 30, 30);
+      // MoveToTargetSink uses accuracy zero and stops by Manhattan distance.
+      if (navigation().isDone() || navigation().getTargetPos() != block)
+        navigation().moveTo(world, block.x, block.y, block.z, 0, 2.25);
+      followingDeposit_ = true;
+    } else if (followingDeposit_) {
+      navigation().stop();
+      followingDeposit_ = false;
+    }
+  } else {
+    followingDeposit_ = false;
+  }
   PathfinderMob::customServerAiStep(world);
 }
 
@@ -706,9 +731,7 @@ void Allay::deliverItem(World &world, const Vec3 &deposit) {
   } else {
     lookControl().setLookAt(deposit.x, deposit.y, deposit.z, 30.0f,
                             30.0f);
-    moveControl().setWantedPosition(deposit.x, deposit.y, deposit.z,
-                                    2.25);
-    navigation().moveTo(world, deposit.x, deposit.y, deposit.z, 2.25);
+    navigation().moveTo(world, deposit.x, deposit.y, deposit.z, 0, 2.25);
   }
 }
 

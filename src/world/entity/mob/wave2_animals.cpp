@@ -1,3 +1,4 @@
+#include "universal_anger_goal.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/entity/mob/wave2_animals.hpp"
 #include "tuff/world/entity/mob/wave2_animals.hpp"
@@ -1644,7 +1645,9 @@ bool PolarBear::hurtServer(World &world, const DamageSource &source,
                            float amount) {
   const bool ok = Animal::hurtServer(world, source, amount);
   auto *attacker = dynamic_cast<LivingEntity *>(source.causingEntity);
-  if (!ok || !isAlive() || !attacker || !canAttack(world, *attacker))
+  if (!ok || !isAlive() || !attacker || !canAttack(world, *attacker) ||
+      (world.rules.universalAnger &&
+       attacker->typeName() == "minecraft:player"))
     return ok;
 
   const auto target = std::dynamic_pointer_cast<LivingEntity>(
@@ -1678,6 +1681,8 @@ void PolarBear::registerGoals() {
   goalSelector().addGoal(0, std::make_unique<PolarBearPanicGoal>(*this));
   goalSelector().addGoal(5, std::make_unique<RandomStrollGoal>(*this, 1.0));
   goalSelector().addGoal(6, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
+  targetSelector().addGoal(
+      5, std::make_unique<ResetUniversalAngerGoal<PolarBear>>(*this, false));
 }
 
 void PolarBear::onAddedToWorld(World &world) {

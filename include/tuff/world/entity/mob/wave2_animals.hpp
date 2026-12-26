@@ -338,6 +338,7 @@ public:
   void setStanding(bool standing);
   bool isAngry() const noexcept { return anger_.isAngry(); }
   void startPersistentAngerTimer(World &world);
+  NeutralMobState &angerState() noexcept { return anger_; }
   const NeutralMobState &angerState() const noexcept { return anger_; }
 
   bool isFood(const ItemStack &stack) const override {

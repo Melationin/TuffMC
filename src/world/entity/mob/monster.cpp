@@ -1,3 +1,9 @@
+#include "world/entity/team_check.hpp"
+#include "tuff/world/entity/ai/pathfinder/path.hpp"
+#include "tuff/world/entity/ai/util/random_pos.hpp"
+#include "tuff/world/level/poi.hpp"
+#include "tuff/world/entity/mob/livestock.hpp"
+#include "tuff/world/entity/mob/wave2_animals.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/entity/mob/monster.hpp"
@@ -169,21 +175,14 @@ Monster::Monster(std::string_view typeId) : PathfinderMob(typeId) {
 
 bool Monster::areOnSameScoreboardTeam(const World &world, const Entity &a,
                                       const Entity &b) {
-  const auto teamMemberName = [](const Entity &entity) {
-    if (const auto *player = dynamic_cast<const ServerPlayer *>(&entity))
-      return player->username;
-    return PlayerDataStorage::formatUuid(entity.uuid);
-  };
-  const auto &scoreboard = world.scoreboard();
-  const auto *team = scoreboard.getPlayersTeam(teamMemberName(a));
-  return team && scoreboard.getPlayersTeam(teamMemberName(b)) == team;
+  return sameScoreboardTeam(world, a, b);
 }
 
 float Monster::getWalkTargetValue(World &world, Pos pos) const {
-  const auto brightness = world.rawBrightness(pos);
-  if (!brightness.has_value())
-    return 0.0f;
-  return 0.5f - static_cast<float>(*brightness) / 15.0f;
+  // Monster negates LevelReader.getPathfindingCostFromLightLevels.
+  const float v = static_cast<float>(world.maxLocalRawBrightness(pos)) / 15.0f;
+  const float curved = v / (4.0f - 3.0f * v);
+  return 0.5f - (curved + world.dimension().ambientLight * (1.0f - curved));
 }
 
 bool Monster::shouldDropLoot(const World &world) const {
@@ -210,13 +209,154 @@ void Monster::registerCommonMonsterGoals() {
       7, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));
   goalSelector().addGoal(8, std::make_unique<LookAtPlayerGoal>(*this, 8.0f));
   goalSelector().addGoal(8, std::make_unique<RandomLookAroundGoal>(*this));
-  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this));
+  targetSelector().addGoal(1,
+                           std::make_unique<HurtByTargetGoal>(
+                               *this, dynamic_cast<Zombie *>(this) != nullptr));
   targetSelector().addGoal(
       2, std::make_unique<NearestAttackableTargetGoal>(
              *this, NearestAttackableTargetGoal::TargetClass::Player, true));
 }
 
 namespace {
+
+bool woodenDoor(World &world, Pos pos) {
+  return world.hasBlockTag(world.getBlock(pos), "minecraft:wooden_doors")
+      .value_or(false);
+}
+
+class ZombieBreakDoorGoal final : public Goal {
+public:
+  explicit ZombieBreakDoorGoal(Zombie &mob) : mob_(mob) {}
+  bool requiresUpdateEveryTick() const override { return true; }
+  bool canUse(World &world) override {
+    auto &nav = mob_.navigation();
+    if (!nav.canNavigateGround() || !mob_.horizontalCollision || nav.isDone() ||
+        !world.rules.mobGriefing || world.difficulty != Difficulty::Hard)
+      return false;
+    const Path &path = *nav.getPath();
+    const int limit =
+        std::min(path.getNextNodeIndex() + 2, path.getNodeCount());
+    for (int i = 0; i < limit; ++i) {
+      door_ = path.getNodePos(i).relative(Direction::Up);
+      if (mob_.distanceToSqr(Vec3{double(door_.x), mob_.position.y,
+                                  double(door_.z)}) <= 2.25 &&
+          woodenDoor(world, door_))
+        return closed(world);
+    }
+    door_ = mob_.blockPosition().relative(Direction::Up);
+    return woodenDoor(world, door_) && closed(world);
+  }
+  void start(World &) override { elapsed_ = 0; }
+  bool canContinueToUse(World &world) override {
+    return elapsed_ <= 240 && world.difficulty == Difficulty::Hard &&
+           closed(world) &&
+           mob_.distanceToSqr(Vec3{door_.x + .5, door_.y + .5, door_.z + .5}) <
+               4.0;
+  }
+  void tick(World &world) override {
+    if (mob_.getRandom().nextInt(20) == 0)
+      world.levelEvent(1019, door_, 0);
+    if (++elapsed_ == 240 && world.difficulty == Difficulty::Hard) {
+      world.removeBlock(door_, false);
+      world.levelEvent(1021, door_, 0);
+      world.levelEvent(2001, door_, 0);
+    }
+  }
+
+private:
+  bool closed(World &world) const {
+    return propertyValue(world.getBlock(door_), PropertyKind::Open, 0) == 0;
+  }
+  Zombie &mob_;
+  Pos door_{};
+  int elapsed_ = 0;
+};
+
+class ZombieMoveThroughVillageGoal final : public Goal {
+public:
+  explicit ZombieMoveThroughVillageGoal(Zombie &mob) : mob_(mob) {
+    setFlags(Flag::Move);
+  }
+  bool canUse(World &world) override {
+    auto &nav = mob_.navigation();
+    const Pos start = mob_.blockPosition();
+    if (!nav.canNavigateGround() ||
+        (!world.dimension().hasFixedTime && world.skyDarken < 4) ||
+        !world.isCloseToVillage(start, 6))
+      return false;
+    if (visited_.size() > 15)
+      visited_.erase(visited_.begin());
+    const auto find = [&](Pos pos) {
+      return world.pois().findFirst({pos.x, pos.y, pos.z}, 10, kVillagePoiMask,
+                                    PoiOccupancy::IsOccupied, [this](PoiPos p) {
+                                      return std::find(visited_.begin(),
+                                                       visited_.end(),
+                                                       p) == visited_.end();
+                                    });
+    };
+    const auto land = LandRandomPos::getPos(world, mob_, 15, 7, [&](Pos p) {
+      if (world.isVillage(p)) {
+        if (const auto poi = find(p))
+          return -Vec3{double(poi->x - start.x), double(poi->y - start.y),
+                       double(poi->z - start.z)}
+                      .lengthSqr();
+      }
+      return -std::numeric_limits<double>::infinity();
+    });
+    if (!land)
+      return false;
+    const auto target =
+        find({int(std::floor(land->x)), int(std::floor(land->y)),
+              int(std::floor(land->z))});
+    if (!target)
+      return false;
+    poi_ = *target;
+    const Pos dest{poi_.x, poi_.y, poi_.z};
+    nav.setCanOpenDoors(mob_.canBreakDoors());
+    path_ = nav.createPath(world, dest, 0);
+    nav.setCanOpenDoors(true);
+    if (!path_) {
+      const auto step = DefaultRandomPos::getPosTowards(
+          world, mob_, 10, 7, {poi_.x + .5, double(poi_.y), poi_.z + .5},
+          std::numbers::pi_v<float> / 2);
+      if (!step)
+        return false;
+      nav.setCanOpenDoors(mob_.canBreakDoors());
+      path_ = nav.createPath(world, step->x, step->y, step->z, 0);
+      nav.setCanOpenDoors(true);
+      if (!path_)
+        return false;
+    }
+    for (int i = 0; i < path_->getNodeCount(); ++i) {
+      const Pos node = path_->getNodePos(i);
+      if (woodenDoor(world, node.relative(Direction::Up))) {
+        path_ = nav.createPath(world, node, 0);
+        break;
+      }
+    }
+    return path_ != nullptr;
+  }
+  bool canContinueToUse(World &) override {
+    return !mob_.navigation().isDone() && !near(4.0 + mob_.dimensions().width);
+  }
+  void start(World &world) override {
+    mob_.navigation().moveTo(world, std::move(path_), 1.0);
+  }
+  void stop(World &) override {
+    if (mob_.navigation().isDone() || near(4.0))
+      visited_.push_back(poi_);
+  }
+
+private:
+  bool near(double range) const {
+    return mob_.distanceToSqr(Vec3{poi_.x + .5, poi_.y + .5, poi_.z + .5}) <
+           range * range;
+  }
+  Zombie &mob_;
+  PoiPos poi_{};
+  std::vector<PoiPos> visited_;
+  std::unique_ptr<Path> path_;
+};
 
 void rollReinforcementChance(Mob &mob, float specialMultiplier) {
   auto &chance = mob.attributes().ensure(AttributeId::SpawnReinforcements);
@@ -225,6 +365,8 @@ void rollReinforcementChance(Mob &mob, float specialMultiplier) {
                           ? 0.0
                           : rng.nextDouble() * 0.1f);
   if (rng.nextFloat() < specialMultiplier * 0.05f) {
+    if (auto *zombie = dynamic_cast<Zombie *>(&mob))
+      zombie->setCanBreakDoors(true);
     chance.addOrReplacePermanentModifier({"minecraft:leader_zombie_bonus",
                                           rng.nextDouble() * 0.25 + 0.5,
                                           AttributeOp::AddValue});
@@ -266,7 +408,26 @@ void Zombie::registerGoals() {
                return e.typeName() == "minecraft:turtle" && mob != nullptr &&
                       mob->isBaby() && !e.isInWater();
              }));
-  // TODO: BreakDoorGoal (when canBreakDoors), MoveThroughVillageGoal
+  goalSelector().addGoal(6,
+                         std::make_unique<ZombieMoveThroughVillageGoal>(*this));
+}
+
+void Zombie::setCanBreakDoors(bool enabled) {
+  if (!enabled && !canBreakDoors_)
+    return;
+  enabled = enabled && navigation().canNavigateGround();
+  if (enabled == canBreakDoors())
+    return;
+  canBreakDoors_ = enabled;
+  navigation().setCanOpenDoors(enabled);
+  if (enabled) {
+    auto goal = std::make_unique<ZombieBreakDoorGoal>(*this);
+    goalSelector().addGoal(1, std::move(goal));
+  } else {
+    goalSelector().removeAllGoals([](Goal &goal) {
+      return dynamic_cast<ZombieBreakDoorGoal *>(&goal) != nullptr;
+    });
+  }
 }
 
 void Zombie::setAge(int newAge) {
@@ -309,10 +470,9 @@ SpawnGroupData Zombie::finalizeSpawn(Random &random, float specialMultiplier,
   }
   if (groupData.isZombieGroup && groupData.isBaby) {
     setBaby(true);
-    // canBreakDoors 的字段尚未建模（无寻路），TODO(S-5)；保持随机消耗与源码一致。
-    (void)(random.nextFloat() < specialMultiplier * 0.1f);
-    // TODO(S-5): Zombie.populateDefaultEquipmentSlots / Enchantments
   }
+  if (groupData.isZombieGroup)
+    setCanBreakDoors(random.nextFloat() < specialMultiplier * 0.1f);
   rollReinforcementChance(*this, specialMultiplier);
   return groupData;
 }
@@ -335,13 +495,16 @@ SpawnGroupData Zombie::finalizeSpawn(World &world, SpawnGroupData groupData,
         nearestChicken = candidate;
         break;
       }
-      if (nearestChicken != nullptr)
-        startRiding(*nearestChicken, false, false);
+      if (auto *mount = dynamic_cast<Chicken *>(nearestChicken)) {
+        mount->setChickenJockey(true);
+        startRiding(*mount, false, false);
+      }
     } else if (world.random.nextFloat() < 0.05f) {
       if (std::shared_ptr<Mob> chicken = createMob(world, "minecraft:chicken")) {
         snapToMob(*chicken, position.x, position.y, position.z, yaw);
         chicken->finalizeSpawn(world, SpawnGroupData{},
                                EntitySpawnReason::Jockey);
+        static_cast<Chicken &>(*chicken).setChickenJockey(true);
         world.addEntity(chicken);
         startRiding(*chicken, false, false);
       }
@@ -354,6 +517,8 @@ void Zombie::addAdditionalSaveData(nbt::Tag &compound) const {
   Monster::addAdditionalSaveData(compound);
   entity_nbt::addTag(compound, "IsBaby",
                      entity_nbt::intTag(1, isBaby() ? 1 : 0));
+  entity_nbt::addTag(compound, "CanBreakDoors",
+                     entity_nbt::intTag(1, canBreakDoors() ? 1 : 0));
   entity_nbt::addTag(compound, "InWaterTime",
                      entity_nbt::intTag(3, isInWater() ? inWaterTime_ : -1));
   entity_nbt::addTag(compound, "DrownedConversionTime",
@@ -364,6 +529,8 @@ void Zombie::readAdditionalSaveData(const nbt::Tag &compound) {
   if (auto baby = entity_nbt::integerField(compound, "IsBaby"))
     setBaby(*baby != 0);
   Monster::readAdditionalSaveData(compound);
+  setCanBreakDoors(
+      entity_nbt::integerField(compound, "CanBreakDoors").value_or(0) != 0);
   inWaterTime_ = static_cast<int>(std::clamp<std::int64_t>(
       entity_nbt::integerField(compound, "InWaterTime").value_or(0), -1, 600));
   const auto conversionTime =
@@ -376,7 +543,8 @@ void Zombie::readAdditionalSaveData(const nbt::Tag &compound) {
 }
 
 bool Zombie::isAllowedAdditionalSaveField(std::string_view name) const {
-  return name == "InWaterTime" || name == "DrownedConversionTime" ||
+  return name == "CanBreakDoors" || name == "InWaterTime" ||
+         name == "DrownedConversionTime" ||
          Monster::isAllowedAdditionalSaveField(name);
 }
 
@@ -492,9 +660,13 @@ Spider::Spider(std::string_view typeId) : Monster(typeId) {
 void Spider::registerGoals() {
   goalSelector().addGoal(1, std::make_unique<FloatGoal>(*this));
   goalSelector().addGoal(
-      2, std::make_unique<AvoidEntityGoal>(
-             *this, std::initializer_list<EntityTypeId>{EntityTypeId::Armadillo},
-             6.0f, 1.0, 1.2));
+      2,
+      std::make_unique<AvoidEntityGoal>(
+          *this, std::initializer_list<EntityTypeId>{EntityTypeId::Armadillo},
+          6.0f, 1.0, 1.2, [](const LivingEntity &entity) {
+            const auto *armadillo = dynamic_cast<const Armadillo *>(&entity);
+            return armadillo && !armadillo->isScared();
+          }));
   goalSelector().addGoal(3, std::make_unique<LeapAtTargetGoal>(*this, 0.4f));
   goalSelector().addGoal(4, std::make_unique<SpiderAttackGoal>(*this));
   goalSelector().addGoal(
@@ -1190,7 +1362,7 @@ void Drowned::registerGoals() {
   goalSelector().addGoal(6, std::make_unique<DrownedSwimUpGoal>(*this));
   goalSelector().addGoal(7, std::make_unique<RandomStrollGoal>(*this, 1.0));
   goalSelector().addGoal(8, std::make_unique<LookAtPlayerGoal>(*this, 8.0f));
-  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this));
+  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this, true));
   targetSelector().addGoal(
       2, std::make_unique<NearestAttackableTargetGoal>(
              *this, NearestAttackableTargetGoal::TargetClass::Player, 10, true,
@@ -1386,7 +1558,7 @@ void Silverfish::registerGoals() {
   goalSelector().addGoal(4, std::make_unique<MeleeAttackGoal>(*this, 1.0, false));
   goalSelector().addGoal(5,
                          std::make_unique<SilverfishMergeWithStoneGoal>(*this));
-  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this));
+  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this, true));
   targetSelector().addGoal(
       2, std::make_unique<NearestAttackableTargetGoal>(
              *this, NearestAttackableTargetGoal::TargetClass::Player, true));

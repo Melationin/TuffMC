@@ -34,6 +34,8 @@ public:
 
   explicit Shulker(std::string_view typeId = "minecraft:shulker");
 
+  using PathfinderMob::move;
+  void move(World &world, MoverType type, Vec3 movement) override;
   Direction getAttachFace() const;
   void setAttachFace(Direction face);
   int getRawPeekAmount() const;

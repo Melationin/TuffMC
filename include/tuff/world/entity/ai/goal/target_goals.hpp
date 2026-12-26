@@ -97,12 +97,13 @@ private:
 /// 受击反击目标，对应原版 26.1 `HurtByTargetGoal`。
 class HurtByTargetGoal : public TargetGoal {
 public:
-  explicit HurtByTargetGoal(PathfinderMob &mob);
+  explicit HurtByTargetGoal(PathfinderMob &mob, bool alertOthers = false);
 
   bool canUse(World &world) override;
   void start(World &world) override;
 
 private:
+  bool alertOthers_;
   int timestamp_ = -1;
 };
 
@@ -127,7 +128,7 @@ public:
 
 protected:
   void findTarget(World &world);
-  Aabb getTargetSearchArea(double followDistance) const;
+  virtual Aabb getTargetSearchArea(double followDistance) const;
 
   TargetClass targetClass_ = TargetClass::Player;
   int randomInterval_ = 0;

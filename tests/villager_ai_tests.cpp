@@ -357,7 +357,13 @@ void testPoiBindingProfessionAndLocking() {
       "lectern must register Librarian POI");
 
   auto v = spawnVillager(world, {9.5, 64.0, 8.5});
-  tickWorld(world, 60);
+  // AcquirePoi can retry after a failed route while the villager wanders.
+  for (int tick = 0; tick < 200; ++tick) {
+    world.tick();
+    if (v->brain().hasMemoryValue(MemoryModuleType::Home) &&
+        v->brain().hasMemoryValue(MemoryModuleType::JobSite))
+      break;
+  }
 
   require(v->brain().hasMemoryValue(MemoryModuleType::Home),
           "villager must claim Home bed POI");
@@ -434,7 +440,13 @@ void testWorkRestockAndSleep() {
 
   // Work window (dayTime = 3000) -> restocks up to 2/day
   world.setDayTime(3000);
-  tickWorld(world, 10);
+  // WorkAtPoi uses game time, not the daytime schedule, for its first gate.
+  const double speed =
+      v->attributes().ensure(AttributeId::MovementSpeed).baseValue();
+  v->attributes().setBaseValue(AttributeId::MovementSpeed, 0.0);
+  tickWorld(world, 299);
+  require(v->offers().offers[0].isOutOfStock(), "cannot work before GT 300");
+  tickWorld(world, 30);
   require(v->brain().isActive(Activity::Work),
           "villager with JobSite must be in Work at dayTime 3000");
   require(v->offers().offers[0].uses == 0 && !v->offers().offers[0].isOutOfStock(),
@@ -461,6 +473,7 @@ void testWorkRestockAndSleep() {
 
   // Rest window (dayTime = 13000) -> walks to Home bed & sleeps!
   v->setPos({10.5, 64.0, 9.5});
+  v->attributes().setBaseValue(AttributeId::MovementSpeed, speed);
   world.setDayTime(13000);
   tickWorld(world, 10);
   require(v->brain().isActive(Activity::Rest),

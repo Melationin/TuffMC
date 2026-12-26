@@ -486,6 +486,9 @@ void bindEntityBlockBehaviours(Block &block) {
   } else if (&block == &Blocks::COBWEB) {
     e.entityInside = [](World &, Pos, const BlockState &s, Entity &ent,
                         InsideBlockEffectApplier &, bool) {
+      if (ent.typeName() == "minecraft:spider" ||
+          ent.typeName() == "minecraft:cave_spider")
+        return;
       Vec3 speed{0.25, 0.05, 0.25};
       if (ent.isLiving() &&
           static_cast<const LivingEntity &>(ent).hasEffect(

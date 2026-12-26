@@ -24,7 +24,7 @@ generateDefaultRandomPosTowardDirection(World &world, PathfinderMob &mob,
                                           int horizontalDist, bool restrict,
                                           Pos direction) {
   const Pos pos = RandomPos::generateRandomPosTowardDirection(
-      mob, horizontalDist, world.random, direction);
+      mob, horizontalDist, mob.getRandom(), direction);
   if (!GoalUtils::isOutsideLimits(world, pos) &&
       !GoalUtils::isRestricted(restrict, mob, pos) &&
       !GoalUtils::isNotStable(world, mob.navigation(), pos) &&
@@ -38,7 +38,7 @@ std::optional<Pos> generateLandRandomPosTowardDirection(
     World &world, PathfinderMob &mob, double horizontalDist, bool restrict,
     Pos direction) {
   const Pos pos = RandomPos::generateRandomPosTowardDirection(
-      mob, horizontalDist, world.random, direction);
+      mob, horizontalDist, mob.getRandom(), direction);
   if (!GoalUtils::isOutsideLimits(world, pos) &&
       !GoalUtils::isRestricted(restrict, mob, pos) &&
       !GoalUtils::isNotStable(world, mob.navigation(), pos)) {
@@ -54,7 +54,7 @@ std::optional<Vec3> getLandPosInDirection(World &world, PathfinderMob &mob,
                                           bool restrict) {
   return RandomPos::generateRandomPos(world, mob, [&]() -> std::optional<Pos> {
     const auto direction = RandomPos::generateRandomDirectionWithinRadians(
-        world.random, minHorizontalDist, maxHorizontalDist, verticalDist, 0,
+        mob.getRandom(), minHorizontalDist, maxHorizontalDist, verticalDist, 0,
         dir.x, dir.z, std::numbers::pi / 2.0);
     if (!direction) {
       return std::nullopt;
@@ -245,7 +245,7 @@ std::optional<Vec3> DefaultRandomPos::getPos(World &world, PathfinderMob &mob,
   const bool restrict = GoalUtils::mobRestricted(mob, horizontalDist);
   return RandomPos::generateRandomPos(world, mob, [&]() -> std::optional<Pos> {
     const Pos direction = RandomPos::generateRandomDirection(
-        world.random, horizontalDist, verticalDist);
+        mob.getRandom(), horizontalDist, verticalDist);
     return generateDefaultRandomPosTowardDirection(world, mob, horizontalDist,
                                                    restrict, direction);
   });
@@ -261,7 +261,7 @@ std::optional<Vec3> DefaultRandomPos::getPosTowards(World &world,
   const bool restrict = GoalUtils::mobRestricted(mob, horizontalDist);
   return RandomPos::generateRandomPos(world, mob, [&]() -> std::optional<Pos> {
     const auto direction = RandomPos::generateRandomDirectionWithinRadians(
-        world.random, 0.0, horizontalDist, verticalDist, 0, dir.x, dir.z,
+        mob.getRandom(), 0.0, horizontalDist, verticalDist, 0, dir.x, dir.z,
         maxXzRadiansFromDir);
     return direction
                ? generateDefaultRandomPosTowardDirection(
@@ -279,7 +279,7 @@ std::optional<Vec3> DefaultRandomPos::getPosAway(World &world,
   const bool restrict = GoalUtils::mobRestricted(mob, horizontalDist);
   return RandomPos::generateRandomPos(world, mob, [&]() -> std::optional<Pos> {
     const auto direction = RandomPos::generateRandomDirectionWithinRadians(
-        world.random, 0.0, horizontalDist, verticalDist, 0, dirAway.x,
+        mob.getRandom(), 0.0, horizontalDist, verticalDist, 0, dirAway.x,
         dirAway.z, std::numbers::pi / 2.0);
     return direction
                ? generateDefaultRandomPosTowardDirection(
@@ -305,7 +305,7 @@ std::optional<Vec3> LandRandomPos::getPos(
   return RandomPos::generateRandomPos(
       [&]() -> std::optional<Pos> {
         const Pos direction = RandomPos::generateRandomDirection(
-            world.random, horizontalDist, verticalDist);
+            mob.getRandom(), horizontalDist, verticalDist);
         const auto pos = generateLandRandomPosTowardDirection(
             world, mob, horizontalDist, restrict, direction);
         return pos ? movePosUpOutOfSolid(world, mob, *pos) : std::nullopt;
@@ -335,8 +335,8 @@ std::optional<Vec3> LandRandomPos::getPosAway(
     double maxHorizontalDist, int verticalDist, Vec3 avoidPos) {
   Vec3 dirAway = mob.position - avoidPos;
   if (dirAway.lengthSqr() == 0.0) {
-    dirAway = Vec3{world.random.nextDouble() - 0.5, 0.0,
-                   world.random.nextDouble() - 0.5};
+    dirAway = Vec3{mob.getRandom().nextDouble() - 0.5, 0.0,
+                   mob.getRandom().nextDouble() - 0.5};
   }
   const bool restrict = GoalUtils::mobRestricted(mob, maxHorizontalDist);
   return getLandPosInDirection(world, mob, minHorizontalDist, maxHorizontalDist,

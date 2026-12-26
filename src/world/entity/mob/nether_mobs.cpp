@@ -1,3 +1,4 @@
+#include "universal_anger_goal.hpp"
 #include "tuff/world/entity/mob/nether_mobs.hpp"
 
 #include "tuff/world/block/block.hpp"
@@ -481,23 +482,34 @@ private:
   Hoglin &hoglin_;
 };
 
-class HoglinAdultMeleeAttackGoal final : public MeleeAttackGoal {
+class HoglinMeleeAttackGoal final : public MeleeAttackGoal {
 public:
-  HoglinAdultMeleeAttackGoal(Hoglin &hoglin, double speedModifier,
-                             bool followEvenIfNotSeen)
+  HoglinMeleeAttackGoal(Hoglin &hoglin, double speedModifier,
+                        bool followEvenIfNotSeen)
       : MeleeAttackGoal(hoglin, speedModifier, followEvenIfNotSeen),
         hoglin_(hoglin) {}
 
   bool canUse(World &world) override {
-    return !hoglin_.isBaby() && MeleeAttackGoal::canUse(world);
+    // Do not start the pursuit retry timer before a target even exists.
+    return hoglin_.getTarget() && !hoglin_.isInLove() &&
+           MeleeAttackGoal::canUse(world);
+  }
+  bool canContinueToUse(World &world) override {
+    return !hoglin_.isInLove() && MeleeAttackGoal::canContinueToUse(world);
   }
 
-  bool canContinueToUse(World &world) override {
-    return !hoglin_.isBaby() && MeleeAttackGoal::canContinueToUse(world);
+protected:
+  void checkAndPerformAttack(World &world, LivingEntity &target) override {
+    if (hoglin_.tickCount < nextAttack_ || !canPerformAttack(world, target))
+      return;
+    hoglin_.doHurtTarget(world, target);
+    // MemorySlot checks expiration before decrementing; zero lasts one tick.
+    nextAttack_ = hoglin_.tickCount + (hoglin_.isBaby() ? 15 : 40) + 1;
   }
 
 private:
   Hoglin &hoglin_;
+  std::int64_t nextAttack_ = 0;
 };
 
 class HoglinAvoidRepellentGoal final : public Goal {
@@ -510,17 +522,19 @@ public:
     const auto &repellent = hoglin_.nearestRepellent();
     if (!repellent)
       return false;
-    const Vec3 center{repellent->x + 0.5, repellent->y + 0.5,
+    const Vec3 center{repellent->x + 0.5, static_cast<double>(repellent->y),
                       repellent->z + 0.5};
     if ((hoglin_.position - center).lengthSqr() >= 64.0)
       return false;
-    const auto away = LandRandomPos::getPosAway(world, hoglin_, 16, 7, center);
-    if (!away || (*away - center).lengthSqr() <=
-                     (hoglin_.position - center).lengthSqr())
-      return false;
-    destination_ = *away;
-    repellent_ = *repellent;
-    return true;
+    for (int i = 0; i < 10; ++i) {
+      if (const auto away =
+              LandRandomPos::getPosAway(world, hoglin_, 16, 7, center)) {
+        destination_ = *away;
+        repellent_ = *repellent;
+        return true;
+      }
+    }
+    return false;
   }
 
   bool canContinueToUse(World &) override {
@@ -562,7 +576,7 @@ void Blaze::registerGoals() {
       7, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0, 0.0f));
   goalSelector().addGoal(8, std::make_unique<LookAtPlayerGoal>(*this, 8.0f));
   goalSelector().addGoal(8, std::make_unique<RandomLookAroundGoal>(*this));
-  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this));
+  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this, true));
   targetSelector().addGoal(
       2, std::make_unique<NearestAttackableTargetGoal>(
              *this, NearestAttackableTargetGoal::TargetClass::Player, true));
@@ -582,6 +596,8 @@ void Blaze::setCharged(bool charged) {
 void Blaze::syncDataFields() { Monster::syncDataFields(); }
 
 void Blaze::aiStep(World &world) {
+  // Blaze.getLightLevelDependentMagicValue always returns 1.
+  noActionTime += 2;
   if (!onGround && deltaMovement.y < 0.0) {
     deltaMovement.y *= 0.6;
   }
@@ -773,7 +789,6 @@ ZombifiedPiglin::ZombifiedPiglin(std::string_view typeId) : Zombie(typeId) {
 
 void ZombifiedPiglin::registerGoals() {
   goalSelector().addGoal(4, std::make_unique<ZombieAttackTurtleEggGoal>(*this));
-  goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
   goalSelector().addGoal(2, std::make_unique<MeleeAttackGoal>(*this, 1.0, false));
   goalSelector().addGoal(
       7, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));
@@ -787,6 +802,9 @@ void ZombifiedPiglin::registerGoals() {
              false, [this](const LivingEntity &cand, World &world) {
                return anger_.isAngryAt(cand, world);
              }));
+  targetSelector().addGoal(
+      3,
+      std::make_unique<ResetUniversalAngerGoal<ZombifiedPiglin>>(*this, true));
 }
 
 EntityDimensions ZombifiedPiglin::getDimensions(Pose pose) const {
@@ -821,8 +839,7 @@ void ZombifiedPiglin::alertOthers(World &world) {
     if (other->getTarget() != nullptr) {
       continue;
     }
-    if (other->isAlliedTo(*target) ||
-        areOnSameScoreboardTeam(world, *other, *target)) {
+    if (other->isAlliedTo(*target)) {
       continue;
     }
     other->setTarget(target);
@@ -920,7 +937,7 @@ void Hoglin::registerGoals() {
   goalSelector().addGoal(1, std::make_unique<HoglinAvoidRepellentGoal>(*this));
   goalSelector().addGoal(1, std::make_unique<HoglinBabyPanicGoal>(*this, 1.2));
   goalSelector().addGoal(
-      2, std::make_unique<HoglinAdultMeleeAttackGoal>(*this, 1.0, true));
+      2, std::make_unique<HoglinMeleeAttackGoal>(*this, 1.0, true));
   goalSelector().addGoal(3, std::make_unique<BreedGoal>(*this, 1.0));
   goalSelector().addGoal(
       4, std::make_unique<TemptGoal>(
@@ -937,7 +954,7 @@ void Hoglin::registerGoals() {
       2, std::make_unique<NearestAttackableTargetGoal>(
              *this, NearestAttackableTargetGoal::TargetClass::Player, 10, true,
              false, [this](const LivingEntity &, World &) {
-               return !isBaby();
+               return pacifiedTicks_ == 0 && !isInLove();
              }));
 }
 
@@ -1014,6 +1031,12 @@ bool Hoglin::removeWhenFarAway(double distSqr) const {
 }
 
 float Hoglin::getWalkTargetValue(World &world, Pos pos) const {
+  if (nearestRepellent_) {
+    const Pos r = *nearestRepellent_;
+    if (Vec3{double(pos.x - r.x), double(pos.y - r.y), double(pos.z - r.z)}
+            .lengthSqr() < 64.0)
+      return -1.0f;
+  }
   return world.getBlock(pos.relative(Direction::Down)).is(Blocks::CRIMSON_NYLIUM)
              ? 10.0f
              : 0.0f;

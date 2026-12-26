@@ -1302,7 +1302,7 @@ protected:
   bool checkExtraStartConditions(World &world, LivingEntity &body) override {
     if (!brain_)
       return false;
-    if (lastCheck_ >= 0 && world.gameTime() - lastCheck_ < 300)
+    if (world.gameTime() - lastCheck_ < 300 || world.random.nextInt(2) != 0)
       return false;
     lastCheck_ = world.gameTime();
     const auto jobPos =
@@ -1415,7 +1415,7 @@ private:
     world.addEntity(std::move(drop));
   }
 
-  std::int64_t lastCheck_ = -1;
+  std::int64_t lastCheck_ = 0;
 };
 
 class UseBonemealBehavior final : public Behavior {

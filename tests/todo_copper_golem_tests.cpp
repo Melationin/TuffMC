@@ -426,6 +426,20 @@ void testChestSortingAi() {
   golem->onGround = true;
   world.addEntity(mob);
 
+  golem->setLeashed(true);
+  for (int i = 0; i < 120; ++i)
+    world.tick();
+  CG_CHECK(!srcChest->openCount && srcChest->getItem(0).count == 20);
+  golem->setLeashed(false);
+  for (int i = 0; i < 200 && !srcChest->openCount; ++i)
+    world.tick();
+  CG_CHECK(srcChest->openCount > 0);
+  golem->setLeashed(true);
+  world.tick();
+  CG_CHECK(!srcChest->openCount && srcChest->getItem(0).count == 20);
+  CG_CHECK(golem->getItemBySlot(EquipmentSlot::MainHand).empty());
+  golem->setLeashed(false);
+
   bool observedGetting = false;
   bool observedDropping = false;
   bool observedChestOpened = false;

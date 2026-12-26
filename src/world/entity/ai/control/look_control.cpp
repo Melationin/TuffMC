@@ -1,3 +1,4 @@
+#include "rotation_math.hpp"
 #include "tuff/world/entity/ai/control/look_control.hpp"
 #include "tuff/world/entity/mob_base.hpp"
 
@@ -74,8 +75,7 @@ std::optional<float> LookControl::getXRotD() const {
   const double sd = std::sqrt(xd * xd + zd * zd);
   if (!(std::abs(yd) > 1.0e-5f) && !(std::abs(sd) > 1.0e-5f))
     return std::nullopt;
-  return static_cast<float>(
-      -(std::atan2(yd, sd) * 180.0 / std::numbers::pi));
+  return -ai_control::atan2Degrees(yd, sd);
 }
 
 std::optional<float> LookControl::getYRotD() const {
@@ -83,9 +83,7 @@ std::optional<float> LookControl::getYRotD() const {
   const double zd = wantedZ_ - mob_.position.z;
   if (!(std::abs(zd) > 1.0e-5f) && !(std::abs(xd) > 1.0e-5f))
     return std::nullopt;
-  return static_cast<float>(
-             std::atan2(zd, xd) * 180.0 / std::numbers::pi) -
-         90.0f;
+  return ai_control::atan2Degrees(zd, xd) - 90.0f;
 }
 
 } // namespace tuff

@@ -1,3 +1,4 @@
+#include "universal_anger_goal.hpp"
 #include "tuff/world/entity/mob/overworld_monsters.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/entity/mob/tamable_and_pets.hpp"
@@ -921,6 +922,8 @@ void Wolf::registerGoals() {
              false, [](const LivingEntity &target, World &) {
                return dynamic_cast<const AbstractSkeleton *>(&target) != nullptr;
              }));
+  targetSelector().addGoal(
+      8, std::make_unique<ResetUniversalAngerGoal<Wolf>>(*this, true));
 }
 
 bool Wolf::isInterested() const {

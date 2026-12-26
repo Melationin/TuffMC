@@ -176,6 +176,7 @@ public:
   PlayerTeam *getPlayerTeam(std::string_view name);
   const PlayerTeam *getPlayerTeam(std::string_view name) const;
   std::vector<const PlayerTeam *> listPlayerTeams() const;
+  bool hasTeamMembers() const noexcept { return !playersTeam_.empty(); }
   PlayerTeam *getPlayersTeam(std::string_view playerName);
   const PlayerTeam *getPlayersTeam(std::string_view playerName) const;
   bool addPlayerToTeam(std::string playerName, std::string_view teamName);

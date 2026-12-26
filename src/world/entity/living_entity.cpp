@@ -1,4 +1,5 @@
 #include "tuff/world/entity/mob/monster.hpp"
+#include "tuff/world/levelgen/value_providers.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
@@ -2667,9 +2668,9 @@ void LivingEntity::moveRelative(float amount, Vec3 input) {
   const Vec3 normalized =
       lenSqr > 1.0 ? input * (1.0 / std::sqrt(lenSqr)) : input;
   const Vec3 scaled = normalized * static_cast<double>(amount);
-  const double rad = static_cast<double>(yaw) * (kPi / 180.0);
-  const double sinYaw = std::sin(rad);
-  const double cosYaw = std::cos(rad);
+  const float rad = yaw * static_cast<float>(kPi / 180.0);
+  const double sinYaw = worldgen::worldgen_math::minecraftSin(rad);
+  const double cosYaw = worldgen::worldgen_math::minecraftCos(rad);
   deltaMovement.x += scaled.x * cosYaw - scaled.z * sinYaw;
   deltaMovement.y += scaled.y;
   deltaMovement.z += scaled.z * cosYaw + scaled.x * sinYaw;
@@ -2847,7 +2848,7 @@ void LivingEntity::travelInAir(World &world, Vec3 input) {
   } else {
     my -= getEffectiveGravity();
   }
-  deltaMovement = {moved.x * friction, my * 0.98, moved.z * friction};
+  deltaMovement = {moved.x * friction, my * 0.98f, moved.z * friction};
 }
 
 void LivingEntity::travelInFluid(World &world, Vec3 input) {

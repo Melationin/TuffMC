@@ -1,3 +1,6 @@
+#include "tuff/world/level/player_data_storage.hpp"
+#include "tuff/world/level/world_border.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/entity/mob/end_mobs.hpp"
 #include "tuff/core/shapes.hpp"
@@ -262,14 +265,23 @@ public:
       : NearestAttackableTargetGoal(
             shulker, TargetClass::Living, 10, true, false,
             [](const LivingEntity &target, World &) {
-              return target.type().category == MobCategory::Monster &&
-                     dynamic_cast<const Shulker *>(&target) == nullptr;
+              return target.type().category == MobCategory::Monster;
             }) {}
 
   bool canUse(World &world) override {
-    // TODO: 计分板队伍系统接入后，仅当 `mob.getTeam() != null` 时激活该目标。
-    (void)world;
-    return false;
+    return world.scoreboard().getPlayersTeam(
+               PlayerDataStorage::formatUuid(mob_.uuid)) &&
+           NearestAttackableTargetGoal::canUse(world);
+  }
+
+protected:
+  Aabb getTargetSearchArea(double r) const override {
+    const auto face = static_cast<const Shulker &>(mob_).getAttachFace();
+    if (face == Direction::East || face == Direction::West)
+      return mob_.boundingBox().inflate(4, r, r);
+    if (face == Direction::North || face == Direction::South)
+      return mob_.boundingBox().inflate(r, r, 4);
+    return mob_.boundingBox().inflate(r, 4, r);
   }
 };
 
@@ -296,7 +308,7 @@ void Shulker::registerGoals() {
   goalSelector().addGoal(7, std::make_unique<ShulkerPeekGoal>(*this));
   goalSelector().addGoal(8, std::make_unique<RandomLookAroundGoal>(*this));
 
-  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this));
+  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this, true));
   targetSelector().addGoal(2, std::make_unique<ShulkerNearestAttackGoal>(*this));
   targetSelector().addGoal(3, std::make_unique<ShulkerDefenseAttackGoal>(*this));
 }
@@ -480,6 +492,14 @@ void Shulker::findNewAttachment(World &world) {
   }
 }
 
+void Shulker::move(World &world, MoverType type, Vec3 movement) {
+  if (type == MoverType::ShulkerBox) {
+    teleportSomewhere(world);
+    return;
+  }
+  PathfinderMob::move(world, type, movement);
+}
+
 bool Shulker::teleportSomewhere(World &world) {
   if (isNoAi() || !isAlive())
     return false;
@@ -493,7 +513,8 @@ bool Shulker::teleportSomewhere(World &world) {
                    kMaxTeleportDistance;
     const Pos target{current.x + dx, current.y + dy, current.z + dz};
     if (target.y > world.minY() && world.isLoaded(target) &&
-        world.getBlock(target).isAir() && isWithinWorldBorder(target)) {
+        world.getBlock(target).isAir() &&
+        world.worldBorder().isWithinBounds(target)) {
       const Aabb unitBox{static_cast<double>(target.x),
                          static_cast<double>(target.y),
                          static_cast<double>(target.z),
@@ -731,7 +752,7 @@ void Endermite::registerGoals() {
   goalSelector().addGoal(7, std::make_unique<LookAtPlayerGoal>(*this, 8.0f));
   goalSelector().addGoal(8, std::make_unique<RandomLookAroundGoal>(*this));
 
-  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this));
+  targetSelector().addGoal(1, std::make_unique<HurtByTargetGoal>(*this, true));
   targetSelector().addGoal(
       2, std::make_unique<NearestAttackableTargetGoal>(
              *this, NearestAttackableTargetGoal::TargetClass::Player, true));

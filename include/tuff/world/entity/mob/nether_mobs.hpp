@@ -177,6 +177,9 @@ public:
   bool cannotBeHunted() const noexcept { return cannotBeHunted_; }
   void setCannotBeHunted(bool value) noexcept { cannotBeHunted_ = value; }
   bool canBeHunted() const noexcept { return !isBaby() && !cannotBeHunted_; }
+  bool canFallInLove() const noexcept override {
+    return pacifiedTicks_ == 0 && Animal::canFallInLove();
+  }
   int getAttackAnimationRemainingTicks() const noexcept {
     return attackAnimationRemainingTicks_;
   }

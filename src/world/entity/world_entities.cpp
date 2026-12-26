@@ -1,3 +1,4 @@
+#include "block_clip.hpp"
 #include "tuff/world/entity/vehicles.hpp"
 #include "tuff/world/entity/item/primed_tnt.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
@@ -1835,8 +1836,10 @@ std::optional<Vec3> World::findFreePosition(const Entity *source,
   }
   return best;
 }
-BlockHitResult World::clipBlock(Vec3 from, Vec3 to, bool fluidsOnly) {
-  auto &diag = diagnostics();
+template <bool Outline, bool AnyFluid = false>
+static BlockHitResult clipBlocks(World &world, Vec3 from, Vec3 to,
+                                 bool fluidsOnly) {
+  auto &diag = world.diagnostics();
   ++diag.clipCalls;
   const double rawX = to.x - from.x;
   const double rawY = to.y - from.y;
@@ -1851,23 +1854,30 @@ BlockHitResult World::clipBlock(Vec3 from, Vec3 to, bool fluidsOnly) {
   const auto hits = [&](int x, int y, int z) -> std::optional<BlockHitResult> {
     ++diag.clipCells;
     const Pos p{x, y, z};
-    const BlockState state = getBlock(p);
-    if (fluidsOnly) {
+    const BlockState state = world.getBlock(p);
+    if (fluidsOnly || AnyFluid) {
       const FluidState fs = resolveEntityFluidState(state);
-      if (!fs.isEmpty() && fs.isSource()) {
-        const float h = static_cast<float>(tuff::fluidHeight(*this, p, fs));
+      if (!fs.isEmpty() && (AnyFluid || fs.isSource())) {
+        const float h = static_cast<float>(tuff::fluidHeight(world, p, fs));
         if (auto info =
                 clipSegmentBox(from, to, x, y, z, x + 1.0, y + h, z + 1.0)) {
           return BlockHitResult{true, p, info->face, info->location,
                                 info->t == 0.0};
         }
       }
-      return std::nullopt;
+      if (fluidsOnly)
+        return std::nullopt;
     }
     if (state.isAir())
       return std::nullopt;
     VoxelShape moving;
-    const VoxelShape &shape = shapeAt(*this, p, state, moving);
+    const VoxelShape &shape = [&]() -> const VoxelShape & {
+      if constexpr (Outline) {
+        moving = outlineShape(state);
+        return moving;
+      }
+      return shapeAt(world, p, state, moving);
+    }();
     std::optional<BoxHitInfo> best;
     for (const auto &b : shape) {
       if (auto info = clipSegmentBox(from, to, b.x0 / 16.0 + x, b.y0 / 16.0 + y,
@@ -1927,6 +1937,22 @@ BlockHitResult World::clipBlock(Vec3 from, Vec3 to, bool fluidsOnly) {
       return *r;
   }
   return {};
+}
+
+BlockHitResult World::clipBlock(Vec3 from, Vec3 to, bool fluidsOnly) {
+  return clipBlocks<false>(*this, from, to, fluidsOnly);
+}
+
+bool clearFlightSegment(World &world, Vec3 from, Vec3 to) {
+  return !clipBlocks<false, true>(world, from, to, false).hit;
+}
+
+BlockHitResult clipBlockOutline(World &world, Vec3 from, Vec3 to) {
+  auto result = clipBlocks<true>(world, from, to, false);
+  // BlockGetter.clip reports the endpoint cell even for a miss.
+  if (!result.hit)
+    result.pos = {floorToInt(to.x), floorToInt(to.y), floorToInt(to.z)};
+  return result;
 }
 
 bool World::clip(Vec3 from, Vec3 to) { return clipBlock(from, to, false).hit; }

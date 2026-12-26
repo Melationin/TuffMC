@@ -1589,8 +1589,8 @@ void PiglinSpecificSensor::doTick(World &world, LivingEntity &body) {
   const auto *piglinBody = dynamic_cast<const Piglin *>(&body);
   std::shared_ptr<Entity> bestItem;
   if (piglinBody) {
-    const Aabb itemBox = body.boundingBox().inflate(8.0);
-    double bestItemDistSqr = 64.0 + 1.0e-6;
+    const Aabb itemBox = body.boundingBox().inflate(32.0, 16.0, 32.0);
+    double bestItemDistSqr = 32.0 * 32.0;
     for (Entity *e : world.entitiesIn(itemBox)) {
       if (!e || e->isRemoved() || !e->isItemEntity())
         continue;
@@ -1598,9 +1598,9 @@ void PiglinSpecificSensor::doTick(World &world, LivingEntity &body) {
       if (itemEnt->item.empty())
         continue;
       const double dSqr = body.distanceToSqr(*itemEnt);
-      if (dSqr > 64.0 || dSqr >= bestItemDistSqr)
+      if (dSqr >= bestItemDistSqr)
         continue;
-      if (!PiglinAi::wantsToPickup(*piglinBody, itemEnt->item))
+      if (!piglinBody->wantsToPickUp(world, itemEnt->item))
         continue;
       if (!body.hasLineOfSight(world, *itemEnt))
         continue;

@@ -1,4 +1,7 @@
+#include "team_check.hpp"
 #include "world/entity/internal.hpp"
+#include "tuff/world/level/player_data_storage.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 #include "tuff/simulation/entity_base_tick.hpp"
 #include "tuff/simulation/entity_motion.hpp"
 #include "tuff/simulation/entity_tracking.hpp"
@@ -21,6 +24,24 @@
 namespace tuff {
 
 Entity::~Entity() = default;
+
+bool Entity::considersEntityAsAlly(const Entity &other) const {
+  return lastWorld_ && sameScoreboardTeam(*lastWorld_, *this, other);
+}
+
+bool sameScoreboardTeam(const World &world, const Entity &a, const Entity &b) {
+  if (!world.scoreboard().hasTeamMembers())
+    return false;
+  const auto member = [](const Entity &entity) {
+    if (const auto *player = dynamic_cast<const ServerPlayer *>(&entity))
+      return player->username;
+    return PlayerDataStorage::formatUuid(entity.uuid);
+  };
+  const auto &board = world.scoreboard();
+  const auto *team = board.getPlayersTeam(member(a));
+  return team && team == board.getPlayersTeam(member(b));
+}
+
 namespace {
 
 #include "../loot/requires_correct_tool.inc"

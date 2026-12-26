@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include "world/entity/ai/control/rotation_math.hpp"
 #include <cmath>
 #include <memory>
 #include <numbers>
@@ -392,9 +393,7 @@ public:
       const double xd = delta.x / length;
       const double yd = delta.y / length;
       const double zd = delta.z / length;
-      const float yRotD =
-          static_cast<float>(std::atan2(delta.z, delta.x) * 180.0 / kPi) -
-          90.0f;
+      const float yRotD = ai_control::atan2Degrees(delta.z, delta.x) - 90.0f;
       guardian_.yaw = rotlerp(guardian_.yaw, yRotD, 90.0f);
       guardian_.yBodyRot = guardian_.yaw;
       const float targetSpeed = static_cast<float>(
@@ -407,10 +406,9 @@ public:
           std::sin(static_cast<double>(guardian_.tickCount + guardian_.id) *
                    0.5) *
           0.05;
-      const double cosY = std::cos(static_cast<double>(guardian_.yaw) *
-                                   (kPi / 180.0));
-      const double sinY = std::sin(static_cast<double>(guardian_.yaw) *
-                                   (kPi / 180.0));
+      const float heading = guardian_.yaw * static_cast<float>(kPi / 180.0);
+      const double cosY = std::cos(static_cast<double>(heading));
+      const double sinY = std::sin(static_cast<double>(heading));
       const double yPush =
           std::sin(static_cast<double>(guardian_.tickCount + guardian_.id) *
                    0.75) *
@@ -1451,10 +1449,11 @@ void Guardian::aiStep(World &world) {
       setAirSupply(300);
     } else if (onGround) {
       addDeltaMovement(
-          {static_cast<double>((world.random.nextFloat() * 2.0f - 1.0f) * 0.4f),
+          {static_cast<double>((getRandom().nextFloat() * 2.0f - 1.0f) * 0.4f),
            0.5,
-           static_cast<double>((world.random.nextFloat() * 2.0f - 1.0f) * 0.4f)});
-      yaw = world.random.nextFloat() * 360.0f;
+           static_cast<double>((getRandom().nextFloat() * 2.0f - 1.0f) *
+                               0.4f)});
+      yaw = getRandom().nextFloat() * 360.0f;
       onGround = false;
     }
     if (hasActiveAttackTarget()) {

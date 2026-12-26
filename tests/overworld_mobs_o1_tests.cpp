@@ -1,3 +1,4 @@
+#include "tuff/world/entity/ai/goal/common_goals.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/chunk/paletted_container.hpp"
@@ -696,6 +697,10 @@ void testEndermanStarePumpkinWaterProjectileAndCarryNbt() {
     taker->onGround = true;
     taker->setPersistenceRequired();
     takeWorld.addEntity(takerMob);
+    // Keep the candidate ring in range while testing the actual take goal.
+    taker->goalSelector().removeAllGoals([](Goal &goal) {
+      return dynamic_cast<RandomStrollGoal *>(&goal) != nullptr;
+    });
     bool tookBlock = false;
     for (int i = 0; i < 160; ++i) {
       takeWorld.tick();

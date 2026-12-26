@@ -1,3 +1,4 @@
+#include "universal_anger_goal.hpp"
 #include "tuff/world/entity/mob/monster.hpp"
 #include "tuff/world/entity/mob/overworld_monsters.hpp"
 #include "tuff/world/entity/mob/slime.hpp"
@@ -122,6 +123,8 @@ void IronGolem::registerGoals() {
              false, [](const LivingEntity &target, World &) {
                return isGolemEnemy(target);
              }));
+  targetSelector().addGoal(
+      4, std::make_unique<ResetUniversalAngerGoal<IronGolem>>(*this, false));
 }
 
 bool IronGolem::isPlayerCreated() const {
@@ -1122,7 +1125,7 @@ void CopperGolem::tickTransportBehavior(World &world) {
   const std::int64_t gameTime = world.gameTime();
   pruneExpiredTransportMemories(gameTime);
 
-  if (isPanicking()) {
+  if (isPanicking() || isLeashed()) {
     stopTransportTarget(world, false);
     return;
   }

@@ -1,4 +1,7 @@
+#include "world/entity/team_check.hpp"
 #include "tuff/world/entity/mob/pathfinder_mob.hpp"
+#include "tuff/world/entity/mob/monster.hpp"
+#include "tuff/world/entity/mob/illagers.hpp"
 #include "tuff/world/entity/mob/tamable_and_pets.hpp"
 #include "tuff/world/entity/ai/goal/target_goals.hpp"
 #include "tuff/world/entity/mob_base.hpp"
@@ -69,7 +72,8 @@ bool TargetGoal::canContinueToUse(World &world) {
   if (!target) {
     return false;
   }
-  if (!mob_.canAttack(world, *target)) {
+  if (!mob_.canAttack(world, *target) ||
+      sameScoreboardTeam(world, mob_, *target)) {
     return false;
   }
 
@@ -150,8 +154,8 @@ bool TargetGoal::canReach(World &world, const LivingEntity &target) {
 // HurtByTargetGoal
 // ===========================================================================
 
-HurtByTargetGoal::HurtByTargetGoal(PathfinderMob &mob)
-    : TargetGoal(mob, true) {
+HurtByTargetGoal::HurtByTargetGoal(PathfinderMob &mob, bool alertOthers)
+    : TargetGoal(mob, true), alertOthers_(alertOthers) {
   setFlags(Goal::Flag::Target);
 }
 
@@ -165,6 +169,13 @@ bool HurtByTargetGoal::canUse(World &world) {
       world.rules.universalAnger) {
     return false;
   }
+  if ((dynamic_cast<Raider *>(&mob_) || mob_.typeName() == "minecraft:vex") &&
+      dynamic_cast<Raider *>(lastHurt.get()))
+    return false;
+  if ((mob_.typeName() == "minecraft:drowned" ||
+       mob_.typeName() == "minecraft:shulker") &&
+      mob_.typeName() == lastHurt->typeName())
+    return false;
   const TargetingConditions hurtByTargeting =
       TargetingConditions::forCombat()
           .ignoreLineOfSight()
@@ -178,6 +189,28 @@ void HurtByTargetGoal::start(World &world) {
   targetMob_ = mob_.getTarget();
   timestamp_ = mob_.lastHurtByMobTimestamp();
   unseenMemoryTicks_ = 300;
+  if (alertOthers_ && attacker) {
+    const Vec3 p = mob_.position;
+    const double range = getFollowDistance();
+    const auto box = Aabb{p.x, p.y, p.z, p.x + 1, p.y + 1, p.z + 1}.inflate(
+        range, 10, range);
+    for (auto *entity : world.entitiesIn(box)) {
+      auto *other = dynamic_cast<Mob *>(entity);
+      if (!other || other == &mob_ || !other->isAlive() || other->isSpectator())
+        continue;
+      // Zombie.class includes variants, but excludes ZombifiedPiglin from
+      // alerts.
+      if (mob_.typeName() == "minecraft:zombie") {
+        if (!dynamic_cast<Zombie *>(other) ||
+            other->typeName() == "minecraft:zombified_piglin")
+          continue;
+      } else if (mob_.typeName() != other->typeName()) {
+        continue;
+      }
+      if (!other->getTarget() && !other->isAlliedTo(*attacker))
+        other->setTarget(attacker);
+    }
+  }
   TargetGoal::start(world);
 }
 

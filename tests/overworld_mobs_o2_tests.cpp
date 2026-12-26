@@ -2,6 +2,7 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/chunk/paletted_container.hpp"
 #include "tuff/world/entity/ai/goal/combat_goals.hpp"
+#include "tuff/world/entity/ai/goal/common_goals.hpp"
 #include "tuff/world/entity/ai/goal/target_goals.hpp"
 #include "tuff/world/entity/ai/navigation/water_bound_path_navigation.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
@@ -438,6 +439,43 @@ void testGuardianBeamThornsAndNavigation() {
     O2_CHECK(g->health() == hp && g->airSupply() == 300);
   }
 
+  // Reproduce the Java flow fixture without equating zero speed with idle.
+  {
+    World world;
+    world.rules.randomTickSpeed = 0;
+    world.setDayTime(18000);
+    fillFloor(world, Blocks::STONE.defaultState(), 0, 74, 63, 0, 39);
+    fillBox(world, Blocks::STONE.defaultState(), 5, 18, 64, 66, 17, 23);
+    fillBox(world, Blocks::AIR.defaultState(), 6, 17, 64, 66, 18, 22);
+    fillBox(world, Blocks::WATER.defaultState(), 6, 6, 64, 64, 18, 22);
+    for (int i = 0; i < 61; ++i)
+      world.tick();
+    enableAndSyncLight(world);
+    auto g = std::dynamic_pointer_cast<Guardian>(
+        createMob(world, "minecraft:guardian"));
+    g->setPos({8.5, 64, 20.5});
+    g->setPersistenceRequired();
+    g->attributes().setBaseValue(AttributeId::MovementSpeed, 0);
+    world.addEntityWithId(g, 1);
+    g->ensureAiInitialized();
+    g->goalSelector().clear(world);
+    O2_CHECK(std::abs(g->getWalkTargetValue(world, {15, 64, 21}) -
+                      0.41666666f) < 1.e-7f);
+    O2_CHECK(g->getWalkTargetValue(world, {10, 60, 25}) == 0.5f);
+    RandomStrollGoal stroll(*g, 1.0);
+    Random untouched = world.random;
+    stroll.trigger();
+    (void)stroll.canUse(world);
+    O2_CHECK(world.random.nextInt() == untouched.nextInt());
+    for (int gt = 1; gt <= 32; ++gt) {
+      if (gt == 27)
+        O2_CHECK(g->navigation().moveTo(world, 10.5, 60, 25.5, 1.0));
+      world.tick();
+    }
+    O2_CHECK(std::abs(g->position.x - 12.233418342573797) < 1.e-9);
+    O2_CHECK(std::abs(g->position.z - 20.675985975955584) < 1.e-9);
+  }
+
   // Part A: WaterBoundPathNavigation + Thorns when !isMoving() vs moving/magic.
   {
     World world;
@@ -756,7 +794,9 @@ void testWitchAndThrownPotion() {
             speedAttr->hasModifier(Witch::kSpeedModifierDrinkingId)) {
           hadSpeedPenalty = true;
         }
-      } else if (startedDrinking) {
+      } else if (startedDrinking &&
+                 witch->hasEffect(MobEffectId::FireResistance)) {
+        // Fire damage may cause an earlier healing drink.
         finishedDrinking = true;
         break;
       }
