@@ -577,6 +577,26 @@ void testRabbitHoppingBreedingAvoidanceAndNbt() {
 }
 
 void testIronGolemCombatTargetingRepairImmunityAndNbt() {
+  for (auto type : {"minecraft:slime", "minecraft:magma_cube",
+                    "minecraft:creeper"}) {
+    World arena;
+    arena.setSeed(3030);
+    fillFloor(arena, Blocks::STONE.defaultState(), -8, 12, 63, -8, 8);
+    auto guard = createMob(arena, "minecraft:iron_golem");
+    auto target = createMob(arena, type);
+    target->setNoAi(true);
+    target->setPersistenceRequired();
+    target->setPos({4.5, 64.0, 0.5});
+    guard->setPos({0.5, 64.0, 0.5});
+    guard->attributes().setBaseValue(AttributeId::MovementSpeed, 0.0);
+    arena.addEntity(guard);
+    arena.addEntity(target);
+    for (int i = 0; i < 200 && !guard->getTarget(); ++i)
+      arena.tick();
+    O3_CHECK((guard->getTarget() == target) ==
+             (target->typeName() != "minecraft:creeper"));
+  }
+
   World world;
   world.setSeed(3030);
   fillFloor(world, Blocks::STONE.defaultState(), -16, 16, 63, -16, 16);

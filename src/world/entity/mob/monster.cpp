@@ -15,6 +15,7 @@
 #include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/level/player_data_storage.hpp"
+#include "tuff/world/level/spawning/spawn_placement.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "zombie_turtle_egg_goal.hpp"
@@ -200,6 +201,10 @@ bool Monster::isInvulnerableToDamage(const DamageSource &source) const {
 
 void Monster::registerGoals() {
   goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
+  registerCommonMonsterGoals();
+}
+
+void Monster::registerCommonMonsterGoals() {
   goalSelector().addGoal(2, std::make_unique<MeleeAttackGoal>(*this, 1.0, false));
   goalSelector().addGoal(
       7, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));
@@ -211,14 +216,33 @@ void Monster::registerGoals() {
              *this, NearestAttackableTargetGoal::TargetClass::Player, true));
 }
 
+namespace {
+
+void rollReinforcementChance(Mob &mob, float specialMultiplier) {
+  auto &chance = mob.attributes().ensure(AttributeId::SpawnReinforcements);
+  auto &rng = mob.getRandom();
+  chance.setBaseValue(mob.typeName() == "minecraft:zombified_piglin"
+                          ? 0.0
+                          : rng.nextDouble() * 0.1f);
+  if (rng.nextFloat() < specialMultiplier * 0.05f) {
+    chance.addOrReplacePermanentModifier({"minecraft:leader_zombie_bonus",
+                                          rng.nextDouble() * 0.25 + 0.5,
+                                          AttributeOp::AddValue});
+  }
+}
+
+} // namespace
+
 Zombie::Zombie(std::string_view typeId) : Monster(typeId) {
+  attributes_.ensure(AttributeId::SpawnReinforcements);
   entityData_.define(kDataBabyId, EntityDataSerializer::Boolean, false);
   entityData_.define(kDataDrownedConversionId, EntityDataSerializer::Boolean,
                      false);
 }
 
 void Zombie::registerGoals() {
-  Monster::registerGoals();
+  // Zombie.registerGoals does not enable floating, including in deep water.
+  registerCommonMonsterGoals();
   goalSelector().addGoal(4, std::make_unique<ZombieAttackTurtleEggGoal>(*this));
   // 对齐 26.1 `Zombie.addBehaviourGoals()`（`Zombie.java:125-127`）：
   // 主动攻击村民/流浪商人（mustSee=false）、铁傀儡（mustSee=true）与陆地幼体海龟。
@@ -289,6 +313,7 @@ SpawnGroupData Zombie::finalizeSpawn(Random &random, float specialMultiplier,
     (void)(random.nextFloat() < specialMultiplier * 0.1f);
     // TODO(S-5): Zombie.populateDefaultEquipmentSlots / Enchantments
   }
+  rollReinforcementChance(*this, specialMultiplier);
   return groupData;
 }
 
@@ -363,9 +388,11 @@ void Zombie::tick(World &world) {
   if (isAlive() && !isNoAi() && convertsInWater()) {
     if (drownedConversionTime_ == 0) {
       const bool husk = typeName() == "minecraft:husk";
-      if (mob_conversion::replace(world, *this,
-                                  husk ? "minecraft:zombie" : "minecraft:drowned",
-                                  true)) {
+      if (auto converted = mob_conversion::replace(
+              world, *this, husk ? "minecraft:zombie" : "minecraft:drowned",
+              true)) {
+        const auto difficulty = world.currentDifficultyAt(blockPosition());
+        rollReinforcementChance(*converted, difficulty.getSpecialMultiplier());
         if (!isSilent())
           world.levelEvent(husk ? 1041 : 1040, blockPosition());
         return;
@@ -380,6 +407,70 @@ void Zombie::tick(World &world) {
     }
   }
   Monster::tick(world);
+}
+
+bool Zombie::hurtServer(World &world, const DamageSource &source, float amount) {
+  if (!Monster::hurtServer(world, source, amount))
+    return false;
+
+  // Zombie.hurtServer calls new reinforcements independently of HurtByTargetGoal.
+  auto target = getTarget();
+  if (!target && source.causingEntity) {
+    target = std::dynamic_pointer_cast<LivingEntity>(
+        source.causingEntity->weak_from_this().lock());
+  }
+  auto &rng = getRandom();
+  if (!target || world.difficulty != Difficulty::Hard ||
+      rng.nextFloat() >= attributeValue(AttributeId::SpawnReinforcements) ||
+      !world.rules.spawnMobs || !world.rules.spawnMonsters)
+    return true;
+
+  auto ally = createMob(world, typeName());
+  if (!ally)
+    return true;
+  constexpr auto reason = EntitySpawnReason::Reinforcement;
+  const Pos origin = blockPosition();
+  const auto offset = [&rng]() {
+    const int distance = 7 + rng.nextInt(34);
+    return distance * (rng.nextInt(3) - 1);
+  };
+  for (int attempt = 0; attempt < 50; ++attempt) {
+    const Pos pos{origin.x + offset(), origin.y + offset(), origin.z + offset()};
+    if (!isSpawnPositionOk(world, pos, type()) ||
+        !SpawnPlacements::instance().checkSpawnRules(type(), world, reason, pos))
+      continue;
+
+    // Vanilla uses the integer coordinates, not the centre of the block.
+    ally->setPos(pos.x, pos.y, pos.z);
+    bool nearby = false;
+    world.forEachNonSpectatorPlayerInRadius(
+        ally->position, 7.0, [&](Entity &player) {
+          if (player.isAlive() && player.distanceToSqr(ally->position) < 49.0)
+            nearby = true;
+        });
+    const Aabb box = ally->boundingBox();
+    if (nearby || !ally->isSpawnUnobstructed(world) ||
+        !world.noCollision(ally.get(), box) ||
+        (typeName() != "minecraft:drowned" && world.containsAnyLiquid(box)))
+      continue;
+
+    ally->setTarget(target);
+    ally->finalizeSpawn(world, SpawnGroupData{}, reason);
+    if (!world.addEntity(ally))
+      break;
+
+    auto &caller = attributes_.ensure(AttributeId::SpawnReinforcements);
+    constexpr auto chargeId = "minecraft:reinforcement_caller_charge";
+    const auto previous = caller.getModifier(chargeId);
+    caller.addOrReplacePermanentModifier(
+        {chargeId, (previous ? previous->amount : 0.0) - 0.05,
+         AttributeOp::AddValue});
+    ally->attributes().ensure(AttributeId::SpawnReinforcements)
+        .addPermanentModifier({"minecraft:reinforcement_callee_charge", -0.05f,
+                               AttributeOp::AddValue});
+    break;
+  }
+  return true;
 }
 
 bool Zombie::isSunSensitive() const {
@@ -1046,16 +1137,45 @@ void Drowned::performRangedAttack(World &world, LivingEntity &target, float) {
                   1.0f / (world.random.nextFloat() * 0.4f + 0.8f));
 }
 
-SpawnGroupData Drowned::finalizeSpawn(World &world, SpawnGroupData groupData,
+SpawnGroupData Drowned::finalizeSpawn(Random &random, float specialMultiplier,
+                                      SpawnGroupData groupData,
                                       EntitySpawnReason reason) {
-  SpawnGroupData result = Zombie::finalizeSpawn(world, groupData, reason);
-  if (getItemBySlot(EquipmentSlot::MainHand).empty() &&
-      world.random.nextFloat() > 0.9f) {
-    const int roll = world.random.nextInt(16);
+  auto result = Zombie::finalizeSpawn(random, specialMultiplier, groupData, reason);
+  if (reason != EntitySpawnReason::Conversion &&
+      getItemBySlot(EquipmentSlot::MainHand).empty() &&
+      random.nextFloat() > 0.9) {
+    const int roll = random.nextInt(16);
     if (roll < 10) {
       setItemSlot(EquipmentSlot::MainHand, ItemStack(Items::TRIDENT, 1));
     } else {
       setItemSlot(EquipmentSlot::MainHand, ItemStack(Items::FISHING_ROD, 1));
+    }
+  }
+  if (getItemBySlot(EquipmentSlot::OffHand).empty() &&
+      random.nextFloat() < 0.03f) {
+    setItemSlot(EquipmentSlot::OffHand, ItemStack(Items::NAUTILUS_SHELL, 1));
+    setGuaranteedDrop(EquipmentSlot::OffHand);
+  }
+  return result;
+}
+
+SpawnGroupData Drowned::finalizeSpawn(World &world, SpawnGroupData groupData,
+                                      EntitySpawnReason reason) {
+  // Mob's World overload dispatches the Random overload above for equipment.
+  auto result = Zombie::finalizeSpawn(world, groupData, reason);
+  if ((reason == EntitySpawnReason::Natural ||
+       reason == EntitySpawnReason::Structure) &&
+      getItemBySlot(EquipmentSlot::MainHand).is(Items::TRIDENT) &&
+      world.random.nextFloat() < 0.5f && !isBaby() &&
+      !world.hasTag(world.getBiome(blockPosition()),
+                    BiomeTag::MoreFrequentDrownedSpawns)) {
+    if (auto mount = createMob(world, "minecraft:zombie_nautilus")) {
+      if (reason == EntitySpawnReason::Structure)
+        mount->setPersistenceRequired();
+      snapToMob(*mount, position.x, position.y, position.z, yaw);
+      mount->finalizeSpawn(world, SpawnGroupData{}, reason);
+      startRiding(*mount, false, false);
+      world.addEntity(mount);
     }
   }
   return result;

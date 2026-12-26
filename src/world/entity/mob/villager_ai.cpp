@@ -6,6 +6,7 @@
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <algorithm>
@@ -136,18 +137,6 @@ bool isMatureCrop(const BlockState &state) {
 bool isCropBlock(const Block &b) {
   return &b == &Blocks::WHEAT || &b == &Blocks::CARROTS ||
          &b == &Blocks::POTATOES || &b == &Blocks::BEETROOTS;
-}
-
-std::string harvestedCropItemId(const Block &b) {
-  if (&b == &Blocks::WHEAT)
-    return "minecraft:wheat";
-  if (&b == &Blocks::CARROTS)
-    return "minecraft:carrot";
-  if (&b == &Blocks::POTATOES)
-    return "minecraft:potato";
-  if (&b == &Blocks::BEETROOTS)
-    return "minecraft:beetroot";
-  return {};
 }
 
 std::optional<BlockState> cropBlockForSeed(std::string_view itemId) {
@@ -380,6 +369,12 @@ protected:
 
   bool canStillUse(World &, LivingEntity &, std::int64_t) override {
     return brain_ && brain_->hasMemoryValue(MemoryModuleType::LookTarget);
+  }
+
+  // WorkAtPoi writes a block look target. Keeping it after timeout
+  // permanently blocks both HarvestFarmland and UseBonemeal.
+  void stop(World &, LivingEntity &, std::int64_t) override {
+    brain_->eraseMemory(MemoryModuleType::LookTarget);
   }
 
   void tick(World &, LivingEntity &body, std::int64_t) override {
@@ -1364,48 +1359,52 @@ private:
       }
     }
 
-    // 2. Compost excess seeds
-    int level =
-        static_cast<int>(propertyValue(state, PropertyKind::Level, 0));
-    if (level == 8) {
-      state = state.with(PropertyKind::Level, std::uint8_t{0});
+    // WorkAtComposter.extractProduce drops the item before emptying the block.
+    int level = propertyValue(state, PropertyKind::Level, 0);
+    auto setLevel = [&](int value) {
+      level = value;
+      state = state.with(PropertyKind::Level, static_cast<std::uint8_t>(value));
       world.setBlock(composterPos, state, 3);
-      ItemStack bonemealLeftover =
-          villager.addToInventory(itemStack("minecraft:bone_meal", 1));
-      if (!bonemealLeftover.empty()) {
-        dropStackAt(world,
-                    {composterPos.x + 0.5, composterPos.y + 1.01,
-                     composterPos.z + 0.5},
-                    bonemealLeftover);
-      }
-      level = 0;
+      world.gameEvent(GameEventId::BlockChange, composterPos,
+                      GameEventContext::of(&villager, state));
+    };
+    if (level == 8) {
+      auto offset = [&]() { return (world.random.nextFloat() - 0.5f) * 0.7f; };
+      dropStackAt(world,
+                  {composterPos.x + 0.5 + offset(), composterPos.y + 1.01,
+                   composterPos.z + 0.5 + offset()},
+                  itemStack("minecraft:bone_meal", 1));
+      setLevel(0);
+      world.playSound("minecraft:block.composter.empty", SoundSource::Blocks,
+                      composterPos);
     }
 
-    int totalUsed = 0;
-    constexpr std::array<std::string_view, 2> kCompostables{
-        "minecraft:wheat_seeds", "minecraft:beetroot_seeds"};
-    for (std::string_view seedId : kCompostables) {
-      if (totalUsed >= 20 || level >= 7)
-        break;
-      const int count = villager.countItemInInventory(seedId);
-      const int toUse = std::min(count - 10, 20 - totalUsed);
-      if (toUse <= 0)
+    const int initialLevel = level;
+    int budget = 20;
+    std::array<int, 2> seen{};
+    auto &inventory = villager.mutableInventory();
+    for (auto it = inventory.rbegin();
+         it != inventory.rend() && budget > 0 && level < 7; ++it) {
+      auto &slot = *it;
+      if (slot.empty() || (slot.id() != "minecraft:wheat_seeds" &&
+                           slot.id() != "minecraft:beetroot_seeds"))
         continue;
-      villager.removeItemTypeFromInventory(seedId, toUse);
-      totalUsed += toUse;
-      const float chance = itemStack(std::string(seedId), 1).compostChance();
-      for (int i = 0; i < toUse && level < 7; ++i) {
-        if (level == 0 || world.random.nextFloat() < chance) {
-          ++level;
-          state = state.with(PropertyKind::Level,
-                             static_cast<std::uint8_t>(level));
-          world.setBlock(composterPos, state, 3);
-          if (level == 7) {
+      int &count = seen[slot.id() == "minecraft:wheat_seeds" ? 0 : 1];
+      count += slot.count;
+      const int attempts = std::min({count - 10, budget, int(slot.count)});
+      const float chance = slot.compostChance();
+      for (int i = 0; i < attempts && level < 7; ++i) {
+        if ((level == 0 && chance > 0.0f) || world.random.nextDouble() < chance) {
+          setLevel(level + 1);
+          if (level == 7)
             world.scheduleTick(composterPos, Blocks::COMPOSTER, 20);
-          }
         }
+        --budget;
+        if (--slot.count == 0)
+          slot = {};
       }
     }
+    world.levelEvent(1500, composterPos, level != initialLevel ? 1 : 0);
   }
 
   static void dropStackAt(World &world, const Vec3 &pos, const ItemStack &stack) {
@@ -1417,6 +1416,88 @@ private:
   }
 
   std::int64_t lastCheck_ = -1;
+};
+
+class UseBonemealBehavior final : public Behavior {
+public:
+  UseBonemealBehavior()
+      : Behavior({{MemoryModuleType::LookTarget, MemoryStatus::ValueAbsent},
+                  {MemoryModuleType::WalkTarget, MemoryStatus::ValueAbsent}}) {}
+
+protected:
+  bool checkExtraStartConditions(World &world, LivingEntity &body) override {
+    auto *farmer = dynamic_cast<Villager *>(&body);
+    if (!farmer || body.tickCount % 10 != 0 ||
+        (lastSession_ && body.tickCount < lastSession_ + 160) ||
+        farmer->countItemInInventory("minecraft:bone_meal") == 0)
+      return false;
+    pickCrop(world, body);
+    return crop_.has_value();
+  }
+
+  bool canStillUse(World &, LivingEntity &, std::int64_t) override {
+    return worked_ < 80 && crop_.has_value();
+  }
+
+  void start(World &, LivingEntity &body, std::int64_t now) override {
+    targetCrop();
+    body.setItemSlot(EquipmentSlot::MainHand, itemStack("minecraft:bone_meal", 1));
+    nextCycle_ = now;
+    worked_ = 0;
+  }
+
+  void stop(World &, LivingEntity &body, std::int64_t) override {
+    body.setItemSlot(EquipmentSlot::MainHand, {});
+    lastSession_ = body.tickCount;
+  }
+
+  void tick(World &world, LivingEntity &body, std::int64_t now) override {
+    if (!crop_ || now < nextCycle_ ||
+        !closerToCenterThan(*crop_, body.position, 1.0))
+      return;
+    ++worked_;
+    auto &farmer = static_cast<Villager &>(body);
+    const auto state = world.getBlock(*crop_);
+    const auto &block = state.block();
+    if (!farmer.countItemInInventory("minecraft:bone_meal") ||
+        !block.isValidBonemealTarget(world, *crop_, state))
+      return;
+    if (block.isBonemealSuccess(world, world.random, *crop_, state))
+      block.performBonemeal(world, *crop_, state);
+    farmer.removeItemTypeFromInventory("minecraft:bone_meal", 1);
+    world.levelEvent(1505, *crop_, 15);
+    pickCrop(world, body);
+    targetCrop();
+    nextCycle_ = now + 40;
+  }
+
+private:
+  void pickCrop(World &world, const LivingEntity &body) {
+    crop_.reset();
+    int count = 0;
+    const Pos base = body.blockPosition();
+    for (int x = -1; x <= 1; ++x)
+      for (int y = -1; y <= 1; ++y)
+        for (int z = -1; z <= 1; ++z) {
+          const Pos p{base.x + x, base.y + y, base.z + z};
+          const auto state = world.getBlock(p);
+          if (isCropBlock(state.block()) && !isMatureCrop(state) &&
+              world.random.nextInt(++count) == 0)
+            crop_ = p;
+        }
+  }
+
+  void targetCrop() {
+    if (crop_) {
+      brain_->setMemory(MemoryModuleType::LookTarget, *crop_);
+      brain_->setMemory(MemoryModuleType::WalkTarget, *crop_);
+    }
+  }
+
+  std::optional<Pos> crop_;
+  std::int64_t nextCycle_ = 0;
+  std::int64_t lastSession_ = 0;
+  int worked_ = 0;
 };
 
 class HarvestFarmlandBehavior final : public Behavior {
@@ -1477,27 +1558,17 @@ protected:
         BlockState state = world.getBlock(p);
         const BlockState below = world.getBlock(p.relative(Direction::Down));
         if (isMatureCrop(state)) {
-          const std::string harvested = harvestedCropItemId(state.block());
+          world.levelEventBlockState(2001, p, state);
+          BlockLootOptions options;
+          options.breaker = villager;
+          world.dropBlockLoot(p, state, options);
           world.setBlock(p, Blocks::AIR.defaultState(), 3);
-          if (!harvested.empty()) {
-            const ItemStack leftover =
-                villager->addToInventory(itemStack(harvested, 1));
-            if (!leftover.empty()) {
-              throwItemTowards(world, *villager, leftover,
-                               {p.x + 0.5, static_cast<double>(p.y), p.z + 0.5});
-            }
-          }
-          if (&state.block() == &Blocks::WHEAT) {
-            const ItemStack seedsLeftover =
-                villager->addToInventory(itemStack("minecraft:wheat_seeds", 1));
-            if (!seedsLeftover.empty()) {
-              throwItemTowards(world, *villager, seedsLeftover,
-                               {p.x + 0.5, static_cast<double>(p.y), p.z + 0.5});
-            }
-          }
-          state = world.getBlock(p);
+          world.gameEvent(GameEventId::BlockDestroy, p,
+                          GameEventContext::of(villager, state));
         }
 
+        // HarvestFarmland tests the original snapshot for both planting
+        // and retargeting. A harvested crop is not replanted this tick.
         if (state.isAir() && below.is(Blocks::FARMLAND) &&
             villager->hasFarmSeeds()) {
           for (ItemStack &slot : villager->mutableInventory()) {
@@ -1505,6 +1576,10 @@ protected:
               continue;
             if (const auto planted = cropBlockForSeed(slot.id())) {
               world.setBlock(p, *planted, 3);
+              world.gameEvent(GameEventId::BlockPlace, p,
+                              GameEventContext::of(villager, *planted));
+              world.playSound("minecraft:item.crop.plant", SoundSource::Blocks,
+                              Vec3{double(p.x), double(p.y), double(p.z)});
               --slot.count;
               if (slot.count <= 0)
                 slot = {};
@@ -1513,8 +1588,7 @@ protected:
           }
         }
 
-        const BlockState after = world.getBlock(p);
-        if (isCropBlock(after.block()) && !isMatureCrop(after)) {
+        if (isCropBlock(state.block()) && !isMatureCrop(state)) {
           std::erase(validFarmland_, p);
           if (!validFarmland_.empty()) {
             targetPos_ = validFarmland_[static_cast<std::size_t>(
@@ -2336,6 +2410,7 @@ void VillagerAi::initBrain(Villager &villager, Brain &brain) {
     work.emplace_back(5, std::make_unique<WorkAtPoiBehavior>());
     if (villager.profession() == VillagerProfessionId::Farmer) {
       work.emplace_back(5, std::make_unique<HarvestFarmlandBehavior>());
+      work.emplace_back(5, std::make_unique<UseBonemealBehavior>());
     }
     work.emplace_back(5, std::make_unique<StrollAroundPoiBehavior>(
                              MemoryModuleType::JobSite, kStrollSpeedModifier,

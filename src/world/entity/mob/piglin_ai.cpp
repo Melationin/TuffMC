@@ -1990,9 +1990,6 @@ void PiglinAi::stopHoldingOffHandItem(World &world, Piglin &body,
       const ItemStack equipped = body.equipItemIfPossible(world, stack);
       if (equipped.empty())
         putInInventory(world, body, stack);
-    } else {
-      // Hurt / cancelled bartering: pocket gold ingot without rolling loot so it drops on death.
-      (void)body.addToInventory(stack);
     }
   } else {
     const ItemStack equipped = body.equipItemIfPossible(world, stack);
@@ -2032,7 +2029,8 @@ void PiglinAi::wasHurtBy(World &world, Piglin &body, LivingEntity &attacker) {
   b.eraseMemory(MemoryModuleType::CelebrateLocation);
   b.eraseMemory(MemoryModuleType::Dancing);
   b.eraseMemory(MemoryModuleType::AdmiringItem);
-  b.setMemoryWithExpiry(MemoryModuleType::AdmiringDisabled, true, 200);
+  if (attacker.isPlayer())
+    b.setMemoryWithExpiry(MemoryModuleType::AdmiringDisabled, true, 400);
 
   if (const auto avoid =
           getLivingFromMemory(b, MemoryModuleType::AvoidTarget)) {

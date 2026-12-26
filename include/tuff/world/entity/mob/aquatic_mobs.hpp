@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/world/entity/mob/monster.hpp"
 #include "tuff/world/entity/mob/water_animal.hpp"
 /// @file aquatic_mobs.hpp
 /// @brief 26.1 主世界波次 O-2 水生生物：`AbstractFish` 家族（`AbstractSchoolingFish`、
@@ -264,7 +265,7 @@ protected:
 
 /// 守卫者实体（`minecraft:guardian`），对应原版 26.1 `Guardian.java`。
 /// 支持激光蓄力攻击、静止竖刺反伤、水中游动控制器与玩家/鱿鱼/美西螈索敌。
-class Guardian : public WaterAnimal {
+class Guardian : public Monster {
 public:
   static constexpr std::uint8_t kDataIdMoving = 16;
   static constexpr std::uint8_t kDataIdAttackTarget = 17;
@@ -290,9 +291,8 @@ public:
   void travel(World &world, Vec3 input) override;
   bool hurtServer(World &world, const DamageSource &source,
                   float amount) override;
-  bool shouldDropExperience() const override { return true; }
-  int getBaseExperienceReward(World &world) const override {
-    return Mob::getBaseExperienceReward(world);
+  bool checkSpawnObstruction(World &world) const override {
+    return isSpawnUnobstructed(world);
   }
   void syncDataFields() override;
 

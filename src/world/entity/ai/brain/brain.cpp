@@ -1,5 +1,7 @@
 #include "tuff/world/entity/ai/brain/brain.hpp"
 #include "tuff/world/entity/entity_base.hpp"
+#include "tuff/world/entity/mob/nether_mobs.hpp"
+#include "tuff/world/entity/mob/piglin.hpp"
 #include "tuff/world/level/world.hpp"
 
 #include <algorithm>
@@ -82,9 +84,32 @@ bool NearestVisibleLivingEntities::hasLineOfSight(World &world,
     }
   }
 
-  // TODO(Wave2): match 26.1 Sensor.isEntityTargetable once TargetingConditions
-  // invisibility/team checks are ported.
-  const bool visible = body.hasLineOfSight(world, target);
+  // Sensor.isEntityTargetable uses non-combat conditions. An AABB hit
+  // alone does not establish range, especially for an invisible entity.
+  const auto *living = dynamic_cast<const LivingEntity *>(&target);
+  bool visible = living && living != &body && living->canBeSeenByAnyone();
+  const double range = body.attributeValue(AttributeId::FollowRange);
+  if (visible && range > 0.0) {
+    double modifier = living->getVisibilityPercent(&body);
+    if (modifier != 1.0) {
+      // Of the sensors producing this memory, only these brains also
+      // register ATTACK_TARGET. Read it lazily, before caching the result.
+      const Brain *brain = nullptr;
+      if (const auto *piglin = dynamic_cast<const AbstractPiglin *>(&body))
+        brain = &piglin->brain();
+      else if (const auto *zoglin = dynamic_cast<const Zoglin *>(&body))
+        brain = &zoglin->brain();
+      if (brain) {
+        const auto attack = brain->getMemoryAs<std::weak_ptr<Entity>>(
+            MemoryModuleType::AttackTarget);
+        if (attack && attack->lock().get() == living)
+          modifier = 1.0;
+      }
+    }
+    const double limit = std::max(2.0, range * modifier);
+    visible = body.distanceToSqr(target) <= limit * limit;
+  }
+  visible = visible && body.hasLineOfSight(world, target);
   ++losComputedCount_;
   if (inlineCount_ < kInlineCacheCap) {
     inlineCache_[inlineCount_++] = CacheEntry{targetId, visible};

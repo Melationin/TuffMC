@@ -213,6 +213,35 @@ Allay::Allay(std::string_view typeId) : PathfinderMob(typeId) {
   initBrain();
 }
 
+class Allay::GiveItemsBehavior final : public Behavior {
+public:
+  GiveItemsBehavior()
+      : Behavior({{MemoryModuleType::LookTarget, MemoryStatus::Registered},
+                  {MemoryModuleType::WalkTarget, MemoryStatus::Registered},
+                  {MemoryModuleType::ItemPickupCooldownTicks,
+                   MemoryStatus::Registered}},
+                 20) {}
+
+protected:
+  bool checkExtraStartConditions(World &world, LivingEntity &body) override {
+    auto &allay = static_cast<Allay &>(body);
+    Pos block{};
+    return !allay.inventorySlot_.empty() &&
+           allay.getItemDepositPosition(world, block).has_value();
+  }
+
+  bool canStillUse(World &world, LivingEntity &body, std::int64_t) override {
+    return checkExtraStartConditions(world, body);
+  }
+
+  void tick(World &world, LivingEntity &body, std::int64_t) override {
+    auto &allay = static_cast<Allay &>(body);
+    Pos block{};
+    if (const auto deposit = allay.getItemDepositPosition(world, block))
+      allay.deliverItem(world, *deposit);
+  }
+};
+
 void Allay::initBrain() {
   brain_.registerMemory(MemoryModuleType::LikedPlayer);
   brain_.registerMemory(MemoryModuleType::LikedNoteblockPosition);
@@ -226,6 +255,7 @@ void Allay::initBrain() {
 
   std::vector<std::pair<int, std::unique_ptr<Behavior>>> idle;
   idle.emplace_back(0, std::make_unique<AllayGoToWantedItemBehavior>());
+  idle.emplace_back(0, std::make_unique<GiveItemsBehavior>());
   brain_.addActivity(Activity::Idle, std::move(idle));
 
   brain_.setCoreActivities({Activity::Core});
@@ -633,38 +663,53 @@ void Allay::tick(World &world) {
 }
 
 void Allay::customServerAiStep(World &world) {
+  // CountDownCooldownTicks starts only if memory existed before this tick.
+  // It runs after GoAndGiveItemsToTarget and clears zero on the next tick.
+  constexpr auto cooldown = MemoryModuleType::ItemPickupCooldownTicks;
+  const bool counting = brain_.hasMemoryValue(cooldown);
   brain_.tick(world, *this);
+  if (counting) {
+    const int ticks = brain_.getMemoryAs<int>(cooldown).value_or(0);
+    if (ticks > 0)
+      brain_.setMemory(cooldown, ticks - 1);
+    else
+      brain_.eraseMemory(cooldown);
+  }
   static constexpr std::array<Activity, 1> kActivities{Activity::Idle};
   brain_.setActiveActivityToFirstValid(kActivities);
   (void)validLikedNoteblock(world);
-
-  if (!inventorySlot_.empty()) {
-    Pos targetBlock{};
-    if (const auto deposit = getItemDepositPosition(world, targetBlock)) {
-      const Vec3 diff = *deposit - position;
-      if (diff.lengthSqr() <= 9.0) {
-        auto thrown =
-            std::make_shared<ItemEntity>(world, position, inventorySlot_);
-        thrown->pickupDelay = 10;
-        if (diff.lengthSqr() > 1.0e-5) {
-          const Vec3 dir = diff.normalize() * 0.25;
-          thrown->setDeltaMovement(dir);
-        }
-        world.addEntity(std::move(thrown));
-        inventorySlot_ = ItemStack{};
-        world.playEntitySound("minecraft:entity.allay.item_thrown",
-                              SoundSource::Neutral, *this, 1.0f, 1.0f);
-      } else {
-        lookControl().setLookAt(deposit->x, deposit->y, deposit->z, 30.0f,
-                                30.0f);
-        moveControl().setWantedPosition(deposit->x, deposit->y, deposit->z,
-                                        2.25);
-        navigation().moveTo(world, deposit->x, deposit->y, deposit->z, 2.25);
-      }
-    }
-  }
-
   PathfinderMob::customServerAiStep(world);
+}
+
+void Allay::deliverItem(World &world, const Vec3 &deposit) {
+  if ((deposit - eyePosition()).lengthSqr() < 9.0) {
+    ItemStack single = inventorySlot_;
+    single.count = 1;
+    if (--inventorySlot_.count == 0)
+      inventorySlot_ = {};
+    const Vec3 hand = eyePosition() - Vec3{0.0, 0.2f, 0.0};
+    auto thrown = std::make_shared<ItemEntity>(world, hand, single);
+    thrown->setThrower(this);
+    thrown->pickupDelay = 10;
+    const auto dir = (deposit + Vec3{0.0, 1.0, 0.0} - position).normalize();
+    thrown->setDeltaMovement({dir.x * 0.2f, dir.y * 0.3f, dir.z * 0.2f});
+    world.addEntity(std::move(thrown));
+    if (world.gameTime() % 7 == 0 && world.random.nextDouble() < 0.9) {
+      static constexpr float pitches[] = {
+          0.5625f, 0.625f, 0.75f, 0.9375f, 1.0f, 1.0f, 1.125f, 1.25f,
+          1.5f, 1.875f, 2.0f, 2.25f, 2.5f, 3.0f, 3.75f, 4.0f};
+      world.playEntitySound("minecraft:entity.allay.item_thrown",
+                            SoundSource::Neutral, *this, 1.0f,
+                            pitches[world.random.nextInt(16)]);
+    }
+    brain_.setMemory(MemoryModuleType::ItemPickupCooldownTicks, 60);
+  } else {
+    lookControl().setLookAt(deposit.x, deposit.y, deposit.z, 30.0f,
+                            30.0f);
+    moveControl().setWantedPosition(deposit.x, deposit.y, deposit.z,
+                                    2.25);
+    navigation().moveTo(world, deposit.x, deposit.y, deposit.z, 2.25);
+  }
 }
 
 void Allay::travel(World &world, Vec3 input) {

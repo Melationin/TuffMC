@@ -1,5 +1,6 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/block/block.hpp"
+#include "tuff/world/chunk/paletted_container.hpp"
 #include "tuff/world/entity/ai/navigation/wall_climber_navigation.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/mob.hpp"
@@ -708,6 +709,153 @@ void testEndermanStarePumpkinWaterProjectileAndCarryNbt() {
   }
 }
 
+void testZombieSinksAndConverts() {
+  World world;
+  world.setSeed(310);
+  world.setDifficulty(Difficulty::Normal);
+  loadArea(world, 0, 15, 0, 15);
+  for (int y = 63; y <= 67; ++y) {
+    for (int x = 7; x <= 9; ++x) {
+      for (int z = 7; z <= 9; ++z) {
+        const bool water = y > 63 && x == 8 && z == 8;
+        world.setBlock({x, y, z}, water ? Blocks::WATER.defaultState()
+                                        : Blocks::STONE.defaultState(), 18);
+      }
+    }
+  }
+  auto zombie = createMob(world, "minecraft:zombie");
+  zombie->setPos(8.5, 66.0, 8.5);
+  zombie->setPersistenceRequired();
+  world.addEntity(zombie);
+  O1_CHECK(!zombie->navigation().canFloat());
+  for (int i = 0; i < 100; ++i)
+    world.tick();
+  O1_CHECK(zombie->position.y < 64.1 && zombie->isEyeInWater());
+  O1_CHECK(zombie->airSupply() == 300 && zombie->canBreatheUnderwater());
+  for (int i = 100; i < 930 && !zombie->isRemoved(); ++i)
+    world.tick();
+  O1_CHECK(zombie->isRemoved());
+  int converted = 0;
+  for (const auto &entity : world.entities) {
+    if (entity->typeName() == "minecraft:drowned" && !entity->isRemoved())
+      ++converted;
+  }
+  O1_CHECK(converted == 1);
+}
+
+void testDrownedEquipmentAndMount() {
+  World world;
+  world.setSeed(510);
+  loadArea(world, 0, 15, 0, 15);
+  const auto run = [&](EntitySpawnReason reason, bool baby, bool trident,
+                       bool occupied, const char *biome) {
+    world.setSectionBiomes(0, 3, 0, makeUniformSectionBiomes(biome));
+    O1_CHECK(world.getBiome({8, 56, 8}) == biome);
+    int mounts = 0;
+    int shells = 0;
+    for (int i = 0; i < 256; ++i) {
+      auto drowned = createMob(world, "minecraft:drowned");
+      drowned->setPos(8.5, 56, 8.5);
+      const auto &weapon = trident ? Items::TRIDENT : Items::FISHING_ROD;
+      drowned->setItemSlot(EquipmentSlot::MainHand, ItemStack(weapon, 1));
+      if (occupied)
+        drowned->setItemSlot(EquipmentSlot::OffHand, ItemStack(Items::STICK, 1));
+      SpawnGroupData group;
+      group.provided = group.isZombieGroup = true;
+      group.isBaby = baby;
+      group.canSpawnJockey = false;
+      drowned->finalizeSpawn(world, group, reason);
+      const auto &off = drowned->getItemBySlot(EquipmentSlot::OffHand);
+      if (occupied) {
+        O1_CHECK(off.is(Items::STICK));
+      } else if (!off.empty()) {
+        O1_CHECK(off.is(Items::NAUTILUS_SHELL));
+        O1_CHECK(drowned->dropChance(EquipmentSlot::OffHand) == 2.0f);
+        ++shells;
+      }
+      if (auto mount = drowned->getVehicle()) {
+        ++mounts;
+        O1_CHECK(mount->typeName() == "minecraft:zombie_nautilus");
+        O1_CHECK(mount->getFirstPassenger() == drowned);
+        O1_CHECK(world.hasEntityUuid(mount->uuid));
+        if (reason == EntitySpawnReason::Structure) {
+          auto mob = std::dynamic_pointer_cast<Mob>(mount);
+          O1_CHECK(mob && mob->isPersistenceRequired());
+        }
+        drowned->stopRiding();
+      }
+    }
+    if (!occupied)
+      O1_CHECK(shells > 0 && shells < 32);
+    return mounts;
+  };
+  constexpr auto natural = EntitySpawnReason::Natural;
+  const int n = run(natural, false, true, false, "minecraft:ocean");
+  O1_CHECK(n > 80 && n < 180);
+  O1_CHECK(run(EntitySpawnReason::Structure, false, true, true, "minecraft:ocean") > 0);
+  O1_CHECK(run(natural, true, true, true, "minecraft:ocean") == 0);
+  O1_CHECK(run(natural, false, false, true, "minecraft:ocean") == 0);
+  O1_CHECK(run(natural, false, true, true, "minecraft:river") == 0);
+  O1_CHECK(run(EntitySpawnReason::Reinforcement, false, true, true, "minecraft:ocean") == 0);
+}
+
+void testZombieReinforcement() {
+  World world;
+  world.setSeed(610);
+  world.setDifficulty(Difficulty::Hard);
+  loadArea(world, -41, 41, -41, 41);
+  auto player = spawnPlayer(world, {6.0, 64.0, 0.0});
+  auto zombie = createMob(world, "minecraft:zombie");
+  zombie->setPos(0.5, 64, 0.5);
+  world.addEntity(zombie);
+  constexpr auto chance = AttributeId::SpawnReinforcements;
+  zombie->attributes().setBaseValue(chance, 1.0);
+  const auto hit = [&] {
+    // Seed 30 gives (+13, 0, 0) on the first attempt after the chance roll.
+    zombie->getRandom().setSeed(30);
+    zombie->invulnerableTime = 0;
+    O1_CHECK(zombie->hurtServer(
+        world, DamageSource::fromKind(DamageKind::PlayerAttack, player.get(),
+                                      player.get()), 1.0f));
+  };
+  hit(); // No valid support. No caller charge on failure.
+  O1_CHECK(zombie->attributeValue(chance) == 1.0);
+  world.setBlock({13, 63, 0}, Blocks::STONE.defaultState(), 18);
+  world.setSkyDarken(15);
+  world.rules.spawnMobs = false;
+  hit();
+  world.rules.spawnMobs = true;
+  world.rules.spawnMonsters = false;
+  hit();
+  world.rules.spawnMonsters = true;
+  world.setDifficulty(Difficulty::Normal);
+  hit();
+  world.setDifficulty(Difficulty::Hard);
+  O1_CHECK(world.entities.size() == 2 && zombie->attributeValue(chance) == 1.0);
+  // The attacker is exactly seven blocks away. Only a strictly closer
+  // non-spectator blocks the spawn.
+  player->setPos(6.5, 64, 0);
+  hit();
+  O1_CHECK(world.entities.size() == 2 && zombie->attributeValue(chance) == 1.0);
+  player->setPos(6, 64, 0);
+  hit();
+  O1_CHECK(std::abs(zombie->attributeValue(chance) - 0.95) < 1e-6);
+  int count = 0;
+  for (const auto &e : world.entities) {
+    auto ally = std::dynamic_pointer_cast<Zombie>(e);
+    if (!ally || ally == zombie)
+      continue;
+    ++count;
+    O1_CHECK(ally->spawnReason() == EntitySpawnReason::Reinforcement);
+    O1_CHECK(ally->distanceToSqr(13, 64, 0) == 0.0);
+    O1_CHECK(ally->getTarget() == player);
+    const auto modifier = ally->attributes().ensure(chance).getModifier(
+        "minecraft:reinforcement_callee_charge");
+    O1_CHECK(modifier && modifier->persistent && modifier->amount == -0.05f);
+  }
+  O1_CHECK(count == 1);
+}
+
 void testCreeperAvoidsCatAndOcelot() {
   for (const char *felineId : {"minecraft:cat", "minecraft:ocelot"}) {
     World world;
@@ -748,6 +896,9 @@ int main() {
   testChickenSlowFallEggLayingAndBreeding();
   testEndermanStarePumpkinWaterProjectileAndCarryNbt();
   testCreeperAvoidsCatAndOcelot();
+  testZombieSinksAndConverts();
+  testDrownedEquipmentAndMount();
+  testZombieReinforcement();
   std::cout << "All overworld_mobs_o1_tests passed!\n";
   return 0;
 }

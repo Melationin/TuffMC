@@ -525,6 +525,18 @@ void testZombifiedPiglinBehavior() {
   N1_CHECK(rtZp->angerState().isAngry());
   N1_CHECK(rtZp->angerState().persistentAngerTarget.has_value() &&
            *rtZp->angerState().persistentAngerTarget == player->uuid);
+
+  auto &anger = rtZp->angerState();
+  anger.updatePersistentAnger(*rtZp, world, true, 40, 40);
+  N1_CHECK(rtZp->getTarget() == player);
+  rtZp->setTarget(nullptr); // Goal abandoned the target after reload.
+  world.setGameTime(world.gameTime() + 20);
+  anger.updatePersistentAnger(*rtZp, world, true, 40, 40);
+  N1_CHECK(!rtZp->getTarget() && anger.remainingTime() == 20);
+  world.setGameTime(world.gameTime() + 21);
+  anger.updatePersistentAnger(*rtZp, world, true, 40, 40);
+  N1_CHECK(!rtZp->getTarget() && !anger.isAngry(world));
+  N1_CHECK(!anger.persistentAngerTarget);
 }
 
 void testStriderBehavior() {

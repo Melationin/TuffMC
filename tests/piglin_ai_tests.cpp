@@ -267,7 +267,10 @@ void testHurtCancelsBarteringAndDeathDrops() {
   auto piglin2 = spawnMobTyped<Piglin>(world, "minecraft:piglin", {4.5, 64.0, 0.5});
   auto player = spawnPlayer(world, {2.5, 64.0, 2.5}, false, "Attacker");
   player->setItemSlot(EquipmentSlot::Feet, itemStack("minecraft:golden_boots", 1));
-  player->setItemSlot(EquipmentSlot::MainHand, itemStack("minecraft:gold_ingot", 1));
+  ItemComponentData name;
+  name.setCustomName("Interrupted barter");
+  const auto gold = withItemComponents(ItemStack(Items::GOLD_INGOT, 1), name);
+  player->setItemSlot(EquipmentSlot::MainHand, gold);
 
   // Tick 10 ticks so staggered sensors populate NearbyAdultPiglins.
   for (int t = 0; t < 10; ++t)
@@ -281,7 +284,10 @@ void testHurtCancelsBarteringAndDeathDrops() {
       2.0f));
   P_CHECK(!piglin1->isAdmiringItem());
   P_CHECK(piglin1->brain().hasMemoryValue(MemoryModuleType::AdmiringDisabled));
-  P_CHECK(piglin1->brain().getTimeUntilExpiry(MemoryModuleType::AdmiringDisabled) > 0);
+  P_CHECK(piglin1->brain().getTimeUntilExpiry(
+              MemoryModuleType::AdmiringDisabled) == 400);
+  for (const auto &slot : piglin1->inventory())
+    P_CHECK(slot.empty());
   P_CHECK(piglin1->getItemBySlot(EquipmentSlot::OffHand).empty());
   P_CHECK(piglin1->brain().hasMemoryValue(MemoryModuleType::AngryAt));
   P_CHECK(piglin1->getTarget() != nullptr);
@@ -293,18 +299,62 @@ void testHurtCancelsBarteringAndDeathDrops() {
   // No barter loot should have been rolled.
   P_CHECK(findItemEntities(world).empty());
 
-  // Kill piglin1 -> drops inventory_ (which pocketed the cancelled gold_ingot).
+  // Existing inventory still drops, but the interrupted payment was consumed.
+  P_CHECK(piglin1->addToInventory(ItemStack(Items::GOLD_NUGGET, 3)).empty());
   piglin1->hurtServer(
       world, DamageSource::fromKind(DamageKind::PlayerAttack, player.get()),
       100.0f);
   P_CHECK(piglin1->isDeadOrDying());
-  const auto drops = findItemEntities(world);
-  bool foundGold = false;
-  for (ItemEntity *ie : drops) {
-    if (ie->item.id() == "minecraft:gold_ingot")
-      foundGold = true;
+  bool foundNuggets = false;
+  for (const auto *ie : findItemEntities(world)) {
+    P_CHECK(!ie->item.isSameItemSameComponents(gold));
+    if (ie->item.is(Items::GOLD_NUGGET) && ie->item.count == 3)
+      foundNuggets = true;
   }
-  P_CHECK(foundGold);
+  P_CHECK(foundNuggets);
+}
+
+void testAdmiringDisabledByPlayerOnly() {
+  World world(netherDimensionType(), 1000000, "minecraft:the_nether");
+  world.rules.spawnMobs = false;
+  fillFloor(world, Blocks::NETHERRACK.defaultState(), -8, 8, 63, -8, 8);
+  auto player = spawnPlayer(world, {2.5, 64.0, 0.5});
+  player->setItemSlot(EquipmentSlot::MainHand, ItemStack(Items::GOLD_INGOT, 2));
+  auto piglin = spawnMobTyped<Piglin>(world, "minecraft:piglin", {0.5, 64, 0.5});
+  auto hoglin = spawnMobTyped<Hoglin>(world, "minecraft:hoglin", {0.5, 64, 2.5});
+  constexpr auto disabled = MemoryModuleType::AdmiringDisabled;
+  P_CHECK(piglin->interact(world, *player));
+  P_CHECK(piglin->hurtServer(
+      world, DamageSource::fromKind(DamageKind::MobAttack, hoglin.get()), 2.0f));
+  P_CHECK(!piglin->isAdmiringItem() && !piglin->brain().hasMemoryValue(disabled));
+  P_CHECK(piglin->getItemBySlot(EquipmentSlot::OffHand).empty());
+  P_CHECK(piglin->interact(world, *player));
+
+  // Isolate the timer from combat. Keep the victim in a one-block pen.
+  hoglin->discard();
+  for (const Pos pos : {Pos{-1, 64, 0}, Pos{1, 64, 0}, Pos{0, 64, -1},
+                        Pos{0, 64, 1}}) {
+    world.setBlock(pos, Blocks::STONE.defaultState(), 18);
+    world.setBlock(pos.relative(Direction::Up), Blocks::STONE.defaultState(), 18);
+  }
+  for (int t = 0; t < 20; ++t)
+    world.tick();
+  P_CHECK(piglin->hurtServer(
+      world, DamageSource::fromKind(DamageKind::PlayerAttack, player.get()), 2.0f));
+  player->creative = true;
+  player->setItemSlot(EquipmentSlot::MainHand, ItemStack(Items::GOLD_INGOT, 1));
+  for (int t = 0; t < 210; ++t)
+    world.tick();
+  P_CHECK(piglin->brain().getTimeUntilExpiry(disabled) == 190);
+  P_CHECK(!piglin->interact(world, *player));
+  for (int t = 210; t < 400; ++t)
+    world.tick();
+  // 26.1 MemorySlot checks expiry before decrementing the remaining TTL.
+  P_CHECK(piglin->brain().getTimeUntilExpiry(disabled) == 0);
+  P_CHECK(!piglin->interact(world, *player));
+  world.tick();
+  P_CHECK(!piglin->brain().hasMemoryValue(disabled));
+  P_CHECK(piglin->interact(world, *player));
 }
 
 void testGoldArmorNeutralityAndAngerNearby() {
@@ -545,6 +595,7 @@ int main() {
   testRightClickBartering();
   testGroundItemBartering();
   testHurtCancelsBarteringAndDeathDrops();
+  testAdmiringDisabledByPlayerOnly();
   testGoldArmorNeutralityAndAngerNearby();
   testCrossbowAndMeleeCombat();
   testRepellentAndZombifiedAvoidance();

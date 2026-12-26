@@ -1083,7 +1083,7 @@ void testProtocolEquipmentBabyAndJockey(const std::filesystem::path &protocolDir
 #endif // TUFF_HAVE_PROTOCOL
 
 void testAquaticSurvivalAndCategoryDespawn() {
-  // 1. Aquatic mobs survive >400 ticks underwater without drowning; zombie drowns.
+  // 1. Aquatic mobs and zombies survive underwater. A cow drowns.
   {
     World world(-64, 320);
     world.loadChunk(0, 0);
@@ -1110,6 +1110,9 @@ void testAquaticSurvivalAndCategoryDespawn() {
     auto zombie = spawnMob(world, "minecraft:zombie", {4.5, 62.0, 8.5});
     zombie->setNoAi(true);
     zombie->setNoGravity(true);
+    auto cow = spawnMob(world, "minecraft:cow", {8.5, 62.0, 8.5});
+    cow->setNoAi(true);
+    cow->setNoGravity(true);
 
     for (int t = 0; t < 420; ++t)
       world.tickEntities();
@@ -1119,8 +1122,10 @@ void testAquaticSurvivalAndCategoryDespawn() {
               "aquatic mob must survive >400 ticks underwater: " +
                   mob->typeName());
     }
-    require(zombie->isRemoved() || zombie->health() < zombie->maxHealth(),
-            "non-aquatic zombie must drown underwater");
+    require(!zombie->isRemoved() && zombie->health() == zombie->maxHealth(),
+            "zombie is in #can_breathe_under_water via #undead");
+    require(cow->isRemoved() || cow->health() < cow->maxHealth(),
+            "cow must drown underwater");
   }
 
   // 2. Creature / WanderingTrader / Golems do NOT despawn >128m; Cat follows 2400t rule.

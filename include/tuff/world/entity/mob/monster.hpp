@@ -29,6 +29,7 @@ public:
 
 protected:
   void registerGoals() override;
+  void registerCommonMonsterGoals();
   bool isInvulnerableToDamage(const DamageSource &source) const;
   static bool areOnSameScoreboardTeam(const World &world, const Entity &a,
                                       const Entity &b);
@@ -45,6 +46,7 @@ public:
   void tick(World &world) override;
   void aiStep(World &world) override;
   bool isInvertedHealAndHarm() const override { return true; }
+  bool hurtServer(World &world, const DamageSource &source, float amount) override;
   virtual bool isSunSensitive() const;
   void setAge(int newAge) override;
   EntityDimensions getDimensions(Pose pose) const override;
@@ -88,6 +90,9 @@ public:
                            float distanceFactor) override;
 
   using Zombie::finalizeSpawn;
+  SpawnGroupData finalizeSpawn(Random &random, float specialMultiplier,
+                               SpawnGroupData groupData,
+                               EntitySpawnReason reason) override;
   SpawnGroupData finalizeSpawn(World &world, SpawnGroupData groupData,
                                EntitySpawnReason reason) override;
 

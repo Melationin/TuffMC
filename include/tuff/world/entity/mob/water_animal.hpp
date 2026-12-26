@@ -9,7 +9,7 @@ namespace tuff {
 ItemStack makeAquaticMobBucket(const Mob &mob, ItemStack bucket, nbt::Tag data);
 void giveAquaticMobBucket(World &world, ServerPlayer &player, ItemStack filled);
 
-/// 水生生物基类（鱼类、守卫者等），覆写 `canBreatheUnderwater()` 返回 `true`。
+/// 水生生物基类（鱼类等），覆写 `canBreatheUnderwater()` 返回 `true`。
 // TODO: WaterBoundPathNavigation / SmoothSwimmingMoveControl for Fish/WaterAnimal
 class WaterAnimal : public PathfinderMob {
 public:

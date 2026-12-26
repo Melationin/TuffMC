@@ -1,4 +1,5 @@
 #include "tuff/world/block/block.hpp"
+#include "tuff/world/entity/ai/navigation/path_navigation.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
@@ -713,6 +714,118 @@ Goal &getGoalWithPriority(GoalSelector &selector, int priority) {
   return *(*it)->getGoal();
 }
 
+void testRaidBannerPathAndCache() {
+  World world;
+  world.rules.spawnMobs = false;
+  fillFloor(world, Blocks::STONE.defaultState(), -5, 25, 63, -6, 6);
+  auto raid = std::make_shared<Raid>(Pos{0, 64, 0}, Difficulty::Normal);
+  auto pillager = std::make_shared<Pillager>();
+  pillager->setPos({0.5, 64.0, 0.5});
+  pillager->onGround = true;
+  pillager->setCurrentRaid(raid);
+  pillager->setWave(1);
+  world.addEntity(pillager);
+  auto &goal = getGoalWithPriority(pillager->goalSelector(), 1);
+  auto &nav = pillager->navigation();
+  auto addBanner = [&](Vec3 pos) {
+    auto banner = std::make_shared<ItemEntity>(
+        world, pos, Raid::getOminousBannerInstance(), Vec3{});
+    banner->pickupDelay = 0;
+    world.addEntity(banner);
+    return banner;
+  };
+  auto seal = [&](bool closed) {
+    const auto state = closed ? Blocks::STONE.defaultState()
+                              : Blocks::AIR.defaultState();
+    for (int y = 64; y <= 66; ++y)
+      for (int x = 5; x <= 7; ++x)
+        for (int z = -1; z <= 1; ++z)
+          if (x != 6 || z != 0)
+            world.setBlock(Pos{x, y, z}, state, 18);
+  };
+
+  auto blocked = addBanner({6.5, 64.0, 0.5});
+  // No path while airborne. A failed scan without the item prunes its entry.
+  pillager->onGround = false;
+  IAR_CHECK(!goal.canUse(world));
+  pillager->onGround = true;
+  IAR_CHECK(!goal.canUse(world));
+  blocked->pickupDelay = 1;
+  IAR_CHECK(!goal.canUse(world));
+  blocked->pickupDelay = 0;
+  IAR_CHECK(goal.canUse(world));
+  goal.start(world);
+  goal.stop(world);
+  nav.stop();
+
+  seal(true);
+  auto farther = addBanner({20.5, 64.0, 0.5});
+  auto partial = nav.createPath(world, *blocked, 1);
+  IAR_CHECK(partial && !partial->canReach());
+  IAR_CHECK(goal.canUse(world));
+  IAR_CHECK(nav.isDone());
+  goal.start(world);
+  IAR_CHECK(goal.canContinueToUse(world));
+  IAR_CHECK(nav.getPath()->getTarget() == farther->blockPosition());
+  nav.getPath()->setNextNodeIndex(nav.getPath()->getNodeCount());
+  IAR_CHECK(!goal.canContinueToUse(world));
+  goal.stop(world);
+  nav.stop();
+
+  // A successful scan does not commit failures seen before the winner.
+  farther->discard();
+  seal(false);
+  IAR_CHECK(goal.canUse(world));
+  goal.start(world);
+  IAR_CHECK(nav.getPath() && nav.getPath()->getTarget() == blocked->blockPosition());
+  goal.stop(world);
+  nav.stop();
+
+  // A failed scan remembers the entity until exactly gameTime + 600.
+  seal(true);
+  world.setGameTime(100);
+  IAR_CHECK(!goal.canUse(world));
+  IAR_CHECK(nav.isDone());
+  seal(false);
+  world.setGameTime(699);
+  IAR_CHECK(!goal.canUse(world));
+  auto other = addBanner({3.5, 64.0, 0.5});
+  other->pickupDelay = 1;
+  IAR_CHECK(!goal.canUse(world));
+  other->pickupDelay = 0;
+  IAR_CHECK(goal.canUse(world));
+  goal.start(world);
+  IAR_CHECK(nav.getPath() && nav.getPath()->getTarget() == other->blockPosition());
+  other->discard();
+  IAR_CHECK(!goal.canContinueToUse(world));
+  goal.stop(world);
+  nav.stop();
+  IAR_CHECK(!goal.canUse(world));
+  world.setGameTime(700);
+  IAR_CHECK(goal.canUse(world));
+  goal.start(world);
+  IAR_CHECK(goal.canContinueToUse(world));
+  pillager->setItemSlot(EquipmentSlot::Head, Raid::getOminousBannerInstance());
+  IAR_CHECK(!goal.canContinueToUse(world));
+  pillager->setItemSlot(EquipmentSlot::Head, ItemStack{});
+  goal.stop(world);
+  nav.stop();
+
+  // Exercise normal selection and pickup. A moving banner must not cause
+  // tick() to issue another moveTo or replace the initial path.
+  pillager->goalSelector().tick(world);
+  IAR_CHECK(nav.getPath() && nav.getPath()->getTarget() == blocked->blockPosition());
+  const Pos original = blocked->blockPosition();
+  blocked->setPos(0.5, 64.0, 0.5 + 1.4141);
+  pillager->goalSelector().tick(world);
+  IAR_CHECK(!blocked->isRemoved());
+  IAR_CHECK(nav.getPath() && nav.getPath()->getTarget() == original);
+  blocked->setPos(0.5, 64.0, 1.5);
+  pillager->goalSelector().tick(world);
+  IAR_CHECK(blocked->isRemoved() && raid->getLeader(1) == pillager);
+  IAR_CHECK(pillager->isCaptain());
+}
+
 void testWololoTargetingConditions() {
   World world;
   loadArea(world, -16, 16, -16, 16);
@@ -801,6 +914,7 @@ int main() {
   testRaidLifecycleAndPersistence();
   testOminousBottleAndRaiderHierarchy();
   testRaidBannerPickupAndUnbuffedCrossbow();
+  testRaidBannerPathAndCache();
   testRavagerShieldRecoil();
   testWololoTargetingConditions();
   testWitchHeldPotionAndHealCooldown();

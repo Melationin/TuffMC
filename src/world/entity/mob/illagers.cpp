@@ -32,6 +32,7 @@
 #include <memory>
 #include <numbers>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -170,55 +171,84 @@ public:
   }
 
   bool canUse(World &world) override {
-    if (mob_.typeName() == "minecraft:ravager")
+    if (!canPickUpBanner())
       return false;
-    Raid *raid = mob_.currentRaid();
-    if (!mob_.hasActiveRaid() || !raid || raid->isOver() ||
-        !mob_.canBeLeader() || Raid::isOminousBanner(mob_.getItemBySlot(EquipmentSlot::Head))) {
-      return false;
-    }
-    const auto leader = raid->getLeader(mob_.wave());
-    if (leader && leader->isAlive())
-      return false;
-    const Aabb area = mob_.boundingBox().inflate(16.0, 8.0, 16.0);
-    for (const auto &ent : world.entities) {
-      if (!ent || ent->isRemoved())
+
+    const auto now = world.gameTime();
+    const double range = mob_.attributeValue(AttributeId::FollowRange);
+    const Aabb area = mob_.boundingBox().inflate(range, 8.0, range);
+    BannerCache nextCache;
+    for (Entity *entity : world.entitiesIn(area)) {
+      auto *banner = dynamic_cast<ItemEntity *>(entity);
+      if (!banner || banner->pickupDelay > 0 || !banner->isAlive() ||
+          !matchesBanner(banner->item))
         continue;
-      if (auto ie = std::dynamic_pointer_cast<ItemEntity>(ent)) {
-        if (ie->pickupDelay == 0 && ie->isAlive() &&
-            Raid::isOminousBanner(ie->item) && area.intersects(ie->boundingBox())) {
-          targetBanner_ = ie;
-          return true;
-        }
+
+      const auto cached = unreachableUntil_.find(banner->id);
+      if (cached != unreachableUntil_.end() && now < cached->second) {
+        nextCache.emplace(banner->id, cached->second);
+        continue;
       }
+      auto path = mob_.navigation().createPath(world, *banner, 1);
+      if (path && path->canReach()) {
+        pathTarget_ = path->getTarget();
+        pendingPath_ = std::move(path);
+        targetBanner_ = std::static_pointer_cast<ItemEntity>(
+            banner->weak_from_this().lock());
+        return true;
+      }
+      nextCache.emplace(banner->id, now + 600);
     }
+    // Raider.java only replaces the cache when the entire search fails.
+    unreachableUntil_ = std::move(nextCache);
     return false;
   }
 
   bool canContinueToUse(World &) override {
-    auto b = targetBanner_.lock();
-    Raid *raid = mob_.currentRaid();
-    if (!b || b->isRemoved() || !mob_.hasActiveRaid() || !raid || raid->isOver())
+    const auto banner = targetBanner_.lock();
+    // Navigation owns the path after start() and may replace it on a replan.
+    const Path *path = mob_.navigation().getPath();
+    return banner && !banner->isRemoved() && path && !path->isDone() &&
+           path->canReach() && path->getTarget() == pathTarget_ &&
+           canPickUpBanner();
+  }
+
+  void start(World &world) override {
+    mob_.navigation().moveTo(world, std::move(pendingPath_), 1.15f);
+  }
+
+  void stop(World &) override {
+    pendingPath_.reset();
+    targetBanner_.reset();
+  }
+
+  void tick(World &world) override {
+    if (auto banner = targetBanner_.lock();
+        banner && !banner->isRemoved() &&
+        mob_.distanceToSqr(*banner) < 1.414 * 1.414)
+      mob_.pickUpItem(world, *banner);
+  }
+
+private:
+  static bool matchesBanner(const ItemStack &stack) {
+    static const ItemStack banner = Raid::getOminousBannerInstance();
+    return stack.count == banner.count && stack.isSameItemSameComponents(banner);
+  }
+
+  bool canPickUpBanner() const {
+    const auto raid = mob_.currentRaidShared();
+    if (!raid || !raid->isActive() || raid->isOver() || !mob_.canBeLeader() ||
+        matchesBanner(mob_.getItemBySlot(EquipmentSlot::Head)))
       return false;
     const auto leader = raid->getLeader(mob_.wave());
     return !leader || !leader->isAlive();
   }
 
-  void tick(World &world) override {
-    auto b = targetBanner_.lock();
-    if (!b || b->isRemoved())
-      return;
-    mob_.navigation().moveTo(world, b->position.x, b->position.y, b->position.z,
-                             1.15);
-    if (mob_.distanceToSqr(*b) < 2.0) {
-      mob_.pickUpItem(world, *b);
-    }
-  }
-
-  void stop(World &) override { targetBanner_.reset(); }
-
-private:
+  using BannerCache = std::unordered_map<int, std::int64_t>;
   Raider &mob_;
+  BannerCache unreachableUntil_;
+  std::unique_ptr<Path> pendingPath_;
+  Pos pathTarget_{};
   std::weak_ptr<ItemEntity> targetBanner_;
 };
 

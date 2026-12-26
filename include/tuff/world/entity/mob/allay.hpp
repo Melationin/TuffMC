@@ -92,6 +92,8 @@ protected:
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 
 private:
+  class GiveItemsBehavior;
+  void deliverItem(World &world, const Vec3 &deposit);
   void initBrain();
   bool isLikedPlayer(const Entity *other) const;
   bool shouldStopDancing(const World &world) const;

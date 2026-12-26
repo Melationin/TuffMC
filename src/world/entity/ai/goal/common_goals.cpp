@@ -199,9 +199,11 @@ std::optional<Vec3> WaterAvoidingRandomStrollGoal::getPosition(World &world) {
 
 LookAtPlayerGoal::LookAtPlayerGoal(Mob &mob, float lookDistance,
                                    float probability, bool onlyHorizontal,
-                                   bool targetPlayersOnly)
+                                   bool targetPlayersOnly,
+                                   bool (*matchesType)(const LivingEntity &))
     : mob_(mob), lookDistance_(lookDistance), probability_(probability),
-      onlyHorizontal_(onlyHorizontal), targetPlayersOnly_(targetPlayersOnly) {
+      onlyHorizontal_(onlyHorizontal), targetPlayersOnly_(targetPlayersOnly),
+      matchesType_(matchesType) {
   setFlags(Goal::Flag::Look);
 }
 
@@ -219,6 +221,8 @@ bool LookAtPlayerGoal::canUse(World &world) {
       return;
     }
     auto &living = static_cast<LivingEntity &>(entity);
+    if (matchesType_ && !matchesType_(living))
+      return;
     const double distSqr = (living.position - eye).lengthSqr();
     if (distSqr < bestDistSqr && conditions.test(world, &mob_, living)) {
       if (auto candidate = std::static_pointer_cast<LivingEntity>(

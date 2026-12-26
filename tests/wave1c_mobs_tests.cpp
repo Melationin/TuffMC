@@ -95,6 +95,75 @@ void testBeeWiring() {
 // ===========================================================================
 // 2. Allay
 // ===========================================================================
+void testAllayDelivery() {
+  World world;
+  fillFloor(world, Blocks::STONE.defaultState(), -8, 8, 63, -8, 8);
+  auto allay = std::dynamic_pointer_cast<Allay>(createMob(world, "minecraft:allay"));
+  allay->setPos({0.5, 65.0, 0.5});
+  world.addEntity(allay);
+  auto player = std::make_shared<ServerPlayer>(world);
+  player->setPos(1.5, 64.0, 0.5);
+  world.addEntity(player);
+  player->setItemSlot(EquipmentSlot::MainHand, ItemStack(Items::APPLE, 1));
+  W1C_CHECK(allay->interact(world, *player));
+  allay->setInventorySlot(ItemStack(Items::APPLE, 32));
+  // The 20-tick behavior runs through start+20, times out at GT 22,
+  // and starts again at GT 23. The last apple leaves at GT 33.
+  for (int i = 1; i <= 33; ++i) {
+    world.setGameTime(i);
+    allay->customServerAiStep(world);
+    W1C_CHECK(allay->inventorySlot().count == 32 - i + (i >= 22));
+    W1C_CHECK(!allay->canPickUpLootNow());
+    W1C_CHECK(allay->brain().getMemoryAs<int>(
+                  MemoryModuleType::ItemPickupCooldownTicks) ==
+              (i == 1 ? 60 : i == 22 ? 58 : 59));
+  }
+  const auto items = findByType(world, "minecraft:item");
+  W1C_CHECK(items.size() == 32);
+  for (const auto &e : items) {
+    auto *item = dynamic_cast<ItemEntity *>(e.get());
+    W1C_CHECK(item && item->item.count == 1 && item->pickupDelay == 10);
+    W1C_CHECK(item->thrower == allay->uuid);
+  }
+  for (int i = 34; i <= 92; ++i) {
+    world.setGameTime(i);
+    allay->customServerAiStep(world);
+  }
+  W1C_CHECK(!allay->canPickUpLootNow());
+  world.setGameTime(93);
+  allay->customServerAiStep(world);
+  W1C_CHECK(allay->canPickUpLootNow());
+}
+
+void testAllayPickupBoundary() {
+  World world;
+  fillFloor(world, Blocks::STONE.defaultState(), 0, 15, 63, 0, 15);
+  const Pos note{8, 64, 8};
+  world.setBlock(note, Blocks::NOTE_BLOCK.defaultState());
+  auto allay = std::dynamic_pointer_cast<Allay>(createMob(world, "minecraft:allay"));
+  allay->setPos({8.5, 65.5, 8.5});
+  world.addEntity(allay);
+  allay->setItemSlot(EquipmentSlot::MainHand, ItemStack(Items::APPLE, 1));
+  allay->setInventorySlot(ItemStack(Items::APPLE, 32));
+  allay->hearNoteblock(world, note);
+  for (int i = 1; i <= 91; ++i)
+    world.tick();
+  W1C_CHECK(allay->inventorySlot().empty());
+  for (auto &item : findByType(world, "minecraft:item"))
+    item->discard();
+  auto refill = std::make_shared<ItemEntity>(
+      world, allay->position, ItemStack(Items::APPLE, 5));
+  refill->setDeltaMovement({});
+  refill->pickupDelay = 0;
+  world.addEntity(refill);
+  world.tick();
+  W1C_CHECK(allay->inventorySlot().empty() && !refill->isRemoved());
+  world.tick();
+  W1C_CHECK(allay->inventorySlot().count == 5 && refill->isRemoved());
+  world.tick();
+  W1C_CHECK(allay->inventorySlot().count == 4);
+}
+
 void testAllay() {
   World world;
   world.difficulty = Difficulty::Normal;
@@ -616,6 +685,8 @@ void testCamelHuskAndZombieNautilus() {
 
 int main() {
   testBeeWiring();
+  testAllayDelivery();
+  testAllayPickupBoundary();
   testAllay();
   testSniffer();
   testTadpole();

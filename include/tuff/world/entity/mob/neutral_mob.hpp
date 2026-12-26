@@ -26,6 +26,7 @@ struct NeutralMobState {
   int remainingPersistentAngerTime = 0;
   std::optional<std::array<std::int32_t, 4>> persistentAngerTarget;
   std::weak_ptr<LivingEntity> cachedAngerTarget_;
+  bool restoreTargetOnLoad_ = false;
 
   void addPersistentAngerSaveData(nbt::Tag &compound) const;
   void readPersistentAngerSaveData(World *world, const nbt::Tag &compound);

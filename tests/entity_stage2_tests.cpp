@@ -607,7 +607,7 @@ void testEntityOopHierarchyAndVirtualDispatch() {
   assert(dynamic_cast<MagmaCube *>(magma.get()) != nullptr);
   assert(dynamic_cast<Zombie *>(zombie.get()) != nullptr);
   assert(dynamic_cast<Zombie *>(drowned.get()) != nullptr &&
-         drowned->canBreatheUnderwater() && !zombie->canBreatheUnderwater());
+         drowned->canBreatheUnderwater() && zombie->canBreatheUnderwater());
   assert(dynamic_cast<Spider *>(spider.get()) != nullptr);
   assert(dynamic_cast<Piglin *>(piglin.get()) != nullptr);
   assert(dynamic_cast<WanderingTrader *>(trader.get()) != nullptr &&

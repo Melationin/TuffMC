@@ -1342,6 +1342,108 @@ void testMultiCycleDayNightSurvival() {
 // ===========================================================================
 // 15. Lazy NearestVisibleLivingEntities + LOS Cache Parity
 // ===========================================================================
+void testBrainTargetableRange() {
+  World world;
+  buildFloor(world);
+  auto villager = spawnVillager(world, {8.5, 64.0, 8.5});
+  auto zombie = createMob(world, "minecraft:zombie");
+  zombie->setPos({11.5, 64.0, 12.5});
+  world.addEntity(zombie);
+  auto seen = [&] {
+    NearestVisibleLivingEntities visible({zombie});
+    return visible.contains(world, *villager, *zombie);
+  };
+  villager->attributes().setBaseValue(AttributeId::FollowRange, 4.0);
+  require(!seen(), "AABB corner outside actual follow range");
+  villager->attributes().setBaseValue(AttributeId::FollowRange, 5.0);
+  require(seen(), "non-combat target at inclusive range");
+  zombie->setInvisible(true);
+  require(!seen(), "invisibility should reduce targetable range");
+  zombie->setPos({10.5, 64.0, 8.5});
+  require(seen(), "minimum visibility range is two blocks");
+}
+
+void testFarmerWork() {
+  for (int level : {6, 8, 0, 1, 2}) {
+    World world;
+    world.setSeed(355);
+    world.rules.randomTickSpeed = 0;
+    buildFloor(world);
+    world.setDayTime(3000);
+    const Pos site{8, 64, 8};
+    const Pos crop{8, 64, 10};
+    world.setBlock(site, Blocks::COMPOSTER.defaultState().with(
+                             "level", std::to_string(level)), 3);
+    auto farmer = spawnVillager(world, {8.5, 64.0, 9.67});
+    farmer->ensureAiInitialized();
+    farmer->setProfession(VillagerProfessionId::Farmer);
+    // Prevent wandering away while the secondary POI sensor starts.
+    for (int x = 7; x <= 9; ++x)
+      for (int z = 8; z <= 10; ++z)
+        if (x != 8 || z != 9)
+          for (int y = 65; y <= 67; ++y)
+            world.setBlock({x, y, z}, Blocks::GLASS.defaultState());
+    world.pois().acquireTicket({site.x, site.y, site.z});
+    farmer->brain().setMemory(MemoryModuleType::JobSite,
+                              BrainGlobalPos{world.dimensionId(), site});
+    if (level >= 6) {
+      if (level == 6)
+        farmer->addToInventory(itemStack("minecraft:wheat_seeds", 30));
+      for (int n = 0; n < 500 &&
+                      world.getBlock(site).getView("level") == std::to_string(level); ++n)
+        world.tick();
+      if (level == 6) {
+        const int left = farmer->countItemInInventory("minecraft:wheat_seeds");
+        require(world.getBlock(site).getView("level") == "7" &&
+                    left > 10 && left < 30,
+                "composter must stop consuming seeds at level seven");
+      } else {
+        int dropped = 0;
+        for (const auto &e : world.entities)
+          if (auto *it = dynamic_cast<ItemEntity *>(e.get());
+              it && it->item.is(Items::BONE_MEAL))
+            dropped += it->item.count;
+        require(world.getBlock(site).getView("level") == "0" && dropped == 1 &&
+                    !farmer->countItemInInventory("minecraft:bone_meal"),
+                "extract produce into world, not directly into inventory");
+      }
+      continue;
+    }
+    world.setBlock({8, 63, 10},
+                   Blocks::FARMLAND.defaultState().with("moisture", "7"), 3);
+    if (level == 2) {
+      world.setBlock(crop, Blocks::WHEAT.defaultState(), 3);
+      farmer->addToInventory(itemStack("minecraft:bone_meal", 1));
+      for (int n = 0; n < 500 && farmer->countItemInInventory("minecraft:bone_meal"); ++n)
+        world.tick();
+      require(!farmer->countItemInInventory("minecraft:bone_meal") &&
+                  world.getBlock(crop).getView("age") != "0",
+              "farmer applies stored bone meal to immature crop");
+      continue;
+    }
+    world.rules.blockDrops = level == 0;
+    world.setBlock(crop, Blocks::WHEAT.defaultState().with("age", "7"), 3);
+    farmer->addToInventory(itemStack("minecraft:wheat_seeds", 1));
+    for (int n = 0; n < 500 && !world.getBlock(crop).isAir(); ++n)
+      world.tick();
+    require(world.getBlock(crop).isAir() &&
+                farmer->countItemInInventory("minecraft:wheat_seeds") == 1 &&
+                farmer->countItemInInventory("minecraft:wheat") == 0,
+            "harvest must leave air and preserve farmer inventory");
+    int wheat = 0;
+    for (const auto &e : world.entities)
+      if (auto *it = dynamic_cast<ItemEntity *>(e.get());
+          it && it->item.is(Items::WHEAT))
+        wheat += it->item.count;
+    require(wheat == (world.rules.blockDrops ? 1 : 0),
+            "harvest uses wheat loot table and blockDrops");
+    world.tick();
+    require(world.getBlock(crop).is(Blocks::WHEAT) &&
+                !farmer->countItemInInventory("minecraft:wheat_seeds"),
+            "plant on the next work tick");
+  }
+}
+
 void testLazyNearestVisibleLivingEntitiesParity() {
   World world(-64, 320);
   buildFloor(world, -1, 2, -1, 2, 63);
@@ -1486,6 +1588,8 @@ int main() {
     testBedWakeUpRelocationInEnclosedCell();
     testSensorScanRatesAndStaggering();
     testMultiCycleDayNightSurvival();
+    testBrainTargetableRange();
+    testFarmerWork();
     testLazyNearestVisibleLivingEntitiesParity();
     std::cout << "villager_ai: all tests passed\n";
     return 0;

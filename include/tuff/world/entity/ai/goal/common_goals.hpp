@@ -108,7 +108,8 @@ public:
 
   LookAtPlayerGoal(Mob &mob, float lookDistance,
                    float probability = kDefaultProbability,
-                   bool onlyHorizontal = false, bool targetPlayersOnly = true);
+                   bool onlyHorizontal = false, bool targetPlayersOnly = true,
+                   bool (*matchesType)(const LivingEntity &) = nullptr);
 
   bool canUse(World &world) override;
   bool canContinueToUse(World &world) override;
@@ -124,6 +125,7 @@ protected:
   float probability_ = kDefaultProbability;
   bool onlyHorizontal_ = false;
   bool targetPlayersOnly_ = true;
+  bool (*matchesType_)(const LivingEntity &) = nullptr;
 };
 
 /// 随机环顾四周目标，对应原版 26.1 `RandomLookAroundGoal`。

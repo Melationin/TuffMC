@@ -176,7 +176,7 @@ enum class Activity : std::uint8_t {
 /// 懒加载可见生物列表缓存，对应原版 26.1
 /// `net.minecraft.world.entity.ai.memory.NearestVisibleLivingEntities`。
 /// 保存按距离升序排列的邻近存活生物弱引用列表，并按需以实体 ID 懒缓存
-/// `body.hasLineOfSight(world, target)` 结果；查询方法一律先评估廉价谓词再判定视线。
+/// `Sensor.isEntityTargetable` 的非战斗距离、隐身修正与视线结果。
 class NearestVisibleLivingEntities {
 public:
   NearestVisibleLivingEntities() = default;

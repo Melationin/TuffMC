@@ -223,14 +223,20 @@ void testEntityEventCallSites() {
   CHECK(zombie->randomTeleport(world, 6.5, 65.0, 6.5, true));
   CHECK(containsEvent(events, zombie->id, EntityEvent::Teleport));
 
-  // Drowning: place water around zombie's eyes and drive airSupply down to -20.
+  // The same water drowns a cow but not an undead zombie.
   const Pos eyePos = Pos{6, 66, 6};
   world.setBlock(eyePos, Blocks::WATER.defaultState(), 18);
   world.setBlock(Pos{6, 65, 6}, Blocks::WATER.defaultState(), 18);
   zombie->setPos(6.5, 65.0, 6.5);
   zombie->setAirSupply(-19);
   zombie->baseTick(world);
-  CHECK(containsEvent(events, zombie->id, EntityEvent::DrownParticles));
+  CHECK(!containsEvent(events, zombie->id, EntityEvent::DrownParticles));
+  auto cow = createMob(world, "minecraft:cow");
+  cow->setPos(6.5, 65.0, 6.5);
+  world.addEntity(cow);
+  cow->setAirSupply(-19);
+  cow->baseTick(world);
+  CHECK(containsEvent(events, cow->id, EntityEvent::DrownParticles));
 
   // Death (3) + Poof (60) after 20 deathTicks.
   CHECK(zombie->hurtServer(world, DamageSource::fromKind(DamageKind::GenericKill),

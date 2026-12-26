@@ -897,7 +897,8 @@ void testMobTypeSpecSingleSourceOfTruth() {
               createMob("minecraft:drowned")->canBreatheUnderwater() &&
               createMob("minecraft:turtle")->canBreatheUnderwater() &&
               createMob("minecraft:axolotl")->canBreatheUnderwater() &&
-              !createMob("minecraft:zombie")->canBreatheUnderwater() &&
+              createMob("minecraft:zombie")->canBreatheUnderwater() &&
+              createMob("minecraft:husk")->canBreatheUnderwater() &&
               !createMob("minecraft:cow")->canBreatheUnderwater(),
           "canBreatheUnderwater matches MobTypeSpec");
 

@@ -85,6 +85,9 @@ void NeutralMobState::readPersistentAngerSaveData(World *world,
     persistentAngerTarget =
         std::array<std::int32_t, 4>{ints[0], ints[1], ints[2], ints[3]};
   }
+  // NBT decoding may precede attachment to a world. Resolve the attack
+  // target once at the first AI update, never when a goal later drops it.
+  restoreTargetOnLoad_ = persistentAngerTarget.has_value();
   if (world != nullptr && persistentAngerTarget.has_value()) {
     cachedAngerTarget_ = findLivingByUuid(*world, *persistentAngerTarget);
   }
@@ -109,7 +112,9 @@ void NeutralMobState::updatePersistentAnger(Mob &mob, World &world,
   }
 
   auto target = mob.getTarget();
-  if (!target && persistentAngerTarget.has_value() && isAngry(world)) {
+  const bool restore = restoreTargetOnLoad_;
+  restoreTargetOnLoad_ = false;
+  if (restore && !target && persistentAngerTarget && isAngry(world)) {
     auto resolved = cachedAngerTarget_.lock();
     if (!resolved || resolved->isRemoved() ||
         resolved->uuid != *persistentAngerTarget) {
@@ -191,6 +196,7 @@ bool NeutralMobState::isAngryAt(const LivingEntity &entity,
 }
 
 void NeutralMobState::stopBeingAngry(Mob &mob) {
+  restoreTargetOnLoad_ = false;
   mob.setLastHurtByMob(nullptr);
   persistentAngerTarget.reset();
   cachedAngerTarget_.reset();

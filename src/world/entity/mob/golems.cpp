@@ -1,5 +1,6 @@
 #include "tuff/world/entity/mob/monster.hpp"
 #include "tuff/world/entity/mob/overworld_monsters.hpp"
+#include "tuff/world/entity/mob/slime.hpp"
 #include "tuff/world/entity/mob/golems.hpp"
 #include "tuff/world/entity/mob/golems.hpp"
 #include "tuff/core/shapes.hpp"
@@ -91,6 +92,16 @@ bool IronGolem::checkSpawnObstruction(World &world) const {
          isSpawnUnobstructed(world);
 }
 
+// Java Enemy also covers several families outside the Monster hierarchy.
+static bool isGolemEnemy(const Entity &entity) {
+  if (dynamic_cast<const Monster *>(&entity))
+    return dynamic_cast<const Creeper *>(&entity) == nullptr;
+  const auto type = entity.typeName();
+  return dynamic_cast<const Slime *>(&entity) || type == "minecraft:hoglin" ||
+         type == "minecraft:phantom" || type == "minecraft:ghast" ||
+         type == "minecraft:shulker" || type == "minecraft:ender_dragon";
+}
+
 void IronGolem::registerGoals() {
   goalSelector().addGoal(1, std::make_unique<MeleeAttackGoal>(*this, 1.0, true));
   goalSelector().addGoal(
@@ -109,8 +120,7 @@ void IronGolem::registerGoals() {
       3, std::make_unique<NearestAttackableTargetGoal>(
              *this, NearestAttackableTargetGoal::TargetClass::Living, 5, false,
              false, [](const LivingEntity &target, World &) {
-               return dynamic_cast<const Monster *>(&target) != nullptr &&
-                      dynamic_cast<const Creeper *>(&target) == nullptr;
+               return isGolemEnemy(target);
              }));
 }
 
@@ -156,11 +166,9 @@ bool IronGolem::canAttack(const LivingEntity &target) const {
 }
 
 void IronGolem::doPush(Entity &other) {
-  if (auto *monster = dynamic_cast<Monster *>(&other);
-      monster != nullptr && dynamic_cast<const Creeper *>(&other) == nullptr &&
-      tickCount % 20 == 0) {
+  if (isGolemEnemy(other) && getRandom().nextInt(20) == 0) {
     if (auto shared = std::dynamic_pointer_cast<LivingEntity>(
-            monster->weak_from_this().lock())) {
+            other.weak_from_this().lock())) {
       setTarget(std::move(shared));
     }
   }

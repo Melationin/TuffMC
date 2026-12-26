@@ -460,8 +460,7 @@ public:
   bool canUse(World &world) override {
     (void)world;
     const auto target = guardian_.getTarget();
-    return target != nullptr && target->isAlive() &&
-           guardian_.distanceToSqr(*target) <= 256.0;
+    return target != nullptr && target->isAlive();
   }
 
   bool canContinueToUse(World &world) override {
@@ -497,8 +496,7 @@ public:
       return;
     guardian_.navigation().stop();
     guardian_.lookControl().setLookAt(*target, 90.0f, 90.0f);
-    if (!guardian_.sensing().hasLineOfSight(world, *target) ||
-        guardian_.distanceToSqr(*target) > 256.0) {
+    if (!guardian_.hasLineOfSight(world, *target)) {
       guardian_.setTarget(nullptr);
       return;
     }
@@ -518,25 +516,12 @@ public:
       if (elder_) {
         magicDamage += 2.0f;
       }
-      float attackDamage = static_cast<float>(
-          guardian_.attributeValue(AttributeId::AttackDamage));
-      if (target->isPlayer()) {
-        // 26.1 `Player.hurtServer` 对怪物来源伤害按难度折算（Easy=4, Normal=6, Hard=9）。
-        if (world.difficulty == Difficulty::Easy) {
-          magicDamage = std::min(magicDamage / 2.0f + 1.0f, magicDamage);
-          attackDamage = std::min(attackDamage / 2.0f + 1.0f, attackDamage);
-        } else if (world.difficulty == Difficulty::Hard) {
-          magicDamage *= 1.5f;
-          attackDamage *= 1.5f;
-        }
-      }
+      // ServerPlayer::hurtServer applies difficulty once for each hit.
       target->hurtServer(
-          world, DamageSource::fromKind(DamageKind::IndirectMagic, &guardian_, &guardian_),
+          world, DamageSource::fromKind(DamageKind::IndirectMagic,
+                                        &guardian_, &guardian_),
           magicDamage);
-      target->hurtServer(
-          world,
-          DamageSource::fromKind(DamageKind::MobAttack, &guardian_, &guardian_),
-          attackDamage);
+      guardian_.doHurtTarget(world, *target);
       guardian_.setTarget(nullptr);
     }
   }
@@ -1367,7 +1352,7 @@ void GlowSquid::readAdditionalSaveData(const nbt::Tag &compound) {
 // Guardian
 // ===========================================================================
 
-Guardian::Guardian(std::string_view typeId) : WaterAnimal(typeId) {
+Guardian::Guardian(std::string_view typeId) : Monster(typeId) {
   xpReward_ = 10;
   setPathfindingMalus(PathType::WATER, 0.0f);
   entityData_.define(kDataIdMoving, EntityDataSerializer::Boolean, false);
@@ -1401,7 +1386,7 @@ std::shared_ptr<LivingEntity> Guardian::getActiveAttackTarget() const {
 }
 
 void Guardian::onSyncedDataUpdated(std::uint8_t id) {
-  WaterAnimal::onSyncedDataUpdated(id);
+  Monster::onSyncedDataUpdated(id);
   if (id == kDataIdAttackTarget) {
     clientSideAttackTime_ = 0;
   }
@@ -1418,7 +1403,7 @@ std::unique_ptr<MoveControl> Guardian::createMoveControl() {
 void Guardian::registerGoals() {
   auto moveHome = std::make_unique<MoveTowardsRestrictionGoal>(*this, 1.0);
   moveHome->setFlags(Goal::Flag::Move | Goal::Flag::Look);
-  auto stroll = std::make_unique<RandomSwimmingGoal>(*this, 1.0, 80);
+  auto stroll = std::make_unique<RandomStrollGoal>(*this, 1.0, 80);
   stroll->setFlags(Goal::Flag::Move | Goal::Flag::Look);
   randomStrollGoal_ = stroll.get();
 
@@ -1428,7 +1413,10 @@ void Guardian::registerGoals() {
   goalSelector().addGoal(7, std::move(stroll));
   goalSelector().addGoal(8, std::make_unique<LookAtPlayerGoal>(*this, 8.0f));
   goalSelector().addGoal(
-      8, std::make_unique<LookAtPlayerGoal>(*this, 12.0f, 0.01f, false, false));
+      8, std::make_unique<LookAtPlayerGoal>(
+             *this, 12.0f, 0.01f, false, false, [](const LivingEntity &entity) {
+               return dynamic_cast<const Guardian *>(&entity) != nullptr;
+             }));
   goalSelector().addGoal(9, std::make_unique<RandomLookAroundGoal>(*this));
 
   targetSelector().addGoal(
@@ -1450,10 +1438,7 @@ float Guardian::getWalkTargetValue(World &world, Pos pos) const {
     return 10.0f + (curved + world.dimension().ambientLight * (1.0f - curved) -
                     0.5f);
   }
-  const auto brightness = world.rawBrightness(pos);
-  if (!brightness.has_value())
-    return 0.0f;
-  return 0.5f - static_cast<float>(*brightness) / 15.0f;
+  return Monster::getWalkTargetValue(world, pos);
 }
 
 void Guardian::aiStep(World &world) {
@@ -1476,7 +1461,7 @@ void Guardian::aiStep(World &world) {
       yaw = yHeadRot;
     }
   }
-  WaterAnimal::aiStep(world);
+  Monster::aiStep(world);
 }
 
 void Guardian::travel(World &world, Vec3 input) {
@@ -1489,7 +1474,7 @@ void Guardian::travel(World &world, Vec3 input) {
     }
     return;
   }
-  WaterAnimal::travel(world, input);
+  Monster::travel(world, input);
 }
 
 bool Guardian::hurtServer(World &world, const DamageSource &source,
@@ -1509,11 +1494,11 @@ bool Guardian::hurtServer(World &world, const DamageSource &source,
   if (randomStrollGoal_ != nullptr) {
     randomStrollGoal_->trigger();
   }
-  return WaterAnimal::hurtServer(world, source, amount);
+  return Monster::hurtServer(world, source, amount);
 }
 
 void Guardian::syncDataFields() {
-  WaterAnimal::syncDataFields();
+  Monster::syncDataFields();
   entityData_.set(kDataIdMoving, isMoving());
   entityData_.set(kDataIdAttackTarget, activeAttackTargetId());
 }

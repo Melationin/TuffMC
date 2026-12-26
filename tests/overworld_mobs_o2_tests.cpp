@@ -403,6 +403,41 @@ void testSquidAndGlowSquid() {
 }
 
 void testGuardianBeamThornsAndNavigation() {
+  static_assert(std::is_base_of_v<Monster, Guardian>);
+  static_assert(!std::is_base_of_v<WaterAnimal, Guardian>);
+  static_assert(std::is_base_of_v<Guardian, ElderGuardian>);
+  for (auto type : {"minecraft:guardian", "minecraft:elder_guardian"}) {
+    World world;
+    fillFloor(world, Blocks::STONE.defaultState(), -8, 12, 63, -8, 8);
+    auto mob = createMob(world, type);
+    auto *g = dynamic_cast<Guardian *>(mob.get());
+    O2_CHECK(g && g->canBreatheUnderwater() && g->isPushedByFluid());
+    O2_CHECK(dynamic_cast<WaterBoundPathNavigation *>(&g->navigation()));
+    g->setPos({0.5, 64.0, 0.5});
+    g->setPersistenceRequired();
+    g->setNoAi(true);
+    world.addEntity(mob);
+    const auto hp = g->health();
+    for (int i = 0; i < 400; ++i)
+      world.tick();
+    O2_CHECK(g->health() == hp && g->airSupply() == 300);
+
+    // Source at x=-2, a level-2 stream at the guardian's feet.
+    for (int x = -2; x <= 5; ++x)
+      for (int z = -3; z <= 3; ++z)
+        world.rawSetBlock({x, 64, z}, Blocks::WATER.defaultState().with(
+                                          "level", std::to_string(x + 2)));
+    g->setPos({0.5, 64.0, 0.5});
+    g->setNoAi(false);
+    g->setDeltaMovement({});
+    g->attributes().setBaseValue(AttributeId::MovementSpeed, 0.0);
+    O2_CHECK(g->checkSpawnObstruction(world));
+    for (int i = 0; i < 10; ++i)
+      world.tick();
+    O2_CHECK(g->isInWater() && g->position.x > 0.9);
+    O2_CHECK(g->health() == hp && g->airSupply() == 300);
+  }
+
   // Part A: WaterBoundPathNavigation + Thorns when !isMoving() vs moving/magic.
   {
     World world;
@@ -483,16 +518,10 @@ void testGuardianBeamThornsAndNavigation() {
     }
     O2_CHECK(sawActiveBeam);
     O2_CHECK(tookBeamDamage);
-    const float expectedDmg =
-        (diff == Difficulty::Hard) ? (4.5f + 9.0f) : (1.0f + 6.0f);
-    // Magic + MobAttack may either stack or respect invulnerability depending on
-    // damage > lastHurt, so verify Hard > Normal and at least magic/attack hit.
+    // The second hit only deals the excess over the first hit during
+    // invulnerability. Player difficulty scaling must happen exactly once.
     const float dealt = player->maxHealth() - player->health();
-    if (diff == Difficulty::Hard) {
-      O2_CHECK(dealt >= 9.0f && dealt <= expectedDmg + 0.01f);
-    } else {
-      O2_CHECK(dealt >= 6.0f && dealt <= expectedDmg + 0.01f);
-    }
+    O2_CHECK(std::abs(dealt - (diff == Difficulty::Hard ? 9.0f : 6.0f)) < 1e-5f);
   }
 }
 
