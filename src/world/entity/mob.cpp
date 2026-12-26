@@ -1112,7 +1112,8 @@ bool Mob::canAttack(const LivingEntity &target) const {
 
 namespace {
 
-std::optional<DamageKind> mobWeaponDamageKind(const ItemStack &weapon) {
+std::optional<DamageKind> mobWeaponDamageKind(const ItemStack &weapon,
+                                       std::string &type) {
   if (weapon.empty() || !weapon.components ||
       itemIsComponentRemoved(weapon, "minecraft:damage_type")) {
     return std::nullopt;
@@ -1121,6 +1122,7 @@ std::optional<DamageKind> mobWeaponDamageKind(const ItemStack &weapon) {
   if (!tag || !tag->isString())
     return std::nullopt;
   const std::string id = canonicalName(std::string(tag->asStringView()));
+  type = id;
   if (id == "minecraft:in_fire" || id == "minecraft:campfire")
     return DamageKind::Fire;
   if (id == "minecraft:on_fire")
@@ -1269,11 +1271,12 @@ bool Mob::doHurtTarget(World &world, Entity &target) {
   const bool isMaceSmash = isMace && fallDistance > 1.5 && !isFallFlying();
   const double smashFallDist = fallDistance;
 
+  std::string type;
   const DamageKind attackKind =
-      mobWeaponDamageKind(weapon).value_or(
+      mobWeaponDamageKind(weapon, type).value_or(
           isMaceSmash ? DamageKind::MaceSmash : DamageKind::MobAttack);
-  const DamageSource damageSource =
-      DamageSource::fromKind(attackKind, this, this);
+  DamageSource damageSource = DamageSource::fromKind(attackKind, this, this);
+  damageSource.explicitType = std::move(type);
 
   const float baseDmg =
       static_cast<float>(attributeValue(AttributeId::AttackDamage)) +

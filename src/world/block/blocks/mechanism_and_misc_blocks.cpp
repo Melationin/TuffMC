@@ -1644,8 +1644,9 @@ bool respawnAnchorUseWithoutItem(World &world, Pos pos, const BlockState &state,
       return defaultResistance;
     };
     const Vec3 boomPos{pos.x + 0.5, pos.y + 0.5, pos.z + 0.5};
-    const DamageSource src =
+    DamageSource src =
         DamageSource::fromKind(DamageKind::Explosion, nullptr, nullptr, boomPos);
+    src.explicitType = "bad_respawn_point";
     world.explode(nullptr, boomPos, 5.0f, true, &src,
                   ExplosionInteraction::Block, &damageCalculator);
     return true;

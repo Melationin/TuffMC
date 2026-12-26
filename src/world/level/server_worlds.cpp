@@ -931,6 +931,28 @@ void ServerWorldSet::tick(bool runsNormally, bool tickChunks) {
   for (const auto &level : levels_) {
     if (!level || !level->world)
       continue;
+    // A falling block must know the transfer result before landing. Other
+    // entities still use the end-of-tick queue. Never retain this capture.
+    auto &transfer = level->world->observers().transferFallingBlockNow;
+    struct RestoreTransfer {
+      decltype(transfer) slot;
+      std::function<void(Entity &, Pos, PortalKind)> previous;
+      ~RestoreTransfer() { slot = std::move(previous); }
+    } restore{transfer, std::move(transfer)};
+    transfer = [this, &source = *level->world](Entity &entity, Pos pos,
+                                               PortalKind kind) {
+      auto findWorld = [this](std::string_view id) -> World * {
+        auto *dest = find(id);
+        return dest ? dest->world.get() : nullptr;
+      };
+      auto findManager = [this](std::string_view id) -> WorldChunkManager * {
+        auto *dest = find(id);
+        return dest ? dest->chunkManager.get() : nullptr;
+      };
+      teleportEntityThroughPortal(source, entity.weak_from_this().lock(), pos,
+                                  findWorld, findManager, {},
+                                  playerPortalTransferHandler_, kind);
+    };
     if (level->chunkManager) {
       level->chunkManager->serverTick(tickChunks, runsNormally);
     } else if (tickChunks) {

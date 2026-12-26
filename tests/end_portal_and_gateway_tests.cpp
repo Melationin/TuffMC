@@ -259,6 +259,145 @@ void testTypedPortalProcessSwitchingAndInstantTransition() {
   assert(std::abs(cart->position.z - 0.5) < 1e-6);
 }
 
+void testFallingBlockEndTransferBeforeLanding() {
+  auto worlds = makeOverworldAndEndWorlds();
+  World &ow = *worlds.levels()[0]->world;
+  World &end = *worlds.levels()[1]->world;
+  // Tick the End first so we can inspect the fresh copy before its first tick.
+  std::swap(worlds.levels()[0], worlds.levels()[1]);
+  ow.setBlock({6, 69, 5}, Blocks::STONE.defaultState(), 2);
+  ow.setBlock({5, 70, 5}, Blocks::END_PORTAL.defaultState(), 2);
+  // The edge of the bounding box intersects the portal during the fall,
+  // while the centre lands on the adjacent solid support.
+  auto sand = std::make_shared<FallingBlockEntity>(
+      ow, Vec3{6.1, 71.0, 5.5}, Blocks::RED_SAND.defaultState());
+  sand->deltaMovement = {0, -1.1, 0};
+  sand->time = 12;
+  sand->setHurtsEntities(1.5f, 17);
+  sand->blockData = nbt::Tag::makeCompound();
+  sand->commandTags.insert("portal_test");
+  ow.addEntity(sand);
+  worlds.tick();
+
+  assert(sand->isRemoved() && sand->forceTickAfterTeleportToDuplicate);
+  assert(ow.getBlock({6, 70, 5}).is(Blocks::RED_SAND));
+  assert(!ow.hasPendingPortalTransfer(sand->id));
+  assert(end.getBlock({100, 48, 0}).is(Blocks::OBSIDIAN));
+  std::shared_ptr<FallingBlockEntity> copy;
+  for (const auto &e : end.entities) {
+    if (auto b = std::dynamic_pointer_cast<FallingBlockEntity>(e)) {
+      assert(!copy);
+      copy = b;
+    }
+  }
+  assert(copy && copy != sand && !copy->isRemoved());
+  assert(copy->uuid == sand->uuid && copy->time == 13);
+  assert(copy->blockState.is(Blocks::RED_SAND));
+  assert(copy->hurtEntities && copy->fallDamageMax == 17);
+  assert(copy->blockData && copy->commandTags.contains("portal_test"));
+  assert(copy->portalCooldown == sand->portalCooldown && copy->portalCooldown > 0);
+  assert(copy->portalProcess().kind == PortalKind::EndPortal);
+  assert(copy->portalProcess().active && !copy->forceTickAfterTeleportToDuplicate);
+  assert(copy->position.x == 100.5 && copy->position.y == 50.0);
+  sand->time = 99;
+  assert(copy->time == 13);
+}
+
+void testFallingBlockPortalControls() {
+  {
+    auto worlds = makeOverworldAndEndWorlds();
+    World &ow = *worlds.levels()[0]->world;
+    World &end = *worlds.levels()[1]->world;
+    ow.setWorldSpawn({3, 64, 3});
+    ow.setBlock({3, 63, 3}, Blocks::STONE.defaultState(), 2);
+    end.setBlock({6, 69, 5}, Blocks::STONE.defaultState(), 2);
+    end.setBlock({5, 70, 5}, Blocks::END_PORTAL.defaultState(), 2);
+    auto gravel = std::make_shared<FallingBlockEntity>(
+        end, Vec3{6.1, 71.0, 5.5}, Blocks::GRAVEL.defaultState());
+    gravel->deltaMovement = {0, -1.1, 0};
+    end.addEntity(gravel);
+    worlds.tick();
+    assert(gravel->isRemoved() && gravel->forceTickAfterTeleportToDuplicate);
+    assert(end.getBlock({6, 70, 5}).is(Blocks::GRAVEL));
+    assert(ow.entities.size() == 1);
+    auto copy = std::dynamic_pointer_cast<FallingBlockEntity>(ow.entities.front());
+    assert(copy && copy != gravel && copy->uuid == gravel->uuid);
+    assert(copy->blockState.is(Blocks::GRAVEL) && copy->time == 1);
+  }
+  {
+    auto worlds = makeOverworldAndEndWorlds();
+    World &end = *worlds.levels()[1]->world;
+    const Pos entry{5, 75, 5};
+    end.setBlock(entry, Blocks::END_GATEWAY.defaultState(), 3);
+    auto gateway = end.getBlockEntity<EndGatewayBlockEntity>(entry);
+    assert(gateway);
+    gateway->setExitPosition({9, 70, 9}, /*exact=*/true);
+    auto sand = std::make_shared<FallingBlockEntity>(
+        end, Vec3{5.5, 75.5, 5.5}, Blocks::SAND.defaultState());
+    end.addEntity(sand);
+    worlds.tick();
+    assert(!sand->isRemoved() && !sand->forceTickAfterTeleportToDuplicate);
+    assert(sand->position.x == 9.5 && sand->position.y == 70.0);
+    assert(sand->time == 1 && gateway->isCoolingDown());
+  }
+  {
+    auto worlds = makeOverworldAndEndWorlds();
+    World &ow = *worlds.levels()[0]->world;
+    World &end = *worlds.levels()[1]->world;
+    ow.setBlock({5, 70, 5}, Blocks::END_PORTAL.defaultState(), 2);
+    auto sand = std::make_shared<FallingBlockEntity>(
+        ow, Vec3{5.5, 70.6, 5.5}, Blocks::SAND.defaultState());
+    ow.addEntity(sand);
+    worlds.tick();
+    // Normal order: the destination gets a tick in this same server tick.
+    assert(sand->isRemoved() && ow.entities.empty());
+    assert(end.entities.size() == 1);
+    auto copy = std::dynamic_pointer_cast<FallingBlockEntity>(end.entities.front());
+    assert(copy && copy->time == 2 && copy->position.y < 50.0);
+  }
+  {
+    auto worlds = makeOverworldAndEndWorlds();
+    worlds.levels().pop_back(); // destination unavailable
+    World &ow = *worlds.levels()[0]->world;
+    ow.setBlock({6, 69, 5}, Blocks::STONE.defaultState(), 2);
+    ow.setBlock({5, 70, 5}, Blocks::END_PORTAL.defaultState(), 2);
+    auto sand = std::make_shared<FallingBlockEntity>(
+        ow, Vec3{6.1, 71.0, 5.5}, Blocks::SAND.defaultState());
+    sand->deltaMovement = {0, -1.1, 0};
+    ow.addEntity(sand);
+    worlds.tick();
+    assert(sand->portalCooldown > 0 && !sand->forceTickAfterTeleportToDuplicate);
+    assert(ow.getBlock({6, 70, 5}).is(Blocks::SAND));
+  }
+  {
+    auto worlds = makeOverworldAndEndWorlds();
+    World &ow = *worlds.levels()[0]->world;
+    auto &dest = *worlds.levels()[1];
+    dest.stem = {"minecraft:the_nether", "minecraft:the_nether",
+                 netherDimensionType()};
+    World &nether = *dest.world;
+    nether.setDimension(dest.stem.type, dest.stem.id);
+    std::swap(worlds.levels()[0], worlds.levels()[1]);
+    for (World *w : {&ow, &nether}) {
+      buildObsidianFrame(*w, {8, 70, 8}, PortalAxis::X, 2, 3);
+      w->setBlock({8, 70, 8}, Blocks::FIRE.defaultState(), 3);
+      assert(w->getBlock({7, 70, 8}).is(Blocks::NETHER_PORTAL));
+    }
+    auto sand = std::make_shared<FallingBlockEntity>(
+        ow, Vec3{7.5, 71.5, 8.5}, Blocks::SAND.defaultState());
+    sand->deltaMovement = {0, -0.25, 0};
+    ow.addEntity(sand);
+    worlds.tick();
+    assert(sand->isRemoved() && !sand->forceTickAfterTeleportToDuplicate);
+    assert(nether.entities.size() == 1);
+    auto copy = std::dynamic_pointer_cast<FallingBlockEntity>(nether.entities.front());
+    assert(copy && copy != sand && copy->time == 1);
+    // Destination sees post-gravity velocity before source air drag.
+    assert(std::abs(copy->deltaMovement.y + 0.29) < 1e-7);
+    assert(std::abs(sand->deltaMovement.y + 0.29 * 0.98) < 1e-7);
+  }
+}
+
 void testEndPortalPlatformGenerationAndDropBlocks() {
   ServerWorldSet worlds = makeOverworldAndEndWorlds();
   World &ow = *worlds.levels()[0]->world;
@@ -939,6 +1078,8 @@ void testEndPortalVelocityRotationAndExitSemantics() {
 int main() {
   testProjectileDimensionLookup();
   testTypedPortalProcessSwitchingAndInstantTransition();
+  testFallingBlockEndTransferBeforeLanding();
+  testFallingBlockPortalControls();
   testEndPortalPlatformGenerationAndDropBlocks();
   testEndPortalColdEndChunkLoaderAndCustomDimension();
   testEndPortalExitingEndToRespawnAndWorldSpawn();

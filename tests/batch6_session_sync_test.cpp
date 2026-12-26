@@ -747,6 +747,92 @@ void testMonotonicInventoryStateId(const ProtocolData &data) {
   }
 }
 
+void testDamageBroadcast(const ProtocolData &data) {
+  World world;
+  loadFloor(world, 0, 0, 0, 0);
+  ServerOptions opts;
+  opts.spawn = {4.5, 64.0, 4.5};
+  opts.chunks = {{0, 0}};
+  opts.spawnPlayerEntity = true;
+  Session session(world, data, opts);
+  joinToPlay(session, data, "DamageTester");
+  auto player = session.playerEntity();
+  require(player != nullptr, "damage test player");
+  const int pid = data.packet("play", "clientbound", "damage_event");
+  auto events = [&] {
+    auto frames = drainPackets(session);
+    std::erase_if(frames, [pid](const auto &pkt) { return pkt.id != pid; });
+    return frames;
+  };
+  world.observers().damageEventObserver = [&](int id, const DamageSource &src) {
+    session.sendDamageEvent(id, src);
+  };
+  auto mob = std::make_shared<Enderman>();
+  mob->setNoAi(true);
+  mob->setPersistenceRequired();
+  mob->setPos({6.5, 64.0, 4.5});
+  world.addEntity(mob);
+  session.sendDamageEvent(mob->id, DamageSource::fromKind(DamageKind::Drown));
+  require(events().empty(), "untracked victim must not be broadcast");
+  session.broadcastEntities();
+  (void)drainPackets(session);
+  session.sendHurtAnimation(mob->id, 45.0f);
+  for (const auto &pkt : drainPackets(session))
+    require(pkt.id != data.packet("play", "clientbound", "hurt_animation"),
+            "other entities never tilt the viewer's camera");
+  world.setBlock({6, 64, 4}, Blocks::WATER.defaultState(), 18);
+  const auto hp = mob->health();
+  world.tick();
+  auto hits = events();
+  require(mob->health() < hp && hits.size() == 1, "Enderman water damage");
+  Reader r(hits.front().payload);
+  require(r.varInt() == mob->id && r.varInt() == *damageTypeRegistryId("drown") &&
+              r.varInt() == 0 && r.varInt() == 0 && !r.bool_() && r.empty(),
+          "drown event has no owner, direct entity or position");
+  mob->hurtServer(world, DamageSource::fromKind(DamageKind::Drown), 1.0f);
+  mob->hurtServer(world, DamageSource::fromKind(DamageKind::Drown), 2.0f);
+  require(events().empty(), "cooldown and excess damage do not replay events");
+
+  auto src = DamageSource::fromKind(DamageKind::Projectile, player.get(), mob.get());
+  src.explicitType = "minecraft:trident";
+  session.sendDamageEvent(player->id, src);
+  hits = events();
+  require(hits.size() == 1, "self receives damage without tracking self");
+  Reader shot(hits.front().payload);
+  require(shot.varInt() == player->id &&
+              shot.varInt() == *damageTypeRegistryId("trident") &&
+              shot.varInt() == player->id + 1 && shot.varInt() == mob->id + 1 &&
+              !shot.bool_() && shot.empty(), "owner and direct source order");
+  auto bed = DamageSource::fromKind(DamageKind::Explosion, nullptr, nullptr,
+                                    Vec3{2.5, 65.0, 3.5});
+  bed.explicitType = "bad_respawn_point";
+  session.sendDamageEvent(player->id, bed);
+  hits = events();
+  require(hits.size() == 1, "position-only damage");
+  Reader blast(hits.front().payload);
+  require(blast.varInt() == player->id &&
+              blast.varInt() == *damageTypeRegistryId("bad_respawn_point") &&
+              blast.varInt() == 0 && blast.varInt() == 0 && blast.bool_() &&
+              blast.f64() == 2.5 && blast.f64() == 65.0 && blast.f64() == 3.5 &&
+              blast.empty(), "raw damage position");
+  auto victim = std::make_shared<Zombie>("minecraft:zombie");
+  victim->setPos({7.5, 64, 5.5});
+  world.addEntity(victim);
+  session.broadcastEntities();
+  (void)drainPackets(session);
+  require(victim->hurtServer(world, DamageSource::fromKind(
+              DamageKind::PlayerAttack, player.get()), 1000.0f),
+          "lethal player attack accepted");
+  hits = events();
+  require(hits.size() == 1, "lethal hit still broadcasts once");
+  Reader melee(hits.front().payload);
+  require(melee.varInt() == victim->id &&
+              melee.varInt() == *damageTypeRegistryId("player_attack") &&
+              melee.varInt() == player->id + 1 && melee.varInt() == player->id + 1 &&
+              !melee.bool_() && melee.empty(), "melee source is the player");
+  world.observers().damageEventObserver = {};
+}
+
 void testSyncHelpersSpectatePlacementAndAntiflight(const ProtocolData &data) {
   World world;
   loadFloor(world, -1, 1, -1, 1);
@@ -767,6 +853,8 @@ void testSyncHelpersSpectatePlacementAndAntiflight(const ProtocolData &data) {
   mob->setNoAi(true);
   mob->setPos({6.5, 64.0, 4.5});
   world.addEntity(mob);
+  session.broadcastEntities();
+  (void)drainPackets(session);
   (void)encodeDirtyLivingAttributes(*mob, data);
   mob->attributes().ensure(AttributeId::MaxHealth).setBaseValue(42.0);
   session.sendDirtyAttributes(*mob);
@@ -1478,6 +1566,7 @@ int main(int argc, char **argv) {
   testTrackingMarkerLeashAttributesAndCircularView(data);
   testLoginConfigAndCustomClock(data, assetsDir, scratchDir);
   testMonotonicInventoryStateId(data);
+  testDamageBroadcast(data);
   testSyncHelpersSpectatePlacementAndAntiflight(data);
   testBatch3SessionSyncFixes(data);
 

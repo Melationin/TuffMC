@@ -137,7 +137,7 @@ bool FallingBlockEntity::causeFallDamage(World &world, double fallDist,
       if (!target || target == this || target->isRemoved() ||
           !target->isLiving())
         continue;
-      target->hurt(world, dmgKind, damage);
+      target->hurtServer(world, DamageSource::fromKind(dmgKind, this), damage);
     }
   }
   if (isAnvilBlock(blockState) && damage > 0.0f &&
@@ -165,7 +165,9 @@ void FallingBlockEntity::tick(World &world) {
     Vec3 &deltaMovement() { return self.deltaMovement; }
     void move(const Vec3 &movement) { self.move(world, movement); }
     void applyEffectsFromBlocks() { self.applyEffectsFromBlocks(world); }
-    bool isRemoved() const { return self.isRemoved(); }
+    bool skipLanding() const {
+      return !self.isAlive() && !self.forceTickAfterTeleportToDuplicate;
+    }
     Vec3 position() const { return self.position; }
 
     bool checkConcreteWaterContact(Pos &pos) {

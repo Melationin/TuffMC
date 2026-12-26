@@ -131,6 +131,7 @@ public:
   bool isPickable() const override { return !isRemoved() && !spectator; }
   bool isPushable() const override { return isAlive() && !spectator; }
   bool isClientAuthoritative() const override { return true; }
+  void updateSwimming(World &world) override;
   bool isPushedByFluid() const override { return !flying; }
   bool isAffectedByFluids() const override { return !flying; }
   bool canBeSeenAsEnemy() const override {
@@ -306,6 +307,8 @@ public:
   std::function<void()> onExperienceChanged;
   std::function<void(const DamageSource &)> onDied;
   std::function<void()> onStopSleeping;
+  // Same-level teleport with unchanged rotation and velocity.
+  std::function<void(Vec3)> onPositionTeleport;
   std::function<void(int)> onConstructBeacon;
 
   std::optional<Pos> raidOmenPosition() const noexcept {

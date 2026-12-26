@@ -619,6 +619,10 @@ public:
   void setAsInsidePortal(Pos pos, PortalKind kind = PortalKind::NetherPortal);
   void handlePortal(World &world);
   void applyFireBlockEffect(World &world, float fireDamage);
+  void restorePortalStateFrom(const Entity &old) {
+    portalCooldown = old.portalCooldown;
+    portalProcess_ = old.portalProcess_;
+  }
   void clearPortalProcess() noexcept { portalProcess_ = {}; }
   const PortalProcessState &portalProcess() const noexcept {
     return portalProcess_;
@@ -638,7 +642,7 @@ public:
   void lavaIgnite(World &world);
   bool updateFluidHeightAndDoFluidPushing(World &world, bool lava);
   bool updateFluidInteraction(World &world);
-  void updateSwimming();
+  virtual void updateSwimming(World &world);
   virtual void applyEffectsFromBlocks(World &world);
   void applyEffectsFromBlocks(World &world, Vec3 from, Vec3 to);
   void applyEffectsFromBlocksForLastMovements(World &world);

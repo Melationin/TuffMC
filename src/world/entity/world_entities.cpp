@@ -196,8 +196,13 @@ bool World::detachEntityForDimensionTransfer(
   entity->removalObserved_ = false;
   return true;
 }
-void World::queuePortalTransfer(const Entity &entity, Pos entryPos,
+void World::queuePortalTransfer(Entity &entity, Pos entryPos,
                                 PortalKind kind) {
+  if (observers().transferFallingBlockNow &&
+      dynamic_cast<FallingBlockEntity *>(&entity)) {
+    observers().transferFallingBlockNow(entity, entryPos, kind);
+    return;
+  }
   if (entity.id > 0)
     pendingPortalTransferIds_.push_back({entity.id, entryPos, kind});
 }

@@ -235,7 +235,7 @@ concept FallingBlockStepHooks =
       { hooks.deltaMovement() } -> std::same_as<Vec3 &>;
       hooks.move(moveVec);
       hooks.applyEffectsFromBlocks();
-      { hooks.isRemoved() } -> std::convertible_to<bool>;
+      { hooks.skipLanding() } -> std::convertible_to<bool>;
       { hooks.position() } -> std::convertible_to<Vec3>;
       { hooks.checkConcreteWaterContact(mutPos) } -> std::convertible_to<bool>;
       { hooks.isOnGround() } -> std::convertible_to<bool>;
@@ -262,15 +262,17 @@ inline void stepFallingBlock(Hooks &&hooks) {
     hooks.discard();
     return;
   }
-  hooks.handlePortal();
   const int age = hooks.incrementTime();
   if (!hooks.isNoGravity())
     hooks.deltaMovement().y -= kSimpleEntityGravity;
   const Vec3 moveVec = hooks.deltaMovement();
   hooks.move(moveVec);
   hooks.applyEffectsFromBlocks();
-  if (hooks.isRemoved())
+  hooks.handlePortal();
+  if (hooks.skipLanding()) {
+    hooks.deltaMovement() = hooks.deltaMovement() * kSimpleEntityAirDrag;
     return;
+  }
   const Vec3 curPos = hooks.position();
   Pos pos{collisionFloorToInt(curPos.x), collisionFloorToInt(curPos.y),
           collisionFloorToInt(curPos.z)};

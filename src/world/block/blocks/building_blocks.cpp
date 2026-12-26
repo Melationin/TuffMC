@@ -527,6 +527,7 @@ bool bedUseWithoutItem(World &world, Pos pos, const BlockState &state,
     DamageSource dmg = DamageSource::fromKind(DamageKind::Explosion);
     dmg.scaling = DamageScaling::Always;
     dmg.isExplosion = true;
+    dmg.explicitType = "bad_respawn_point";
     dmg.sourcePosition = boomPos;
     world.explode(nullptr, boomPos, 5.0f, true, &dmg,
                   ExplosionInteraction::Block);

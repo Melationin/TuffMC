@@ -461,6 +461,13 @@ void Session::teleportPlayer(Vec3 pos, float yaw, float pitch) {
   }
   if (phase_ != Phase::Play)
     return;
+  sendTeleportPosition(0);
+}
+
+void Session::sendTeleportPosition(int relativeFlags) {
+  clientIsFloating_ = false;
+  aboveGroundTickCount_ = 0;
+  awaitingTeleportFlags_ = relativeFlags;
   awaitingTeleportTime_ = playTickCount_;
   awaitingTeleportPos_ = position_;
   teleportPending_ = true;
@@ -468,7 +475,8 @@ void Session::teleportPlayer(Vec3 pos, float yaw, float pitch) {
     pendingTeleportId_ = 0;
   Writer tp;
   tp.varInt(pendingTeleportId_);
-  positionPacket(tp, position_, {}, yaw_, pitch_);
+  positionPacket(tp, position_, {}, relativeFlags ? 0.0f : yaw_,
+                 relativeFlags ? 0.0f : pitch_, relativeFlags);
   packet(data_.playClientbound.playerPosition, std::move(tp));
 }
 void Session::registerAdminBroadcast() {

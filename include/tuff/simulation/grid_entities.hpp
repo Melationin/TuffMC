@@ -612,7 +612,7 @@ struct GridEntity {
       Vec3 &deltaMovement() noexcept { return self.deltaMovement; }
       void move(const Vec3 &m) { self.move(w, m); }
       void applyEffectsFromBlocks() { self.applyEffectsFromBlocks(w); }
-      bool isRemoved() const noexcept { return self.removed; }
+      bool skipLanding() const noexcept { return self.removed; }
       Vec3 position() const noexcept { return self.position; }
       bool concrete = false;
       bool checkConcreteWaterContact(Pos &pos) {

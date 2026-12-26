@@ -13,7 +13,7 @@ void tickEntityBase(Body &body, Hooks &&hooks) {
   body.isInPowderSnow = false;
   body.wasEyeInWater = body.isEyeInWater();
   hooks.updateFluids();
-  body.updateSwimming();
+  hooks.updateSwimming();
   if (body.remainingFireTicks > 0) {
     if (body.fireImmune()) {
       body.clearFire();

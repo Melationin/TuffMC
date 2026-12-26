@@ -17,6 +17,7 @@ namespace tuff {
 struct BlockEntity;
 struct CustomBossBar;
 class Entity;
+struct DamageSource;
 struct EntitySoundBroadcast;
 enum class GameEventId : std::uint8_t;
 struct GameEventContext;
@@ -31,6 +32,8 @@ class WorldBorder;
 struct Vec3;
 
 struct WorldObservers {
+  // Installed only while ServerWorldSet ticks this dimension.
+  std::function<void(Entity &, Pos, PortalKind)> transferFallingBlockNow;
   using EntityLookup = std::function<std::shared_ptr<Entity>(
       const std::array<std::int32_t, 4> &)>;
   EntityLookup findEntityInOtherDimensions;
@@ -126,9 +129,7 @@ struct WorldObservers {
   // 实体拴绳挂接/解除通知（holderId == 0 表示解除）。
   std::function<void(int leasheeId, int holderId)> entityLeashObserver;
   // 实体受击伤害事件通知（对应 ClientboundDamageEventPacket 载荷）。
-  std::function<void(int entityId, int sourceTypeId, int causeId, int directId,
-                     std::optional<Vec3> sourcePos)>
-      damageEventObserver;
+  std::function<void(int entityId, const DamageSource &source)> damageEventObserver;
   // 对应 ServerChunkCache.hasActiveTickets()：存在 KeepDimensionActive 票据时返回 true。
   std::function<bool()> hasActiveTickets;
   // 对应 ServerLevel.areEntitiesLoaded(ChunkPos.asLong(cx, cz))：中心 3x3 实体数据就绪判定。

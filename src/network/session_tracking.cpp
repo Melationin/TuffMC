@@ -1155,8 +1155,7 @@ void Session::sendReducedDebugInfo(bool reduced) {
 void Session::sendHurtAnimation(int entityId, float hurtDir) {
   if (phase_ != Phase::Play || closed())
     return;
-  if (!trackedEntities_.contains(entityId) &&
-      (!playerEntity_ || playerEntity_->id != entityId))
+  if (entityId != (playerEntity_ ? playerEntity_->id : options_.playerId))
     return;
   Writer out;
   out.varInt(entityId);
@@ -1611,10 +1610,27 @@ void Session::sendDirtyAttributes(const LivingEntity &entity) {
     sendSyncedPacket(*frame);
 }
 
+void Session::sendDamageEvent(int entityId, const DamageSource &source) {
+  const auto type = damageTypeRegistryId(source.typePath());
+  if (!type)
+    return;
+  // Explosion centres used for server knockback aren't raw source positions.
+  // A present position makes the client ignore both entity IDs.
+  const bool radial = source.kind == DamageKind::Explosion &&
+                      source.explicitType.empty();
+  sendDamageEvent(entityId, *type,
+                  source.causingEntity ? source.causingEntity->id : -1,
+                  source.directEntity ? source.directEntity->id : -1,
+                  radial ? std::nullopt : source.sourcePosition);
+}
+
 void Session::sendDamageEvent(int entityId, int sourceTypeId, int sourceCauseId,
                               int sourceDirectId,
                               std::optional<Vec3> sourcePos) {
   if (phase_ != Phase::Play || closed() || sourceTypeId < 0)
+    return;
+  const int selfId = playerEntity_ ? playerEntity_->id : options_.playerId;
+  if (entityId != selfId && !trackedEntities_.contains(entityId))
     return;
   sendSyncedPacket(encodeDamageEventById(entityId, sourceTypeId, sourceCauseId,
                                          sourceDirectId, sourcePos, data_));

@@ -872,7 +872,17 @@ void testClientInfoPlayerInputKeepAliveDeath(const ProtocolData &data) {
     require(pe->zza > 0.9f, "player_input forward sets zza > 0");
     require(pe->xxa < -0.9f, "player_input right sets xxa < 0");
     require(pe->jumping, "player_input sets jumping");
-    require(pe->isSprinting(), "player_input sets sprinting");
+    require(!pe->isSprinting(), "sprint key alone must not start sprinting");
+    auto sprintCommand = [&](int action) {
+      Writer cmd;
+      cmd.varInt(pe->id);
+      cmd.varInt(action);
+      cmd.varInt(0);
+      session.receive(frame(data.packet("play", "serverbound", "player_command"),
+                            cmd.data));
+    };
+    sprintCommand(1);
+    require(pe->isSprinting(), "START_SPRINTING starts sprinting");
     require(!pe->isShiftKeyDown(), "player_input shift cleared");
 
     Writer pi2;
@@ -883,6 +893,9 @@ void testClientInfoPlayerInputKeepAliveDeath(const ProtocolData &data) {
     require(pe->xxa > 0.9f, "player_input left sets xxa > 0");
     require(!pe->jumping, "player_input clears jumping");
     require(pe->isShiftKeyDown(), "player_input sets shift");
+    require(pe->isSprinting(), "input without sprint key preserves command state");
+    sprintCommand(2);
+    require(!pe->isSprinting(), "STOP_SPRINTING stops sprinting");
   }
 
   // 3. Death message translation keys from DamageSource.

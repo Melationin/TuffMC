@@ -11,6 +11,8 @@
 #include "tuff/world/entity/ai/brain/brain.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/level/portal.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/entity/item/falling_block.hpp"
 
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
@@ -1225,11 +1227,12 @@ void clearCrossDimensionCombatAndAiState(World &sourceWorld, Entity &entity) {
 }
 
 bool teleportEntityTreeThroughPortal(
-    World &sourceWorld, const std::shared_ptr<Entity> &entity,
+    World &sourceWorld, std::shared_ptr<Entity> entity,
     World &targetWorld, WorldChunkManager *sourceChunkManager,
     WorldChunkManager *targetChunkManager,
     const PortalTransitionResult &transition, bool asPassenger,
-    const PlayerPortalTransferHandler &playerTransferHandler) {
+    const PlayerPortalTransferHandler &playerTransferHandler,
+    std::shared_ptr<Entity> *replacement = nullptr) {
   if (!entity || entity->isRemoved() ||
       !isEntityRegisteredInWorld(sourceWorld, entity)) {
     return false;
@@ -1330,11 +1333,12 @@ bool teleportEntityTreeThroughPortal(
     }
     passengerTransition.deltaMovement = rotateDeltaMovementForPortal(
         passenger->deltaMovement, transition.yawDelta, passenger->pitch);
+    std::shared_ptr<Entity> restored;
     if (teleportEntityTreeThroughPortal(
             sourceWorld, passenger, targetWorld, sourceChunkManager,
             targetChunkManager, passengerTransition, /*asPassenger=*/true,
-            playerTransferHandler)) {
-      newPassengers.push_back(passenger);
+            playerTransferHandler, &restored)) {
+      newPassengers.push_back(restored ? restored : passenger);
     }
   }
 
@@ -1373,8 +1377,19 @@ bool teleportEntityTreeThroughPortal(
   if (&sourceWorld != &targetWorld)
     clearCrossDimensionCombatAndAiState(sourceWorld, *entity);
 
-  if (!sourceWorld.detachEntityForDimensionTransfer(entity))
+  // A falling block may still land in the source world after teleport().
+  // Keep its owner alive until the source tick and removal callbacks finish.
+  auto oldBlock = std::dynamic_pointer_cast<FallingBlockEntity>(entity);
+  if (oldBlock) {
+    if (targetWorld.hasEntityUuid(oldBlock->uuid))
+      return false;
+    entity = entity_codec::restoreForDimensionChange(targetWorld, *oldBlock);
+    if (!entity)
+      return false;
+    oldBlock->discard();
+  } else if (!sourceWorld.detachEntityForDimensionTransfer(entity)) {
     return false;
+  }
 
   entity->setPos(transition.position);
   entity->deltaMovement = transition.deltaMovement;
@@ -1393,14 +1408,24 @@ bool teleportEntityTreeThroughPortal(
   // while teleportCrossDimension (restoreFrom) preserves passengers' existing cooldown.
   if (!asPassenger)
     entity->setPortalCooldown(cooldownDelay);
-  entity->clearPortalProcess();
+  if (!oldBlock)
+    entity->clearPortalProcess();
   if (transition.showEndCredits && entity->isPlayer()) {
     auto *sp = static_cast<ServerPlayer *>(entity.get());
     sp->wonGame = true;
     sp->seenCredits = true;
   }
 
-  targetWorld.addEntity(entity);
+  if (!targetWorld.addEntity(entity))
+    return false;
+  if (oldBlock) {
+    if (replacement)
+      *replacement = entity;
+    oldBlock->forceTickAfterTeleportToDuplicate =
+        sourceWorld.dimensionId() != targetWorld.dimensionId() &&
+        (sourceWorld.dimensionId() == "minecraft:the_end" ||
+         targetWorld.dimensionId() == "minecraft:the_end");
+  }
 
   for (const std::shared_ptr<Entity> &newPassenger : newPassengers) {
     if (newPassenger && !newPassenger->isRemoved()) {

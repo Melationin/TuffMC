@@ -351,7 +351,7 @@ bool readRot2List(const nbt::Tag &compound, std::string_view key, float &yaw,
 }
 
 nbt::Tag encodeEntityRecursive(const Entity &entity, std::string &error,
-                               int depth) {
+                               int depth, bool includeId = true) {
   if (depth > kMaxPassengerDepth) {
     error = "entity passenger hierarchy exceeds max depth";
     return {};
@@ -368,7 +368,8 @@ nbt::Tag encodeEntityRecursive(const Entity &entity, std::string &error,
   }
 
   nbt::Tag tag = nbt::Tag::makeCompound();
-  addTag(tag, "id", strTag(typeId));
+  if (includeId)
+    addTag(tag, "id", strTag(typeId));
   addTag(tag, "UUID",
          makeIntArray({entity.uuid[0], entity.uuid[1], entity.uuid[2],
                        entity.uuid[3]}));
@@ -448,7 +449,7 @@ nbt::Tag encodeEntityRecursive(const Entity &entity, std::string &error,
 }
 
 DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
-                                           int depth) {
+                                           int depth, std::shared_ptr<Entity> ent = {}) {
   DecodedGeneralEntity out;
   if (depth > kMaxPassengerDepth) {
     out.status = DecodeStatus::Corrupt;
@@ -461,12 +462,12 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
     return out;
   }
   const nbt::Tag *idTag = field(tag, "id");
-  if (!idTag || !idTag->isString() || idTag->asStringView().empty()) {
+  if (!ent && (!idTag || !idTag->isString() || idTag->asStringView().empty())) {
     out.status = DecodeStatus::Corrupt;
     out.detail = "entity missing id string";
     return out;
   }
-  const std::string typeId = idTag->asString();
+  const std::string typeId = ent ? ent->typeName() : idTag->asString();
 
   Vec3 pos{};
   Vec3 motion{};
@@ -501,8 +502,8 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
     return out;
   }
 
-  std::shared_ptr<Entity> ent =
-      createEntityById(world, typeId, pos, /*forRestore=*/true);
+  if (!ent)
+    ent = createEntityById(world, typeId, pos, /*forRestore=*/true);
   if (!ent) {
     // TODO(S-5): 未进入统一实体工厂的实体类型显式拒绝，避免静默丢弃。
     out.status = DecodeStatus::Unsupported;
@@ -626,6 +627,21 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
 }
 
 } // namespace
+
+std::shared_ptr<Entity> restoreForDimensionChange(World &target, const Entity &old) {
+  auto fresh = createEntityById(target, old.typeName(), {}, /*forRestore=*/true);
+  if (!fresh)
+    return {};
+  std::string error;
+  auto tag = encodeEntityRecursive(old, error, 0, /*includeId=*/false);
+  if (tag.isEnd())
+    return {};
+  auto loaded = decodeEntityRecursive(target, tag, 0, std::move(fresh));
+  if (loaded.status != DecodeStatus::Ok || !loaded.entity)
+    return {};
+  loaded.entity->restorePortalStateFrom(old);
+  return loaded.entity;
+}
 
 nbt::Tag encodeEntityNbt(const Entity &entity, std::string &error) {
   error.clear();

@@ -1199,7 +1199,7 @@ void EvokerFangs::dealDamageTo(World &world, LivingEntity &target) {
   if (owner->isAlliedTo(&target))
     return;
   const DamageSource src =
-      DamageSource::fromKind(DamageKind::Magic, owner, this);
+      DamageSource::fromKind(DamageKind::IndirectMagic, owner, this);
   target.hurtServer(world, src, 6.0f);
 }
 

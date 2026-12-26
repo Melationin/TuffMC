@@ -720,12 +720,17 @@ void testTopic2EntityCombatEffectsAndRidingP1Fixes() {
     attacker->deltaMovement = {};
     world.addEntity(attacker);
     defender->deltaMovement = {};
+    int damageEvents = 0;
+    world.observers().damageEventObserver =
+        [&](int, const DamageSource &) { ++damageEvents; };
     const bool hurt = defender->hurtServer(
         world,
         DamageSource::fromKind(DamageKind::MobAttack, attacker.get(),
                                attacker.get()),
         6.0f);
     assert(!hurt);
+    assert(damageEvents == 0);
+    world.observers().damageEventObserver = {};
     assert(defender->health() == defender->maxHealth());
     assert(std::abs(attacker->deltaMovement.z) < 1e-6);
   }

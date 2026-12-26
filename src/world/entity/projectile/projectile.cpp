@@ -1464,6 +1464,12 @@ void ThrownEnderpearl::teleportOwnerOnHit(World &world) {
         }
       } else {
         owner->setPos(teleportPos);
+        if (player) {
+          player->setOldPosAndRot();
+          world.synchronizeEntityAfterMove(*player, prev);
+          if (player->onPositionTeleport)
+            player->onPositionTeleport(teleportPos);
+        }
       }
       owner->resetFallDistance();
       if (living)
@@ -1472,7 +1478,7 @@ void ThrownEnderpearl::teleportOwnerOnHit(World &world) {
         player->hurtServer(
             world, DamageSource::fromKind(DamageKind::EnderPearl, nullptr, this),
             5.0f);
-      if (!crossDimension)
+      if (!crossDimension && !player)
         world.synchronizeEntityAfterMove(*owner, prev);
       world.playSound("minecraft:entity.player.teleport", SoundSource::Players,
                       teleportPos, 1.0f, 1.0f);

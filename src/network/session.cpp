@@ -768,6 +768,17 @@ void Session::attachPlayerEntity() {
     syncSlotFromPlayer(39, EquipmentSlot::Head);
   };
   player->onExperienceChanged = [this]() { sendExperience(); };
+  player->onPositionTeleport = [this](Vec3 pos) {
+    if (!playerEntity_ || phase_ != Phase::Play)
+      return;
+    position_ = pos;
+    yaw_ = playerEntity_->yaw;
+    pitch_ = playerEntity_->pitch;
+    resetMovePosition();
+    // Relative.ROTATION | Relative.DELTA, including ROTATE_DELTA (26.1).
+    constexpr int rotationAndDelta = (3 << 3) | (15 << 5);
+    sendTeleportPosition(rotationAndDelta);
+  };
   player->cooldowns.onCooldownChanged = [this](std::string_view itemId,
                                                int ticks) {
     sendCooldown(itemId, ticks);
@@ -803,6 +814,7 @@ void Session::detachPlayerEntity() {
   player->onInventorySlotChanged = {};
   player->onEquipmentChanged = {};
   player->onExperienceChanged = {};
+  player->onPositionTeleport = {};
   player->cooldowns.onCooldownChanged = {};
   player->onDied = {};
   player->onMobEffectAdded = {};
@@ -1369,7 +1381,7 @@ void Session::completeLogin() {
 }
 
 void Session::positionPacket(Writer &out, Vec3 pos, Vec3 motion, float yaw,
-                             float pitch) {
+                             float pitch, int relativeFlags) {
   out.f64(pos.x);
   out.f64(pos.y);
   out.f64(pos.z);
@@ -1378,7 +1390,7 @@ void Session::positionPacket(Writer &out, Vec3 pos, Vec3 motion, float yaw,
   out.f64(motion.z);
   out.f32(yaw);
   out.f32(pitch);
-  out.i32(0); // no relative flags
+  out.i32(relativeFlags);
 }
 void Session::writeCommonPlayerSpawnInfo(Writer &out, const std::string &dimId,
                                          int dimTypeRegistryId,
@@ -1592,6 +1604,7 @@ void Session::finishJoin() {
       sendSyncedPacket(frameBytes);
     }
   }
+  awaitingTeleportFlags_ = 0;
   awaitingTeleportPos_ = position_;
   awaitingTeleportTime_ = playTickCount_;
   teleportPending_ = true;
@@ -1608,6 +1621,7 @@ void Session::finishJoin() {
 void Session::finishRespawn() {
   joinPositionPending_ = false;
   respawning_ = false;
+  awaitingTeleportFlags_ = 0;
   awaitingTeleportPos_ = position_;
   awaitingTeleportTime_ = playTickCount_;
   teleportPending_ = true;
@@ -1688,6 +1702,7 @@ void Session::switchOrRespawnDimension(World &targetWorld,
     world_->addEntityWithId(playerEntity_, options_.playerId);
   }
   teleportPending_ = true;
+  awaitingTeleportFlags_ = 0;
   awaitingTeleportPos_ = position_;
   awaitingTeleportTime_ = playTickCount_;
   if (++pendingTeleportId_ == std::numeric_limits<int>::max())
@@ -2076,7 +2091,10 @@ bool Session::updateAwaitingTeleport() {
     if (awaitingTeleportPos_.has_value() &&
         playTickCount_ - awaitingTeleportTime_ > 20) {
       awaitingTeleportTime_ = playTickCount_;
-      teleportPlayer(*awaitingTeleportPos_, yaw_, pitch_);
+      if (awaitingTeleportFlags_ != 0)
+        sendTeleportPosition(awaitingTeleportFlags_);
+      else
+        teleportPlayer(*awaitingTeleportPos_, yaw_, pitch_);
     }
     return true;
   }
@@ -2448,14 +2466,14 @@ void Session::play(int id, Reader &in) {
     const bool right = (flags & 8) != 0;
     const bool jump = (flags & 16) != 0;
     const bool shift = (flags & 32) != 0;
-    const bool sprint = (flags & 64) != 0;
+    // Input.sprint is a key, not the sprint state (e.g. double-tap W).
+    // START_SPRINTING / STOP_SPRINTING are handled by player_command.
     sneaking_ = shift;
     if (playerEntity_ && !playerEntity_->isRemoved()) {
       playerEntity_->zza =
           (forward == backward) ? 0.0f : (forward ? 1.0f : -1.0f);
       playerEntity_->xxa = (left == right) ? 0.0f : (left ? 1.0f : -1.0f);
       playerEntity_->jumping = jump;
-      playerEntity_->setSprinting(sprint);
       playerEntity_->setShiftKeyDown(sneaking_);
       if (sneaking_ && playerEntity_->isPassenger())
         playerEntity_->stopRiding();

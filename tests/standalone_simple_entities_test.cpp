@@ -151,7 +151,7 @@ struct StrictFallingBlockHooks {
   void move(const Vec3 &) {}
   void move(Vec3 &) = delete;
   void applyEffectsFromBlocks() {}
-  bool isRemoved() const { return false; }
+  bool skipLanding() const { return false; }
   Vec3 position() const { return {}; }
   bool checkConcreteWaterContact(Pos &) { return false; }
   bool checkConcreteWaterContact(Pos &&) = delete;
@@ -619,7 +619,7 @@ struct MiniPhysicsWorld::WorldTickHooks {
         Vec3 &deltaMovement() { return self.deltaMovement; }
         void move(const Vec3 &mv) { w.moveEntity(self, mv); }
         void applyEffectsFromBlocks() {}
-        bool isRemoved() const { return self.removed; }
+        bool skipLanding() const { return self.removed; }
         Vec3 position() const { return self.position; }
         bool checkConcreteWaterContact(Pos &) { return false; }
         bool isOnGround() const { return self.onGround; }
@@ -1190,7 +1190,7 @@ void testReviewRegressionInstantiationsAndBranches() {
       Vec3 &deltaMovement() { return dm; }
       void move(const Vec3 &) {}
       void applyEffectsFromBlocks() {}
-      bool isRemoved() const { return removed; }
+      bool skipLanding() const { return removed; }
       Vec3 position() const { return pos; }
       bool checkConcreteWaterContact(Pos &p) {
         p = concreteTarget;

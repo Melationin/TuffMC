@@ -531,7 +531,7 @@ public:
         }
       }
       target->hurtServer(
-          world, DamageSource::fromKind(DamageKind::Magic, &guardian_, &guardian_),
+          world, DamageSource::fromKind(DamageKind::IndirectMagic, &guardian_, &guardian_),
           magicDamage);
       target->hurtServer(
           world,

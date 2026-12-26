@@ -572,6 +572,79 @@ bool DamageSource::scalesWithDifficulty() const noexcept {
   return false;
 }
 
+std::string_view DamageSource::typePath() const noexcept {
+  if (!explicitType.empty()) {
+    std::string_view name = explicitType;
+    if (name.starts_with("minecraft:"))
+      name.remove_prefix(10);
+    return name;
+  }
+  const auto &source = *this;
+  switch (source.kind) {
+  case DamageKind::Projectile: {
+    const std::string_view direct = source.directEntity
+                                        ? source.directEntity->typeName()
+                                        : std::string_view{};
+    if (direct == "minecraft:arrow" || direct == "minecraft:spectral_arrow")
+      return "arrow";
+    if (direct == "minecraft:llama_spit")
+      return "spit";
+    if (direct == "minecraft:trident")
+      return "trident";
+    if (direct == "minecraft:fireball" || direct == "minecraft:small_fireball")
+      return source.causingEntity ? "fireball" : "unattributed_fireball";
+    if (direct == "minecraft:wither_skull")
+      return "wither_skull";
+    if (direct == "minecraft:wind_charge" || direct == "minecraft:breeze_wind_charge")
+      return "wind_charge";
+    if (direct == "minecraft:snowball" || direct == "minecraft:egg" ||
+        direct == "minecraft:ender_pearl")
+      return "thrown";
+    return "mob_projectile";
+  }
+  case DamageKind::Explosion:
+    if (source.directEntity && source.directEntity->typeName() == "minecraft:firework_rocket")
+      return "fireworks";
+    return source.causingEntity && source.directEntity ? "player_explosion"
+                                                       : "explosion";
+  case DamageKind::Generic: return "generic";
+  case DamageKind::Fire: return "in_fire";
+  case DamageKind::OnFire: return "on_fire";
+  case DamageKind::Lava: return "lava";
+  case DamageKind::HotFloor: return "hot_floor";
+  case DamageKind::FallingBlock: return "falling_block";
+  case DamageKind::Anvil: return "falling_anvil";
+  case DamageKind::FallingStalactite: return "falling_stalactite";
+  case DamageKind::Magic: return "magic";
+  case DamageKind::IndirectMagic: return "indirect_magic";
+  case DamageKind::Fall: return "fall";
+  case DamageKind::FlyIntoWall: return "fly_into_wall";
+  case DamageKind::Attack:
+    return causingEntity && causingEntity->isPlayer() ? "player_attack" : "mob_attack";
+  case DamageKind::PlayerAttack: return "player_attack";
+  case DamageKind::MobAttack: return "mob_attack";
+  case DamageKind::Cramming: return "cramming";
+  case DamageKind::Drown: return "drown";
+  case DamageKind::Freeze: return "freeze";
+  case DamageKind::Starve: return "starve";
+  case DamageKind::Cactus: return "cactus";
+  case DamageKind::SweetBerryBush: return "sweet_berry_bush";
+  case DamageKind::EnderPearl: return "ender_pearl";
+  case DamageKind::InWall: return "in_wall";
+  case DamageKind::OutOfBorder: return "outside_border";
+  case DamageKind::FellOutOfWorld: return "out_of_world";
+  case DamageKind::Wither: return "wither";
+  case DamageKind::GenericKill: return "generic_kill";
+  case DamageKind::LightningBolt: return "lightning_bolt";
+  case DamageKind::Thorns: return "thorns";
+  case DamageKind::MaceSmash: return "mace_smash";
+  case DamageKind::DryOut: return "dry_out";
+  case DamageKind::Sting: return "sting";
+  case DamageKind::SonicBoom: return "sonic_boom";
+  }
+  return {};
+}
+
 DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
                                     Entity *direct, std::optional<Vec3> pos) {
   DamageSource src;
@@ -3065,6 +3138,10 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
   }
 
   if (tookFullDamage) {
+    // LivingEntity.hurtServer: independent of knockback, before death or
+    // teleport. Blocked hits use the blocking item's feedback instead.
+    if (!wasBlocked && world.observers().damageEventObserver)
+      world.observers().damageEventObserver(id, source);
     if (!source.noImpact && (!wasBlocked || damage > 0.0f))
       hurtMarked = true;
 
@@ -3258,6 +3335,9 @@ void LivingEntity::knockback(World &world, double power, double xd, double zd) {
 }
 
 void LivingEntity::indicateDamage(World &world, double xd, double zd) {
+  // Vanilla LivingEntity is a no-op; only ServerPlayer sends camera tilt.
+  if (!isPlayer())
+    return;
   hurtDir_ = static_cast<float>(std::atan2(zd, xd) * 180.0 / kPi - yaw);
   if (world.observers().hurtAnimationObserver)
     world.observers().hurtAnimationObserver(id, hurtDir_);

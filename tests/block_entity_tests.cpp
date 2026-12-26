@@ -373,12 +373,14 @@ void testProtocolBlockEntitySync(const std::filesystem::path &assetsDir) {
   world.rawSetBlock(piston->pos,
                     defaultState("moving_piston").with("facing", "east"));
   world.setBlockEntity(piston);
-  // Chest has no client update tag (buildUpdateTag returns false) and must not
-  // appear in the chunk packet's blockEntities list.
+  // Chest is listed in a full chunk, without inventory data or a separate
+  // incremental update packet.
   world.setBlock(Pos{4, 66, 5}, defaultState("chest"), 3);
 
   ChunkSnapshot chunkSnap = world.snapshotChunk(0, 0);
-  assert(chunkSnap.blockEntities.size() == 1);
+  assert(chunkSnap.blockEntities.size() == 2);
+  assert(chunkSnap.blockEntities[1].typeId == "minecraft:chest");
+  assert(chunkSnap.blockEntities[1].updateTag.asCompound().empty());
   assert(chunkSnap.blockEntities[0].pos == piston->pos);
   assert(chunkSnap.blockEntities[0].typeId == "minecraft:piston");
 
@@ -394,13 +396,16 @@ void testProtocolBlockEntitySync(const std::filesystem::path &assetsDir) {
 
   const ProtocolChunkSnapshot proto =
       prepareChunkSnapshot(std::move(multiSnap), registry);
-  assert(proto.blockEntities.size() == 2);
+  assert(proto.blockEntities.size() == 3);
+  assert((proto.blockEntities[1].pos == Pos{4, 66, 5}));
+  assert(proto.blockEntities[1].typeId == 1);
+  assert(proto.blockEntities[1].nbt == Bytes{0});
   assert(proto.blockEntities[0].pos == piston->pos);
   assert(proto.blockEntities[0].typeId == 11);
   assert(proto.blockEntities[0].nbt == pistonNbt);
-  assert((proto.blockEntities[1].pos == Pos{7, 67, 8}));
-  assert(proto.blockEntities[1].typeId == 1);
-  assert(proto.blockEntities[1].nbt == encodeNetworkNbt(extraComp));
+  assert((proto.blockEntities[2].pos == Pos{7, 67, 8}));
+  assert(proto.blockEntities[2].typeId == 1);
+  assert(proto.blockEntities[2].nbt == encodeNetworkNbt(extraComp));
 
   const Bytes encodedChunk = encodeChunk(proto, 0, 0, registry);
   Reader cr(encodedChunk);
@@ -413,7 +418,7 @@ void testProtocolBlockEntitySync(const std::filesystem::path &assetsDir) {
   }
   const int sectionBytes = cr.varInt();
   cr.raw(static_cast<std::size_t>(sectionBytes));
-  assert(cr.varInt() == 2);
+  assert(cr.varInt() == 3);
   assert(cr.u8() == (((3 & 15) << 4) | (5 & 15)));
   assert(cr.i16() == 66);
   assert(cr.varInt() == 11);
@@ -421,6 +426,8 @@ void testProtocolBlockEntitySync(const std::filesystem::path &assetsDir) {
                encodedChunk.begin() + static_cast<std::ptrdiff_t>(cr.pos) +
                    static_cast<std::ptrdiff_t>(pistonNbt.size())) == pistonNbt);
   cr.raw(pistonNbt.size());
+  assert(cr.u8() == 0x45 && cr.i16() == 66);
+  assert(cr.varInt() == 1 && cr.u8() == 0);
   assert(cr.u8() == (((7 & 15) << 4) | (8 & 15)));
   assert(cr.i16() == 67);
   assert(cr.varInt() == 1);
@@ -451,6 +458,39 @@ void testProtocolBlockEntitySync(const std::filesystem::path &assetsDir) {
   auto chestBe = world.getBlockEntity(Pos{4, 66, 5});
   assert(chestBe != nullptr);
   assert(!encodeBlockEntityUpdatePacket(*chestBe, registry).has_value());
+
+  // Reloading a 3x3 End portal must create all nine client renderers.
+  {
+    World portals;
+    portals.loadChunk(0, 0);
+    for (int x = 4; x <= 6; ++x)
+      for (int z = 4; z <= 6; ++z)
+        portals.setBlock({x, 64, z}, Blocks::END_PORTAL.defaultState(), 2);
+    const auto snapshot = prepareChunkSnapshot(portals.snapshotChunk(0, 0), registry);
+    assert(snapshot.blockEntities.size() == 9);
+    const Bytes packet = encodeChunk(snapshot, 0, 0, registry);
+    Reader reader(packet);
+    reader.raw(8);
+    for (int n = reader.varInt(); n > 0; --n) {
+      (void)reader.varInt();
+      reader.raw(static_cast<std::size_t>(reader.varInt()) * 8);
+    }
+    reader.raw(static_cast<std::size_t>(reader.varInt()));
+    assert(reader.varInt() == 9);
+    bool seen[3][3]{};
+    for (int i = 0; i < 9; ++i) {
+      const int xz = reader.u8();
+      const int x = xz >> 4, z = xz & 15;
+      assert(x >= 4 && x <= 6 && z >= 4 && z <= 6);
+      assert(!seen[x - 4][z - 4]);
+      seen[x - 4][z - 4] = true;
+      assert(reader.i16() == 64);
+      assert(reader.varInt() == registry.blockEntityTypeId("minecraft:end_portal"));
+      assert(reader.u8() == 0);
+      const auto be = portals.getBlockEntity({x, 64, z});
+      assert(be && !encodeBlockEntityUpdatePacket(*be, registry));
+    }
+  }
 
   // Session + World::blockEntitySyncObserver + notifyBlockEntityUpdate.
   world.loadChunk(8, 8);

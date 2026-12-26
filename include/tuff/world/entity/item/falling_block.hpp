@@ -35,6 +35,8 @@ public:
                                      std::string &error) override;
 
   BlockState blockState;
+  // Transient: only the old entity finishes the landing step after an End transfer.
+  bool forceTickAfterTeleportToDuplicate = false;
   int time = 0;
   bool dropItem = true;
   bool cancelDrop = false;

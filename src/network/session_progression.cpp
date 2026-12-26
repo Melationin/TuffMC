@@ -207,6 +207,19 @@ RecipeBookCategoryId categoryFromStrings(std::string_view recipeType,
   return RecipeBookCategoryId::CraftingMisc;
 }
 
+// Inventory.isUsableForCrafting: only automatic inventory selection is
+// restricted. Manual crafting still accepts named, damaged or enchanted items.
+bool usableForRecipeBook(const ItemStack &stack) {
+  if (stack.empty() || stack.isDamaged() ||
+      itemHasComponent(stack, "minecraft:custom_name"))
+    return false;
+  const auto *ench = stack.components
+                         ? stack.components->get<ComponentId::Enchantments>()
+                         : nullptr;
+  return !ench || ench->empty() ||
+         !itemHasComponent(stack, "minecraft:enchantments");
+}
+
 bool ingredientMatchesWithTags(const RecipeIngredient &ing,
                                const ItemStack &stack,
                                const WorldTagBundle &tags) {
@@ -1304,7 +1317,7 @@ SessionProgression::placeRecipeIntoGrid(const PlaceRecipePacket &pkt,
       }
       ItemStack *srcPtr = nullptr;
       for (ItemStack &cand : overflowCopy) {
-        if (cand.empty())
+        if (!usableForRecipeBook(cand))
           continue;
         if (!ingredientMatchesWithTags(*ps.ingredient, cand, tags))
           continue;
@@ -1316,7 +1329,7 @@ SessionProgression::placeRecipeIntoGrid(const PlaceRecipePacket &pkt,
       if (!srcPtr) {
         for (int s = 0; s < 36; ++s) {
           ItemStack &cand = invCopy[static_cast<std::size_t>(s)];
-          if (cand.empty())
+          if (!usableForRecipeBook(cand))
             continue;
           if (!ingredientMatchesWithTags(*ps.ingredient, cand, tags))
             continue;

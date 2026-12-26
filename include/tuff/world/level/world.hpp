@@ -631,7 +631,7 @@ public:
     Pos portalEntryPos{};
     PortalKind kind = PortalKind::NetherPortal;
   };
-  void queuePortalTransfer(const Entity &entity, Pos entryPos,
+  void queuePortalTransfer(Entity &entity, Pos entryPos,
                            PortalKind kind = PortalKind::NetherPortal);
   bool hasPendingPortalTransfer(int entityId) const noexcept;
   std::vector<PendingPortalTransfer> takePendingPortalTransfers();

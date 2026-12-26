@@ -192,6 +192,8 @@ struct DecodedGeneralEntityChunk {
   nbt::RootTag root;
 };
 
+// Entity.restoreFrom: fresh destination, same-version saveWithoutId/load.
+std::shared_ptr<Entity> restoreForDimensionChange(World &target, const Entity &old);
 nbt::Tag encodeEntityNbt(const Entity &entity, std::string &error);
 DecodedGeneralEntity decodeEntityNbt(World &world, const nbt::Tag &tag);
 /// Disk loads must not replace an incomplete passenger tree on the next save.

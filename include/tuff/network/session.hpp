@@ -253,6 +253,7 @@ public:
   void sendSetHealth();
   void sendSetEntityLink(int leasheeId, int holderId);
   void sendDirtyAttributes(const LivingEntity &entity);
+  void sendDamageEvent(int entityId, const DamageSource &source);
   void sendDamageEvent(int entityId, int sourceTypeId, int sourceCauseId,
                        int sourceDirectId, std::optional<Vec3> sourcePos);
   void sendStopSound(std::optional<std::string_view> soundId,
@@ -507,7 +508,9 @@ private:
   void queuePendingChunk(std::pair<int, int>);
   void expireChunk(std::pair<int, int>);
   bool hasChunk(Pos) const;
-  void positionPacket(Writer &, Vec3 pos, Vec3 motion, float yaw, float pitch);
+  void positionPacket(Writer &, Vec3 pos, Vec3 motion, float yaw, float pitch,
+                      int relativeFlags = 0);
+  void sendTeleportPosition(int relativeFlags);
   bool canInteract(Pos) const;
   bool isUnderSpawnProtection(Pos pos) const;
   void sendSpawnProtectionMessage(Pos pos);
@@ -704,6 +707,7 @@ private:
   int receivedMovePackets_ = 0;
   int knownMovePackets_ = 0;
   std::optional<Vec3> awaitingTeleportPos_;
+  int awaitingTeleportFlags_ = 0;
   int awaitingTeleportTime_ = 0;
   int cameraEntityId_ = 0;
   struct LastDeathLocation {

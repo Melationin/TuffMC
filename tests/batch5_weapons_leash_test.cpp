@@ -622,6 +622,26 @@ void testP1ItemsAndSwimmingPose() {
     B5_CHECK(player->pose() == Pose::Swimming);
     B5_CHECK(std::abs(player->dimensions().height - 0.6f) < 1e-4f);
 
+    // A swimmer can overlap the pool boundary with dry feet. Entry still
+    // requires water at blockPosition, even with submerged eyes last tick.
+    player->setPos({5.05, 64.0, 2.5});
+    player->baseTick(world);
+    B5_CHECK(player->isSwimming());
+    player->setSwimming(false);
+    player->wasEyeInWater = true;
+    B5_CHECK(player->isUnderWater());
+    player->updateSwimming(world);
+    B5_CHECK(!player->isSwimming());
+    player->setPos({2.5, 64.0, 2.5});
+    player->baseTick(world);
+    player->baseTick(world);
+    B5_CHECK(player->isSwimming());
+    player->flying = true;
+    player->baseTick(world);
+    B5_CHECK(!player->isSwimming());
+    player->baseTick(world);
+    B5_CHECK(!player->isSwimming());
+
     // 1-block ceiling crawl on dry land (ceiling at y=65 above floor y=63, 1-block gap at y=64)
     auto crawler = makePlayer(world, {10.5, 64.0, 10.5}, false);
     B5_CHECK(crawler->pose() == Pose::Standing);

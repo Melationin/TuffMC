@@ -1907,11 +1907,14 @@ ChunkSnapshot World::snapshotChunk(int chunkX, int chunkZ) const {
   forEachBlockEntityInChunk(
       chunkX, chunkZ, [&](const Pos &pos, const BlockEntity &be) {
         const BlockEntityTypeDesc &desc = blockEntityTypeDesc(be.type);
-        if (!desc.buildUpdateTag || desc.id.empty())
+        if (be.removed || desc.id.empty())
           return;
+        // ClientboundLevelChunkPacketData.BlockEntityInfo.create includes
+        // position and type even when there is no incremental update tag.
+        // Never substitute persistent NBT (e.g. container inventories).
         nbt::Tag tag = nbt::Tag::makeCompound();
-        if (!desc.buildUpdateTag(be, tag))
-          return;
+        if (desc.buildUpdateTag && !desc.buildUpdateTag(be, tag))
+          tag = nbt::Tag::makeCompound();
         snapshot.blockEntities.push_back(ChunkBlockEntitySnapshot{
             pos, std::string(desc.id), std::move(tag)});
       });

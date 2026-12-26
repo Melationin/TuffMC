@@ -88,72 +88,6 @@ ItemStack applyEnchantmentToStack(ItemStack stack, std::string_view enchId,
   return withItemComponents(std::move(stack), std::move(data));
 }
 
-// DamageKind groups several vanilla holders. Recover the type where the
-// direct entity distinguishes them. TODO: retain the exact damage-type holder
-// for sources that the core currently collapses into the same kind.
-std::string_view lootDamageType(const DamageSource &source) {
-  switch (source.kind) {
-  case DamageKind::Projectile: {
-    const std::string_view direct = source.directEntity
-                                        ? source.directEntity->typeName()
-                                        : std::string_view{};
-    if (direct == "minecraft:arrow" || direct == "minecraft:spectral_arrow")
-      return "arrow";
-    if (direct == "minecraft:trident")
-      return "trident";
-    if (direct == "minecraft:fireball" || direct == "minecraft:small_fireball")
-      return source.causingEntity ? "fireball" : "unattributed_fireball";
-    if (direct == "minecraft:wither_skull")
-      return "wither_skull";
-    if (direct == "minecraft:wind_charge" || direct == "minecraft:breeze_wind_charge")
-      return "wind_charge";
-    if (direct == "minecraft:snowball" || direct == "minecraft:egg" ||
-        direct == "minecraft:ender_pearl")
-      return "thrown";
-    return "mob_projectile";
-  }
-  case DamageKind::Explosion:
-    if (source.directEntity && source.directEntity->typeName() == "minecraft:firework_rocket")
-      return "fireworks";
-    return source.causingEntity && source.directEntity ? "player_explosion"
-                                                       : "explosion";
-  case DamageKind::Generic: return "generic";
-  case DamageKind::Fire: return "in_fire";
-  case DamageKind::OnFire: return "on_fire";
-  case DamageKind::Lava: return "lava";
-  case DamageKind::HotFloor: return "hot_floor";
-  case DamageKind::FallingBlock: return "falling_block";
-  case DamageKind::Anvil: return "falling_anvil";
-  case DamageKind::FallingStalactite: return "falling_stalactite";
-  case DamageKind::Magic: return "magic";
-  case DamageKind::IndirectMagic: return "indirect_magic";
-  case DamageKind::Fall: return "fall";
-  case DamageKind::FlyIntoWall: return "fly_into_wall";
-  case DamageKind::Attack: return "mob_attack";
-  case DamageKind::PlayerAttack: return "player_attack";
-  case DamageKind::MobAttack: return "mob_attack";
-  case DamageKind::Cramming: return "cramming";
-  case DamageKind::Drown: return "drown";
-  case DamageKind::Freeze: return "freeze";
-  case DamageKind::Starve: return "starve";
-  case DamageKind::Cactus: return "cactus";
-  case DamageKind::SweetBerryBush: return "sweet_berry_bush";
-  case DamageKind::EnderPearl: return "ender_pearl";
-  case DamageKind::InWall: return "in_wall";
-  case DamageKind::OutOfBorder: return "outside_border";
-  case DamageKind::FellOutOfWorld: return "fell_out_of_world";
-  case DamageKind::Wither: return "wither";
-  case DamageKind::GenericKill: return "generic_kill";
-  case DamageKind::LightningBolt: return "lightning_bolt";
-  case DamageKind::Thorns: return "thorns";
-  case DamageKind::MaceSmash: return "mace_smash";
-  case DamageKind::DryOut: return "dry_out";
-  case DamageKind::Sting: return "sting";
-  case DamageKind::SonicBoom: return "sonic_boom";
-  }
-  return {};
-}
-
 bool damageSourceHasTag(const DamageSource &source, std::string_view tag) {
   if (tag.starts_with('#'))
     tag.remove_prefix(1);
@@ -170,18 +104,18 @@ bool damageSourceHasTag(const DamageSource &source, std::string_view tag) {
       {"bypasses_armor", {
        "on_fire", "in_wall", "cramming", "drown", "fly_into_wall", "generic",
        "wither", "dragon_breath", "starve", "fall", "ender_pearl", "freeze",
-       "stalagmite", "magic", "indirect_magic", "fell_out_of_world",
+       "stalagmite", "magic", "indirect_magic", "out_of_world",
        "generic_kill", "sonic_boom", "outside_border"}},
       {"bypasses_shield", {
        "on_fire", "in_wall", "cramming", "drown", "fly_into_wall", "generic",
        "wither", "dragon_breath", "starve", "fall", "ender_pearl", "freeze",
-       "stalagmite", "magic", "indirect_magic", "fell_out_of_world",
+       "stalagmite", "magic", "indirect_magic", "out_of_world",
        "generic_kill", "sonic_boom", "outside_border", "cactus", "campfire",
        "dry_out", "falling_anvil", "falling_stalactite", "hot_floor",
        "in_fire", "lava", "lightning_bolt", "sweet_berry_bush"}},
-      {"bypasses_invulnerability", {"fell_out_of_world", "generic_kill"}},
+      {"bypasses_invulnerability", {"out_of_world", "generic_kill"}},
       {"bypasses_effects", {"starve"}},
-      {"bypasses_resistance", {"fell_out_of_world", "generic_kill"}},
+      {"bypasses_resistance", {"out_of_world", "generic_kill"}},
       {"bypasses_enchantments", {"sonic_boom"}},
       {"is_fire", {
        "in_fire", "campfire", "on_fire", "lava", "hot_floor",
@@ -198,7 +132,7 @@ bool damageSourceHasTag(const DamageSource &source, std::string_view tag) {
       {"is_lightning", {"lightning_bolt"}},
       {"no_anger", {"mob_attack_no_aggro"}},
       {"no_impact", {"drown"}},
-      {"always_most_significant_fall", {"fell_out_of_world"}},
+      {"always_most_significant_fall", {"out_of_world"}},
       {"wither_immune_to", {"drown"}},
       {"ignites_armor_stands", {"in_fire", "campfire"}},
       {"burns_armor_stands", {"on_fire"}},
@@ -212,7 +146,7 @@ bool damageSourceHasTag(const DamageSource &source, std::string_view tag) {
        "explosion", "player_explosion", "bad_respawn_point", "in_fire",
        "lightning_bolt", "on_fire", "lava", "hot_floor", "in_wall",
        "cramming", "drown", "starve", "cactus", "fall", "ender_pearl",
-       "fly_into_wall", "fell_out_of_world", "generic", "magic", "wither",
+       "fly_into_wall", "out_of_world", "generic", "magic", "wither",
        "dragon_breath", "dry_out", "sweet_berry_bush", "freeze",
        "stalagmite", "outside_border", "generic_kill", "campfire", "spear"}},
       {"always_kills_armor_stands", {
@@ -220,7 +154,7 @@ bool damageSourceHasTag(const DamageSource &source, std::string_view tag) {
       {"can_break_armor_stand", {
        "player_explosion", "player_attack", "spear", "mace_smash"}},
       {"bypasses_wolf_armor", {
-       "fell_out_of_world", "generic_kill", "cramming", "drown", "dry_out",
+       "out_of_world", "generic_kill", "cramming", "drown", "dry_out",
        "freeze", "in_wall", "indirect_magic", "magic", "outside_border",
        "starve", "thorns", "wither"}},
       {"is_player_attack", {"player_attack", "spear", "mace_smash"}},
@@ -237,7 +171,7 @@ bool damageSourceHasTag(const DamageSource &source, std::string_view tag) {
        "wither_skull", "player_attack", "spear", "mace_smash"}},
       {"is_mace_smash", {"mace_smash"}},
   };
-  const std::string_view type = lootDamageType(source);
+  const std::string_view type = source.typePath();
   for (const auto &[id, members] : tags) {
     if (tag == id)
       return std::find(members.begin(), members.end(), type) != members.end();

@@ -455,6 +455,36 @@ void testRecipeCommandsAndPlaceRecipe(const ProtocolData &protocol) {
   require(bulkCount > 100 && !grantFrames.empty(),
           "grantRecipes(\"*\") must unlock vanilla catalog recipes");
 
+  // Automatic recipe placement must skip valuable bows, including when
+  // estimating available ingredients for the ghost recipe.
+  {
+    World w;
+    w.loadChunk(0, 0);
+    ServerPlayer crafter(w, {4.5, 64.0, 4.5}, "BowCrafter");
+    const auto *entry = prog.recipeCatalog().findById("minecraft:dispenser");
+    require(entry != nullptr, "dispenser recipe available");
+    PlaceRecipePacket pkt{};
+    pkt.containerId = 1;
+    pkt.recipeDisplayId = entry->displayEntry.id;
+    pkt.useMaxItems = true;
+    std::array<ItemStack, 9> grid{};
+    const auto bow = itemStack("minecraft:bow", 1);
+    crafter.setInventoryItem(0, withItemCustomName(bow, "Keep"));
+    crafter.setInventoryItem(1, withItemDamage(bow, 1));
+    crafter.setInventoryItem(2, withItemEnchantment(bow, "minecraft:power", 1));
+    crafter.setInventoryItem(3, itemStack("minecraft:cobblestone", 7));
+    crafter.setInventoryItem(4, itemStack("minecraft:redstone", 1));
+    const auto missing = prog.placeRecipeIntoGrid(pkt, crafter, w, false, 3, 3, grid);
+    require(missing.sendGhostRecipe && grid[4].empty(),
+            "protected bows cannot supply the recipe book");
+    crafter.setInventoryItem(5, bow);
+    const auto placed = prog.placeRecipeIntoGrid(pkt, crafter, w, false, 3, 3, grid);
+    require(placed.mutated && grid[4].isSameItemSameComponents(bow) &&
+                crafter.inventory[5].empty() && !crafter.inventory[0].empty() &&
+                !crafter.inventory[1].empty() && !crafter.inventory[2].empty(),
+            "recipe book uses only the plain bow");
+  }
+
   // B1-R3: Creative full-inventory clearGrid drops remainder as ItemEntity
   // instead of silently discarding it (ServerPlaceRecipe.java:80-87 + Inventory.java:306-315).
   {

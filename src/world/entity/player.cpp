@@ -230,7 +230,8 @@ std::vector<Entity *> collectPiercingHits(World &world,
   return out;
 }
 
-std::optional<DamageKind> damageKindFromItemComponent(const ItemStack &weapon) {
+std::optional<DamageKind> damageKindFromItemComponent(const ItemStack &weapon,
+                                       std::string &type) {
   if (weapon.empty() || !weapon.components ||
       itemIsComponentRemoved(weapon, "minecraft:damage_type")) {
     return std::nullopt;
@@ -239,6 +240,7 @@ std::optional<DamageKind> damageKindFromItemComponent(const ItemStack &weapon) {
   if (!tag || !tag->isString())
     return std::nullopt;
   const std::string id = canonicalName(std::string(tag->asStringView()));
+  type = id;
   if (id == "minecraft:in_fire" || id == "minecraft:campfire") {
     return DamageKind::Fire;
   }
@@ -628,6 +630,13 @@ void ServerPlayer::completeUsingItem(World &world) {
   }
 }
 
+void ServerPlayer::updateSwimming(World &world) {
+  if (flying)
+    setSwimming(false);
+  else
+    Entity::updateSwimming(world);
+}
+
 void ServerPlayer::setSprinting(bool value) {
   Entity::setSprinting(value);
   auto &speedAttr = attributes_.ensure(AttributeId::MovementSpeed);
@@ -957,6 +966,7 @@ bool ServerPlayer::stabAttack(World &world, EquipmentSlot slot, Entity &target,
   ItemStack weaponItem = getItemBySlot(slot);
   DamageSource damageSource =
       DamageSource::fromKind(DamageKind::PlayerAttack, this, this);
+  (void)damageKindFromItemComponent(weaponItem, damageSource.explicitType);
   damageSource.isCreativePlayer = creative;
   float magicBoost = EnchantmentHelper::modifyDamage(weaponItem, target,
                                                      damageSource, baseDamage) -
@@ -1128,10 +1138,12 @@ bool ServerPlayer::attack(World &world, Entity &target) {
   const bool isMaceSmash = isMace && fallDistance > 1.5 && !isFallFlying();
   const double smashFallDist = fallDistance;
 
+  std::string type;
   const DamageKind attackKind =
-      damageKindFromItemComponent(weapon).value_or(
+      damageKindFromItemComponent(weapon, type).value_or(
           isMaceSmash ? DamageKind::MaceSmash : DamageKind::PlayerAttack);
   DamageSource source = DamageSource::fromKind(attackKind, this, this);
+  source.explicitType = std::move(type);
   source.isCreativePlayer = creative;
 
   float rawDamage = static_cast<float>(attributeValue(AttributeId::AttackDamage));

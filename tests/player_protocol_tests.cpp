@@ -223,6 +223,66 @@ void sendMove(Session &session, const ProtocolData &data, Vec3 pos, float yaw,
       frame(data.packet("play", "serverbound", "move_player_pos_rot"), w.data));
 }
 
+void testPearlTeleport(const ProtocolData &data) {
+  for (const int wallZ : {8, 15}) {
+    World world;
+    world.loadChunk(0, 0);
+    for (int x = 0; x < 16; ++x) {
+      for (int z = 0; z < 16; ++z)
+        world.setBlock({x, 63, z}, Blocks::STONE.defaultState(), 2);
+      for (int y = 64; y < 68; ++y)
+        world.setBlock({x, y, wallZ}, Blocks::STONE.defaultState(), 2);
+    }
+    std::vector<Session *> sessions;
+    wireObservers(world, sessions);
+    ServerOptions opts;
+    opts.spawn = {4.5, 64.0, 2.5};
+    opts.chunks = {{0, 0}};
+    opts.playerId = 2101;
+    opts.spawnPlayerEntity = true;
+    Session session(world, data, opts);
+    sessions.push_back(&session);
+    joinPlayer(session, data, "PearlPlayer");
+    session.setGameMode(1);
+    setCreativeSlotHelper(session, data, 36, "minecraft:ender_pearl");
+    sendMove(session, data, opts.spawn, 0, 0, true);
+    (void)drainPackets(session);
+    sendUseItemAir(session, data);
+    const int positionId = data.packet("play", "clientbound", "player_position");
+    int id = -1;
+    Vec3 dest{};
+    for (int i = 0; i < 16 && id < 0; ++i) {
+      world.tick();
+      session.tick();
+      for (const auto &pkt : drainPackets(session)) {
+        if (pkt.id != positionId)
+          continue;
+        assert(id < 0);
+        Reader r(pkt.payload);
+        id = r.varInt();
+        dest = {r.f64(), r.f64(), r.f64()};
+        assert(r.f64() == 0 && r.f64() == 0 && r.f64() == 0);
+        assert(r.f32() == 0 && r.f32() == 0);
+        assert(r.i32() == 0x1f8 && r.empty());
+      }
+    }
+    assert(id > 1 && dest.z >= wallZ - 2 && dest.z < wallZ);
+    auto ack = [&](int token) {
+      Writer w;
+      w.varInt(token);
+      session.receive(frame(data.packet("play", "serverbound",
+                                        "accept_teleportation"), w.data));
+    };
+    ack(id - 1);
+    sendMove(session, data, opts.spawn, 0, 0, true);
+    assert((session.playerEntity()->position - dest).lengthSqr() < 1e-10);
+    ack(id);
+    dest.x += 0.1;
+    sendMove(session, data, dest, 0, 0, false);
+    assert((session.playerEntity()->position - dest).lengthSqr() < 1e-10);
+  }
+}
+
 void testBatch2SyncAndCombat(const ProtocolData &data) {
   const int setHealthId = data.packet("play", "clientbound", "set_health");
   const int setEntityDataId =
@@ -2269,6 +2329,7 @@ int main(int argc, char **argv) {
     assert(pearlRespawn);
   }
 
+  testPearlTeleport(data);
   testBatch2SyncAndCombat(data);
   testBatch2DeathKeepInventoryAndRespawn(data);
   testBatch2AdventureBedAndConsumables(data);

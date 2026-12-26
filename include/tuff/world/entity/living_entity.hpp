@@ -57,6 +57,10 @@ struct DamageSource {
 
   /// 对应 26.1 `DamageSource.scalesWithDifficulty()`。
   bool scalesWithDifficulty() const noexcept;
+
+  // Preserve the holder when several damage types share one simulation kind.
+  std::string explicitType;
+  std::string_view typePath() const noexcept;
   /// 对应 26.1 `#minecraft:panic_environmental_causes`。
   bool isPanicEnvironmentalCause() const noexcept;
   /// 对应 26.1 `#minecraft:panic_causes`。

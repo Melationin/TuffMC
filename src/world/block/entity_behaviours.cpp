@@ -55,9 +55,11 @@ template <int Damage>
 void campfireEntityInside(World &world, Pos, const BlockState &state,
                           Entity &entity, InsideBlockEffectApplier &, bool) {
   // CampfireBlock.java:119-121: only damages LivingEntity.
-  // TODO: use dedicated DamageKind::Campfire once added to entity.hpp.
-  if (litOf(state) && entity.isLiving())
-    entity.hurt(world, DamageKind::Fire, static_cast<float>(Damage));
+  if (litOf(state) && entity.isLiving()) {
+    auto source = DamageSource::fromKind(DamageKind::Fire);
+    source.explicitType = "campfire";
+    entity.hurtServer(world, source, static_cast<float>(Damage));
+  }
 }
 
 void layeredCauldronEntityInside(World &, Pos pos, const BlockState &state,

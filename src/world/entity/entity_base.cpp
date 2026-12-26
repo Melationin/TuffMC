@@ -524,6 +524,7 @@ void Entity::baseTick(World &world) {
       self.handlePortal(world);
     }
     void updateFluids() { self.updateFluidInteraction(world); }
+    void updateSwimming() { self.updateSwimming(world); }
     void onFireDamage(float amount) {
       self.hurt(world, DamageKind::OnFire, amount);
     }
@@ -1070,11 +1071,13 @@ bool Entity::updateFluidInteraction(World &world) {
   }
   return inWater || inLava;
 }
-void Entity::updateSwimming() {
+void Entity::updateSwimming(World &world) {
   if (isSwimming()) {
     setSwimming(isSprinting() && isInWater() && !isPassenger());
   } else {
-    setSwimming(isSprinting() && isUnderWater() && !isPassenger());
+    setSwimming(isSprinting() && isUnderWater() && !isPassenger() &&
+                entity_internal::isWaterFluidState(
+                    fluidStateOf(world.getBlock(blockPosition()))));
   }
 }
 double Entity::fluidHeight(World &world, bool lava) const {

@@ -3515,13 +3515,11 @@ int runServer(int argc, char **argv) {
               }
           };
       targetWorld.observers().damageEventObserver =
-          [&, wp](int entityId, int sourceTypeId, int causeId, int directId,
-                  std::optional<Vec3> sourcePos) {
+          [&, wp](int entityId, const DamageSource &source) {
             assertMainThread("damageEventObserver");
             for (auto &c : connections)
               if (isConnectionActive(*c) && &c->session->world() == wp) {
-                c->session->sendDamageEvent(entityId, sourceTypeId, causeId,
-                                            directId, sourcePos);
+                c->session->sendDamageEvent(entityId, source);
                 flushIfBurst(c);
               }
           };
