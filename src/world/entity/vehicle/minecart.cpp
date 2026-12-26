@@ -1012,11 +1012,13 @@ void MinecartHopper::tryConsumeItems(World &world) {
 }
 
 bool MinecartHopper::suckInItems(World &world) {
-  if (isContainerFull())
-    return false;
   const Pos abovePos{static_cast<int>(std::floor(position.x)),
                      static_cast<int>(std::floor(position.y + 1.0 + 0.5)),
                      static_cast<int>(std::floor(position.z))};
+  // Even a full cart attempts extraction from chests. The temporary removal
+  // is observable by comparators before the item is put back.
+  if (isContainerFull() && !isAnyChestBlock(world.getBlock(abovePos)))
+    return false;
   const auto collect = [&](const Aabb &box) {
     bool consumed = false;
     world.forEachEntityInFlags(
@@ -1053,12 +1055,20 @@ bool MinecartHopper::suckInItems(World &world) {
         return false;
       }
       ItemStack single = be.removeItem(localSlot, 1);
+      const bool chest = ChestBlockEntity::matchesType(be.type);
+      if (chest)
+        be.setChanged(world);
       ItemStack rem = addItemToContainer(world, single);
       if (rem.empty()) {
-        be.setChanged(world);
+        // CompoundContainer.setChanged visits both halves, right then left.
+        src.setChanged(world);
         return true;
       }
       be.setItem(localSlot, original);
+      // Vanilla restores a larger stack in place, but calls setItem for a
+      // singleton because removeItem left the slot empty.
+      if (chest && original.count == 1)
+        be.setChanged(world);
       return false;
     };
     if (!src.second && AbstractFurnaceBlockEntity::matchesType(src.first->type)) {

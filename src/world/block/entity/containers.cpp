@@ -547,7 +547,7 @@ ContainerEntity *pickRandomContainerEntityAt(World &world, Pos pos,
   if (candidates.empty())
     return nullptr;
   if (hopper && candidates.size() > 1)
-    hopper->retryEntitySelection = true;
+    hopper->retryTransfer = true;
   return candidates[static_cast<std::size_t>(
       world.random.nextInt(static_cast<int>(candidates.size())))];
 }
@@ -1432,7 +1432,7 @@ void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
   if (!hopper)
     return;
   ++stats.activeTicks;
-  hopper->retryEntitySelection = false;
+  hopper->retryTransfer = false;
   const int prevCooldown = hopper->cooldownTime;
   const sim::HopperTickStatus tickStatus =
       sim::hopperPushItemsTickT<World, sim::ContainerWorldTraits<World>>(
@@ -1441,7 +1441,7 @@ void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
     ++stats.cachedNoOpTransfers;
     const bool enabled = state.getView("enabled", "true") == "true";
     if (slot.sleepMode == ContainerSleepMode::Active &&
-        !hopper->isOnCooldown() && !hopper->retryEntitySelection) {
+        !hopper->isOnCooldown() && !hopper->retryTransfer) {
       attachSleepWatchers(world, pos, hopper, enabled);
       hopper->sleepIndefinite(world);
     }

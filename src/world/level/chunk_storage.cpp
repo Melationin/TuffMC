@@ -1496,8 +1496,11 @@ void World::loadChunk(int x, int z, bool registerLight) {
   slot.valid = true;
   // A neighbor may have gone back to sleep with no accessible inventory.
   if (!wasLoaded && !blockEntityTickers().hopperBlockWatchersByPos_.empty()) {
-    for (const auto &[pos, entity] : c.blockEntities)
+    for (const auto &[pos, entity] : c.blockEntities) {
       invalidateHopperBlockWatchers(*this, pos);
+      if (entity && entity->type == BlockEntityType::Comparator)
+        wakeChestHoppersNearComparator(*this, pos);
+    }
   }
   // LevelTicks.addContainer: every ticking chunk owns exactly one tick
   // container in each queue. Reloading a chunk keeps the pending ticks it

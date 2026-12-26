@@ -104,8 +104,8 @@ void testCompoundAndRollback() {
   assert(pair.first.get() == &first && pair.second.get() == &second);
   assert((pullFromInventoryT<Host, Transfers>(host, self, pair)));
   assert(second.inv.getItem(0).count == 1 && self.inv.getItem(0).count == 1);
-  assert(std::find(host.changes.begin(), host.changes.end(), other) != host.changes.end());
-  assert(std::find(host.changes.begin(), host.changes.end(), above) == host.changes.end());
+  // Temporary removal on the left, insertion, then both halves in view order.
+  assert((host.changes == std::vector<Pos>{other, center, above, other, center}));
   host.changes.clear();
   auto &brew = host.put(below, Blocks::BREWING_STAND.defaultState());
   auto dest = Transfers::resolveView(host, below);
@@ -121,7 +121,13 @@ void testCompoundAndRollback() {
   for (int slot = 0; slot < self.inv.size(); ++slot)
     self.inv.setItem(slot, ItemStack(Items::DIRT, 64));
   assert((!pullFromInventoryT<Host, Transfers>(host, self, pair)));
-  assert(second.inv.getItem(0).count == 1 && host.changes.empty());
+  assert(second.inv.getItem(0).count == 1);
+  assert((host.changes == std::vector<Pos>{other, other}));
+  host.changes.clear();
+  second.inv.setItem(0, ItemStack(Items::STONE, 2));
+  assert((!pullFromInventoryT<Host, Transfers>(host, self, pair)));
+  assert(second.inv.getItem(0).count == 2);
+  assert((host.changes == std::vector<Pos>{other}));
   first.removed = true;
   assert(!Transfers::resolveView(host, other).second);
 }

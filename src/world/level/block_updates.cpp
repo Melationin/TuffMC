@@ -1,5 +1,6 @@
 #include "world/level/internal.hpp"
 #include "tuff/simulation/block_entity_lifecycle.hpp"
+#include "tuff/simulation/containers/hopper_core.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
@@ -8,6 +9,18 @@
 
 namespace tuff {
 
+// Sleeping hoppers already subscribe to both chest halves. Recheck them
+// when a comparator appears, without registering eight more listeners.
+void wakeChestHoppersNearComparator(World &world, Pos pos) {
+  if (world.blockEntityTickers().hopperBlockWatchersByPos_.empty())
+    return;
+  for (Pos p : sim::hopper_detail::comparatorPositions(pos)) {
+    if (world.isLoaded(p) && isAnyChestBlock(world.getBlock(p))) {
+      if (auto chest = world.containerEntity(p))
+        chest->wakeWatchers(world);
+    }
+  }
+}
 
 // A block change can replace either inventory, change the output direction,
 // or change whether item pickup is possible. Inventory changes alone cannot.
@@ -76,6 +89,8 @@ void World::installLoadedBlockEntity(Chunk &chunk,
       *this, chunk.blockEntities[entity->pos], entity, blockEntityTypeDesc,
       sim::BlockEntityInstall::Loaded, false,
       [this](const auto &be) { registerBlockEntityForTicking(be); });
+  if (entity->type == BlockEntityType::Comparator)
+    wakeChestHoppersNearComparator(*this, entity->pos);
 }
 
 void World::clearChunkBlockEntities(Chunk &chunk) {
@@ -701,6 +716,8 @@ struct WorldBlockMutationHooks {
     }
     if (old == state)
       return;
+    if (state.is(Blocks::COMPARATOR) && !old.sameBlock(state))
+      wakeChestHoppersNearComparator(world, p);
     // Hopper states have only FACING and ENABLED. Power changes neither
     // the inventory at this position nor the positions watched by the hopper.
     // Still deliver the ordinary wake (including writes without neighbor

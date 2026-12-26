@@ -381,6 +381,15 @@ template <> struct ContainerWorldTraits<World> {
   static void viewSetChanged(World &world, ResolvedView &v) {
     v.setChanged(world);
   }
+  static void onFailedChestPull(World &world, HopperHandle &hopper,
+                                const ResolvedView &src) {
+    const auto observed = [&](const auto &half) {
+      return half && !half->isEmpty() &&
+             hopper_detail::hasNearbyComparator(world, half->pos);
+    };
+    if (observed(src.first) || observed(src.second))
+      hopper.retryTransfer = true;
+  }
   static void viewSetHalfChanged(World &world, ResolvedView &v, int slot) {
     if (!v.first || slot < 0)
       return;

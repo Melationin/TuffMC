@@ -417,6 +417,27 @@ inline bool hopperEjectItemsT(W &world, Pos pos,
 }
 
 namespace hopper_detail {
+// A comparator two cells away can become reachable when the intervening
+// block changes. Track both distances even while the path is open air.
+inline constexpr std::array<Pos, 8> comparatorPositions(Pos pos) {
+  std::array<Pos, 8> positions{};
+  int i = 0;
+  for (Direction d : {Direction::North, Direction::East, Direction::South,
+                      Direction::West}) {
+    const Pos next = pos.relative(d);
+    positions[i++] = next;
+    positions[i++] = next.relative(d);
+  }
+  return positions;
+}
+
+template <class W> bool hasNearbyComparator(const W &world, Pos pos) {
+  for (Pos p : comparatorPositions(pos))
+    if (world.isLoaded(p) && world.getBlock(p).is(Blocks::COMPARATOR))
+      return true;
+  return false;
+}
+
 enum class PullResult { Skip, Moved, Detached };
 
 template <class W, class Traits>
@@ -425,31 +446,45 @@ PullResult pullNonEmptySlot(W &world, typename Traits::HopperHandle &dest,
                             Direction direction, const ItemStack &itemStack) {
   const int firstSize = Traits::viewFirstSize(srcView);
   const int localSlot = slot < firstSize ? slot : slot - firstSize;
-  if (!canTakeItemFromFaceForKind(Traits::viewKindAtSlot(srcView, slot),
-                                  localSlot, itemStack, direction))
+  const auto kind = Traits::viewKindAtSlot(srcView, slot);
+  if (!canTakeItemFromFaceForKind(kind, localSlot, itemStack, direction))
     return PullResult::Skip;
 
   const ItemStack original = itemStack;
   ItemStack single = Traits::viewRemoveItem(world, srcView, slot, 1);
-  auto destView = Traits::viewForHopper(world, dest);
-  if (!Traits::viewValid(destView)) {
-    if (!single.empty())
-      Traits::viewRestoreItem(srcView, slot, original);
-    return PullResult::Detached;
-  }
   if (single.empty())
     return PullResult::Skip;
+  // BaseContainerBlockEntity.removeItem notifies the owning half before the
+  // insertion. A failed pull restores larger stacks in place, but uses the
+  // notifying setItem when the slot was emptied.
+  const bool chest =
+      kind == ContainerKind::Chest || kind == ContainerKind::TrappedChest;
+  const auto restore = [&] {
+    Traits::viewRestoreItem(srcView, slot, original);
+    if (chest && original.count == 1)
+      Traits::viewSetHalfChanged(world, srcView, slot);
+  };
+  if (chest)
+    Traits::viewSetHalfChanged(world, srcView, slot);
+  auto destView = Traits::viewForHopper(world, dest);
+  if (!Traits::viewValid(destView)) {
+    restore();
+    return PullResult::Detached;
+  }
   ItemStack remainder = addItemToResolvedT<W, Traits>(
       world, Traits::viewAsSingleHopper(srcView), destView, std::move(single),
       Direction::Up);
   if (!remainder.empty()) {
-    Traits::viewRestoreItem(srcView, slot, original);
+    restore();
+    if (chest &&
+        !Traits::isContainerStillAt(world, Traits::hopperPos(dest), dest))
+      return PullResult::Detached;
     return PullResult::Skip;
   }
 
-  // Insertion has committed even if a change listener removed the receiver.
-  // Notify the source exactly once and never scan another slot in this case.
-  Traits::viewSetHalfChanged(world, srcView, slot);
+  // A committed pull calls CompoundContainer.setChanged (right then left),
+  // even when a destination listener detached the receiving hopper.
+  Traits::viewSetChanged(world, srcView);
   if (!Traits::isContainerStillAt(world, Traits::hopperPos(dest), dest))
     return PullResult::Detached;
   Traits::setHopperChanged(world, dest);
@@ -501,6 +536,14 @@ bool pullFromInventoryT(W &world, typename Traits::HopperHandle &self,
         world, self, src, slot, Direction::Down);
     if (result != hopper_detail::PullResult::Skip)
       return result == hopper_detail::PullResult::Moved;
+  }
+  // Only a rejected pull from a nonempty chest can require another attempt
+  // without an inventory change. Locked, full and cooling hoppers never
+  // enter this path.
+  if constexpr (requires { Traits::onFailedChestPull(world, self, src); }) {
+    const auto kind = Traits::viewKindAtSlot(src, 0);
+    if (kind == ContainerKind::Chest || kind == ContainerKind::TrappedChest)
+      Traits::onFailedChestPull(world, self, src);
   }
   return false;
 }

@@ -241,8 +241,8 @@ struct HopperBlockEntity final
     return t == BlockEntityType::Hopper;
   }
 
-  // Several overlapping inventories require another random choice next tick.
-  bool retryEntitySelection = false;
+  // Overlapping carts or observable failed chest pulls require another tick.
+  bool retryTransfer = false;
   // Non-persistent links survive wake/sleep cycles, but not a layout change.
   enum class SleepLinks : std::uint8_t { None, SelfOnly, Full };
   SleepLinks sleepLinks = SleepLinks::None;

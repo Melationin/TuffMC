@@ -57,6 +57,146 @@ int countItemEntities(const World &w, std::string_view itemId = {}) {
   return total;
 }
 
+// Vanilla 26.1: an ordinary hopper stays enabled. A cart is disabled after GT 1.
+// Covering a chest leaves the old outputs visible until a comparator update.
+void testChestPullUpdates(bool cart) {
+  enum Load { Empty, Incompatible, Full, FitsRight };
+  struct Case {
+    Load load;
+    int left, right;
+    bool cover;
+    int afterLeft, afterRight;
+    int output; // Left and right outputs. A full block hopper skips the pull.
+  };
+  const Case cases[] = {
+      {Empty, 1, 0, false, 0, 0, 0}, {Empty, 2, 0, true, 1, 0, 0},
+      {Incompatible, 1, 0, true, 1, 0, 1},
+      {Incompatible, 2, 0, true, 2, 0, 1},
+      {Full, 1, 0, true, 1, 0, 1},   {Empty, 0, 0, false, 0, 0, 0},
+      {Empty, 0, 1, false, 0, 0, 0}, {Full, 1, 1, true, 1, 1, 0},
+      {FitsRight, 1, 1, true, 1, 0, 0},
+      {Empty, 2, 0, false, 1, 0, 11},
+      {Incompatible, 0, 2, true, 0, 2, 10},
+      {Empty, 1, 1, false, 1, 0, 11},
+  };
+  for (const auto &c : cases) {
+    World w;
+    w.loadChunk(0, 0);
+    const Pos left{7, 65, 7}, right{8, 65, 7};
+    const Pos ca{7, 65, 8}, cb{8, 65, 8};
+    auto output = [&] {
+      return 10 * w.comparatorOutput(ca) + w.comparatorOutput(cb);
+    };
+    for (int x : {7, 8}) {
+      w.setBlock({x, 63, 7}, Blocks::STONE.defaultState());
+      w.setBlock({x, 64, 8}, Blocks::STONE.defaultState());
+    }
+    const auto chest = Blocks::CHEST.defaultState().with("facing", "north");
+    w.setBlock(left, chest.with("type", "left"));
+    w.setBlock(right, chest.with("type", "right"));
+    assert(w.getBlock(left).getView("type") == "left");
+    assert(w.getBlock(right).getView("type") == "right");
+    const auto &rightItem = c.load == FitsRight ? Items::DIRT : Items::SMOOTH_STONE;
+    if (c.left)
+      w.containerEntity(left)->setItem(0, ItemStack(Items::SMOOTH_STONE, c.left));
+    if (c.right)
+      w.containerEntity(right)->setItem(0, ItemStack(rightItem, c.right));
+    for (Pos p : {ca, cb})
+      w.setBlock(p, Blocks::COMPARATOR.defaultState().with("facing", "north"));
+    tickN(w, 5);
+    for (auto state : {Blocks::STONE.defaultState(), Blocks::AIR.defaultState()}) {
+      for (Pos p : {ca, cb})
+        w.setBlock(p.relative(Direction::Up), state);
+      tickN(w, 3);
+    }
+    const int initial = c.left || c.right ? 11 : 0;
+    assert(output() == initial);
+    if (c.cover)
+      w.setBlock(left.relative(Direction::Up), Blocks::STONE.defaultState());
+    tickN(w, 4);
+    assert(output() == initial);
+
+    const int fill = c.load == Empty ? 0 : (c.load == Full ? 64 : 63);
+    const Pos hp{8, 64, 7};
+    std::shared_ptr<MinecartHopper> mc;
+    if (cart) {
+      mc = std::make_shared<MinecartHopper>(w, Vec3{8.5, 64.05, 7.5});
+      w.addEntity(mc);
+    } else {
+      w.setBlock(hp, Blocks::HOPPER.defaultState().with("facing", "down"));
+    }
+    if (fill) {
+      for (int slot = 0; slot < 5; ++slot) {
+        const ItemStack stack(Items::DIRT, fill);
+        if (mc)
+          mc->setContainerItem(slot, stack);
+        else
+          w.containerEntity(hp)->setItem(slot, stack);
+      }
+    }
+    const int expected = !cart && c.load == Full ? initial : c.output;
+    for (int tick = 1; tick <= 6; ++tick) {
+      w.tick();
+      if (mc)
+        mc->enabled = false;
+      assert(output() == (tick < 3 ? initial : expected));
+    }
+    const auto &a = w.containerEntity(left)->getItem(0);
+    const auto &b = w.containerEntity(right)->getItem(0);
+    assert(a.count == c.afterLeft && (a.empty() || a.is(Items::SMOOTH_STONE)));
+    assert(b.count == c.afterRight && (b.empty() || b.is(rightItem)));
+    const int moved = c.left + c.right - c.afterLeft - c.afterRight;
+    for (int slot = 0; slot < 5; ++slot) {
+      const auto &stack = mc ? mc->getContainerItem(slot)
+                             : w.containerEntity(hp)->getItem(slot);
+      assert(stack.count == fill + (slot == 0 ? moved : 0));
+      assert(stack.empty() || stack.is(fill ? Items::DIRT : Items::SMOOTH_STONE));
+    }
+  }
+}
+
+// No comparator at first. A comparator placed beside the other chest half
+// must wake the hopper even when a conductor separates it from the chest.
+void testLateChestComparator() {
+  for (int distance : {1, 2}) {
+    World w;
+    w.loadChunk(0, 0);
+    const Pos left{7, 65, 7}, right{8, 65, 7}, hp{8, 64, 7};
+    const Pos read{7, 65, 7 + distance};
+    const Pos cover = left.relative(Direction::Up);
+    const auto chest = Blocks::CHEST.defaultState().with("facing", "north");
+    w.setBlock(left, chest.with("type", "left"));
+    w.setBlock(right, chest.with("type", "right"));
+    w.setBlock(read.relative(Direction::Down), Blocks::STONE.defaultState());
+    if (distance == 2)
+      w.setBlock({7, 65, 8}, Blocks::STONE.defaultState());
+    w.setBlock(hp, Blocks::HOPPER.defaultState().with("facing", "down"));
+    w.containerEntity(left)->setItem(0, ItemStack(Items::STONE, 2));
+    for (int i = 0; i < 5; ++i)
+      w.containerEntity(hp)->setItem(i, ItemStack(Items::DIRT, 63));
+    const auto &attempts = w.diagnostics().containerTickStats.activeTicks;
+    tickN(w, 6);
+    assert(attempts == 1);
+    w.setBlock(read, Blocks::COMPARATOR.defaultState().with("facing", "north"));
+    tickN(w, 5);
+    assert(attempts == 6 && w.comparatorOutput(read) == 1);
+    for (bool blocked : {true, false}) {
+      w.setBlock(cover, blocked ? Blocks::STONE.defaultState()
+                                : Blocks::AIR.defaultState());
+      tickN(w, 2);
+      assert(w.comparatorOutput(read) == (blocked ? 1 : 0));
+      w.tick();
+      assert(w.comparatorOutput(read) == (blocked ? 0 : 1));
+    }
+    w.setBlock(read, Blocks::AIR.defaultState());
+    w.tick();
+    const auto idle = attempts;
+    tickN(w, 5);
+    assert(attempts == idle);
+    assert(w.containerEntity(left)->getItem(0).count == 2);
+  }
+}
+
 void testChestsDoubleChestsAndComparator() {
   World w;
   setupPlatform(w);
@@ -2855,6 +2995,9 @@ void testS3CReauditContainerFixes() {
 } // namespace
 
 int main() {
+  testChestPullUpdates(true);
+  testChestPullUpdates(false);
+  testLateChestComparator();
   testChestsDoubleChestsAndComparator();
   testTrappedChestBarrelAndPistonUnpushable();
   testDispenserAndDropper();
