@@ -1766,3 +1766,8 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 
 - 代码 `35837bc`，基线 `5670d22`。依据 Guardian、Mth、LevelReader、NeutralMob、TargetGoal、FlyNodeEvaluator、Zombie、Shulker、HoglinAi、Raider 等 26.1 源码及官方运行样本。修改实体控制、导航、目标、容器行为、蛛网、射线、袭击生成及对应回归。完整清单见 [逐项记录](../docs/mob-ai-p1.md)。
 - WSL GCC 13.3 Release -O3、jemalloc 增量构建，CTest 198/198。守卫者受控 44 GT 与原版位置速度逐刻一致，双端验证求援、入队和疣猪兽攻击间隔。未验证全部自然轨迹与首次攻击时刻，未展开 P2、Viewer、Windows 或性能测试。
+
+## 26.1 生物 AI A–D 的 P2 与浮点语义审查
+
+- 基线 `81a24cf`，代码 `4487ec3`。按 NearestAttackableTargetGoal、Creeper、EnderMan、Endermite、Ghast、Raid 处理 A06、C12、C14、C15、D09、D14。变更目标、四个生物实现文件和袭击计时，新增 mob_ai_p2 测试与 CMake 登记，扩展 illagers_and_raid。
+- WSL GCC 13.3 Release -O3、jemalloc。定向 9/9，全套 CTest 199/199。双端实测僵尸选村民与末影螨细雪，其他四项为源码与 C++ 回归。独立探针和双端掉落物单步见[修复及浮点清单](../docs/mob-ai-p2.md)。未修复浮点审查项，未测 Viewer、Windows、性能或全生物长期轨迹，未推送。
