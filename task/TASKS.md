@@ -1706,3 +1706,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 修改 include/tuff/world/level/portal.hpp、include/tuff/world/level/world_observers.hpp、src/network/server_main.cpp、src/world/entity/projectile/projectile.cpp、src/world/level/server_worlds.cpp、tests/end_portal_and_gateway_tests.cpp、tests/player_protocol_tests.cpp。
 - WSL Release O2、jemalloc、TUFF_FAST_TEST_COMPILE，完整 CTest 197/197（50.60 秒）。覆盖 UUID 恢复、断线和死亡回退、wonGame、跨维玩家伤害、速度、切维包、ID 与区块视图票。
 - 回退用模拟在线查询，协议测试使用进程内 Session，未跑外部客户端或真实 26.1 差分。独立 World 无服务端时只回退到同世界留存的死亡玩家。未测性能。
+
+## 末影龙生成、追踪与飞行（0abb748ec921dc74617fdb6a421eb148b399f32f）
+
+- 对照 Java 26.1 ChunkMap、ServerGamePacketListenerImpl、EnderDragonFight、EnderDragon、DragonLandingApproachPhase 与 DragonHoldingPatternPhase。部件保留空间查询和攻击判定，排除独立网络追踪。修正生成朝向、事件生成原因、水晶决定的寻路范围、同节点终点和祭坛选人。
+- 文件 src/network/session.cpp、src/network/session_tracking.cpp、src/world/entity/mob/ender_dragon.cpp、src/world/level/end_dragon_fight.cpp、tests/ender_dragon_tests.cpp、tests/player_protocol_tests.cpp。
+- WSL Release O2 + jemalloc，完整 CTest 197/197 通过（57.26 秒）。进程内 Session 775 实验中每龙从 9 个生成包降至 1 个，覆盖远近攻击。零颗和一颗水晶各运行 1200 tick，验证外圈可达性。无外部客户端渲染或原版逐刻差分。独立 worktree 验证，未合入并行工作目录。
