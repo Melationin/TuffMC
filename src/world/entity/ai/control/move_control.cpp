@@ -1,3 +1,5 @@
+#include "rotation_math.hpp"
+#include "tuff/world/levelgen/value_providers.hpp"
 #include "tuff/world/entity/ai/control/move_control.hpp"
 #include "tuff/world/entity/ai/control/look_control.hpp"
 #include "tuff/world/entity/mob_base.hpp"
@@ -44,9 +46,9 @@ void MoveControl::tick(World &world) {
     dist = speedModified / dist;
     xa *= dist;
     za *= dist;
-    const float rad = mob_.yaw * (static_cast<float>(std::numbers::pi) / 180.0f);
-    const float sinYaw = std::sin(rad);
-    const float cosYaw = std::cos(rad);
+    const float rad = mob_.yaw * static_cast<float>(std::numbers::pi / 180.0);
+    const float sinYaw = worldgen::worldgen_math::minecraftSin(rad);
+    const float cosYaw = worldgen::worldgen_math::minecraftCos(rad);
     const float dx = xa * cosYaw - za * sinYaw;
     const float dz = za * cosYaw + xa * sinYaw;
     if (!isWalkable(world, dx, dz)) {
@@ -69,9 +71,7 @@ void MoveControl::tick(World &world) {
       return;
     }
 
-    const float yRotD =
-        static_cast<float>(std::atan2(zd, xd) * 180.0 / std::numbers::pi) -
-        90.0f;
+    const float yRotD = ai_control::atan2Degrees(zd, xd) - 90.0f;
     mob_.yaw = rotlerp(mob_.yaw, yRotD, static_cast<float>(kMaxTurn));
     mob_.setSpeed(static_cast<float>(
         speedModifier_ * mob_.attributeValue(AttributeId::MovementSpeed)));

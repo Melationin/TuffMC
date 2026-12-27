@@ -1,4 +1,5 @@
 #include "tuff/world/entity/ai/navigation/path_navigation.hpp"
+#include "world/entity/ai/pathfinder/node_budget.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/random_tick.hpp"
 #include "tuff/world/entity/ai/pathfinder/walk_node_evaluator.hpp"
@@ -14,11 +15,12 @@ PathNavigation::PathNavigation(Mob &mob) : mob_(mob) {}
 
 void PathNavigation::ensurePathFinder() const {
   if (!pathFinder_) {
-    const float followRange =
-        static_cast<float>(mob_.attributeValue(AttributeId::FollowRange));
-    const int maxVisited = static_cast<int>(std::floor(followRange * 16.0f));
-    pathFinder_ = const_cast<PathNavigation *>(this)->createPathFinder(
-        std::max(1, maxVisited));
+    // PathNavigation constructs with the double base value. Later attribute
+    // updates use the effective range and required length, both as floats.
+    const double base = mob_.attributes().getBaseValue(AttributeId::FollowRange);
+    const int maxVisited = pathfinding::narrowNodeBudget(std::floor(base * 16.0));
+    pathFinder_ =
+        const_cast<PathNavigation *>(this)->createPathFinder(maxVisited);
     if (pathFinder_) {
       nodeEvaluator_ = &pathFinder_->nodeEvaluator();
     }
@@ -29,8 +31,8 @@ void PathNavigation::updatePathfinderMaxVisitedNodes() {
   ensurePathFinder();
   if (pathFinder_) {
     const int maxVisitedNodes =
-        static_cast<int>(std::floor(getMaxPathLength() * 16.0f));
-    pathFinder_->setMaxVisitedNodes(std::max(1, maxVisitedNodes));
+        pathfinding::narrowNodeBudget(std::floor(getMaxPathLength() * 16.0f));
+    pathFinder_->setMaxVisitedNodes(maxVisitedNodes);
   }
 }
 

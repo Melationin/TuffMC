@@ -1,3 +1,4 @@
+#include "world/entity/ai/control/rotation_math.hpp"
 #include "universal_anger_goal.hpp"
 #include "tuff/world/entity/mob/nether_mobs.hpp"
 
@@ -356,15 +357,15 @@ public:
     const auto target = ghast_.getTarget();
     if (!target) {
       const Vec3 movement = ghast_.deltaMovement;
-      if (movement.horizontalDistanceSqr() > 1.0e-12) {
-        ghast_.yaw = -static_cast<float>(std::atan2(movement.x, movement.z)) *
-                     kRadToDegF;
-        ghast_.yBodyRot = ghast_.yaw;
-      }
+      // Ghast.faceMovementDirection casts to float before converting to degrees.
+      ghast_.yaw = -static_cast<float>(
+                       ai_control::atan2Radians(movement.x, movement.z)) *
+                   kRadToDegF;
+      ghast_.yBodyRot = ghast_.yaw;
     } else if (target->distanceToSqr(ghast_) < 4096.0) {
       const double xdd = target->position.x - ghast_.position.x;
       const double zdd = target->position.z - ghast_.position.z;
-      ghast_.yaw = -static_cast<float>(std::atan2(xdd, zdd)) * kRadToDegF;
+      ghast_.yaw = -static_cast<float>(ai_control::atan2Radians(xdd, zdd)) * kRadToDegF;
       ghast_.yBodyRot = ghast_.yaw;
     }
   }
@@ -658,7 +659,7 @@ void Ghast::travel(World &world, Vec3 input) {
   if (isInWater()) {
     moveRelative(0.02f, input);
     move(world, MoverType::Self, deltaMovement);
-    deltaMovement = deltaMovement * 0.8;
+    deltaMovement = deltaMovement * 0.8f;
   } else if (isInLava()) {
     moveRelative(0.02f, input);
     move(world, MoverType::Self, deltaMovement);
@@ -666,7 +667,7 @@ void Ghast::travel(World &world, Vec3 input) {
   } else {
     moveRelative(0.02f, input);
     move(world, MoverType::Self, deltaMovement);
-    deltaMovement = deltaMovement * 0.91;
+    deltaMovement = deltaMovement * 0.91f;
   }
 }
 

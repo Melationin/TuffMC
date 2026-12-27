@@ -1,5 +1,6 @@
 #include "tuff/world/entity/ai/pathfinder/path_finder.hpp"
 
+#include "node_budget.hpp"
 #include "tuff/core/flat_hash_map.hpp"
 
 #include <algorithm>
@@ -70,7 +71,7 @@ PathFinder::findPath(Node *from, std::vector<TargetEntry> &targetEntries,
 
   int count = 0;
   std::vector<TargetEntry *> reachedTargets;
-  const int maxVisitedNodesAdjusted = static_cast<int>(
+  const int maxVisitedNodesAdjusted = pathfinding::narrowNodeBudget(
       static_cast<float>(maxVisitedNodes_) * maxVisitedNodesMultiplier);
 
   while (!openSet_.isEmpty()) {

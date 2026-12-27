@@ -1,3 +1,5 @@
+#include "rotation_math.hpp"
+#include "tuff/world/levelgen/value_providers.hpp"
 #include "tuff/world/entity/ai/control/smooth_swimming_move_control.hpp"
 
 #include "tuff/world/entity/mob_base.hpp"
@@ -37,9 +39,7 @@ void SmoothSwimmingMoveControl::tick(World &world) {
       return;
     }
 
-    const float yRotD =
-        static_cast<float>(std::atan2(zd, xd) * 180.0 / std::numbers::pi) -
-        90.0f;
+    const float yRotD = ai_control::atan2Degrees(zd, xd) - 90.0f;
     mob_.yaw = rotlerp(mob_.yaw, yRotD, static_cast<float>(maxTurnY_));
     mob_.yBodyRot = mob_.yaw;
     mob_.yHeadRot = mob_.yaw;
@@ -50,8 +50,7 @@ void SmoothSwimmingMoveControl::tick(World &world) {
       mob_.setSpeed(speed * inWaterSpeedModifier_);
       const double sqrtHoriz = std::sqrt(xd * xd + zd * zd);
       if (std::abs(yd) > 1.0e-5f || std::abs(sqrtHoriz) > 1.0e-5f) {
-        float xRotD = -static_cast<float>(std::atan2(yd, sqrtHoriz) * 180.0 /
-                                          std::numbers::pi);
+        float xRotD = -ai_control::atan2Degrees(yd, sqrtHoriz);
         xRotD = std::clamp(ai_control::wrapDegrees(xRotD),
                            static_cast<float>(-maxTurnX_),
                            static_cast<float>(maxTurnX_));
@@ -59,9 +58,9 @@ void SmoothSwimmingMoveControl::tick(World &world) {
       }
 
       const float rad =
-          mob_.pitch * (static_cast<float>(std::numbers::pi) / 180.0f);
-      const float cosPitch = std::cos(rad);
-      const float sinPitch = std::sin(rad);
+          mob_.pitch * static_cast<float>(std::numbers::pi / 180.0);
+      const float cosPitch = worldgen::worldgen_math::minecraftCos(rad);
+      const float sinPitch = worldgen::worldgen_math::minecraftSin(rad);
       mob_.zza = cosPitch * speed;
       mob_.yya = -sinPitch * speed;
     } else {
@@ -108,24 +107,17 @@ void FlyingMoveControl::tick(World &world) {
       return;
     }
 
-    const float yRotD =
-        static_cast<float>(std::atan2(zd, xd) * 180.0 / std::numbers::pi) -
-        90.0f;
+    const float yRotD = ai_control::atan2Degrees(zd, xd) - 90.0f;
     mob_.yaw = rotlerp(mob_.yaw, yRotD, 90.0f);
 
-    double attrSpeed = mob_.onGround
-                           ? mob_.attributeValue(AttributeId::MovementSpeed)
-                           : mob_.attributeValue(AttributeId::FlyingSpeed);
-    if (attrSpeed <= 0.0) {
-      attrSpeed = mob_.attributeValue(AttributeId::MovementSpeed);
-    }
+    const double attrSpeed = mob_.attributeValue(
+        mob_.onGround ? AttributeId::MovementSpeed : AttributeId::FlyingSpeed);
     const float speed = static_cast<float>(speedModifier_ * attrSpeed);
     mob_.setSpeed(speed);
 
     const double sd = std::sqrt(xd * xd + zd * zd);
     if (std::abs(yd) > 1.0e-5f || std::abs(sd) > 1.0e-5f) {
-      const float xRotD =
-          -static_cast<float>(std::atan2(yd, sd) * 180.0 / std::numbers::pi);
+      const float xRotD = -ai_control::atan2Degrees(yd, sd);
       mob_.pitch = rotlerp(mob_.pitch, xRotD, static_cast<float>(maxTurn_));
       mob_.yya = yd > 0.0 ? speed : -speed;
     }

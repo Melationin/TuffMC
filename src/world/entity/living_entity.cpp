@@ -2066,25 +2066,28 @@ ItemEntity *LivingEntity::drop(World &world, const ItemStack &stack,
   if (stack.empty())
     return nullptr;
   const double yHandPos = eyePosition().y - static_cast<double>(0.3f);
+  using worldgen::worldgen_math::minecraftCos;
+  using worldgen::worldgen_math::minecraftSin;
+  auto &random = getRandom();
+  constexpr float fullTurn = static_cast<float>(2.0 * std::numbers::pi);
   Vec3 motion{};
   if (randomly) {
-    const float pow = world.random.nextFloat() * 0.5f;
-    const float dir =
-        world.random.nextFloat() * (2.0f * std::numbers::pi_v<float>);
-    motion = {-std::sin(dir) * pow, static_cast<double>(0.2f),
-              std::cos(dir) * pow};
+    const float pow = random.nextFloat() * 0.5f;
+    const float dir = random.nextFloat() * fullTurn;
+    motion = {-minecraftSin(dir) * pow, 0.2f, minecraftCos(dir) * pow};
   } else {
-    const float degToRad = std::numbers::pi_v<float> / 180.0f;
-    const float sinX = std::sin(pitch * degToRad);
-    const float cosX = std::cos(pitch * degToRad);
-    const float sinY = std::sin(yaw * degToRad);
-    const float cosY = std::cos(yaw * degToRad);
-    const float dir =
-        world.random.nextFloat() * (2.0f * std::numbers::pi_v<float>);
-    const float pow2 = 0.02f * world.random.nextFloat();
+    constexpr float degToRad = static_cast<float>(std::numbers::pi / 180.0);
+    const float sinX = minecraftSin(pitch * degToRad);
+    const float cosX = minecraftCos(pitch * degToRad);
+    const float sinY = minecraftSin(yaw * degToRad);
+    const float cosY = minecraftCos(yaw * degToRad);
+    // Only the perturbation uses Math.sin/cos (double). Draw in Java order.
+    const double dir = random.nextFloat() * fullTurn;
+    const float pow2 = 0.02f * random.nextFloat();
+    const float first = random.nextFloat();
+    const float second = random.nextFloat();
     motion = {-sinY * cosX * 0.3f + std::cos(dir) * pow2,
-              -sinX * 0.3f + 0.1f +
-                  (world.random.nextFloat() - world.random.nextFloat()) * 0.1f,
+              -sinX * 0.3f + 0.1f + (first - second) * 0.1f,
               cosY * cosX * 0.3f + std::sin(dir) * pow2};
   }
   auto entity = std::make_shared<ItemEntity>(
@@ -2446,6 +2449,10 @@ void LivingEntity::onAttributeUpdated(AttributeId id) {
     setAbsorptionAmount(maxAbsorption());
   else if (id == AttributeId::Scale)
     refreshDimensions();
+  else if (id == AttributeId::FollowRange || id == AttributeId::TemptRange) {
+    if (auto *mob = dynamic_cast<Mob *>(this); mob && mob->isAiInitialized())
+      mob->navigation().updatePathfinderMaxVisitedNodes();
+  }
 }
 
 void LivingEntity::aiStep(World &world) {
@@ -2730,8 +2737,8 @@ void LivingEntity::jumpFromGround(World &world) {
                    deltaMovement.z};
   if (isSprinting()) {
     const float rad = yaw * static_cast<float>(kPi / 180.0);
-    deltaMovement.x += -static_cast<double>(std::sin(rad)) * 0.2;
-    deltaMovement.z += static_cast<double>(std::cos(rad)) * 0.2;
+    deltaMovement.x += -worldgen::worldgen_math::minecraftSin(rad) * 0.2;
+    deltaMovement.z += worldgen::worldgen_math::minecraftCos(rad) * 0.2;
   }
 }
 
@@ -2881,7 +2888,7 @@ void LivingEntity::travelInWater(World &world, Vec3 input, double baseGravity,
   Vec3 moved = deltaMovement;
   if (horizontalCollision && onClimbable(world))
     moved = {moved.x, 0.2, moved.z};
-  moved = {moved.x * slowDown, moved.y * 0.8, moved.z * slowDown};
+  moved = {moved.x * slowDown, moved.y * 0.8f, moved.z * slowDown};
   deltaMovement = getFluidFallingAdjustedMovement(baseGravity, isFalling, moved);
   jumpOutOfFluid(world, oldY);
 }
@@ -2891,7 +2898,7 @@ void LivingEntity::travelInLava(World &world, Vec3 input, double baseGravity,
   moveRelative(0.02f, input);
   move(world, MoverType::Self, deltaMovement);
   if (fluidHeight(true) <= getFluidJumpThreshold()) {
-    const Vec3 scaled{deltaMovement.x * 0.5, deltaMovement.y * 0.8,
+    const Vec3 scaled{deltaMovement.x * 0.5, deltaMovement.y * 0.8f,
                       deltaMovement.z * 0.5};
     deltaMovement =
         getFluidFallingAdjustedMovement(baseGravity, isFalling, scaled);

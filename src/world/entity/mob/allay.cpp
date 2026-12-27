@@ -736,24 +736,12 @@ void Allay::deliverItem(World &world, const Vec3 &deposit) {
 }
 
 void Allay::travel(World &world, Vec3 input) {
-  if (isEffectiveAi()) {
-    if (isInWater()) {
-      moveRelative(0.02f, input);
-      move(world, MoverType::Self, deltaMovement);
-      deltaMovement = deltaMovement * 0.8;
-    } else if (isInLava()) {
-      moveRelative(0.02f, input);
-      move(world, MoverType::Self, deltaMovement);
-      deltaMovement = deltaMovement * 0.5;
-    } else {
-      moveRelative(static_cast<float>(attributeValue(AttributeId::FlyingSpeed)),
-                   input);
-      move(world, MoverType::Self, deltaMovement);
-      deltaMovement = deltaMovement * 0.91;
-    }
-  } else {
-    PathfinderMob::travel(world, input);
-  }
+  // LivingEntity.travelFlying samples the medium and speed before moving.
+  const bool water = isInWater();
+  const bool lava = !water && isInLava();
+  moveRelative(water || lava ? 0.02f : speed(), input);
+  move(world, MoverType::Self, deltaMovement);
+  deltaMovement = deltaMovement * (water ? 0.8f : lava ? 0.5 : 0.91f);
 }
 
 void Allay::syncDataFields() { PathfinderMob::syncDataFields(); }
