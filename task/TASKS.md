@@ -1825,3 +1825,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 本地提交 `bd9d948`，基线 `60b2ada`。新增 tools/mixin-pilot/{wrap.cpp,probe.py} 和 docs/mixin-pilot.md，更新文档索引与构建计划。按 ItemEntity::mergeWithNeighbours 中的完整区段合并查询验证两层同步包装，不改引擎和正常构建。
 - LibTooling 18.1.3 针对 Linux 与 Windows GNU 目标复验绑定，换行归一后生成结果相同。五个负例全部拒绝。WSL2 GCC 13.3 Release 带探针全量构建与 CTest 200/200。E6 原始及变换后各一轮，五处计数均 40,960、乱序 0，排除 UUID 后 2,048 个实体存档逐条相同。还原重链后服务器哈希与基线相同。
 - Windows Clang 19.1.7 GNU 目标语法检查和 MinGW GCC 15.2 Release 对象编译通过，两端复核了真实 GCC PCH。未验证 Windows 整服、Java 差分、通用加载器和性能。复核材料 TUFF-Mixin-pilot-60b2ada.zip 留在本机。
+
+## 通用 Mixin 只读规划器首版
+
+- 本地提交 `423c394`，基线 `39b8631`，实现 tools/mixin 下的 Clang 18 扫描器、SDK 标记、清单与声明解析、目标选择、拓扑排序、组合与冲突检测、示例和测试。同步 PLAN.md、docs/README.md、mixin-syntax.md、mixin-implementation.md，新增 docs/mixin-plan.md。普通 TUFF 工程无新增依赖。
+- WSL2 GCC 13.3 Release 实际编译数据库验证。ItemEntity 第 303 行双包装颠倒输入后报告相同；重定向冲突 MX301 报双方来源；PrimedTnt::tick 不跨入局部类，按预期 MX102。Session::tryDestroyBlock 定位到第 533 行和 6 个返回。五个示例头在普通模式用 GCC 编译通过。
+- 独立工具 11 组测试通过，未注入 TUFF 全量构建及 CTest 200/200，服务端与原基线逐字节相同。只做指定文件集合的静态计划，未接入通用写入、Windows 编译数据库、运行时加载或 Java 差分。复核材料 TUFF-Mixin-plan-39b8631.zip 留在本机。
