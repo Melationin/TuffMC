@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/mob/piglin.hpp"
 #include "tuff/world/entity/decoration/hanging.hpp"
 #include "tuff/world/entity/decoration/armor_stand.hpp"
@@ -368,8 +369,22 @@ void Session::creativeSlot(Reader &in) {
         world_->isChunkLoaded(chunkCoord(position_.x),
                               chunkCoord(position_.z))) {
       dropSpam_ += 20;
-      world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, item);
+      dropFromHand(item);
     }
+  }
+}
+
+void Session::dropFromHand(const ItemStack &stack) {
+  if (playerEntity_) {
+    playerEntity_->drop(*world_, stack, false, true);
+    return;
+  }
+  // Protocol-only sessions have no LivingEntity or thrower UUID.
+  if (!stack.empty()) {
+    auto item = std::make_shared<ItemEntity>(
+        *world_, position_ + Vec3{0, 1.3, 0}, stack);
+    item->pickupDelay = 40;
+    world_->addEntity(std::move(item));
   }
 }
 
@@ -810,6 +825,8 @@ void Session::playerAction(Reader &in) {
       playerEntity_->performPiercingAttack(*world_, EquipmentSlot::MainHand);
     }
   } else if (action == 3 || action == 4) {
+    if (playerEntity_ ? playerEntity_->isSpectator() : gameMode_ == 3)
+      return;
     if (activeUse_ && activeUse_->handSlot == selectedSlot_)
       cancelActiveUse();
     auto item = inventory_[selectedSlot_];
@@ -819,7 +836,7 @@ void Session::playerAction(Reader &in) {
       int count = action == 3 ? item.count : 1;
       ItemStack dropped = item;
       dropped.count = count;
-      world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(dropped));
+      dropFromHand(dropped);
       item.count -= count;
       setSlot(selectedSlot_, item.count > 0 ? std::move(item) : ItemStack{});
     }

@@ -1169,6 +1169,7 @@ void testStage1S5BRegressions(const ProtocolData &data) {
     if (e && !e->isRemoved()) {
       if (auto *ie = dynamic_cast<ItemEntity *>(e.get())) {
         if (ie->item.is(Items::STONE_SLAB)) {
+          require(ie->pickupDelay == 40, "stonecutter Ctrl+Q uses hand delay");
           droppedSlabs += ie->item.count;
           ie->discard();
         }

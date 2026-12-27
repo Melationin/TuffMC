@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity.hpp"
 #include "tuff/network/session.hpp"
 #include "tuff/network/wire.hpp"
 #include "tuff/world/block/block.hpp"
@@ -500,6 +501,62 @@ void testBlockTickingVsEntityTickingBoundary() {
 // ---------------------------------------------------------------------------
 // 4. Mining speed (Haste, ConduitPower, MiningFatigue, air/water) & delayed destroy
 // ---------------------------------------------------------------------------
+void testPlayerDropDelay(const ProtocolData &data) {
+  World world;
+  buildFloor(world, 0, 0, 0, 0, Blocks::STONE.defaultState());
+  ServerOptions opts;
+  opts.spawn = {5.5, 64.0, 2.5};
+  opts.chunks = {{0, 0}};
+  opts.spawnPlayerEntity = true;
+  Session session(world, data, opts);
+  joinPlayer(session, data, "Dropper");
+  auto player = session.playerEntity();
+  require(player != nullptr, "dropper joined");
+  setCreativeSlot(session, data, 36, itemStack(Items::APPLE, 4));
+  session.setGameMode(0);
+  auto lastDrop = [&](int count) {
+    auto *item = dynamic_cast<ItemEntity *>(world.entities.back().get());
+    require(item && item->item.is(Items::APPLE) && item->item.count == count,
+            "manual drop stack");
+    require(item->pickupDelay == 40 && item->thrower == player->uuid &&
+                !item->owner,
+            "hand throw sets 40 GT delay and thrower without reserving pickup");
+    return item;
+  };
+
+  player->yaw = player->pitch = 0;
+  sendPlayerAction(session, data, 4, {});
+  auto *one = lastDrop(1);
+  require(one->deltaMovement.z > 0.27, "Q throws forward");
+  for (int i = 0; i < 39; ++i)
+    one->tick(world);
+  one->playerTouch(world, *player);
+  require(one->pickupDelay == 1 && !one->isRemoved() &&
+              session.inventory()[0].count == 3,
+          "cannot pick up on item tick 39");
+  one->tick(world);
+  one->playerTouch(world, *player);
+  require(one->pickupDelay == 0 && one->isRemoved() &&
+              session.inventory()[0].count == 4,
+          "can pick up after item tick 40");
+
+  session.setGameMode(3);
+  sendPlayerAction(session, data, 3, {}, 2);
+  require(session.inventory()[0].count == 4, "spectator cannot drop items");
+  session.setGameMode(0);
+  sendPlayerAction(session, data, 3, {}, 3);
+  lastDrop(4);
+  require(session.inventory()[0].empty(), "Ctrl+Q removes whole stack");
+  session.setGameMode(1);
+  setCreativeSlot(session, data, -1, itemStack(Items::APPLE, 2));
+  lastDrop(2);
+
+  world.spawnItemAt(opts.spawn, itemStack(Items::APPLE, 1));
+  auto *ordinary = dynamic_cast<ItemEntity *>(world.entities.back().get());
+  require(ordinary && ordinary->pickupDelay == 10 && !ordinary->thrower,
+          "ordinary world drops retain default delay");
+}
+
 void testMiningSpeedAndDelayedDestroy(const ProtocolData &data) {
   const int destructionId =
       data.packet("play", "clientbound", "block_destruction");
@@ -836,6 +893,7 @@ int main(int argc, char **argv) {
   testSpecialRecipesTypedComponents(data);
   testRaidOmen30SecondCountdown();
   testBlockTickingVsEntityTickingBoundary();
+  testPlayerDropDelay(data);
   testMiningSpeedAndDelayedDestroy(data);
   testRespawnAnchorAndWorldSpawnFallback(data);
   testJoinHotbarEmptyByDefault(data);

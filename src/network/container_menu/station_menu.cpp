@@ -1950,7 +1950,7 @@ void Session::handleStationResultThrow(MenuClickContext &ctx) {
     return;
   const ItemStack firstPreview = drop;
   finalizeStationResult(*world_, ctx.stationKind, drop);
-  world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
+  dropFromHand(drop);
   takeStationResult(ctx);
   // AbstractContainerMenu.java:531-541: Ctrl+Q (button 1) repeats on
   // Stonecutter result while output remains the same item/components.
@@ -1966,7 +1966,7 @@ void Session::handleStationResultThrow(MenuClickContext &ctx) {
     if (nextDrop.empty() || !nextDrop.isSameItemSameComponents(firstPreview))
       break;
     finalizeStationResult(*world_, ctx.stationKind, nextDrop);
-    world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(nextDrop));
+    dropFromHand(nextDrop);
     takeStationResult(ctx);
   }
 }

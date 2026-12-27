@@ -1018,13 +1018,12 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
           world_->isChunkLoaded(chunkCoord(position_.x),
                                 chunkCoord(position_.z))) {
         if (buttonNum == 0) {
-          world_->spawnItemAt(position_ + Vec3{0, 1.3, 0},
-                              std::move(carriedItem_));
+          dropFromHand(carriedItem_);
           carriedItem_ = {};
         } else if (buttonNum == 1) {
           ItemStack drop = carriedItem_;
           drop.count = 1;
-          world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
+          dropFromHand(drop);
           if (--carriedItem_.count <= 0)
             carriedItem_ = {};
         }
@@ -1218,7 +1217,7 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
       const int dropCount = (buttonNum == 1) ? s.count : 1;
       ItemStack drop = s;
       drop.count = dropCount;
-      world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
+      dropFromHand(drop);
       s.count -= dropCount;
       setSlotVal(slotNum, s.count > 0 ? s : ItemStack{});
     }

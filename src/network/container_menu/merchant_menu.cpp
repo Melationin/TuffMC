@@ -343,7 +343,7 @@ void Session::handleMerchantThrowOutput() {
     return;
   }
   if (auto bought = performOneMerchantTrade()) {
-    world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(*bought));
+    dropFromHand(*bought);
     updateMerchantSellItem();
     if (AbstractVillager *merchant = findOpenMerchant())
       sendMerchantOffers(*merchant);

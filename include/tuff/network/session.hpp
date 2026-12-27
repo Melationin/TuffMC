@@ -551,6 +551,7 @@ private:
   void syncPlayerMobEffects();
   void syncSelfEntityData();
   void sendOverlayTranslation(std::string_view key);
+  void dropFromHand(const ItemStack &stack);
   void tryPickItem(const ItemStack &wanted);
   void cancelActiveUse();
   void setLivingUseFlags(bool active, bool offHand);

@@ -517,7 +517,7 @@ void Session::handleEnderOrLecternContainerClick(Reader &in) {
       const int dropCount = (pickupButton == 0) ? carriedItem_.count : 1;
       ItemStack drop = carriedItem_;
       drop.count = dropCount;
-      world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
+      dropFromHand(drop);
       carriedItem_.count -= dropCount;
       if (carriedItem_.count <= 0)
         carriedItem_ = {};
@@ -642,7 +642,7 @@ void Session::handleEnderOrLecternContainerClick(Reader &in) {
       const int dropCount = (buttonNum == 1) ? s.count : 1;
       ItemStack drop = s;
       drop.count = dropCount;
-      world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
+      dropFromHand(drop);
       s.count -= dropCount;
       setSlotVal(slotNum, s.count > 0 ? s : ItemStack{});
     }

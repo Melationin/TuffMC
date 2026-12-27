@@ -245,7 +245,7 @@ void Session::handleCraftingThrowOutput(MenuClickContext &ctx) {
   if (!crafted || crafted->empty())
     return;
   const ItemStack first = *crafted;
-  world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(*crafted));
+  dropFromHand(*crafted);
   // AbstractContainerMenu.java:531-541: Ctrl+Q (button 1) repeats while the
   // refreshed crafting output remains the same item/components.
   if (ctx.throwButtonNum != 1)
@@ -259,7 +259,7 @@ void Session::handleCraftingThrowOutput(MenuClickContext &ctx) {
     auto nextCrafted = performOneCraft(ctx);
     if (!nextCrafted || nextCrafted->empty())
       break;
-    world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(*nextCrafted));
+    dropFromHand(*nextCrafted);
   }
 }
 
