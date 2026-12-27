@@ -1,0 +1,6 @@
+[mod]
+id = "example.nested"
+version = "0.1.0"
+mixin_api = 1
+targets = ["tuff_core"]
+mixins = ["hooks.hpp"]

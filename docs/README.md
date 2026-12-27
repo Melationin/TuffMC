@@ -9,7 +9,7 @@
 - [服务端使用手册](server_guide.md) · [开发与自动化参数](server_dev_cli.md)
 
 ## 架构与边界
-- [Mixin 语法草案](mixin-syntax.md) · [构建与 AST 变换计划](mixin-implementation.md) · [生产编译链初验](mixin-pilot.md) — 编译期注入、兼容性和验证路线
+- [Mixin 只读规划器](mixin-plan.md) · [语法草案](mixin-syntax.md) · [构建与 AST 变换计划](mixin-implementation.md) · [生产编译链初验](mixin-pilot.md) — 编译期注入、兼容性和验证路线
 - [动态插件设计草案](dynamic-plugins.md) — 加载器 Mod、生命周期与 Paper 兼容评估
 - [插件与 Mod 开发计划](plugins-and-mods-plan.md) — 设计草案，含运行时插件与编译期 Mod 的边界、示例和验收条件
 - [架构总览](architecture.md) — TuffMC C++20 分层防火墙、零虚表对象模型、统一 Codec、`World::tick` 流水线、事件与后台服务

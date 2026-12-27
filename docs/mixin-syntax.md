@@ -1,6 +1,6 @@
 # TUFF Mixin 语法草案
 
-本文是设计提案。宏、清单、诊断编号和命令尚未实现。真实源码定位结果和工程路线见[构建与 AST 变换计划](mixin-implementation.md)。
+本文是完整设计提案。清单、声明宏、目标选择和冲突检查已实现一个子集，实际可用范围见[只读规划器](mixin-plan.md)。真实源码定位结果和工程路线见[构建与 AST 变换计划](mixin-implementation.md)。
 
 ## 1. 使用模型
 
@@ -44,7 +44,7 @@ after = []
 下面选中 [`ItemEntity::mergeWithNeighbours`](../src/world/entity/item/item_entity.cpp#L299) 里的区段查询。示例统计每次实际发起的查询，既不统计每个候选，也不改写原实参。
 
 ```cpp
-#include <tuff/mixin.hpp>           // 拟议 SDK
+#include <tuff/mixin.hpp>           // tools/mixin/include
 #include <tuff/world/entity/entity.hpp>
 
 namespace example::merge_stats {

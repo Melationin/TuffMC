@@ -1,0 +1,9 @@
+[mod]
+id = "example.timing"
+version = "0.1.0"
+mixin_api = 1
+targets = ["tuff_core"]
+mixins = ["timing.hpp"]
+
+[order]
+before = ["example.merge"]

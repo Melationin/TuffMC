@@ -1,0 +1,11 @@
+[mod]
+id = "example.merge"
+version = "0.1.0"
+mixin_api = 1
+targets = ["tuff_core"]
+mixins = ["merge.hpp"]
+
+[order]
+requires = []
+before = []
+after = []
