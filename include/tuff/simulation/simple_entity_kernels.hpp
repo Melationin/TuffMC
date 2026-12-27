@@ -77,17 +77,22 @@ template <class Stack> struct ItemMergeView {
 
 enum class MergeTarget { None, First, Second };
 
+// The candidate's stack limit was already read for isItemStackMergable.
+// Keep the counts local to this pair: even a partial merge changes them.
 template <class Stack>
 MergeTarget mergeItemStacks(ItemMergeView<Stack> first,
-                            ItemMergeView<Stack> second, bool sameOwner) {
-  if (!sameOwner || !first.stack.isSameItemSameComponents(second.stack) ||
-      first.stack.count + second.stack.count > second.stack.maxStackSize())
+                            ItemMergeView<Stack> second, bool sameOwner,
+                            int secondLimit) {
+  const int a = first.stack.count, b = second.stack.count;
+  if (!sameOwner || static_cast<long long>(a) + b > secondLimit ||
+      !first.stack.isSameItemSameComponents(second.stack))
     return MergeTarget::None;
-  const bool keepFirst = first.stack.count > second.stack.count;
+  const bool keepFirst = a > b;
   auto to = keepFirst ? first : second;
   auto from = keepFirst ? second : first;
-  const int moved = std::min(std::min(to.stack.maxStackSize(), 64) -
-                                 to.stack.count, from.stack.count);
+  const int limit = keepFirst ? first.stack.maxStackSize() : secondLimit;
+  const int moved = std::min(std::min(limit, 64) - to.stack.count,
+                             from.stack.count);
   if (moved <= 0)
     return MergeTarget::None;
   to.stack.count += moved;
@@ -95,6 +100,14 @@ MergeTarget mergeItemStacks(ItemMergeView<Stack> first,
   to.delay = std::max(to.delay, from.delay);
   to.age = std::min(to.age, from.age);
   return keepFirst ? MergeTarget::First : MergeTarget::Second;
+}
+
+template <class Stack>
+MergeTarget mergeItemStacks(ItemMergeView<Stack> first,
+                            ItemMergeView<Stack> second, bool sameOwner) {
+  if (!sameOwner)
+    return MergeTarget::None;
+  return mergeItemStacks(first, second, true, second.stack.maxStackSize());
 }
 
 template <class Hooks>

@@ -1412,6 +1412,92 @@ void noGravityPhysicsEntities() {
           "clearing NoGravity resumes normal gravity");
 }
 
+void itemMergeCandidateOrder() {
+  auto drop = [](World &world, ItemStack stack) {
+    auto e = std::make_shared<ItemEntity>(
+        world, Vec3{0.5, 64, 0.5}, std::move(stack), Vec3{});
+    e->pickupDelay = 0;
+    world.addEntity(e);
+    return e;
+  };
+  auto stone = [](int count, int limit) {
+    ItemComponentData data;
+    data.set<ComponentId::MaxStackSize>(limit);
+    return withItemComponents(ItemStack(Items::STONE, count), data);
+  };
+
+  // Tick only the initiating item at a 40-tick boundary. Candidates must
+  // not get their own merge pass and mask a wrong survivor or stale count.
+  {
+    auto w = floorWorld();
+    auto a = drop(w, ItemStack(Items::STONE, 30));
+    auto b = drop(w, ItemStack(Items::STONE, 20));
+    auto c = drop(w, ItemStack(Items::STONE, 20));
+    a->tickCount = 39;
+    a->age = 88;
+    b->age = 17;
+    a->pickupDelay = 3;
+    b->pickupDelay = 7;
+    w.tick();
+    require(!a->isRemoved() && b->isRemoved() && !c->isRemoved() &&
+                a->item.count == 50 && c->item.count == 20 &&
+                a->age == 18 && a->pickupDelay == 7,
+            "30+20 fills the first stack too far to accept the next 20");
+  }
+  {
+    auto w = floorWorld();
+    auto a = drop(w, ItemStack(Items::STONE, 40));
+    auto b = drop(w, ItemStack(Items::STONE, 40));
+    auto c = drop(w, ItemStack(Items::DIRT, 1));
+    ItemComponentData patch;
+    patch.set<ComponentId::RepairCost>(1);
+    auto d = drop(w, withItemComponents(ItemStack(Items::STONE, 1), patch));
+    auto e = drop(w, ItemStack(Items::STONE, 1));
+    auto f = drop(w, ItemStack(Items::STONE, 1));
+    e->pickupDelay = 32767;
+    f->age = -32768;
+    auto exact = drop(w, ItemStack(Items::STONE, 24));
+    a->tickCount = 39;
+    w.tick();
+    require(a->item.count == 64 && b->item.count == 40 &&
+                !c->isRemoved() && !d->isRemoved() && !e->isRemoved() &&
+                !f->isRemoved() && exact->isRemoved(),
+            "skip overflow, other IDs, components and ineligible candidates");
+  }
+  {
+    auto w = floorWorld();
+    auto a = drop(w, ItemStack(Items::STONE, 3));
+    auto b = drop(w, ItemStack(Items::STONE, 3));
+    auto c = drop(w, ItemStack(Items::STONE, 2));
+    a->tickCount = 39;
+    w.tick();
+    require(a->isRemoved() && !b->isRemoved() && b->item.count == 6 &&
+                !c->isRemoved() && c->item.count == 2,
+            "equal counts keep the neighbour and stop the removed initiator");
+  }
+  {
+    auto w = floorWorld();
+    auto a = drop(w, stone(30, 99));
+    auto b = drop(w, stone(40, 99));
+    auto c = drop(w, stone(5, 99));
+    a->tickCount = 39;
+    w.tick();
+    require(!a->isRemoved() && a->item.count == 11 &&
+                b->item.count == 64 && !b->isRemoved() && c->isRemoved(),
+            "partial transfer leaves 6 on the initiator before the next pair");
+  }
+  {
+    auto w = floorWorld();
+    auto a = drop(w, stone(9, 16));
+    auto b = drop(w, stone(8, 16));
+    auto c = drop(w, stone(7, 16));
+    a->tickCount = 39;
+    w.tick();
+    require(a->item.count == 16 && b->item.count == 8 && c->isRemoved(),
+            "respect a low custom limit and distinct but equal components");
+  }
+}
+
 void itemMergeOwnerBoundaryAndResistance() {
   // 1) Owner boundary on item merging (ItemEntity.java:224-233).
   auto world = floorWorld();
@@ -2219,6 +2305,7 @@ int main() {
     storageEntityImport();
     clipTraversal();
     noGravityPhysicsEntities();
+    itemMergeCandidateOrder();
     itemMergeOwnerBoundaryAndResistance();
     primedTntFluidInteractionAndOwnerRoundTrip();
     fallingConcretePowderSturdyFace();

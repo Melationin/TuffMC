@@ -763,6 +763,32 @@ void testIndependentMotion() {
                                {1.01,5,0.5}) == Pos{0,4,0}));
 }
 
+void testItemMergeCapacityGate() {
+  struct Stack {
+    int count;
+    mutable int limits = 0, comparisons = 0;
+    int maxStackSize() const { ++limits; return 64; }
+    bool isSameItemSameComponents(const Stack &) const {
+      ++comparisons;
+      return true;
+    }
+  };
+  for (int count : {40, 63}) {
+    Stack a{count}, b{count};
+    int da = 1, db = 2, aa = 3, ab = 4;
+    const ItemMergeView first{a, da, aa}, second{b, db, ab};
+    assert(mergeItemStacks(first, second, true) == MergeTarget::None);
+    assert(a.comparisons == 0 && a.limits == 0 && b.limits == 1);
+    assert(a.count == count && b.count == count);
+    assert(da == 1 && db == 2 && aa == 3 && ab == 4);
+    a.count = 64 - count;
+    assert(mergeItemStacks(first, second, true, b.maxStackSize()) ==
+           MergeTarget::Second);
+    assert(a.comparisons == 1 && a.limits == 0 && b.limits == 2);
+    assert(a.count == 0 && b.count == 64);
+  }
+}
+
 void testIndependentItemsAndTnt() {
   ItemStack a(Items::STONE, 3), b(Items::STONE, 3);
   int da = 1, db = 7, aa = 9, ab = 12;
@@ -1380,6 +1406,7 @@ int main() {
   testMovePipeline();
   testSectionTracking();
   testIndependentMotion();
+  testItemMergeCapacityGate();
   testIndependentItemsAndTnt();
   testPureHelpersAndConstants();
   testIndependentExplosion();

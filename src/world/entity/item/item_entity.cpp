@@ -274,11 +274,14 @@ bool ItemEntity::ignoreExplosion(World &world, ExplosionInteraction interaction,
 
 void ItemEntity::tryToMerge(World &world, ItemEntity &other) {
   (void)world;
-  if (!other.isMergable())
+  const int limit = other.item.maxStackSize();
+  if (!isItemStackMergable(other.isRemoved(), other.pickupDelay, other.age,
+                           other.item.count, limit))
     return;
   const auto target = mergeItemStacks(
       ItemMergeView{item, pickupDelay, age},
-      ItemMergeView{other.item, other.pickupDelay, other.age}, owner == other.owner);
+      ItemMergeView{other.item, other.pickupDelay, other.age},
+      owner == other.owner, limit);
   if (target == MergeTarget::None)
     return;
   auto &to = target == MergeTarget::First ? *this : other;
@@ -300,8 +303,6 @@ void ItemEntity::mergeWithNeighbours(World &world) {
         if (&entity == this || !entity.isItemEntity())
           return true;
         auto &other = static_cast<ItemEntity &>(entity);
-        if (!other.isMergable())
-          return true;
         tryToMerge(world, other);
         return !isRemoved();
       });
