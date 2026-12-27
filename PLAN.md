@@ -6,7 +6,7 @@
 
 ## 专项设计讨论
 
-[插件与 Mod 开发计划](docs/plugins-and-mods-plan.md)单独列出待决策项和未来验收条件。设计讨论完成后再安排实现任务。
+[插件与 Mod 开发计划](docs/plugins-and-mods-plan.md)单独列出待决策项和未来验收条件。编译期 Mod 参见 [Mixin 语法](docs/mixin-syntax.md)与 [AST 实施路线](docs/mixin-implementation.md)。设计讨论完成后再安排实现任务。
 
 ## 阶段 0 — 文档与流程对齐
 
