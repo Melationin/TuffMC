@@ -1837,3 +1837,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 实现提交 `146a6b7`。CMakeLists.txt、tools/mixin 下的生成器与 SDK、扫描和校验、构建入口、测试、苹果和钻石块保护示例，及 PLAN.md、docs 中的使用说明。以 Session::tryDestroyBlock 的原始返回与 isBeehive 声明为选择点，不改原始引擎 .cpp。
 - Linux GCC 13.3 Release 两个 Mod 同时启用，静态 6+1 处，服务端 SHA-256 为 `7fa8cd41c7cbeaf4b99d562cf23a33438f4882162cea96b34ebe806dcc9fa78f`。完整构建、CTest 201/201。苹果单独构建已用两名协议客户端对照纯版，双 Mod 实服启动后由用户试用。未单独自动验证钻石块取消路径、Windows 或 Java 差分。
 - 复核现有 mod.toml、生成报告和 --version。新增 docs/mod-metadata.md 提案与索引，未变更元信息解析、查询或运行时代码。
+
+## 服务端内嵌 Mod 清单与开发指南
+
+- 主提交 `b75e449`。根据已复验的 Mixin 计划生成服务端只读表与 JSON，提供 compiledMods()、--list-mods 以及 --list-mods --json，保留 --version 与无 Mod 构建。涉及 CMakeLists.txt、tools/mixin 的生成与测试、include/tuff/server、src/server、src/network/server_main.cpp、tests/server_config_cli_eula_test.cpp、README 和 docs 下的开发指南与元信息说明。
+- WSL2 Ubuntu 24.04、GCC 13.3、Release。纯版、单独苹果、单独钻石保护、双 Mod 及文档 mining_log 示例均复制到临时目录执行两种查询，校验静态清单、伪造外部文件无效及无开服副作用。仅改版本重编一个清单对象再重链，恢复后文件逐字节一致。双 Mod 全量构建，CTest 202/202。独立测试服务器启动摘要 f8c0f538c63a，协议 775 苹果测试通过，未替换用户正在运行的测试服。
+- 未验证 Windows、Java 差分或动态插件。清单摘要仅覆盖公开字段，不代表完整代码或二进制哈希。作者清单仍使用 v1，未开放 v2 设计字段。
