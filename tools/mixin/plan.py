@@ -1,4 +1,4 @@
-"""Read-only TUFF Mixin planner for a bounded set of Ninja compile commands."""
+"""TUFF Mixin planner and opt-in generator for a bounded set of Ninja compile commands."""
 import argparse
 import hashlib
 import json
@@ -10,6 +10,7 @@ import sys
 import tempfile
 import tomllib
 
+from emit import generate, publish
 from rules import Problem, check, compose, declaration, select
 
 SDK = Path(__file__).resolve().parent / "include"
@@ -49,7 +50,7 @@ def packages(paths, target, root):
                   f"{name}: cannot confirm engine revision {m['engine_revision']}")
         for item in m.get("sources", []):
             inside(base, item)
-        mods[name] = dict(base=base, version=m["version"], order=order,
+        mods[name] = dict(base=base, version=m["version"], order=order, sources=m.get("sources"),
                           headers=[inside(base, s) for s in sorted(m["mixins"])])
     deps = {name: set() for name in mods}
     for name, mod in mods.items():
@@ -77,10 +78,10 @@ def packages(paths, target, root):
     return result
 
 
-def compile_flags(db, target, src, build, temp):
+def compile_flags(db, target, src, build, temp, mapped=None):
     prefix = f"CMakeFiles/{target}.dir/"
     rows = [row for row in db if row.get("output", "").startswith(prefix)
-            and Path(row["file"]).resolve() == src]
+            and Path(row["file"]).resolve() == (mapped or src)]
     check(len(rows) == 1, f"{target} {src}: expected exactly one compile command", "MX101")
     row = rows[0]
     check(Path(row["directory"]).resolve() == build and "command" in row,
@@ -90,6 +91,10 @@ def compile_flags(db, target, src, build, temp):
           command[-4:] == ["-o", row["output"], "-c", row["file"]],
           f"unreviewed driver or output arguments for {src}")
     flags = command[1:-4]
+    if mapped:
+        quote = "-iquote" + str(src.parent)
+        check(flags.count(quote) == 1, f"missing original quote search path for {src}")
+        flags.remove(quote)
     if "-include" in flags:
         check(flags.count("-include") == 1, "multiple forced includes")
         pch = build / prefix / "cmake_pch.hxx"
@@ -117,17 +122,35 @@ def plan(args, report):
     files = [inside(root, f) for f in sorted(args.source)]
     check(len(set(files)) == len(files), "duplicate translation unit")
     db = json.loads((build / "compile_commands.json").read_bytes())
+    check(re.fullmatch(r"[A-Za-z0-9_]+", args.target), "invalid target name")
+    destination = build / "tuff-mixin" / args.target
+    check(not args.mapped or args.emit, "--mapped requires --emit")
+    if args.emit:
+        check(not any(mod["sources"] for mod in mods.values()),
+              "only header-defined Mods can be emitted", "MX201")
+        check(all(f.suffix == ".cpp" and not f.is_relative_to(destination) for f in files),
+              "emit needs original .cpp inputs", "MX201")
     with tempfile.TemporaryDirectory() as directory:
-        profiles = [compile_flags(db, args.target, f, build, Path(directory)) for f in files]
+        profiles = [compile_flags(db, args.target, f, build, Path(directory),
+                                  destination / f.relative_to(root) if args.mapped else None)
+                    for f in files]
         check(all(p == profiles[0] for p in profiles), "split translation units by compile profile")
-        flags = [*profiles[0], "-resource-dir=" + str(args.resource_dir.resolve())]
+        mapped = [*profiles[0], "-resource-dir=" + str(args.resource_dir.resolve())]
+        includes = ["-I" + str(SDK)] + ["-I" + str(m["base"]) for m in mods.values()]
+        # CMake prepends source-private include paths on the generated TU.
+        # Do not let these paths shadow engine headers when selecting sites.
+        flags = [f for f in mapped if f not in includes] if args.mapped else mapped
+        verification = mapped if args.mapped else [*flags, *includes]
 
-        def scan(mode, f, extra=()):
-            run = subprocess.run([args.scanner.resolve(), mode, f, *flags, *extra], cwd=build,
-                                 capture_output=True, text=True)
-            check(run.returncode == 0, f"{f}: {run.stderr.strip()}", "MX201")
-            if run.stderr:
-                print(run.stderr, file=sys.stderr, end="")
+        def scan(mode, f, extra=(), content=None):
+            profile = verification if mode == "verify" else flags
+            run = subprocess.run([args.scanner.resolve(), mode, f, *profile, *extra], cwd=build,
+                                 capture_output=True, input=content)
+            diagnostics = run.stderr.decode(errors="replace")
+            check(run.returncode == 0, f"{f}: {diagnostics.strip()}",
+                  "MX401" if mode == "verify" else "MX201")
+            if diagnostics:
+                print(diagnostics, file=sys.stderr, end="")
             return json.loads(run.stdout)
 
         rules, records_by_name = {}, {}
@@ -156,6 +179,16 @@ def plan(args, report):
             report["sources"][rel] = digest(src)
             functions.extend(dict(fn, file=rel) for fn in scan("target", src))
             check(digest(src) == report["sources"][rel], f"changed during scan: {src}")
+        resolve(rules, functions, mods, report)
+        if args.emit:
+            generate(root, destination, files, mods, functions, rules, report,
+                     lambda path, text: scan("verify", path, content=text))
+    report["ok"] = True
+    if args.emit:
+        publish(destination / "report.json", json.dumps(report, sort_keys=True, indent=2).encode())
+
+
+def resolve(rules, functions, mods, report):
     bindings = []
     report["matches"] = {}
     rank = {name: i for i, name in enumerate(mods)}
@@ -171,7 +204,15 @@ def plan(args, report):
         if rule["phase"] in ("redirect", "overwrite"):
             report["warnings"].append(f"{key}: discouraged exclusive edit, conflict analysis only")
     report["sites"] = compose(bindings)
-    report["ok"] = True
+    for rule, fn, _ in bindings:
+        if rule["cancellable"]:
+            peers = sorted({r["id"] for r, f, _ in bindings if f is fn and r is not rule})
+            warning = (f"{rule['id']}: cancellation exits {fn['signature']} immediately, "
+                       "skipping remaining handlers and return modifiers")
+            if peers:
+                warning += ". Other injections in this function: " + ", ".join(peers)
+            if warning not in report["warnings"]:
+                report["warnings"].append(warning)
 
 
 def main():
@@ -182,13 +223,18 @@ def main():
     cli.add_argument("--target", default="tuff_core")
     cli.add_argument("--source", action="append", required=True)
     cli.add_argument("--mod", action="append", type=Path, required=True)
+    cli.add_argument("--emit", action="store_true", help="write verified sources under BUILD/tuff-mixin")
+    cli.add_argument("--mapped", action="store_true", help=argparse.SUPPRESS)
     args = cli.parse_args()
-    report = dict(ok=False, mode="plan", target=args.target, warnings=[])
+    report = dict(ok=False, mode="emit" if args.emit else "plan", target=args.target, warnings=[])
     try:
         plan(args, report)
     except (ValueError, OSError, KeyError) as error:
         report["error"] = str(error)
-    print(json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True))
+    if args.mapped and report["ok"]:
+        print(f"Verified {len(report['sites'])} Mixin sites for {args.target}")
+    else:
+        print(json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True))
     return 0 if report["ok"] else 1
 
 

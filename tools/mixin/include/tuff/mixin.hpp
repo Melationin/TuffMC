@@ -1,6 +1,42 @@
 #pragma once
 
-// These declarations only describe a plan. The regular compiler sees ordinary C++.
+namespace mx {
+// A single synchronous handler borrows per-invocation storage. The generated
+// code, not the handler, performs the return from the enclosing function.
+class Callback {
+public:
+  struct State {
+    bool cancelled = false;
+  };
+  explicit Callback(State &state) noexcept : state_(state) {}
+  Callback(const Callback &) = delete;
+  void cancel() noexcept { state_.cancelled = true; }
+  bool cancelled() const noexcept { return state_.cancelled; }
+
+private:
+  State &state_;
+};
+
+template <typename T> class CallbackReturn {
+public:
+  struct State {
+    bool cancelled = false;
+    T value{};
+  };
+  explicit CallbackReturn(State &state) noexcept : state_(state) {}
+  CallbackReturn(const CallbackReturn &) = delete;
+  void cancel_with(T value) noexcept {
+    state_.value = value;
+    state_.cancelled = true;
+  }
+  bool cancelled() const noexcept { return state_.cancelled; }
+
+private:
+  State &state_;
+};
+} // namespace mx
+
+// The regular compiler sees ordinary C++.
 #if defined(TUFF_MIXIN_ANALYSIS) && defined(__clang__)
 #define TUFF_MX_MARK(kind, ...) [[clang::annotate("tuff:" kind ":" #__VA_ARGS__)]]
 #else

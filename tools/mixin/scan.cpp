@@ -142,6 +142,9 @@ class Scanner {
     if (auto *ret = dyn_cast<ReturnStmt>(s); ret && ret->getRetValue()) {
       auto site = span(ret->getSourceRange(), true);
       site["kind"] = "return_value";
+      const auto *value = ret->getRetValue();
+      site["value"] = span(value->getSourceRange());
+      site["braced"] = isa<InitListExpr>(value->IgnoreImplicit());
       out.push_back(std::move(site));
     }
     if (auto *decl = dyn_cast<DeclStmt>(s)) {
@@ -177,6 +180,40 @@ class Scanner {
       sites(child, isa<CompoundStmt>(s), out);
   }
 
+  // Compare direct call bindings at mapped byte offsets after rewriting.
+  // Unlike selector discovery, follow lambda bodies (including continuations).
+  void bindings(const Stmt *s, const FunctionDecl *owner,
+                json::Array &out) const {
+    if (!s || isa<CXXDefaultArgExpr, CXXDefaultInitExpr>(s))
+      return;
+    if (auto *call = dyn_cast<CallExpr>(s)) {
+      const auto *fn = call->getDirectCallee();
+      if (fn && !fn->isImplicit() && !isa<CXXOperatorCallExpr>(call) &&
+          call->getBeginLoc().isFileID() && mainFile(call->getBeginLoc())) {
+        json::Array params;
+        for (auto *arg : call->arguments()) {
+          auto *ref = dyn_cast<DeclRefExpr>(arg->IgnoreParenImpCasts());
+          int pos = -1;
+          if (ref)
+            for (unsigned i = 0; i < owner->getNumParams(); ++i)
+              if (ref->getDecl() == owner->getParamDecl(i))
+                pos = int(i);
+          params.push_back(pos);
+        }
+        auto *primary = fn->getPrimaryTemplate();
+        const auto *decl = primary ? primary->getTemplatedDecl() : fn;
+        out.push_back(json::Object{{"offset", offset(call->getBeginLoc())},
+                                   {"usr", usr(decl)},
+                                   {"argc", call->getNumArgs()},
+                                   {"params", std::move(params)},
+                                   {"type", type(call->getType())},
+                                   {"category", int(call->getValueKind())}});
+      }
+    }
+    for (auto *child : s->children())
+      bindings(child, owner, out);
+  }
+
   void target(const FunctionDecl *fn) {
     if (!fn->isThisDeclarationADefinition() || fn->isImplicit() ||
         fn->isTemplated() ||
@@ -201,6 +238,19 @@ class Scanner {
     json::Array inputs;
     auto *m = dyn_cast<CXXMethodDecl>(fn);
     info["member"] = bool(m);
+    info["self"] = m && !m->isStatic();
+    json::Array names;
+    bool forwardable = true;
+    for (auto *p : fn->parameters()) {
+      names.push_back(p->getNameAsString());
+      if (!p->getIdentifier() || p->getType()->isRValueReferenceType())
+        forwardable = false;
+    }
+    info["forwardable"] = forwardable;
+    info["parameters"] = std::move(names);
+    json::Array calls;
+    bindings(body, fn, calls);
+    info["calls"] = std::move(calls);
     if (m && !m->isStatic())
       inputs.push_back(
           type(ctx.getLValueReferenceType(m->getThisType()->getPointeeType())));
@@ -272,7 +322,8 @@ class Scanner {
     for (unsigned i = 0; i < m->getNumParams() - unsigned(wrap); ++i)
       params.push_back(type(m->getParamDecl(i)->getType()));
     output.push_back(
-        json::Object{{"owner", owner},
+        json::Object{{"usr", usr(m)},
+                     {"owner", owner},
                      {"record", m->getParent()->getQualifiedNameAsString()},
                      {"definition",
                       sm.getExpansionLineNumber(m->getParent()->getLocation())},
@@ -348,9 +399,12 @@ public:
 
 int main(int argc, char **argv) {
   if (argc < 4 ||
-      (std::string(argv[1]) != "handlers" && std::string(argv[1]) != "target"))
-    fail("usage: scan handlers|target path <clang flags>");
-  auto source = llvm::MemoryBuffer::getFile(argv[2]);
+      (std::string(argv[1]) != "handlers" && std::string(argv[1]) != "target" &&
+       std::string(argv[1]) != "verify"))
+    fail("usage: scan handlers|target|verify path <clang flags>");
+  auto source = std::string(argv[1]) == "verify"
+                    ? llvm::MemoryBuffer::getSTDIN()
+                    : llvm::MemoryBuffer::getFile(argv[2]);
   if (!source)
     fail("cannot read input");
   std::vector<std::string> args(argv + 3, argv + argc);

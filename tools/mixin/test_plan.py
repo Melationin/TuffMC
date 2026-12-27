@@ -89,11 +89,13 @@ struct {owner} Handler {{
 }}
 """)
 
-    def invoke(self, *mods, error=None, sources=("one.cpp",)):
+    def invoke(self, *mods, error=None, sources=("one.cpp",), emit=False):
         original = self.src.read_bytes()
         args = [sys.executable, "-B", TOOL / "plan.py", "--root", self.root,
                 "--target", "test", "--build", self.root,
                 "--scanner", SCANNER, "--resource-dir", RESOURCE]
+        if emit:
+            args.append("--emit")
         for source in sources:
             args.extend(["--source", source])
         for m in mods or ("a",):
@@ -106,10 +108,72 @@ struct {owner} Handler {{
         self.assertEqual(report["ok"], not error, report)
         if error:
             self.assertIn(error, report["error"])
-            self.assertNotIn("sites", report)
+            if not emit:
+                self.assertNotIn("sites", report)
         else:
             self.assertEqual(report["sources"]["one.cpp"], hashlib.sha256(original).hexdigest())
         return run.stdout
+
+    def test_emit_and_run(self):
+        # The wrapper and observer order, fallthrough, argument evaluation,
+        # multiple return edits, and the inactive lambda all have observable effects.
+        self.src.write_text("""namespace demo {
+int trace = 0, calls = 0;
+void hit(int) { trace = trace*10+4; }
+struct Block {
+  void run(int x) { hit(x + ++calls); }
+  int read() const {
+    auto f = [] { return 2; };
+    if (calls) return f();
+    return 0;
+  }
+};
+}
+int main() {
+  demo::Block b;
+  if (b.read() != 3) return 1;
+  b.run(1);
+  return !(b.read() == 7 && demo::trace == 1234567 && demo::calls == 1);
+}
+""")
+        hooks = """
+TUFF_INJECT(id("start"), method("run(int)"), at(head()))
+static void start(demo::Block&, const int&) { demo::trace = 1; }
+TUFF_INJECT(id("end"), method("run(int)"), at(after(invoke("demo::hit"))))
+static void end(demo::Block&, const int&) { demo::trace = demo::trace*10 + 7; }
+TUFF_MODIFY_RETURN_VALUE(id("ret"), method("read() const"), at(return_value()), count(exactly(2)))
+static int change(const demo::Block&, int previous) { return previous * 2 + 1; }
+"""
+        wrapper = WRAP.replace("exactly(3)", "exactly(1)")
+        for name, pre, post in (("a", 2, 6), ("b", 3, 5)):
+            self.mod(name, (hooks if name == "a" else hooks[hooks.index("TUFF_MODIFY"):].replace(
+                "previous * 2 + 1", "previous + 2")) + wrapper.replace(
+                    "next();", f"demo::trace=demo::trace*10+{pre}; next(); demo::trace=demo::trace*10+{post};"))
+            header = self.root / name / "mod.hpp"
+            header.write_text(header.read_text().replace("struct Block;", "struct Block; extern int trace;"))
+        self.invoke("a", "b", emit=True)
+        output = self.root / "tuff-mixin/test/one.cpp"
+        stamp = output.stat().st_mtime_ns
+        self.invoke("b", "a", emit=True)
+        self.assertEqual(stamp, output.stat().st_mtime_ns)
+        exe = self.root / "run"
+        subprocess.run(["/usr/bin/c++", "-std=c++20", "-I", TOOL / "include",
+                        output, "-o", exe], check=True)
+        subprocess.run([exe], check=True)
+        self.mod("a", WRAP.replace("exactly(3)", "exactly(2)"))
+        self.invoke("a", emit=True, error="MX102")
+        self.assertEqual(stamp, output.stat().st_mtime_ns)
+
+    def test_emit_refusals(self):
+        self.mod("a", EXCLUSIVE)
+        self.invoke(emit=True, error="exclusive operations")
+        self.mod("a", WRAP)
+        self.src.write_text(SOURCE.replace("hit(2);", "{int x=0; hit(2);}"))
+        self.invoke(emit=True, error="shadowed")
+        self.mod("a", INJECT)
+        self.src.write_text(SOURCE.replace("run(ID x)", "run(ID)").replace("hit(x)", "hit(1)"))
+        self.invoke(emit=True, error="unnamed")
+        self.assertFalse((self.root / "tuff-mixin/test/one.cpp").exists())
 
     def test_chain_and_order(self):
         observe = """

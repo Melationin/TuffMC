@@ -6,7 +6,7 @@
 
 ## 专项设计讨论
 
-[插件与 Mod 开发计划](docs/plugins-and-mods-plan.md)单独列出待决策项和未来验收条件。编译期 Mod 参见 [Mixin 语法](docs/mixin-syntax.md)与 [AST 实施路线](docs/mixin-implementation.md)。[只读规划器](docs/mixin-plan.md)已完成首版，通用源码写入器尚未接入。
+[插件与 Mod 开发计划](docs/plugins-and-mods-plan.md)单独列出待决策项和未来验收条件。编译期 Mod 参见 [Mixin 语法](docs/mixin-syntax.md)与 [AST 实施路线](docs/mixin-implementation.md)。[规划与源码生成](docs/mixin-plan.md)已接入可选 CMake 构建，提供苹果奖励和钻石块保护示例。
 
 ## 阶段 0 — 文档与流程对齐
 

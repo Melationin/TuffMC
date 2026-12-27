@@ -1,6 +1,6 @@
-# TUFF Mixin 只读规划器
+# TUFF Mixin 规划与源码生成
 
-用 [plan.py](../tools/mixin/plan.py) 检查一组 Mod 能否在指定 TUFF 源文件中找到预期的注入点，以及这些注入能否组合。输出是 JSON 计划。成功退出码为 0，失败为 1。**不会生成或编译注入后的 TUFF，也不会加载插件。** 普通 TUFF 构建不需要 Clang 开发库。上次的[固定点变换](mixin-pilot.md)仍是独立实验。
+用 [plan.py](../tools/mixin/plan.py) 检查一组 Mod 能否在指定 TUFF 源文件中找到预期的注入点，以及这些注入能否组合。输出是 JSON 计划。成功退出码为 0，失败为 1。默认只读。[编译两个示例 Mod](#编译两个示例-mod)介绍如何启用生成器。 普通 TUFF 构建不需要 Clang 开发库。上次的[固定点变换](mixin-pilot.md)仍是独立实验。
 
 ## 快速开始
 
@@ -40,6 +40,25 @@ plan --source src/world/entity/item/primed_tnt.cpp --mod "$m/examples/nested"
 - 标准输出可重定向成 JSON。先检查退出码和 `ok`。成功时 `order` 表示 Mod 顺序，`matches` 包含筛选后原始、去重、最终选中数量，`sites` 按文件和字节区间排序，带函数签名、Clang USR、节点类型、行号、处理器来源与组合链。`sources` 记录原 .cpp SHA-256，不包含传递依赖，不可作为构建缓存键。失败时 `error` 给出首个阻塞原因，可能带部分定位数据。Clang 警告输出到标准错误。
 - 只分析可信的本地源码包。工具检查清单路径，但 C++ 头文件预处理仍能读取编译环境中的其他文件。
 
+## 编译两个示例 Mod
+
+在仓库根目录使用与上面相同的依赖。服务端运行还需要已提取的 26.1 资源和本机的 EULA 配置。
+
+```bash
+cmake -S . -B build-apple -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DTUFF_BUILD_VANILLA_SERVER=ON -DTUFF_UNITY_BUILD=OFF \
+  -DTUFF_MIXIN_TARGET=tuff_protocol \
+  -DTUFF_MIXIN_SOURCES=src/network/session_world_interaction.cpp \
+  '-DTUFF_MIXIN_MODS=tools/mixin/examples/apple;tools/mixin/examples/protect_diamond'
+cmake --build build-apple --target tuff_server -j6
+```
+
+- [苹果奖励](../tools/mixin/examples/apple/apple.hpp)修饰 `tryDestroyBlock` 的 6 个显式返回。只有实际移除成功时才给玩家一个苹果，背包满时生成带目标玩家的掉落物。
+- [钻石块保护](../tools/mixin/examples/protect_diamond/protect_diamond.hpp)在权限和工具检查后、声明 `isBeehive` 前调用 `cancel_with(false)`，并请求同步方块状态。仅拦截该玩家挖掘路径，不拦截命令或爆炸。
+- `TUFF_INJECT` 可在入口或完整语句前后声明 `cancellable()`。末参为 `mx::Callback&` 时用 `cancel()` 退出 void 方法，标量返回方法用 `mx::CallbackReturn<T>&` 和 `cancel_with(value)`。回调只在本次同步调用期间有效。取消在处理器返回后生效，直接退出外围函数，跳过后续处理器和原返回值修饰链。它不会回滚已经执行的操作。
+- 生成器支持上述注入、同步 void 包装及标量返回修饰。仅支持头文件形式的 Mod，要求外围函数参数具名且无右值引用。独占操作只能分析。每次构建都会重新规划和复验，同内容保留时间戳。生成文件替代原编译单元，输出位于 `build-apple/tuff-mixin/tuff_protocol/`，其中 `report.json` 记录生成时的匹配与诊断。原源码保持不变。
+- 在独立工具模式给 `plan.py` 传 `--emit` 仅生成和复验，编译使用上面的 CMake 入口。使用独立构建目录保留无 Mod 版本。[苹果真服测试](../tools/mixin/test_apple.py)用两名协议 775 测试玩家和临时世界，参数见 `--help`。
+
 ## 写一个 Mod
 
 可从 [merge/mod.toml](../tools/mixin/examples/merge/mod.toml) 和 [merge.hpp](../tools/mixin/examples/merge/merge.hpp) 开始。标记来自 [SDK 头文件](../tools/mixin/include/tuff/mixin.hpp)。分析模式把标记挂在具名命名空间的类和公开静态成员函数上，每个列出的头独立分析，普通编译模式下标记展开为空。注入声明必须直接写在清单列出的头中。别把只用于辅助定义的头列为注入头。
@@ -75,9 +94,9 @@ raw_count(exactly(2)), ordinal(1), count(exactly(1))
 | MX201 | Clang 解析、方法形状、处理器类型、宏来源或语句边界不满足要求 |
 | MX301 | 排序依赖、身份、同点独占或区间冲突 |
 
-首版没有通用写入器。计划只反映结构兼容性，无法证明控制流、临时量、异常、隐式求值或多个 Mod 的游戏语义兼容。未做完整 ODR 检查。暂不支持静态分析任意模板、头文件改写、捕获、取消、可选注入、条件包装、优化前提校验、Unity、响应文件或 Windows 编译数据库。
+计划只反映结构兼容性，无法证明控制流、临时量、异常、隐式求值或多个 Mod 的游戏语义兼容。未做完整 ODR 检查。暂不支持静态分析任意模板、头文件改写、捕获、可选注入、条件包装、优化前提校验、Unity、响应文件或 Windows 编译数据库。
 
-## 本轮复核
+## 首版只读规划器复核
 
 以 `39b8631` 的原始 TUFF 输入、开启掉落物索引的 Release 配置复核。测试用例见 [test_plan.py](../tools/mixin/test_plan.py)。
 

@@ -1837,3 +1837,7 @@ if(BUILD_TESTING)
     endif()
   endforeach()
 endif()
+
+if(TUFF_MIXIN_MODS)
+  include(tools/mixin/enable.cmake)
+endif()

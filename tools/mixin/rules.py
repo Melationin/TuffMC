@@ -78,7 +78,7 @@ def declaration(record, mod):
     fields = {}
     for node in Parser(spec).sequence():
         check(isinstance(node, Call) and node.name in {
-            "id", "method", "at", "count", "ordinal", "raw_count", "slice"
+            "id", "method", "at", "count", "ordinal", "raw_count", "slice", "cancellable"
         }, f"unsupported metadata {node}")
         check(node.name not in fields, f"duplicate {node.name}")
         fields[node.name] = node
@@ -98,6 +98,10 @@ def declaration(record, mod):
         loc = Call("body", ())
     else:
         loc = one(fields.get("at"), "at", Call)
+    cancel = "cancellable" in fields
+    if cancel:
+        check(op == "inject" and not fields["cancellable"].args,
+              "cancellable() requires TUFF_INJECT and no arguments", "MX201")
     phase = op
     if op == "inject" and loc.name in ("before", "after"):
         phase = loc.name
@@ -121,7 +125,7 @@ def declaration(record, mod):
     check(("ordinal" in fields) == ("raw_count" in fields), "ordinal requires raw_count(exactly(n))")
     ordinal = one(fields["ordinal"], "ordinal", int) if "ordinal" in fields else None
     return dict(id=mod + "#" + name, method=method, member=scope == "type",
-                file=owner if scope == "file" else None, loc=loc, phase=phase,
+                file=owner if scope == "file" else None, loc=loc, phase=phase, cancellable=cancel,
                 bounds=bounds, ordinal=ordinal, count=counts.get("count", 1),
                 raw=counts.get("raw_count"), handler=record)
 
@@ -174,6 +178,11 @@ def select(rule, functions):
         check(fn["scalar"], "return must be scalar by value", "MX201")
         result = fn["return"]
         inputs.append(result)
+    if rule["cancellable"]:
+        ret = fn["return"]
+        check(ret == "void" or fn["scalar"], "cancellation requires void or a scalar result", "MX201")
+        callback = "mx::Callback" if ret == "void" else f"mx::CallbackReturn<{ret}>"
+        inputs.append(callback + " &")
     h = rule["handler"]
     if phase not in ("redirect", "overwrite"):
         check(h["params"] == inputs and h["return"] == result,
@@ -221,6 +230,8 @@ def compose(bindings):
         h = rule["handler"]
         entry = dict(id=rule["id"], handler=h["name"], origin=f"{h['header']}:{h['line']}",
                      phase=rule["phase"])
+        if rule["cancellable"]:
+            entry["cancellable"] = True
         group = groups.setdefault(key, dict(file=fn["file"], method=fn["signature"],
                                              usr=fn["usr"], site=node, chain={}))
         check(group["site"] == node and group["usr"] == fn["usr"],
