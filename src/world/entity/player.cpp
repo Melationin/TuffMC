@@ -1598,12 +1598,13 @@ void ServerPlayer::touchNearbyEntities(World &world) {
   if (!isAlive() || isSpectator() || isRemoved())
     return;
   const Aabb pickupBox = [&]() {
-    if (isPassenger() && getVehicle()) {
+    if (isPassenger() && getVehicle() && !getVehicle()->isRemoved()) {
       const Aabb a = boundingBox();
       const Aabb b = getVehicle()->boundingBox();
       return Aabb{std::min(a.minX, b.minX), std::min(a.minY, b.minY),
                   std::min(a.minZ, b.minZ), std::max(a.maxX, b.maxX),
-                  std::max(a.maxY, b.maxY), std::max(a.maxZ, b.maxZ)};
+                  std::max(a.maxY, b.maxY), std::max(a.maxZ, b.maxZ)}
+          .inflate(1.0, 0.0, 1.0);
     }
     return boundingBox().inflate(1.0, 0.5, 1.0);
   }();

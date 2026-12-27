@@ -1451,7 +1451,58 @@ void testTrackBP1P2PhysicsProjectileVehicleParity() {
     assert(hasZombie(w2));
   }
 
-  // 4. B-P2-1: ItemEntity partial pickup reports orgCount to entityTakenObserver.
+  {
+    World world;
+    world.loadChunk(0, 0);
+    auto boat = std::make_shared<Boat>(world, Vec3{4.5, 64.0, 4.5},
+                                       "minecraft:oak_boat", "minecraft:oak_boat");
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{4.5, 64.2, 4.5}, "Rider");
+    world.addEntity(boat);
+    world.addEntity(player);
+    assert(player->startRiding(*boat, true));
+    auto spawn = [&](double x, double y) {
+      auto item = std::make_shared<ItemEntity>(
+          world, Vec3{x, y, 4.5}, itemStack(Items::APPLE, 1), Vec3{});
+      world.addEntity(item);
+      return item;
+    };
+    const double edge = boat->boundingBox().maxX;
+    auto inside = spawn(edge + 0.8, 64.1);
+    auto outside = spawn(edge + 1.2, 64.1);
+    auto below = spawn(edge, 63.6);
+    player->touchNearbyEntities(world);
+    assert(inside->isRemoved() && !outside->isRemoved() && !below->isRemoved());
+  }
+  {
+    World world;
+    world.loadChunk(0, 0);
+    auto player = std::make_shared<ServerPlayer>(world, Vec3{2.5, 64, 4.5}, "Angler");
+    world.addEntity(player);
+    player->setInventoryItem(0, itemStack(Items::FISHING_ROD, 1));
+    auto rng = world.random.rawState();
+    auto item = std::make_shared<ItemEntity>(
+        world, Vec3{5.5, 65, 4.5}, itemStack(Items::APPLE, 1));
+    assert(world.random.rawState() == rng);
+    assert(item->deltaMovement.y == 0.2 && std::abs(item->deltaMovement.x) <= 0.1 &&
+           std::abs(item->deltaMovement.z) <= 0.1);
+    world.addEntity(item);
+    auto shoot = [&](auto &projectile) {
+      projectile->setOwner(player.get());
+      projectile->setPos(4.5, 65.1, 4.5);
+      projectile->setDeltaMovement(2.0, 0.0, 0.0);
+      world.addEntity(projectile);
+      projectile->tick(world);
+    };
+    auto arrow = std::make_shared<Arrow>();
+    shoot(arrow);
+    assert(!item->isRemoved() && item->health == 5 && arrow->position.x > 6.0);
+    arrow->discard();
+    auto hook = std::make_shared<FishingHook>();
+    shoot(hook);
+    assert(hook->hookedInEntityId == item->id);
+  }
+
+  // Inventory.add returns false after a survival partial insertion.
   {
     World world;
     world.loadChunk(0, 0);
@@ -1471,7 +1522,7 @@ void testTrackBP1P2PhysicsProjectileVehicleParity() {
       observedAmount = amount;
     };
     dropped->playerTouch(world, *player);
-    assert(observedAmount == 10);
+    assert(observedAmount == -1);
     assert(!dropped->isRemoved());
     assert(dropped->item.count == 7);
   }

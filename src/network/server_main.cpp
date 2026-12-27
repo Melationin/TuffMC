@@ -3874,6 +3874,8 @@ int runServer(int argc, char **argv) {
       entity.setYHeadRot(yaw);
       entity.setOldPosAndRot();
       targetWorld.synchronizeEntityAfterMove(entity, previousPosition);
+      if (auto *item = dynamic_cast<ItemEntity *>(&entity))
+        item->afterTeleport(targetWorld);
     };
     commandContext.broadcastChat = [&](std::string_view message) {
       if (consoleEnabled)
@@ -4315,6 +4317,16 @@ int runServer(int argc, char **argv) {
       }
     }
     commandContext.scoreboard = &world.scoreboard();
+    commandContext.advancementRegistry = &serverAdvancements;
+    commandContext.playerAdvancements =
+        [&](const ServerPlayer &player) -> PlayerAdvancements * {
+      for (const auto &c : connections) {
+        if (isConnectionActive(*c) && !c->session->closed() &&
+            c->session->playerEntity().get() == &player)
+          return &c->progression.advancements();
+      }
+      return nullptr;
+    };
     const auto installFunctionExecutor = [&](World &targetWorld) {
       targetWorld.observers().functionExecutor =
           [&](World &execWorld, std::string_view id, bool isTag) -> int {

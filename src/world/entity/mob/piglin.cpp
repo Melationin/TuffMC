@@ -595,6 +595,7 @@ void PiglinBrute::aiStep(World &world) {
       ItemStack taken = itemEnt->item;
       taken.count = 1;
       setItemSlot(EquipmentSlot::MainHand, taken);
+      itemEnt->notifyPickup(world, *this);
       --itemEnt->item.count;
       if (itemEnt->item.count <= 0)
         itemEnt->discard();

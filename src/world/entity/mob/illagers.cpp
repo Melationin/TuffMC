@@ -1534,6 +1534,7 @@ bool Raider::pickUpBanner(World &world, ItemEntity &banner) {
       std::max(world.random.nextFloat() - 0.1f, 0.0f) < dropChance(slot)) {
     spawnAtLocation(world, current);
   }
+  banner.notifyPickup(world, *this);
   const ItemStack stack = banner.item;
   if (world.observers().entityTakenObserver)
     world.observers().entityTakenObserver(id, banner.id, stack.count);

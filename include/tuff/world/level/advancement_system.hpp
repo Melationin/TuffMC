@@ -90,6 +90,8 @@ enum class CriteriaTriggerId : std::uint8_t {
   SummonedEntity,
   HeroOfTheVillage,
   CuredZombieVillager,
+  ThrownItemPickedUpByEntity,
+  ThrownItemPickedUpByPlayer,
   Unknown,
 };
 
@@ -138,6 +140,7 @@ struct AdvItemPredicate {
 struct AdvEntityPredicate {
   std::vector<std::string> types;
   std::optional<std::string> typeTag;
+  std::optional<bool> isBaby;
 };
 
 /// 方块条件谓词（对齐 `BlockPredicate` 核心字段）。
@@ -183,6 +186,8 @@ struct AdvPlayerPredicate {
 struct CriterionConditions {
   // SimpleCriterionTrigger common `player` predicate
   std::optional<AdvPlayerPredicate> player;
+  // VanillaNetherAdvancements: four inverted armor-slot tests.
+  bool excludePiglinSafeArmor = false;
 
   // inventory_changed
   std::vector<AdvItemPredicate> items;
@@ -429,6 +434,8 @@ struct TriggerContext {
 
   // entity-based triggers (player_killed_entity, entity_killed_player, tame_animal, summoned_entity)
   std::string entityType;
+  std::optional<bool> pickupEntityBaby;
+  std::optional<bool> wearingPiglinSafeArmor;
   std::vector<std::string> damageTags;
   std::string directDamageEntityType;
   std::string sourceDamageEntityType;

@@ -1,8 +1,12 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/network/session.hpp"
+#include "tuff/network/session_progression.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 #include "tuff/network/wire.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/mob/allay.hpp"
+#include "tuff/world/entity/mob/piglin.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
@@ -508,7 +512,27 @@ void testPlayerDropDelay(const ProtocolData &data) {
   opts.spawn = {5.5, 64.0, 2.5};
   opts.chunks = {{0, 0}};
   opts.spawnPlayerEntity = true;
+  AdvancementRegistry registry;
+  std::string error;
+  require(registry.loadSingleJson("test:collector", R"({
+    "criteria":{"caught":{"trigger":"minecraft:thrown_item_picked_up_by_player",
+      "conditions":{"item":{"items":"minecraft:apple","count":1},
+                    "entity":{"type":"minecraft:player"}}}}})", &error), error);
+  require(registry.loadSingleJson("test:source", R"({
+    "criteria":{"caught":{"trigger":"minecraft:thrown_item_picked_up_by_entity",
+      "conditions":{"item":{"items":"minecraft:apple"},
+                    "entity":{"type":"minecraft:player"}}}}})", &error), error);
+  require(registry.loadSingleJson("test:wrong", R"({
+    "criteria":{"caught":{"trigger":"minecraft:thrown_item_picked_up_by_player",
+      "conditions":{"entity":{"type":"minecraft:allay"}}}}})", &error), error);
+  SessionProgression prog(registry);
+  auto &board = world.scoreboard();
+  require(board.addObjective("taken", "minecraft.picked_up:minecraft.apple", "taken") &&
+              board.addObjective("toss", "minecraft.dropped:minecraft.apple", "toss") &&
+              board.addObjective("drops", "minecraft.custom:minecraft.drop", "drops"),
+          "register stat objectives");
   Session session(world, data, opts);
+  session.setProgression(&prog);
   joinPlayer(session, data, "Dropper");
   auto player = session.playerEntity();
   require(player != nullptr, "dropper joined");
@@ -534,8 +558,15 @@ void testPlayerDropDelay(const ProtocolData &data) {
   require(one->pickupDelay == 1 && !one->isRemoved() &&
               session.inventory()[0].count == 3,
           "cannot pick up on item tick 39");
+  require(!prog.advancements().isDone("test:source") &&
+              !prog.advancements().isDone("test:collector"),
+          "blocked pickup cannot trigger advancements");
   one->tick(world);
   one->playerTouch(world, *player);
+  require(prog.advancements().isDone("test:source") &&
+              prog.advancements().isDone("test:collector") &&
+              !prog.advancements().isDone("test:wrong"),
+          "self pickup matches both item and entity predicates");
   require(one->pickupDelay == 0 && one->isRemoved() &&
               session.inventory()[0].count == 4,
           "can pick up after item tick 40");
@@ -550,11 +581,104 @@ void testPlayerDropDelay(const ProtocolData &data) {
   session.setGameMode(1);
   setCreativeSlot(session, data, -1, itemStack(Items::APPLE, 2));
   lastDrop(2);
+  auto score = [&](const char *objective) {
+    auto *entry = board.getPlayerScoreInfo("Dropper", objective);
+    return entry ? entry->value : -1;
+  };
+  require(prog.stats().getValue(StatCategory::Dropped, "minecraft:apple") == 7 &&
+              prog.stats().getValue(StatCategory::Custom, "minecraft:drop") == 3 &&
+              score("toss") == 7 && score("drops") == 3 && score("taken") == 1,
+          "per-item stats, drop actions and score objectives");
+
+  setCreativeSlot(session, data, 36, itemStack(Items::APPLE, 60));
+  setCreativeSlot(session, data, 38, itemStack(Items::APPLE, 63));
+  setCreativeSlot(session, data, 45, itemStack(Items::APPLE, 62));
+  Writer select;
+  select.i16(2);
+  session.receive(frame(data.packet("play", "serverbound", "set_carried_item"),
+                        select.data));
+  session.setGameMode(0);
+  auto pickup = [&](int count) {
+    auto drop = std::make_shared<ItemEntity>(
+        world, opts.spawn, itemStack(Items::APPLE, count), Vec3{});
+    world.addEntity(drop);
+    drop->playerTouch(world, *player);
+    return drop;
+  };
+  require(pickup(2)->isRemoved() && session.inventory()[2].count == 64 &&
+              session.inventory()[40].count == 63 && session.inventory()[0].count == 60,
+          "selected slot before offhand before other inventory slots");
+  require(pickup(4)->isRemoved() && session.inventory()[40].count == 64 &&
+              session.inventory()[0].count == 63,
+          "remaining items move from offhand to inventory");
+  session.setGameMode(1);
+  for (int slot = 1; slot < 36; ++slot)
+    setCreativeSlot(session, data, slot < 9 ? slot + 36 : slot,
+                    itemStack(Items::STONE, 64));
+  session.setGameMode(0);
+  auto partial = pickup(5);
+  require(!partial->isRemoved() && partial->item.count == 4 &&
+              session.inventory()[0].count == 64 && score("taken") == 7,
+          "partial survival insertion keeps remainder without take notification");
+  partial->playerTouch(world, *player);
+  require(!partial->isRemoved() && score("taken") == 7,
+          "full survival inventory rejects remainder");
+  session.setGameMode(1);
+  partial->playerTouch(world, *player);
+  require(partial->isRemoved() && session.inventory()[0].count == 64 &&
+              score("taken") == 11 &&
+              prog.stats().getValue(StatCategory::PickedUp, "minecraft:apple") == 11,
+          "full creative inventory consumes and awards only the remaining four");
 
   world.spawnItemAt(opts.spawn, itemStack(Items::APPLE, 1));
   auto *ordinary = dynamic_cast<ItemEntity *>(world.entities.back().get());
   require(ordinary && ordinary->pickupDelay == 10 && !ordinary->thrower,
           "ordinary world drops retain default delay");
+}
+
+void testThrownItemAdvancements(const ProtocolData &data) {
+  World world;
+  buildFloor(world, 0, 0, 0, 0, Blocks::STONE.defaultState());
+  ServerOptions opts;
+  opts.spawn = {5.5, 64.0, 2.5};
+  opts.chunks = {{0, 0}};
+  opts.spawnPlayerEntity = true;
+  auto registry = AdvancementRegistry::createBuiltinVanilla();
+  SessionProgression prog(registry);
+  Session session(world, data, opts);
+  session.setProgression(&prog);
+  joinPlayer(session, data, "Trader");
+  auto player = session.playerEntity();
+  auto allay = std::make_shared<Allay>();
+  allay->setPos(opts.spawn);
+  world.addEntity(allay);
+  auto gift = std::make_shared<ItemEntity>(
+      world, opts.spawn, itemStack(Items::APPLE, 1), Vec3{});
+  gift->setThrower(allay.get());
+  world.addEntity(gift);
+  gift->playerTouch(world, *player);
+  require(gift->isRemoved() &&
+              prog.advancements().isDone("minecraft:husbandry/allay_deliver_item_to_player"),
+          "player receives an item thrown by an allay");
+
+  auto trade = [&](bool baby, const Item &currency) {
+    auto piglin = std::make_shared<Piglin>();
+    piglin->setPos(opts.spawn);
+    world.addEntity(piglin);
+    piglin->setBaby(baby);
+    piglin->ensureAiInitialized();
+    auto *drop = player->drop(world, itemStack(currency, 1), false, true);
+    require(drop != nullptr, "spawn piglin offer");
+    drop->pickupDelay = 0;
+    PiglinAi::pickUpItem(world, *piglin, *drop);
+    return prog.advancements().isDone("minecraft:nether/distract_piglin");
+  };
+  require(!trade(true, Items::GOLD_INGOT), "baby piglin excluded");
+  require(!trade(false, Items::APPLE), "ordinary food is not piglin loved");
+  setCreativeSlot(session, data, 5, itemStack(Items::GOLDEN_HELMET, 1));
+  require(!trade(false, Items::GOLD_INGOT), "safe armor excludes distraction");
+  setCreativeSlot(session, data, 5, {});
+  require(trade(false, Items::GOLD_INGOT), "adult piglin collects thrown gold");
 }
 
 void testMiningSpeedAndDelayedDestroy(const ProtocolData &data) {
@@ -894,6 +1018,7 @@ int main(int argc, char **argv) {
   testRaidOmen30SecondCountdown();
   testBlockTickingVsEntityTickingBoundary();
   testPlayerDropDelay(data);
+  testThrownItemAdvancements(data);
   testMiningSpeedAndDelayedDestroy(data);
   testRespawnAnchorAndWorldSpawnFallback(data);
   testJoinHotbarEmptyByDefault(data);

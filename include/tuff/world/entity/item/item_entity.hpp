@@ -31,7 +31,8 @@ public:
   }
   void setTarget(std::optional<EntityUuid> target) { owner = target; }
   bool isItemEntity() const override { return true; }
-  bool isPickable() const override { return true; }
+  void afterTeleport(World &world) { mergeWithNeighbours(world); }
+  void notifyPickup(World &world, LivingEntity &collector) const;
   bool canSerialize() const override { return true; }
   MovementEmission getMovementEmission() const override {
     return MovementEmission::None;

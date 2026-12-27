@@ -497,6 +497,7 @@ void Allay::aiStep(World &world) {
       if (!wantsToPickUp(world, ie->item))
         continue;
       if (inventorySlot_.empty()) {
+        ie->notifyPickup(world, *this);
         inventorySlot_ = ie->item;
         ie->discard();
       } else {
@@ -504,6 +505,7 @@ void Allay::aiStep(World &world) {
             inventorySlot_.maxStackSize() - inventorySlot_.count;
         const int take = std::min(space, ie->item.count);
         if (take > 0) {
+          ie->notifyPickup(world, *this);
           inventorySlot_.count += take;
           ie->item.count -= take;
           if (ie->item.count <= 0)

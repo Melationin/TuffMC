@@ -16,8 +16,9 @@
 namespace tuff {
 
 ItemEntity::ItemEntity(World &world, Vec3 pos, ItemStack stack)
-    : ItemEntity(world, pos, std::move(stack),
-                 initialItemMotion(world.random)) {}
+    : ItemEntity(world, pos, std::move(stack), Vec3{}) {
+  setDeltaMovement(initialItemMotion(random_));
+}
 
 ItemEntity::ItemEntity(World &world, Vec3 pos, ItemStack stack, Vec3 motion,
                        RestoreFromStorageTag)
@@ -39,9 +40,8 @@ ItemEntity::ItemEntity(World &world, Vec3 pos, ItemStack stack, Vec3 motion)
   entityData_.set(kDataItemId, item);
   setPos(pos);
   setDeltaMovement(motion);
+  bobOffs = random_.nextFloat() * static_cast<float>(std::numbers::pi) * 2.0f;
   yaw = random_.nextFloat() * 360.0f;
-  bobOffs = random_.nextFloat() * static_cast<float>(std::numbers::pi) *
-            2.0f;
   oldPosition = position;
 }
 
@@ -307,8 +307,25 @@ void ItemEntity::mergeWithNeighbours(World &world) {
       });
 }
 
+void ItemEntity::notifyPickup(World &world, LivingEntity &collector) const {
+  if (!thrower)
+    return;
+  auto source = world.entitySectionManager().findByUuid(*thrower);
+  if (!source && world.observers().findEntityInOtherDimensions)
+    source = world.observers().findEntityInOtherDimensions(*thrower);
+  if (!source || source->isRemoved())
+    return;
+  // LivingEntity.onItemPickup runs before ServerPlayer.onItemPickup.
+  if (auto *player = dynamic_cast<ServerPlayer *>(source.get());
+      player && player->onThrownItemPickedUpByEntity)
+    player->onThrownItemPickedUpByEntity(item, collector);
+  if (auto *player = dynamic_cast<ServerPlayer *>(&collector);
+      player && player->onThrownItemPickedUpByPlayer)
+    player->onThrownItemPickedUpByPlayer(item, *source);
+}
+
 void ItemEntity::playerTouch(World &world, ServerPlayer &player) {
-  if (pickupDelay != 0 || item.empty())
+  if (isRemoved() || pickupDelay != 0 || item.empty())
     return;
   if (owner.has_value() && *owner != player.uuid)
     return;
@@ -318,15 +335,20 @@ void ItemEntity::playerTouch(World &world, ServerPlayer &player) {
     accepted = std::clamp(player.onItemPickup(item), 0, originalCount);
   if (accepted <= 0)
     return;
-  // Matches ItemEntity.playerTouch (ItemEntity.java:333-343):
-  // report pre-pickup orgCount to entityTakenObserver even on partial pickup.
+  // Inventory.add loops until no progress. A survival partial insertion
+  // changes the stack, but the final failed iteration returns false.
+  if (accepted < originalCount) {
+    item.count -= accepted;
+    syncDataFields();
+    return;
+  }
   if (world.observers().entityTakenObserver)
     world.observers().entityTakenObserver(player.id, id, originalCount);
-  item.count -= accepted;
-  if (item.count <= 0)
-    discard();
-  else
-    syncDataFields();
+  // Java restores the original count on the discarded stack before criteria.
+  discard();
+  if (player.onItemCollected)
+    player.onItemCollected(item, originalCount);
+  notifyPickup(world, player);
 }
 
 void ItemEntity::tick(World &world) {

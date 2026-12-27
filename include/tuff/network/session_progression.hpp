@@ -36,6 +36,7 @@ namespace tuff {
 class Block;
 class BlockState;
 class Item;
+class Entity;
 class ServerPlayer;
 class World;
 struct WorldTagBundle;
@@ -199,6 +200,9 @@ public:
                           const ItemStack &changedStack,
                           const WorldTagBundle *tags = nullptr);
   void onDimensionChanged(std::string_view from, std::string_view to,
+                          const WorldTagBundle *tags = nullptr);
+  void onThrownItemPickup(CriteriaTriggerId trigger, const ItemStack &stack,
+                          const ServerPlayer &player, const Entity &other,
                           const WorldTagBundle *tags = nullptr);
   void onConsumeItem(const ItemStack &stack,
                      const WorldTagBundle *tags = nullptr);

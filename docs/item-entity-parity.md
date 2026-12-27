@@ -1,6 +1,6 @@
 # 玩家丢弃与掉落物行为对照 · Java 26.1
 
-本轮以 TUFF `dea4549` 为起点，修改手动丢弃入口。服务端实测限于下面的 Q 键场景，其余结论按测试或源码分别列出。
+首轮以 TUFF `dea4549` 为起点，修改手动丢弃入口。首轮实测仅覆盖 Q 键。后续修复与双端验证见下文。
 
 ## 拾取延时实测
 
@@ -28,13 +28,40 @@ C++ 回归见 [testPlayerDropDelay](../tests/batch1_gameplay_fixes_test.cpp) 和
 - [常规合堆](../src/world/entity/item/item_entity.cpp) 对应 `ItemEntity.java:163–167,205–260`。本刻跨格用 2 GT 周期，否则用 40 GT 周期。检查拾取目标、组件和容量，数量相同保留对方，取较大延时、较小年龄。合堆可能延长一堆旧物品的拾取等待时间。
 - [漏斗吸取](../include/tuff/simulation/containers/hopper_core.hpp) 与 `HopperBlockEntity.java:265` 的吸取入口均不检查玩家拾取延时。漏斗仍可以收走刚扔出的物品。
 
-## 尚未修改的差异
+## 后续修复与双端验证
 
-| 影响 | 原版源码 | TUFF 源码与待复核点 |
+在 `c79d243` 的基础上继续修复。WSL2 下用协议 775 客户端连接两个独立临时世界，测试结束后正常停服。原版使用本地 Java 26.1 server.jar，TUFF 使用 GCC 13.3 Release、jemalloc、`TUFF_OPT_ITEM_MERGE_INDEX=ON`，同时编入苹果和钻石保护示例 Mod。场景中没有挖方块。
+
+| 场景 | Java 26.1 | TUFF |
 |---|---|---|
-| 跨维度收集堆数 | ItemEntity.java:361–367，传送成功后立即尝试合堆 | [portal.cpp](../src/world/level/portal.cpp) 的移动和重新加入路径未见相同调用，现有合堆入口在物品 tick。可在出口放同种散落物，检查传送当刻的堆数。 |
-| 普通箭的命中候选 | Entity.java:1933–1939、Projectile.java:317，掉落物默认不可选中。FishingHook.java:269 专门允许钩取物品 | [ItemEntity::isPickable](../include/tuff/world/entity/item/item_entity.hpp) 返回 true，[Projectile::canHitEntity](../src/world/entity/projectile/projectile.cpp) 接受这种候选。需分开实测箭穿过掉落物与钓竿钩取。 |
-| 骑乘拾取距离 | Player.java:458–461，玩家与载具包围盒并集向 X/Z 各扩 1 格 | [ServerPlayer::touchNearbyEntities](../src/world/entity/player.cpp) 只取并集。步行时两端均扩 (1, 0.5, 1)。 |
-| 堆叠入槽与创造满包 | Inventory.java:224–238,253–289，优先选中槽、副手同类堆，再扫主背包。无限材料玩家可清除装不下的余量 | [Session 的 onItemPickup](../src/network/session.cpp) 从槽 0 到 35 先合堆再找空位，未查副手或处理创造满包。另需复测部分装入时的通知。 |
-| 统计与进度 | ServerPlayer.java:1989–1999,2085–2090，ItemEntity.java:342–343 | [玩家接触](../src/world/entity/item/item_entity.cpp) 与丢弃路径未见对应物品统计和投掷物拾取进度触发。 |
-| 通用散射随机源 | ItemEntity.java:56–67，物品实体自身随机源 | [ItemEntity 构造](../src/world/entity/item/item_entity.cpp) 用 world.random 生成通用初速，视觉旋转取样顺序也不同。手动抛出使用生物自身随机源。未据此推断运动算法有误。 |
+| 冻结时把 2 个苹果传送到 10 个苹果上 | 12 件，Age 20，延时 40 | 12 件，Age 20，延时 40 |
+| 满包，仅首槽 63 个苹果，生存拾取 5 个 | 槽内 64，地上 4，拾取统计 0 | 槽内 64，地上 4，拾取统计 0 |
+| 切创造接触余下 4 个 | 地上无苹果，拾取统计 4 | 地上无苹果，拾取统计 4 |
+| 清包后再拾取 1 个有悦灵 Thrower 的苹果 | 悦灵送物完成，拾取累计 5 | 悦灵送物完成，拾取累计 5 |
+| 撤销进度再授予单条判据 | 两次选择器检查通过 | 两次选择器检查通过 |
+| 最后按 Q 丢出 1 个苹果 | 丢弃 1 件、1 次，延时 40 | 丢弃 1 件、1 次，延时 40 |
+
+**复核方法**
+
+1. 清空场地，在 Y=63 铺石头。玩家 Miner 站在 (5.5, 64, 3.5)，执行 `tick freeze`。在 (9.5, 64, 3.5) 和 (11.5, 64, 3.5) 各召唤一堆苹果，分别设为 (数量, Age, PickupDelay) = (10, 300, 2)、(2, 20, 40)。用 `tp` 把第二堆移到第一堆，未推进游戏刻就查实体 NBT。
+2. 清理场地物品并清空背包。建 `minecraft.picked_up:minecraft.apple` 计分项，清零。执行 `give Miner stone 2304` 和 `item replace entity Miner hotbar.0 with apple 63`。切生存，在脚下召唤 5 个苹果，推进 3 GT。切创造再推进 2 GT。用 `execute if score` 验证两个读数。[TUFF 入槽逻辑](../src/network/session.cpp) 对应原版 Inventory.java:253–290，循环最后一次装不进去就返回失败。生存部分装入只更新余量，不发送整堆拾取通知。
+3. 清包后切生存，召唤指定 UUID 的 NoAI 悦灵，在脚下生成 Thrower 为该 UUID 的 1 个苹果，推进 2 GT。用 `@a[advancements={minecraft:husbandry/allay_deliver_item_to_player=true}]` 验证。执行 `advancement revoke` 后检查 false，再用 `advancement grant` 授予同名判据并检查判据为 true。这里控制了投掷者，未验证悦灵自然寻路、投掷或接收距离。
+4. 新建 `minecraft.dropped:minecraft.apple` 和 `minecraft.custom:minecraft.drop` 计分项，按 Q 后查分数及 NBT，停服后核对玩家统计文件。
+
+| 产物 | SHA-256 |
+|---|---|
+| Java 26.1 server.jar | `98ab064389a8b34d48ac3d4c5ed858dd9433d0dfd1a12e1cbbda916448d92994` |
+| TUFF 双 Mod tuff_server | `817c097565fb48ca446de8b07178a4187085fe56d12362e2c939770937d2212e` |
+
+## 修复范围与 C++ 回归
+
+| 范围 | Java 26.1 依据 | TUFF 实现和验证 |
+|---|---|---|
+| 传送合堆 | ItemEntity.java:361–367 | [传送门](../src/world/level/portal.cpp) 和命令在目标位置加入空间索引后合堆。[地狱门测试](../tests/portal_tests.cpp) 连传两堆，检查存活实体、延时、年龄和超容量拒绝。 |
+| 投射物 | Entity.java:1933–1939、Projectile.java:317、FishingHook.java:269 | [物品实体](../include/tuff/world/entity/item/item_entity.hpp) 继承默认不可命中逻辑，保留鱼钩特例。[实体测试](../tests/entity_stage2_tests.cpp) 实际推进箭和鱼钩。 |
+| 骑乘拾取 | Player.java:458–461 | [玩家](../src/world/entity/player.cpp) 与载具包围盒取并集后向 X/Z 各扩 1 格。船边内、外和下方均有断言。 |
+| 入槽、部分装入、满包 | Inventory.java:95–99,224–290、ItemEntity.java:330–345 | [会话](../src/network/session.cpp) 合堆优先选中槽、副手、其他背包槽，最后寻找空位。创造消耗余量。[协议回归](../tests/batch1_gameplay_fixes_test.cpp) 同时检查各槽、余量和计分。 |
+| 随机源 | ItemEntity.java:56–76 | [构造函数](../src/world/entity/item/item_entity.cpp) 依次从实体随机源取摆动、旋转和普通初速。断言世界 RNG 状态不变，未要求两端种子或单次轨迹完全一致。 |
+| 统计与进度 | ServerPlayer.java:1489–1492,1989–1999,2085–2090、LivingEntity.java:3242–3247、PickedUpItemTrigger.java:23–54 | [触发器](../src/world/level/advancement_system.cpp) 支持投掷者和拾取者两端，接入玩家及现有生物拾取路径。[命令回归](../tests/entity_data_scoreboard_commands_tests.cpp) 检查在线进度记录与选择器、授予、撤销一致。 |
+
+猪灵捡金依据 VanillaNetherAdvancements.java:496–559。C++ 测试直接调用猪灵拾取，验证成年猪灵、幼年猪灵、普通食物及玩家穿金甲四种情况。未在原版跑自然猪灵 AI，也未扩展右键直接交易的 `item_used_on_entity` 分支。自定义进度沿用项目现有的谓词支持范围。未验证 Windows、未开启合堆索引的构建，未重跑猪人塔性能测试。

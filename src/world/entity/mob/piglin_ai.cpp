@@ -1941,6 +1941,7 @@ bool PiglinAi::mobInteract(World &world, Piglin &body, ServerPlayer &player,
 }
 
 void PiglinAi::pickUpItem(World &world, Piglin &body, ItemEntity &itemEntity) {
+  itemEntity.notifyPickup(world, body);
   body.brain().eraseMemory(MemoryModuleType::WalkTarget);
   body.navigation().stop();
   ItemStack taken;

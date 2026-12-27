@@ -224,8 +224,11 @@ bool performSingleTeleport(const Context &ctx, Source &src, Entity &target,
     target.pitch = finalPitch;
     target.setYHeadRot(finalYaw);
     target.setOldPosAndRot();
-    if (effectiveWorld)
+    if (effectiveWorld) {
       effectiveWorld->synchronizeEntityAfterMove(target, prevPos);
+      if (auto *item = dynamic_cast<ItemEntity *>(&target))
+        item->afterTeleport(*effectiveWorld);
+    }
   }
 
   if (!target.isFallFlying()) {

@@ -5,6 +5,7 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/mob/piglin_bartering.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/level/world.hpp"
@@ -1672,6 +1673,25 @@ void SessionProgression::onDimensionChanged(std::string_view from,
   ctx.dimension = ctx.toDimension;
   CriteriaTriggerEngine::onChangedDimension(*advancementRegistry_,
                                             advancements_, ctx, tags);
+}
+
+void SessionProgression::onThrownItemPickup(CriteriaTriggerId trigger,
+                                             const ItemStack &stack,
+                                             const ServerPlayer &player,
+                                             const Entity &other,
+                                             const WorldTagBundle *tags) {
+  if (!advancementRegistry_)
+    return;
+  TriggerContext ctx;
+  applyTrackedContext(this, ctx);
+  ctx.item = stack;
+  ctx.entityType = normalizeId(other.typeName());
+  if (const auto *living = dynamic_cast<const LivingEntity *>(&other))
+    ctx.pickupEntityBaby = living->isBaby();
+  if (trigger == CriteriaTriggerId::ThrownItemPickedUpByEntity)
+    ctx.wearingPiglinSafeArmor = isWearingGold(player);
+  CriteriaTriggerEngine::dispatch(trigger, *advancementRegistry_, advancements_,
+                                  ctx, tags);
 }
 
 void SessionProgression::onConsumeItem(const ItemStack &stack,

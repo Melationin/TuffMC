@@ -4059,8 +4059,12 @@ void registerSpreadPlayersCommand(Dispatcher &dispatcher) {
       if (ctx.teleportEntity) {
         ctx.teleportEntity(*e, *w, dest, e->yaw, e->pitch);
       } else {
+        const Vec3 previous = e->position;
         e->setPos(dest);
         e->oldPosition = dest;
+        w->synchronizeEntityAfterMove(*e, previous);
+        if (auto *item = dynamic_cast<ItemEntity *>(e))
+          item->afterTeleport(*w);
       }
     }
     src.success(respectTeams ? "commands.spreadplayers.success.teams"
@@ -4173,7 +4177,18 @@ void registerAdvancementCommand(Dispatcher &dispatcher) {
                       : std::nullopt;
     int changedTotal = 0;
     for (ServerPlayer *p : players) {
+      auto *live = ctx.playerAdvancements ? ctx.playerAdvancements(*p) : nullptr;
       for (const ResolvedAdvancement *def : nodes) {
+        if (live && ctx.advancementRegistry && ctx.advancementRegistry->get(def->id)) {
+          const auto &registry = *ctx.advancementRegistry;
+          if (criterion)
+            changedTotal += grant ? live->grantCriterion(registry, def->id, *criterion)
+                                  : live->revokeCriterion(registry, def->id, *criterion);
+          else
+            changedTotal += grant ? live->grantAdvancement(registry, def->id)
+                                  : live->revokeAdvancement(registry, def->id);
+          continue;
+        }
         const bool ch = grant ? grantAdvancementNode(ctx, *w, *p, *def, criterion)
                               : revokeAdvancementNode(*p, *def, criterion);
         if (ch)

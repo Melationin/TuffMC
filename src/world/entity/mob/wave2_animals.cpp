@@ -729,6 +729,7 @@ void Fox::aiStep(World &world) {
         if (dropped.empty() || !dropped.item() || !dropped.item()->isFood())
           continue;
         if (distanceToSqr(*itemEnt) <= 4.0) {
+          itemEnt->notifyPickup(world, *this);
           ItemStack taken = dropped;
           taken.count = 1;
           setItemSlot(EquipmentSlot::MainHand, std::move(taken));

@@ -3,6 +3,7 @@
 #include "network/session_internal.hpp"
 #include "tuff/network/protocol_sync.hpp"
 #include "tuff/network/session_progression.hpp"
+#include "tuff/world/scores/scoreboard.hpp"
 #include "tuff/world/entity/attributes.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
@@ -710,30 +711,80 @@ void Session::attachPlayerEntity() {
   player->onItemPickup = [this](const ItemStack &item) -> int {
     if (item.empty() || phase_ != Phase::Play)
       return 0;
-    const int maxStack = std::max(1, item.maxStackSize());
+    // Inventory.getSlotWithRemainingSpace: selected slot, offhand, main inventory.
+    const int maxStack = std::clamp(item.maxStackSize(), 1, 99);
     int remaining = item.count;
-    for (int slot = 0; slot < 36 && remaining > 0; ++slot) {
-      if (inventory_[slot].isSameItemSameComponents(item) &&
-          inventory_[slot].count < maxStack) {
-        const int add =
-            std::min(remaining, maxStack - inventory_[slot].count);
-        ItemStack updated = inventory_[slot];
-        updated.count += add;
-        setSlot(slot, std::move(updated));
-        remaining -= add;
-      }
+    auto mergeAt = [&](int slot) {
+      const auto &target = inventory_[slot];
+      if (remaining <= 0 || target.empty() || target.count >= maxStack ||
+          !target.isSameItemSameComponents(item))
+        return;
+      ItemStack updated = target;
+      const int add = std::min(remaining, maxStack - updated.count);
+      updated.count += add;
+      remaining -= add;
+      setSlot(slot, std::move(updated));
+    };
+    const bool damaged = item.isDamaged();
+    if (!damaged && maxStack > 1) {
+      mergeAt(selectedSlot_);
+      mergeAt(40);
+      for (int slot = 0; slot < 36 && remaining > 0; ++slot)
+        if (slot != selectedSlot_)
+          mergeAt(slot);
     }
     for (int slot = 0; slot < 36 && remaining > 0; ++slot) {
-      if (inventory_[slot].empty()) {
-        const int add = std::min(remaining, maxStack);
-        ItemStack updated = item;
-        updated.count = add;
-        setSlot(slot, std::move(updated));
-        remaining -= add;
-      }
+      if (!inventory_[slot].empty())
+        continue;
+      ItemStack updated = item;
+      updated.count = damaged ? remaining : std::min(remaining, maxStack);
+      remaining -= updated.count;
+      setSlot(slot, std::move(updated));
     }
-    return item.count - remaining;
+    // Inventory.add consumes any uninsertable remainder in creative mode.
+    return playerEntity_ && playerEntity_->creative ? item.count
+                                                     : item.count - remaining;
   };
+  // ServerPlayer.awardStat also updates all objectives for this stat.
+  auto award = [this](StatCategory category, std::string_view key, int count) {
+    if (progression_)
+      progression_->stats().increment(category, key, count);
+    auto &board = world_->scoreboard();
+    const auto objectives = board.listObjectives();
+    if (objectives.empty())
+      return;
+    std::string criterion(statCategoryId(category));
+    std::replace(criterion.begin(), criterion.end(), ':', '.');
+    criterion += ':';
+    for (char c : key)
+      criterion += c == ':' ? '.' : c;
+    for (const auto *obj : objectives) {
+      if (obj->criteria != criterion)
+        continue;
+      const auto *score = board.getPlayerScoreInfo(username_, obj->name);
+      // ScoreAccess.add uses wrapping Java int arithmetic.
+      const auto value = static_cast<std::uint32_t>(score ? score->value : 0);
+      board.setScore(username_, obj->name, static_cast<std::int32_t>(value + count));
+    }
+  };
+  player->onHandDrop = [award](const ItemStack &item) {
+    award(StatCategory::Dropped, item.id(), item.count);
+    award(StatCategory::Custom, "minecraft:drop", 1);
+  };
+  player->onItemCollected = [award](const ItemStack &item, int count) {
+    award(StatCategory::PickedUp, item.id(), count);
+  };
+  auto pickupTrigger = [this](CriteriaTriggerId trigger) {
+    return [this, trigger](const ItemStack &item, const Entity &other) {
+      if (progression_ && playerEntity_)
+        progression_->onThrownItemPickup(trigger, item, *playerEntity_, other,
+                                         &world_->tagBundle());
+    };
+  };
+  player->onThrownItemPickedUpByEntity =
+      pickupTrigger(CriteriaTriggerId::ThrownItemPickedUpByEntity);
+  player->onThrownItemPickedUpByPlayer =
+      pickupTrigger(CriteriaTriggerId::ThrownItemPickedUpByPlayer);
   player->onInventorySlotChanged = [this](int slot, const ItemStack &item) {
     if (syncingPlayerEquipment_ || !playerEntity_ || slot < 0 ||
         slot >= static_cast<int>(inventory_.size()))
@@ -811,6 +862,10 @@ void Session::detachPlayerEntity() {
     return;
   auto player = std::move(playerEntity_);
   player->onItemPickup = {};
+  player->onItemCollected = {};
+  player->onHandDrop = {};
+  player->onThrownItemPickedUpByEntity = {};
+  player->onThrownItemPickedUpByPlayer = {};
   player->onInventorySlotChanged = {};
   player->onEquipmentChanged = {};
   player->onExperienceChanged = {};

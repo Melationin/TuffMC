@@ -825,6 +825,24 @@ void testExitVelocityRotationAndPitchPreservation() {
     assert(std::abs(tnt->deltaMovement.z - 0.75) < 1e-6);
     assert(std::abs(tnt->yaw - 30.0f) < 1e-4f);
     assert(std::abs(tnt->pitch - (-22.5f)) < 1e-4f);
+
+    // Two independent transfers, no ticking between them. The larger stack
+    // must absorb the arriving item immediately, even on a non-merge tick.
+    auto send = [&](int count, int delay, int age) {
+      auto item = std::make_shared<ItemEntity>(
+          ow, Vec3{7.5, 70.1, 8.5}, itemStack("minecraft:apple", count), Vec3{});
+      item->pickupDelay = delay;
+      item->age = age;
+      assert(ow.addEntity(item));
+      assert(teleportEntityThroughPortal(ow, item, {7, 70, 8}, findWorld));
+      return item;
+    };
+    auto first = send(10, 2, 300);
+    auto second = send(2, 40, 20);
+    assert(!first->isRemoved() && second->isRemoved());
+    assert(first->item.count == 12 && first->pickupDelay == 40 && first->age == 20);
+    auto overLimit = send(60, 0, 0);
+    assert(!overLimit->isRemoved() && first->item.count == 12);
   }
 
   // 2b. Perpendicular-axis portal (X -> Z): yaw += 90, velocity rotated by

@@ -2097,7 +2097,13 @@ ItemEntity *LivingEntity::drop(World &world, const ItemStack &stack,
   if (thrownFromHand)
     entity->setThrower(this);
   ItemEntity *raw = entity.get();
-  world.addEntity(std::move(entity));
+  if (!world.addEntity(std::move(entity)))
+    return nullptr;
+  if (thrownFromHand) {
+    if (auto *player = dynamic_cast<ServerPlayer *>(this);
+        player && player->onHandDrop)
+      player->onHandDrop(raw->item);
+  }
   return raw;
 }
 

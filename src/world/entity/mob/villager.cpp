@@ -981,6 +981,8 @@ void Villager::aiStep(World &world) {
       continue;
     if (wantsToPickUp(world, itemEnt->item)) {
       ItemStack leftover = addToInventory(itemEnt->item);
+      if (leftover.count < itemEnt->item.count)
+        itemEnt->notifyPickup(world, *this);
       if (leftover.empty()) {
         itemEnt->discard();
       } else {

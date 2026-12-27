@@ -1310,6 +1310,8 @@ bool teleportEntityTreeThroughPortal(
       entity->setPortalCooldown(cooldownDelay);
     entity->clearPortalProcess();
     sourceWorld.synchronizeEntityAfterMove(*entity, prevPos);
+    if (auto *item = dynamic_cast<ItemEntity *>(entity.get()))
+      item->afterTeleport(sourceWorld);
     return true;
   }
 
@@ -1432,6 +1434,8 @@ bool teleportEntityTreeThroughPortal(
       newPassenger->startRiding(*entity, /*force=*/true, /*sendEvent=*/false);
     }
   }
+  if (auto *item = dynamic_cast<ItemEntity *>(entity.get()))
+    item->afterTeleport(targetWorld);
   return true;
 }
 

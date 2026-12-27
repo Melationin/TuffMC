@@ -8,6 +8,7 @@
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/level/advancement_system.hpp"
 #include "tuff/world/level/server_worlds.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/levelgen/value_providers.hpp"
@@ -1307,7 +1308,25 @@ bool entityMatchesSelector(const EntitySelector &sel, const Context &ctx,
     const auto *sp = dynamic_cast<const ServerPlayer *>(&e);
     if (!sp || !resolvedWorld)
       return false;
+    // Online players earn criteria in the same store that is synced and saved.
+    const auto *live = ctx.playerAdvancements ? ctx.playerAdvancements(*sp) : nullptr;
     for (const auto &af : sel.advancementFilters) {
+      if (live && ctx.advancementRegistry) {
+        if (const auto *entry = ctx.advancementRegistry->get(af.id)) {
+          const auto *progress = live->progressOf(entry->id);
+          if (af.done && *af.done != (progress && progress->isDone()))
+            return false;
+          for (const auto &[criterion, expected] : af.criteria) {
+            if (!entry->criteria.contains(criterion))
+              return false;
+            const bool granted = progress && progress->criteria.contains(criterion) &&
+                                 progress->criteria.at(criterion).granted;
+            if (granted != expected)
+              return false;
+          }
+          continue;
+        }
+      }
       const AdvancementDefinition *def = resolvedWorld->findAdvancement(af.id);
       if (!def)
         return false;

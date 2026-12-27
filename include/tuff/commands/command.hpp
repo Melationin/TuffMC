@@ -21,6 +21,7 @@
 namespace tuff {
 namespace adv {
 class AdvancementRegistry;
+class PlayerAdvancements;
 }
 struct DataPackState;
 class Entity;
@@ -127,6 +128,7 @@ struct Context {
                      float pitch)>
       setWorldSpawnEx;
   const adv::AdvancementRegistry *advancementRegistry = nullptr;
+  std::function<adv::PlayerAdvancements *(const ServerPlayer &)> playerAdvancements;
   DataPackState *dataPacks = nullptr;
   TriggerStore *triggers = nullptr;
   std::function<bool(const std::vector<std::string> &enabledPacks,

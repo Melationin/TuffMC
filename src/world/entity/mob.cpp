@@ -625,6 +625,7 @@ void Mob::pickUpItem(World &world, ItemEntity &itemEntity) {
   // Matches Mob.pickUpItem (Mob.java:527-538).
   const ItemStack equipped = equipItemIfPossibleDefault(world, itemEntity.item);
   if (!equipped.empty()) {
+    itemEntity.notifyPickup(world, *this);
     if (world.observers().entityTakenObserver)
       world.observers().entityTakenObserver(id, itemEntity.id, equipped.count);
     itemEntity.item.count -= equipped.count;

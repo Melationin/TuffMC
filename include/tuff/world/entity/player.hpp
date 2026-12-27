@@ -300,6 +300,11 @@ public:
   std::map<std::string, AdvancementProgress> advancements;
   /// 物品拾取回调钩子：之所以通过回调解耦，是因为实体核心库不直接持有协议玩家背包，由服务端会话层注入并返还实际收进背包的物品数量。
   std::function<int(const ItemStack &)> onItemPickup;
+  // Inventory insertion also serves non-entity sources, e.g. arrows and buckets.
+  std::function<void(const ItemStack &, int)> onItemCollected;
+  std::function<void(const ItemStack &)> onHandDrop;
+  std::function<void(const ItemStack &, const Entity &)> onThrownItemPickedUpByEntity;
+  std::function<void(const ItemStack &, const Entity &)> onThrownItemPickedUpByPlayer;
   /// 41 格玩家背包任意槽位被世界系统或指令修改时通知会话层同步。
   std::function<void(int, const ItemStack &)> onInventorySlotChanged;
   /// 装备/手持槽位被世界系统修改（如 Mending 修补、Thorns 耗耐久、/enchant）时通知会话层同步背包。

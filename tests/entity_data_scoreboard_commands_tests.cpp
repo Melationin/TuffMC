@@ -637,6 +637,37 @@ void testTitleTellrawSpreadAndAdvancements(const Dispatcher &d) {
   require(d.run("advancement grant Bob everything", src, ctx) >= 10,
           "advancement grant everything");
 
+  {
+    auto registry = AdvancementRegistry::createBuiltinVanilla();
+    PlayerAdvancements progress;
+    auto online = ctx;
+    online.advancementRegistry = &registry;
+    online.playerAdvancements = [&](const ServerPlayer &p) {
+      return &p == alice.get() ? &progress : nullptr;
+    };
+    constexpr auto id = "minecraft:husbandry/allay_deliver_item_to_player";
+    TriggerContext event;
+    event.entityType = "minecraft:allay";
+    event.item = itemStack(Items::APPLE, 1);
+    CriteriaTriggerEngine::dispatch(CriteriaTriggerId::ThrownItemPickedUpByPlayer,
+                                    registry, progress, event);
+    require(d.run("execute if entity @a[advancements={minecraft:husbandry/"
+                  "allay_deliver_item_to_player=true}]", src, online) == 1,
+            "selector reads live pickup progress");
+    require(d.run("advancement revoke Alice only minecraft:husbandry/"
+                  "allay_deliver_item_to_player", src, online) == 1 &&
+                !progress.isDone(id),
+            "revoke updates the same live advancement");
+    require(d.run("advancement grant Alice only minecraft:husbandry/"
+                  "allay_deliver_item_to_player allay_deliver_item_to_player",
+                  src, online) == 1 && progress.isDone(id),
+            "criterion grant updates live advancement");
+    require(d.run("execute if entity @a[advancements={minecraft:husbandry/"
+                  "allay_deliver_item_to_player={allay_deliver_item_to_player=true}}]",
+                  src, online) == 1,
+            "criterion selector matches the granted advancement");
+  }
+
   // /spreadplayers (independent & team-grouped)
   std::vector<std::shared_ptr<Entity>> zombies;
   for (int i = 0; i < 4; ++i) {
