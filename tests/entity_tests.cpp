@@ -1412,8 +1412,13 @@ void noGravityPhysicsEntities() {
           "clearing NoGravity resumes normal gravity");
 }
 
-void itemMergeCandidateOrder() {
-  auto drop = [](World &world, ItemStack stack) {
+void itemMergeCandidateOrder(bool dense) {
+  auto drop = [dense](World &world, ItemStack stack) {
+    if (dense && world.entities.empty()) {
+      for (int i = 0; i < 70; ++i)
+        world.addEntity(std::make_shared<ItemEntity>(
+            world, Vec3{2.5, 64, 0.5}, ItemStack(Items::STONE, 63), Vec3{}));
+    }
     auto e = std::make_shared<ItemEntity>(
         world, Vec3{0.5, 64, 0.5}, std::move(stack), Vec3{});
     e->pickupDelay = 0;
@@ -1495,6 +1500,89 @@ void itemMergeCandidateOrder() {
     w.tick();
     require(a->item.count == 16 && b->item.count == 8 && c->isRemoved(),
             "respect a low custom limit and distinct but equal components");
+  }
+}
+
+void itemMergeSectionIndex() {
+  auto drop = [](World &world, int count, double x = 0.5) {
+    auto e = std::make_shared<ItemEntity>(
+        world, Vec3{x, 64, 0.5}, ItemStack(Items::STONE, count), Vec3{});
+    world.addEntity(e);
+    return e;
+  };
+  auto merge = [](World &world, ItemEntity &source) {
+    source.tickCount = 39;
+    world.tick();
+  };
+  {
+    auto w = floorWorld();
+    // Build a dense section, then shrink a previously ineligible neighbour
+    // through a real partial minecart pickup. No intervening world tick.
+    auto b = drop(w, 63);
+    auto a = drop(w, 40);
+    for (int i = 0; i < 12; ++i)
+      drop(w, 63, 2.5);
+    merge(w, *a);
+    require(a->item.count == 40 && b->item.count == 63,
+            "two large piles must not merge");
+    MinecartHopper cart(w, Vec3{0.5, 64.0625, 0.5});
+    for (int i = 0; i < 5; ++i)
+      cart.setContainerItem(i, ItemStack(Items::STONE, i ? 64 : 25));
+    cart.tick(w);
+    require(b->item.count == 24 && cart.getContainerItem(0).count == 64,
+            "cart takes exactly 39, leaving a small candidate");
+    merge(w, *a);
+    require(a->item.count == 64 && b->isRemoved(),
+            "partial cart pickup updates the half-full group immediately");
+  }
+  {
+    auto w = floorWorld();
+    std::vector<std::shared_ptr<ItemEntity>> filler;
+    for (int i = 0; i < 100; ++i)
+      filler.push_back(drop(w, 63));
+    auto a = drop(w, 63);
+    auto b = drop(w, 63);
+    merge(w, *a);
+    b->item = ItemStack(Items::DIRT, 1);
+    b->syncDataFields();
+    merge(w, *a);
+    require(!b->isRemoved(), "different item type stays separate");
+    for (int i = 0; i < 70; ++i)
+      filler[i]->discard();
+    merge(w, *a);
+    b->item = ItemStack(Items::STONE, 1);
+    b->syncDataFields();
+    b->setPos(Vec3{2.5, 64, 0.5});
+    merge(w, *a);
+    require(!b->isRemoved(), "indexed slots still check current bounds");
+    b->setPos(Vec3{0.5, 64, 0.5});
+    merge(w, *a);
+    require(b->isRemoved() && a->item.count == 64,
+            "slot compaction and item replacement preserve merge eligibility");
+    auto c = drop(w, 1, -0.5);
+    c->setPos(Vec3{0.5, 64, 0.5});
+    merge(w, *filler.back());
+    require(c->isRemoved() && filler.back()->item.count == 64,
+            "arrival from a different section enters the existing index");
+  }
+  {
+    auto w = floorWorld();
+    ItemComponentData data;
+    data.set<ComponentId::MaxStackSize>(98);
+    auto custom = [&](int n) {
+      auto e = drop(w, n);
+      e->item = withItemComponents(e->item, data);
+      e->syncDataFields();
+      return e;
+    };
+    auto a = custom(49);
+    auto b = custom(49);
+    auto c = custom(60);
+    for (int i = 0; i < 12; ++i)
+      drop(w, 63);
+    merge(w, *a);
+    require(a->item.count == 30 && b->item.count == 64 && c->item.count == 64,
+            "a partial 49+49 transfer enables a later 60 in the same word");
   }
 }
 
@@ -2305,7 +2393,9 @@ int main() {
     storageEntityImport();
     clipTraversal();
     noGravityPhysicsEntities();
-    itemMergeCandidateOrder();
+    itemMergeCandidateOrder(false);
+    itemMergeCandidateOrder(true);
+    itemMergeSectionIndex();
     itemMergeOwnerBoundaryAndResistance();
     primedTntFluidInteractionAndOwnerRoundTrip();
     fallingConcretePowderSturdyFace();

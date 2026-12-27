@@ -1,5 +1,7 @@
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/simulation/entity_tracking.hpp"
+#include "tuff/simulation/entity_queries.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 #include "tuff/world/entity/entity_base.hpp"
@@ -22,18 +24,123 @@ inline bool computeSimplePushTarget(const Entity &entity, bool isActive,
 }
 } // namespace
 
+// A section owns its index. Only slots are stored; the normal query still
+// checks activity and the current AABB, and the item checks components/owner.
+struct ItemMergeIndex {
+  static constexpr std::size_t threshold = 10;
+  struct Group {
+    EntitySectionBucket::BitPlane all;
+    EntitySectionBucket::BitPlane half;
+  };
+  phmap::flat_hash_map<const Item *, Group> groups;
+  std::vector<const Item *> keys;
+
+  void erase(std::size_t slot) noexcept {
+    if (slot >= keys.size() || !keys[slot])
+      return;
+    auto it = groups.find(keys[slot]);
+    it->second.all.setSparse(slot, false);
+    it->second.half.setSparse(slot, false);
+    if (it->second.all.empty())
+      groups.erase(it);
+    keys[slot] = nullptr;
+  }
+
+  void update(std::size_t slot, const ItemStack &stack) {
+    if (slot >= keys.size())
+      keys.resize(slot + 1);
+    const Item *key = stack.empty() ? nullptr : stack.item();
+    if (key != keys[slot]) {
+      erase(slot);
+      if (!key)
+        return;
+      keys[slot] = key;
+      groups[key].all.setSparse(slot, true);
+    }
+    if (key)
+      groups.at(key).half.setSparse(slot, stack.count <= stack.maxStackSize() / 2);
+  }
+
+  explicit ItemMergeIndex(const EntitySectionBucket &bucket) {
+    for (std::size_t w = 0; w < bucket.wordCount(); ++w) {
+      auto bits = bucket.item.wordAt(w);
+      while (bits) {
+        const auto slot = w * 64 + std::countr_zero(bits);
+        update(slot, static_cast<ItemEntity *>(bucket.entities[slot])->item);
+        bits &= bits - 1;
+      }
+    }
+  }
+
+  const EntitySectionBucket::BitPlane *candidates(const ItemStack &stack) const {
+    auto it = groups.find(stack.item());
+    if (it == groups.end())
+      return nullptr;
+    const int limit = stack.maxStackSize();
+    // For limits > 64 a partial transfer can shrink the source mid-scan,
+    // making a later, more-than-half-full neighbour eligible.
+    return limit <= 64 && stack.count >= (limit + 1) / 2
+               ? &it->second.half
+               : &it->second.all;
+  }
+};
+
+EntitySectionExtra<WorldEntitySpatialTraits>::EntitySectionExtra() = default;
+EntitySectionExtra<WorldEntitySpatialTraits>::~EntitySectionExtra() = default;
+
+void WorldEntitySpatialTraits::syncItem(ItemEntity &entity) {
+  auto *bucket = entity.sectionBucket_;
+  if (bucket && bucket->extra.itemMerges)
+    bucket->extra.itemMerges->update(entity.entitySectionIndex, entity.item);
+}
+
+void EntitySectionManager::visitItemMergeCandidates(
+    ItemEntity &source, const Aabb &box,
+    bool (*visit)(ItemEntity &, ItemEntity &, World &)) {
+  storage_.forEachAccessibleNonEmptySectionMut(box, [&](EntitySectionBucket &bucket) {
+    if (bucket.item.empty())
+      return true;
+    auto &index = bucket.extra.itemMerges;
+    if (!index && bucket.item.count > ItemMergeIndex::threshold)
+      index = std::make_unique<ItemMergeIndex>(bucket);
+    if (index) {
+      auto *plane = index->candidates(source.item);
+      if (!plane || plane->empty())
+        return true;
+    }
+    // A visitor can remove the last member of a group, or even release the
+    // index. Never retain a group pointer across a call to it.
+    const auto match = [&](std::size_t word) -> std::uint64_t {
+      if (!index)
+        return bucket.item.wordAt(word);
+      const auto *plane = index->candidates(source.item);
+      return plane ? plane->wordAt(word) : 0;
+    };
+    auto candidate = [&](Entity &entity, const Aabb &) {
+      return &entity == &source || entity.isRemoved() ||
+             visit(source, static_cast<ItemEntity &>(entity), *world_);
+    };
+    return sim::query_detail::visitWords(bucket, box, match, candidate);
+  });
+}
+
 void WorldEntitySpatialTraits::bindSlot(
     Entity &entity, std::uint64_t sectionKey,
     EntitySectionBucketOf<Entity, WorldEntitySpatialTraits> *bucket,
-    std::uint32_t index) noexcept {
+    std::uint32_t index) {
   entity.entitySection = sectionKey;
   entity.entitySectionIndex = index;
   entity.sectionBucket_ = bucket;
+  if (bucket->extra.itemMerges && bucket->item.test(index))
+    syncItem(static_cast<ItemEntity &>(entity));
 }
 
 void WorldEntitySpatialTraits::updateSlotIndex(Entity &entity,
                                                std::uint32_t index) noexcept {
   entity.entitySectionIndex = index;
+  // Compaction changes slot numbers. Rebuild lazily on the next query.
+  if (entity.sectionBucket_)
+    entity.sectionBucket_->extra.itemMerges.reset();
 }
 
 void WorldEntitySpatialTraits::clearSlotIfMatches(
@@ -41,6 +148,13 @@ void WorldEntitySpatialTraits::clearSlotIfMatches(
     const EntitySectionBucketOf<Entity, WorldEntitySpatialTraits> *bucket)
     noexcept {
   if (entity.sectionBucket_ == bucket) {
+    auto &index = entity.sectionBucket_->extra.itemMerges;
+    if (index && bucket->item.test(entity.entitySectionIndex)) {
+      if (bucket->item.count <= ItemMergeIndex::threshold + 1)
+        index.reset();
+      else
+        index->erase(entity.entitySectionIndex);
+    }
     entity.sectionBucket_ = nullptr;
     entity.entitySectionIndex = Entity::kInvalidSectionIndex;
   }

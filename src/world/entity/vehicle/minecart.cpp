@@ -1032,8 +1032,10 @@ bool MinecartHopper::suckInItems(World &world) {
           ItemStack remaining = addItemToContainer(world, item.item);
           if (!remaining.empty()) {
             // Partial transfers do not consume the cart's pickup for this tick.
-            if (remaining.count != item.item.count)
+            if (remaining.count != item.item.count) {
               item.item = std::move(remaining);
+              item.syncDataFields();
+            }
             return true;
           }
           item.discard();

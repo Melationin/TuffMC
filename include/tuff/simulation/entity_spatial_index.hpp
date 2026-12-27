@@ -105,6 +105,9 @@ struct EntitySpatialState {
   std::uint16_t typeId = 0xFFFFu;
 };
 
+// Hosts can attach a secondary index without imposing storage on other hosts.
+template <class Traits> struct EntitySectionExtra {};
+
 // 按 16x16x16 区块区段组织实体的 SoA（Structure of Arrays）空间桶。
 // 借助位平面按位与 + `std::countr_zero` 跳过不匹配槽位，并仅在连续的 `boxes` 数组相交时解引用 `E*`。
 template <class E, class Traits> struct EntitySectionBucketOf {
@@ -661,6 +664,7 @@ template <class E, class Traits> struct EntitySectionBucketOf {
     return nullptr;
   }
 
+  [[no_unique_address]] EntitySectionExtra<Traits> extra;
   std::vector<E *> entities;
   std::vector<Aabb> boxes;
   std::vector<PosXZ> posXZ;

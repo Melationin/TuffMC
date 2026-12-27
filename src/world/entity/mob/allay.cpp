@@ -508,6 +508,8 @@ void Allay::aiStep(World &world) {
           ie->item.count -= take;
           if (ie->item.count <= 0)
             ie->discard();
+          else
+            ie->syncDataFields();
         }
       }
       if (!inventorySlot_.empty())

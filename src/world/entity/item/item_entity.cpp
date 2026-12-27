@@ -46,6 +46,7 @@ ItemEntity::ItemEntity(World &world, Vec3 pos, ItemStack stack, Vec3 motion)
 }
 
 void ItemEntity::syncDataFields() {
+  WorldEntitySpatialTraits::syncItem(*this);
   entityData_.set(kDataItemId, item);
 }
 
@@ -297,14 +298,10 @@ void ItemEntity::mergeWithNeighbours(World &world) {
   if (!isMergable())
     return;
   auto box = boundingBox().inflate(0.5, 0.0, 0.5);
-  world.forEachEntityInFlags(
-      box, static_cast<std::uint8_t>(EntitySectionFlag::Item),
-      [&](Entity &entity) -> bool {
-        if (&entity == this || !entity.isItemEntity())
-          return true;
-        auto &other = static_cast<ItemEntity &>(entity);
-        tryToMerge(world, other);
-        return !isRemoved();
+  world.entitySectionManager().visitItemMergeCandidates(
+      *this, box, [](ItemEntity &source, ItemEntity &other, World &level) {
+        source.tryToMerge(level, other);
+        return !source.isRemoved();
       });
 }
 

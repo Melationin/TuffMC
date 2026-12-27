@@ -18,6 +18,15 @@ namespace tuff {
 
 class Entity;
 class World;
+class ItemEntity;
+struct ItemMergeIndex;
+struct WorldEntitySpatialTraits;
+
+template <> struct EntitySectionExtra<WorldEntitySpatialTraits> {
+  EntitySectionExtra();
+  ~EntitySectionExtra();
+  std::unique_ptr<ItemMergeIndex> itemMerges;
+};
 
 // `EntitySectionBucketOf` / `EntitySectionStorageOf` 对 `World` 实体 `Entity` 的零开销适配器。
 // 实现于 `entity_section_manager.cpp` 中，并在该 TU 内对下方两个模板做显式实例化。
@@ -25,7 +34,8 @@ struct WorldEntitySpatialTraits {
   static void bindSlot(
       Entity &entity, std::uint64_t sectionKey,
       EntitySectionBucketOf<Entity, WorldEntitySpatialTraits> *bucket,
-      std::uint32_t index) noexcept;
+      std::uint32_t index);
+  static void syncItem(ItemEntity &entity);
   static void updateSlotIndex(Entity &entity, std::uint32_t index) noexcept;
   static void clearSlotIfMatches(
       Entity &entity,
@@ -105,6 +115,9 @@ public:
   void syncEntityPushState(Entity &entity) noexcept;
   void syncEntityHardCollider(Entity &entity) noexcept;
   void onPlayerMoved(Entity &entity) noexcept;
+  // Candidates remain in section/slot order. The visitor may merge or discard.
+  void visitItemMergeCandidates(ItemEntity &source, const Aabb &box,
+                                bool (*visit)(ItemEntity &, ItemEntity &, World &));
   void onContainerMove(const Entity &entity, std::uint64_t newSectionKey);
   void onContainerChanged(const Entity &entity);
 
