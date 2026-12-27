@@ -1806,3 +1806,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 基线 `bd38e84`，实现 `7eed6be`。在 CMakeLists.txt 和 cmake/optimization_controls.hpp.in 增加默认开启的 `TUFF_OPT_ITEM_MERGE_INDEX`。在 entity_section_manager.hpp/.cpp、item_entity.cpp 按构建配置控制索引存储和维护。关闭时按区段物品位图枚举，合并规则沿用 26.1 ItemEntity.java 第 205–259 行。新增 docs/optimization-controls.md，在 README.md 和 docs/entities.md 链接。
 - tests/entity_tests.cpp 增加候选数断言。WSL2 GCC 13.3 Release 实测同一目录 ON → OFF → ON。两种配置的完整 CTest 均为 200/200，11 堆大物品中有一堆改小后，开启版候选数 0 → 1，关闭版 11 → 11。关闭版服务端无索引或 syncItem 符号。重新开启后 entity 通过，服务端与变更前的索引版逐字节一致。
 - 两版各启动一次 tuff_server 运行 E6 烟测，副本存档均保留 2048 个实体和 129024 件石头。未重做多轮性能比较、Windows 构建或真实 Java 端差分。
+
+
+## 插件与 Mod 设计讨论
+
+- 基线 `f660713`，方案提交 `0cee231`。在独立分支 `feat/plugins-and-mods` 增加 docs/plugins-and-mods-plan.md、docs/dynamic-plugins.md，更新 PLAN.md 与 docs/README.md 入口。插件动态加载由可选 Mod 承担。未实施加载器、注入工具或 JAR 兼容。
+- 参考 Paper 插件与事件文档、Mixin 回调及调用包装文档，核对 TUFF 的 Session::tryDestroyBlock、WorldObservers、PrimedTnt::tick 和掉落物合并路径。文档本地链接与锚点检查通过。复用 WSL2 Release 构建，对照 908 份源码、测试和构建输入一致，构建及 CTest 200/200 通过，仅验证引擎基线。未运行任何插件。
