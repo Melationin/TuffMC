@@ -227,10 +227,10 @@ void testPureHelpersAndConstants() {
     assert(approx(dm.z, -3.96));
   }
   {
-    Vec3 dm{2.0, 0.06, -4.0};
+    Vec3 dm{2.0, 0.059999999, -4.0};
     applyItemFluidMovement(dm, 0.95);
     assert(approx(dm.x, 1.90));
-    assert(approx(dm.y, 0.06));
+    assert(dm.y == 0.059999999);
     assert(approx(dm.z, -3.80));
   }
 
@@ -1025,8 +1025,8 @@ void testItemEntityEndToEnd() {
 
   world.stepTick();
   // Water movement: dm.y += 5.0e-4, dm.x *= 0.99; then air drag * 0.98!
-  assert(approx(waterItem.deltaMovement.y, 5.0e-4 * 0.98));
-  assert(approx(waterItem.deltaMovement.x, 0.2 * 0.99 * 0.98));
+  assert(waterItem.deltaMovement.y == 5.0e-4f * 0.98);
+  assert(waterItem.deltaMovement.x == 0.2 * 0.99f * 0.98f);
 
   // Despawn at age >= 6000.
   auto oldPtr = std::make_unique<MiniEntity>();
@@ -1339,7 +1339,19 @@ void testMovePipeline() {
   hooks.local = false;
   body.deltaMovement = {1, 0, 0};
   sim::moveEntity(body, {1.0e-5, 0, 0}, false, hooks);
+  assert(body.horizontalCollision && body.deltaMovement.x == 0.0);
+  body.deltaMovement.x = 1;
+  sim::moveEntity(body, {1.0e-5f, 0, 0}, false, hooks);
+  assert(body.horizontalCollision && body.deltaMovement.x == 0.0);
+  body.deltaMovement.x = 1;
+  sim::moveEntity(body, {std::nextafter(double(1.0e-5f), 0.0), 0, 0}, false, hooks);
   assert(!body.horizontalCollision && body.deltaMovement.x == 0.5);
+  assert(!sim::shouldMove({0.0004, 0, 0}, {0.0002, 0, 0}));
+  assert(sim::shouldMove({0.0003, 0, 0}, {0.0002, 0, 0}));
+  std::array<double, 3> pushes{0.5099900000001, 0, 0};
+  std::int64_t tick = 7;
+  assert(sim::pistonMovement({0.1, 0, 0}, 7, pushes, tick).x ==
+         0.51 - 0.5099900000001);
   assert(body.onGround && body.verticalCollisionBelow);
 }
 

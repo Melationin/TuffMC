@@ -19,12 +19,12 @@ static_assert(!isItemStackMergable(false, 0, 0, 64, 64));
 
 static_assert([]() constexpr {
   Vec3 dm{1.0, 0.02, -2.0};
-  applyItemFluidMovement(dm, 0.99);
-  if (dm.x != 0.99 || dm.y != 0.02 + 5.0e-4 || dm.z != -1.98)
+  applyItemFluidMovement(dm, 0.99f);
+  if (dm.x != 0.99f || dm.y != 0.02 + 5.0e-4f || dm.z != -1.98f)
     return false;
   Vec3 fastDm{1.0, 0.06, -2.0};
-  applyItemFluidMovement(fastDm, 0.95);
-  return fastDm.x == 0.95 && fastDm.y == 0.06 && fastDm.z == -1.9;
+  applyItemFluidMovement(fastDm, 0.95f);
+  return fastDm.x == 0.95f && fastDm.y == 0.06 && fastDm.z == -1.9f;
 }());
 
 int simpleEntityKernelsVersion() noexcept { return 1; }

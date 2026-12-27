@@ -344,10 +344,10 @@ void ItemEntity::tick(World &world) {
       return self.oldPosition;
     }
     bool isInWaterAboveThreshold() const {
-      return self.isInWater(world) && self.fluidHeight(world, false) > 0.1;
+      return self.isInWater(world) && self.fluidHeight(world, false) > 0.1f;
     }
     bool isInLavaAboveThreshold() const {
-      return self.isInLava(world) && self.fluidHeight(world, true) > 0.1;
+      return self.isInLava(world) && self.fluidHeight(world, true) > 0.1f;
     }
     bool isNoGravity() const { return self.isNoGravity(); }
     Vec3 &deltaMovement() { return self.deltaMovement; }

@@ -31,26 +31,27 @@ inline Vec3 pistonMovement(Vec3 movement, std::int64_t time,
   };
   if (movement.x != 0.0) {
     double x = restrict(0, movement.x);
-    return std::abs(x) <= 1.0e-5 ? Vec3{} : Vec3{x, 0, 0};
+    return std::abs(x) <= 1.0e-5f ? Vec3{} : Vec3{x, 0, 0};
   }
   if (movement.y != 0.0) {
     double y = restrict(1, movement.y);
-    return std::abs(y) <= 1.0e-5 ? Vec3{} : Vec3{0, y, 0};
+    return std::abs(y) <= 1.0e-5f ? Vec3{} : Vec3{0, y, 0};
   }
   if (movement.z != 0.0) {
     double z = restrict(2, movement.z);
-    return std::abs(z) <= 1.0e-5 ? Vec3{} : Vec3{0, 0, z};
+    return std::abs(z) <= 1.0e-5f ? Vec3{} : Vec3{0, 0, z};
   }
   return {};
 }
 
 inline bool shouldMove(Vec3 requested, Vec3 resolved) {
-  return resolved.lengthSqr() > 1.0e-7 ||
-         (requested - resolved).lengthSqr() < 1.0e-7;
+  // Entity.move compares the loss of squared length, including partial clips.
+  const double lengthSqr = resolved.lengthSqr();
+  return lengthSqr > 1.0e-7 || requested.lengthSqr() - lengthSqr < 1.0e-7;
 }
 
 // Collision reporting follows Entity.move, not the smaller sweep tolerance.
-inline constexpr double kHorizontalCollisionEpsilon = 1.0e-5;
+inline constexpr double kHorizontalCollisionEpsilon = 1.0e-5f;
 
 // The body can be a host record or a view of one. Hooks own the collision
 // reader, support lookup and gameplay effects. No scheduler or spatial index
@@ -86,8 +87,10 @@ inline void moveEntity(Body &body, Vec3 requested, bool piston, Hooks &&hooks) {
     body.setPos(body.position + resolved);
   }
 
-  const bool hitX = std::abs(requested.x - resolved.x) > kHorizontalCollisionEpsilon;
-  const bool hitZ = std::abs(requested.z - resolved.z) > kHorizontalCollisionEpsilon;
+  const bool hitX =
+      !(std::abs(requested.x - resolved.x) < kHorizontalCollisionEpsilon);
+  const bool hitZ =
+      !(std::abs(requested.z - resolved.z) < kHorizontalCollisionEpsilon);
   body.horizontalCollision = hitX || hitZ;
   if (std::abs(requested.y) > 0.0 || hooks.authoritative()) {
     body.verticalCollision = requested.y != resolved.y;

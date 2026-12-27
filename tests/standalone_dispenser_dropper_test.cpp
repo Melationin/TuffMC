@@ -195,9 +195,9 @@ void testQuasiConnectivityAndItemEjection() {
     };
     const Vec3 spawnMotion{tri(1.0 * pow), tri(0.2), tri(0.0)};
     // Tick 4 also runs tickGridEntities() once after scheduled block tick:
-    // gravity -= 0.04 on Y, then air drag *= 0.98 on all axes.
-    return {spawnMotion.x * 0.98, (spawnMotion.y - 0.04) * 0.98,
-            spawnMotion.z * 0.98};
+    // ItemEntity.tick applies float friction to X/Z and double drag to Y.
+    return {spawnMotion.x * 0.98f, (spawnMotion.y - 0.04) * 0.98,
+            spawnMotion.z * 0.98f};
   };
 
   const Vec3 expectedMotion1 = predictNextEjectionMotion();

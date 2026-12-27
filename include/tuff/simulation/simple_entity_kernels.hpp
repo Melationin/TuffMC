@@ -35,7 +35,7 @@ inline Vec3 initialItemMotion(Random &random) {
 inline constexpr void applyItemFluidMovement(Vec3 &deltaMovement,
                                              double multiplier) noexcept {
   deltaMovement.x *= multiplier;
-  deltaMovement.y += deltaMovement.y < 0.06 ? 5.0e-4 : 0.0;
+  deltaMovement.y += deltaMovement.y < 0.06f ? 5.0e-4f : 0.0f;
   deltaMovement.z *= multiplier;
 }
 
@@ -177,9 +177,9 @@ inline void stepItemEntity(Hooks &&hooks) {
     --delay;
   const Vec3 oldPos = hooks.captureOldPosition();
   if (hooks.isInWaterAboveThreshold())
-    applyItemFluidMovement(hooks.deltaMovement(), 0.99);
+    applyItemFluidMovement(hooks.deltaMovement(), 0.99f);
   else if (hooks.isInLavaAboveThreshold())
-    applyItemFluidMovement(hooks.deltaMovement(), 0.95);
+    applyItemFluidMovement(hooks.deltaMovement(), 0.95f);
   else if (!hooks.isNoGravity())
     hooks.deltaMovement().y -= kSimpleEntityGravity;
   if (hooks.isRemoved())
@@ -187,7 +187,7 @@ inline void stepItemEntity(Hooks &&hooks) {
   if (hooks.refreshNoPhysics())
     hooks.pushOutOfBlocks();
   if (hooks.isOnGround() &&
-      hooks.deltaMovement().horizontalDistanceSqr() <= 1.0e-5 &&
+      !(hooks.deltaMovement().horizontalDistanceSqr() > 1.0e-5f) &&
       (hooks.tickCount() + hooks.entityId()) % 4 != 0) {
     hooks.applyEffectsFromBlocksForLastMovements();
   } else {
@@ -199,9 +199,10 @@ inline void stepItemEntity(Hooks &&hooks) {
     hooks.applyEffectsFromBlocks();
     if (hooks.isRemoved())
       return;
-    double friction = kSimpleEntityAirDrag;
+    // ItemEntity rounds horizontal friction to float. Vertical drag stays double.
+    float friction = 0.98f;
     if (hooks.isOnGround())
-      friction = hooks.groundFriction() * kSimpleEntityAirDrag;
+      friction *= static_cast<float>(hooks.groundFriction());
     Vec3 &dm = hooks.deltaMovement();
     dm = dm.multiply(friction, kSimpleEntityAirDrag, friction);
     if (hooks.isOnGround() && dm.y < 0.0)

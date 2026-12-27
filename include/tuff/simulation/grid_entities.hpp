@@ -810,10 +810,10 @@ struct GridEntity {
         return self.oldPosition;
       }
       bool isInWaterAboveThreshold() const {
-        return self.fluidHeightFor(w, false) > 0.1;
+        return self.fluidHeightFor(w, false) > 0.1f;
       }
       bool isInLavaAboveThreshold() const {
-        return self.fluidHeightFor(w, true) > 0.1;
+        return self.fluidHeightFor(w, true) > 0.1f;
       }
       bool isNoGravity() const noexcept { return self.noGravity; }
       Vec3 &deltaMovement() noexcept { return self.deltaMovement; }

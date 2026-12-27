@@ -366,7 +366,7 @@ Vec3 resolveCollisionAxes(const Aabb &box, Vec3 movement, double vertical,
     Aabb stepUpBox =
         groundedBox.expandTowards({movement.x, maxUpStep, movement.z});
     if (!onGroundAfterCollision)
-      stepUpBox = stepUpBox.expandTowards({0.0, -1.0e-5, 0.0});
+      stepUpBox = stepUpBox.expandTowards({0.0, -1.0e-5f, 0.0});
     const auto colliders = steps(groundedBox, stepUpBox, movementStep);
     if (colliders.empty())
       return movementStep;
