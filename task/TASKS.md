@@ -1794,3 +1794,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 基线 `e3d7511`，实现 `7745533`。依据 26.1 `ItemEntity.java:205–259`，在 `src/world/entity/item/item_entity.cpp` 和 `include/tuff/simulation/grid_entities.hpp` 去掉同一候选的重复资格检查，`simple_entity_kernels.hpp` 复用候选上限，先判容量再比较组件。未跨候选缓存数量，未改变空间遍历。同步 `docs/entities.md`。
 - `tests/entity_tests.cpp` 的五组新增场景在旧版和新版均通过，覆盖 30+20+20、等量方向、组件不同、容量失败、拾取与年龄限制、自定义上限及部分转移。`tests/standalone_simple_entities_test.cpp` 检查超容量不比较组件。WSL2 GCC 13.3 Release 增量构建，定向 5/5，全量 CTest 200/200。此次未跑 Java 服务端差分。
 - 同机交替顺序 AB、BA、AB、BA，每进程五轮取末两轮，每轮 GT 160–800 计 640 GT。E6 2048×63 同点石头从 1.731 降至 1.386 MSPT（−19.9%）。另测每版 60 个三刻区间，合并窗口中位数 48.58 → 34.64 ms，不能据此推断单刻峰值。12 个进程的末轮存档实体状态（忽略 UUID）和场景区块一致，外围部分生成进度、天空光与时间字段有差异。仅验证这一负载，未改动四端历史基准。
+
+## E6 掉落物区段索引
+
+- 基线 `21932f1`，实现 `379aef4`。参考 Lithium 0.24.7 的 ItemEntityList，遵守 26.1 `ItemEntity.java:205–259` 的合并顺序和上限。修改 `entity_spatial_index.hpp` 的可选宿主数据、`entity_section_manager.hpp/.cpp` 的完整世界索引、`item_entity.cpp` 的候选查询和同步、`allay.cpp` 与 `minecart.cpp` 的部分拾取同步。更新 `docs/entities.md` 和 `tests/entity_tests.cpp`。轻量宿主没有增加该索引。
+- 旧版库与新版均通过相同的扩展 entity 回归，覆盖非密集和密集区段、矿车部分拾取、换种类、多字位图、跨段与保序压缩、自定义 98 上限连续部分转移。WSL2 GCC 13.3 Release 增量构建，新版全套 CTest 200/200。没有重跑 Java 服务端差分。
+- 2048×63 E6 实际服务器交替四对，五轮取末两轮，1.493 → 0.564 MSPT，降低 62.2%。独立诊断每版 60 个三刻合并窗口，中位数 36.41 → 1.72 ms。控制台标记受调度影响，不能推断单刻峰值。12 个末轮完整存档的实体状态（忽略 UUID）、原点区块及 168 个完整区块（忽略时间和天空光）校验通过。没有测混合大量不同种类的额外索引内存和普通场景的性能。
