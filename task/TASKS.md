@@ -1819,3 +1819,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 设计提交 `ec888a5`，新建 docs/mixin-syntax.md 和 docs/mixin-implementation.md，同步 PLAN.md、docs/README.md、插件及扩展总计划。插件语言确定为 C++，加载器仍由可选 Mod 提供。仅设计，不包含引擎修改或已可用的 Mixin 工具。
 - 阅读 SpongePowered/Mixin 0.8.7 和 MixinExtras 0.5.5 的注入、组合与冲突实现。用本机 clang-query 对 ItemEntity 的区段合并查询得到 1 个匹配，检查 TNT 局部类与 Session 破坏逻辑的 AST。Windows Clang 19 低于本机 STL 要求，仅诊断时跳过版本检查，未验证生产工具链、改写、编译或运行生成代码。
 - 检查本地链接和锚点、清单 TOML 及上游固定修订源码引用。复用已核对的 WSL2 Release 构建，Ninja 无需重编，基线 CTest 200/200。
+
+## 编译期 Mixin 生产工具链单点初验
+
+- 本地提交 `bd9d948`，基线 `60b2ada`。新增 tools/mixin-pilot/{wrap.cpp,probe.py} 和 docs/mixin-pilot.md，更新文档索引与构建计划。按 ItemEntity::mergeWithNeighbours 中的完整区段合并查询验证两层同步包装，不改引擎和正常构建。
+- LibTooling 18.1.3 针对 Linux 与 Windows GNU 目标复验绑定，换行归一后生成结果相同。五个负例全部拒绝。WSL2 GCC 13.3 Release 带探针全量构建与 CTest 200/200。E6 原始及变换后各一轮，五处计数均 40,960、乱序 0，排除 UUID 后 2,048 个实体存档逐条相同。还原重链后服务器哈希与基线相同。
+- Windows Clang 19.1.7 GNU 目标语法检查和 MinGW GCC 15.2 Release 对象编译通过，两端复核了真实 GCC PCH。未验证 Windows 整服、Java 差分、通用加载器和性能。复核材料 TUFF-Mixin-pilot-60b2ada.zip 留在本机。
