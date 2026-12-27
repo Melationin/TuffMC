@@ -1771,3 +1771,8 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 
 - 基线 `81a24cf`，代码 `4487ec3`。按 NearestAttackableTargetGoal、Creeper、EnderMan、Endermite、Ghast、Raid 处理 A06、C12、C14、C15、D09、D14。变更目标、四个生物实现文件和袭击计时，新增 mob_ai_p2 测试与 CMake 登记，扩展 illagers_and_raid。
 - WSL GCC 13.3 Release -O3、jemalloc。定向 9/9，全套 CTest 199/199。双端实测僵尸选村民与末影螨细雪，其他四项为源码与 C++ 回归。独立探针和双端掉落物单步见[修复及浮点清单](../docs/mob-ai-p2.md)。未修复浮点审查项，未测 Viewer、Windows、性能或全生物长期轨迹，未推送。
+
+## 26.1 实体移动和 AI 精度修复
+
+- 基线 `a9d54ff`，`8064c7a` 修改碰撞、移动与物品内核、两种宿主和独立用例。`710f8a4` 修改移动控制器、飞行与流体衰减、跳跃、投物、寻路预算和 CMake，新增 entity_precision。依据 Entity、Mth、ItemEntity、LivingEntity、MoveControl、Ghast、Allay、PathNavigation 和 PathFinder，详见 [F01–F11 记录](../docs/mob-ai-p2.md)。
+- WSL GCC 13.3 Release -O3、jemalloc，定向 9/9，全套 CTest 200/200。新建世界清空默认平台后双端复测 F01–F05、A06 和 C15。旧 F03 服务端结果存在方块挤出干扰，已更正。16,640 组方向的地面偏航、飞行偏航和俯仰与 Java 公式逐项相同。未测 Windows、Viewer、MSPT 或长期自然轨迹。未推送。
