@@ -1812,3 +1812,10 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 
 - 基线 `f660713`，方案提交 `0cee231`。在独立分支 `feat/plugins-and-mods` 增加 docs/plugins-and-mods-plan.md、docs/dynamic-plugins.md，更新 PLAN.md 与 docs/README.md 入口。插件动态加载由可选 Mod 承担。未实施加载器、注入工具或 JAR 兼容。
 - 参考 Paper 插件与事件文档、Mixin 回调及调用包装文档，核对 TUFF 的 Session::tryDestroyBlock、WorldObservers、PrimedTnt::tick 和掉落物合并路径。文档本地链接与锚点检查通过。复用 WSL2 Release 构建，对照 908 份源码、测试和构建输入一致，构建及 CTest 200/200 通过，仅验证引擎基线。未运行任何插件。
+
+
+## 编译期 Mixin 语法与实现计划
+
+- 设计提交 `ec888a5`，新建 docs/mixin-syntax.md 和 docs/mixin-implementation.md，同步 PLAN.md、docs/README.md、插件及扩展总计划。插件语言确定为 C++，加载器仍由可选 Mod 提供。仅设计，不包含引擎修改或已可用的 Mixin 工具。
+- 阅读 SpongePowered/Mixin 0.8.7 和 MixinExtras 0.5.5 的注入、组合与冲突实现。用本机 clang-query 对 ItemEntity 的区段合并查询得到 1 个匹配，检查 TNT 局部类与 Session 破坏逻辑的 AST。Windows Clang 19 低于本机 STL 要求，仅诊断时跳过版本检查，未验证生产工具链、改写、编译或运行生成代码。
+- 检查本地链接和锚点、清单 TOML 及上游固定修订源码引用。复用已核对的 WSL2 Release 构建，Ninja 无需重编，基线 CTest 200/200。
