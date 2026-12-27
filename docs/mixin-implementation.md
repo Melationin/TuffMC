@@ -1,6 +1,6 @@
 # TUFF Mixin 构建与 AST 变换计划
 
-**范围**：设计与只读定位实验。对应[语法草案](mixin-syntax.md)和[动态插件设计](dynamic-plugins.md)。没有落地加载器、编译器插件、运行时接口或引擎补丁。下列目标按依赖先后推进。
+**范围**：设计、只读定位及[单点变换与生产编译链初验](mixin-pilot.md)。对应[语法草案](mixin-syntax.md)和[动态插件设计](dynamic-plugins.md)。没有落地加载器、编译器插件、运行时接口或引擎补丁。下列目标按依赖先后推进。
 
 ## 1. 参考实现与取舍
 
@@ -52,7 +52,7 @@ clang-query -p build-analysis src/world/entity/item/item_entity.cpp \
   -c='match cxxMemberCallExpr(callee(cxxMethodDecl(hasName("::tuff::EntitySectionManager::visitItemMergeCandidates"))),hasAncestor(cxxMethodDecl(hasName("::tuff::ItemEntity::mergeWithNeighbours"),isDefinition()))).bind("site")'
 ```
 
-**环境限制**：本机 Windows STL 14.51 要求 Clang 20 以上。Clang 19 首次解析报 STL1000。为观察节点形态，诊断运行临时定义了 `_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH`，还看到 `no_unique_address` 被忽略的警告。这不是可发布的编译配置。正式原型必须选用受支持的工具链，禁止自动屏蔽错误、使用恢复 AST 或据此承诺 ABI 一致。仅验证了源码解析与一个查询，没有进行改写、运行生成产物或验证跨平台语义。
+**环境限制**：本机 Windows STL 14.51 要求 Clang 20 以上。Clang 19 首次解析报 STL1000。为观察节点形态，诊断运行临时定义了 `_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH`，还看到 `no_unique_address` 被忽略的警告。这不是可发布的编译配置。正式原型必须选用受支持的工具链，禁止自动屏蔽错误、使用恢复 AST 或据此承诺 ABI 一致。该轮只做了定位。后续的[单点变换实验](mixin-pilot.md)使用 GCC 配套的标准库，独立验证了 Linux 服务端和 Windows 目标文件。
 
 ## 3. 从清单到构建
 
