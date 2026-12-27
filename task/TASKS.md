@@ -1800,3 +1800,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 基线 `21932f1`，实现 `379aef4`。参考 Lithium 0.24.7 的 ItemEntityList，遵守 26.1 `ItemEntity.java:205–259` 的合并顺序和上限。修改 `entity_spatial_index.hpp` 的可选宿主数据、`entity_section_manager.hpp/.cpp` 的完整世界索引、`item_entity.cpp` 的候选查询和同步、`allay.cpp` 与 `minecart.cpp` 的部分拾取同步。更新 `docs/entities.md` 和 `tests/entity_tests.cpp`。轻量宿主没有增加该索引。
 - 旧版库与新版均通过相同的扩展 entity 回归，覆盖非密集和密集区段、矿车部分拾取、换种类、多字位图、跨段与保序压缩、自定义 98 上限连续部分转移。WSL2 GCC 13.3 Release 增量构建，新版全套 CTest 200/200。没有重跑 Java 服务端差分。
 - 2048×63 E6 实际服务器交替四对，五轮取末两轮，1.493 → 0.564 MSPT，降低 62.2%。独立诊断每版 60 个三刻合并窗口，中位数 36.41 → 1.72 ms。控制台标记受调度影响，不能推断单刻峰值。12 个末轮完整存档的实体状态（忽略 UUID）、原点区块及 168 个完整区块（忽略时间和天空光）校验通过。没有测混合大量不同种类的额外索引内存和普通场景的性能。
+
+## 优化控制宏与掉落物合并索引
+
+- 基线 `bd38e84`，实现 `7eed6be`。在 CMakeLists.txt 和 cmake/optimization_controls.hpp.in 增加默认开启的 `TUFF_OPT_ITEM_MERGE_INDEX`。在 entity_section_manager.hpp/.cpp、item_entity.cpp 按构建配置控制索引存储和维护。关闭时按区段物品位图枚举，合并规则沿用 26.1 ItemEntity.java 第 205–259 行。新增 docs/optimization-controls.md，在 README.md 和 docs/entities.md 链接。
+- tests/entity_tests.cpp 增加候选数断言。WSL2 GCC 13.3 Release 实测同一目录 ON → OFF → ON。两种配置的完整 CTest 均为 200/200，11 堆大物品中有一堆改小后，开启版候选数 0 → 1，关闭版 11 → 11。关闭版服务端无索引或 syncItem 符号。重新开启后 entity 通过，服务端与变更前的索引版逐字节一致。
+- 两版各启动一次 tuff_server 运行 E6 烟测，副本存档均保留 2048 个实体和 129024 件石头。未重做多轮性能比较、Windows 构建或真实 Java 端差分。
