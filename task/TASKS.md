@@ -1843,3 +1843,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 主提交 `b75e449`。根据已复验的 Mixin 计划生成服务端只读表与 JSON，提供 compiledMods()、--list-mods 以及 --list-mods --json，保留 --version 与无 Mod 构建。涉及 CMakeLists.txt、tools/mixin 的生成与测试、include/tuff/server、src/server、src/network/server_main.cpp、tests/server_config_cli_eula_test.cpp、README 和 docs 下的开发指南与元信息说明。
 - WSL2 Ubuntu 24.04、GCC 13.3、Release。纯版、单独苹果、单独钻石保护、双 Mod 及文档 mining_log 示例均复制到临时目录执行两种查询，校验静态清单、伪造外部文件无效及无开服副作用。仅改版本重编一个清单对象再重链，恢复后文件逐字节一致。双 Mod 全量构建，CTest 202/202。独立测试服务器启动摘要 f8c0f538c63a，协议 775 苹果测试通过，未替换用户正在运行的测试服。
 - 未验证 Windows、Java 差分或动态插件。清单摘要仅覆盖公开字段，不代表完整代码或二进制哈希。作者清单仍使用 v1，未开放 v2 设计字段。
+
+## 手动丢弃拾取延时与 ItemEntity 对照
+
+- 本地提交 `d35b5aa`。原版 LivingEntity.java:3368、ItemEntity.java:119,330、ServerGamePacketListenerImpl.java:1280,1996。Session、session_world_interaction、session_gameplay_and_peers 及五个菜单实现统一走玩家抛出，保留普通掉落延时。新增 batch1_gameplay_fixes、station_menus_stage1 回归和 [掉落物对照](../docs/item-entity-parity.md)。
+- WSL2 GCC Release 纯版 CTest 201/201，苹果和钻石保护双 Mod 202/202。临时世界协议 775 Q 键实测，旧纯版 1766057c4e52 初始 10 GT，修复纯版 3c4f5b2e125f 与 26.1 原版服务端 98ab064389a8 初始 40 GT，Age=39 时 1 GT，再贴近推进一刻背包恢复 4 个。未替换现有测试服。
+- 未跑 Windows、所有菜单的 Java 差分或固定随机轨迹回放。其他差异仅记录，未改掉落物物理、合堆、漏斗或投射物。
