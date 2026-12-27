@@ -1,5 +1,6 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/block/redstone.hpp"
@@ -1503,6 +1504,38 @@ void itemMergeCandidateOrder(bool dense) {
   }
 }
 
+void itemMergeIndexControl() {
+  struct Probe : ItemEntity {
+    using ItemEntity::ItemEntity;
+    int candidates = 0;
+  };
+  auto w = floorWorld();
+  const Vec3 pos{0.5, 64, 0.5};
+  auto source = std::make_shared<Probe>(w, pos, ItemStack(Items::STONE, 63), Vec3{});
+  w.addEntity(source);
+  std::shared_ptr<ItemEntity> last;
+  for (int i = 0; i < 11; ++i) {
+    last = std::make_shared<ItemEntity>(w, pos, ItemStack(Items::STONE, 63), Vec3{});
+    w.addEntity(last);
+  }
+  auto count = [&] {
+    source->candidates = 0;
+    w.entitySectionManager().visitItemMergeCandidates(
+        *source, source->boundingBox().inflate(0.5, 0.0, 0.5),
+        [](ItemEntity &self, ItemEntity &, World &) {
+          ++static_cast<Probe &>(self).candidates;
+          return true;
+        });
+    return source->candidates;
+  };
+  require(count() == (TUFF_OPT_ITEM_MERGE_INDEX ? 0 : 11),
+          "only the indexed build skips all the large neighbours");
+  last->item.count = 1;
+  last->syncDataFields();
+  require(count() == (TUFF_OPT_ITEM_MERGE_INDEX ? 1 : 11),
+          "a small neighbour must become visible immediately");
+}
+
 void itemMergeSectionIndex() {
   auto drop = [](World &world, int count, double x = 0.5) {
     auto e = std::make_shared<ItemEntity>(
@@ -2395,6 +2428,7 @@ int main() {
     noGravityPhysicsEntities();
     itemMergeCandidateOrder(false);
     itemMergeCandidateOrder(true);
+    itemMergeIndexControl();
     itemMergeSectionIndex();
     itemMergeOwnerBoundaryAndResistance();
     primedTntFluidInteractionAndOwnerRoundTrip();

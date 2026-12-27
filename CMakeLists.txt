@@ -9,6 +9,8 @@ option(TUFF_KERNELS_ONLY "Build the simulation kernels and tests without either 
 if(TUFF_KERNELS_ONLY)
   set(TUFF_SIMULATION_ONLY ON)
 endif()
+# Simulation optimization controls. See docs/optimization-controls.md.
+option(TUFF_OPT_ITEM_MERGE_INDEX "Index item merge candidates in dense world sections" ON)
 option(TUFF_USE_PCH "Use precompiled headers to accelerate compilation" ON)
 option(TUFF_FAST_TEST_COMPILE "Compile test driver TUs with -O0 (MSVC /Od) in non-Debug builds while keeping libraries optimized" ON)
 option(TUFF_UNITY_BUILD "Enable CMake Unity Build for core libraries to speed up cold/CI builds" OFF)
@@ -543,7 +545,12 @@ set_source_files_properties(
   PROPERTIES COMPILE_OPTIONS "$<IF:$<C_COMPILER_ID:MSVC>,/W0,-w>")
 set_source_files_properties(src/core/tag_registry.cpp PROPERTIES
   OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/vanilla_tags_data.inc")
-target_include_directories(tuff_core PUBLIC include PRIVATE src)
+# Public headers depend on these flags. Keep the generated header local to
+# this build tree and only rebuild translation units which include it.
+configure_file(cmake/optimization_controls.hpp.in
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/tuff/optimization_controls.hpp" @ONLY)
+target_include_directories(tuff_core PUBLIC include
+  "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>" PRIVATE src)
 target_include_directories(tuff_core SYSTEM PUBLIC vendor vendor/lz4)
 target_compile_definitions(tuff_core
   PUBLIC TUFF_MAX_WORLD_HEIGHT=${TUFF_MAX_WORLD_HEIGHT}

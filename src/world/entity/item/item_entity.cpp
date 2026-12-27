@@ -46,7 +46,9 @@ ItemEntity::ItemEntity(World &world, Vec3 pos, ItemStack stack, Vec3 motion)
 }
 
 void ItemEntity::syncDataFields() {
+#if TUFF_OPT_ITEM_MERGE_INDEX
   WorldEntitySpatialTraits::syncItem(*this);
+#endif
   entityData_.set(kDataItemId, item);
 }
 

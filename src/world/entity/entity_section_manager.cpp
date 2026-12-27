@@ -24,6 +24,7 @@ inline bool computeSimplePushTarget(const Entity &entity, bool isActive,
 }
 } // namespace
 
+#if TUFF_OPT_ITEM_MERGE_INDEX
 // A section owns its index. Only slots are stored; the normal query still
 // checks activity and the current AABB, and the item checks components/owner.
 struct ItemMergeIndex {
@@ -93,6 +94,7 @@ void WorldEntitySpatialTraits::syncItem(ItemEntity &entity) {
   if (bucket && bucket->extra.itemMerges)
     bucket->extra.itemMerges->update(entity.entitySectionIndex, entity.item);
 }
+#endif
 
 void EntitySectionManager::visitItemMergeCandidates(
     ItemEntity &source, const Aabb &box,
@@ -100,6 +102,7 @@ void EntitySectionManager::visitItemMergeCandidates(
   storage_.forEachAccessibleNonEmptySectionMut(box, [&](EntitySectionBucket &bucket) {
     if (bucket.item.empty())
       return true;
+#if TUFF_OPT_ITEM_MERGE_INDEX
     auto &index = bucket.extra.itemMerges;
     if (!index && bucket.item.count > ItemMergeIndex::threshold)
       index = std::make_unique<ItemMergeIndex>(bucket);
@@ -116,6 +119,9 @@ void EntitySectionManager::visitItemMergeCandidates(
       const auto *plane = index->candidates(source.item);
       return plane ? plane->wordAt(word) : 0;
     };
+#else
+    const auto match = [&](std::size_t word) { return bucket.item.wordAt(word); };
+#endif
     auto candidate = [&](Entity &entity, const Aabb &) {
       return &entity == &source || entity.isRemoved() ||
              visit(source, static_cast<ItemEntity &>(entity), *world_);
@@ -131,16 +137,20 @@ void WorldEntitySpatialTraits::bindSlot(
   entity.entitySection = sectionKey;
   entity.entitySectionIndex = index;
   entity.sectionBucket_ = bucket;
+#if TUFF_OPT_ITEM_MERGE_INDEX
   if (bucket->extra.itemMerges && bucket->item.test(index))
     syncItem(static_cast<ItemEntity &>(entity));
+#endif
 }
 
 void WorldEntitySpatialTraits::updateSlotIndex(Entity &entity,
                                                std::uint32_t index) noexcept {
   entity.entitySectionIndex = index;
+#if TUFF_OPT_ITEM_MERGE_INDEX
   // Compaction changes slot numbers. Rebuild lazily on the next query.
   if (entity.sectionBucket_)
     entity.sectionBucket_->extra.itemMerges.reset();
+#endif
 }
 
 void WorldEntitySpatialTraits::clearSlotIfMatches(
@@ -148,6 +158,7 @@ void WorldEntitySpatialTraits::clearSlotIfMatches(
     const EntitySectionBucketOf<Entity, WorldEntitySpatialTraits> *bucket)
     noexcept {
   if (entity.sectionBucket_ == bucket) {
+#if TUFF_OPT_ITEM_MERGE_INDEX
     auto &index = entity.sectionBucket_->extra.itemMerges;
     if (index && bucket->item.test(entity.entitySectionIndex)) {
       if (bucket->item.count <= ItemMergeIndex::threshold + 1)
@@ -155,6 +166,7 @@ void WorldEntitySpatialTraits::clearSlotIfMatches(
       else
         index->erase(entity.entitySectionIndex);
     }
+#endif
     entity.sectionBucket_ = nullptr;
     entity.entitySectionIndex = Entity::kInvalidSectionIndex;
   }

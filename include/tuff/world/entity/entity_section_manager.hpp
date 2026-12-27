@@ -5,6 +5,7 @@
 // - `EntityTickList`：双缓冲写时复制（CoW）活跃实体刻列表（对应 `EntityTickList.java`）。
 // - `EntitySectionManager`：实体回调载体（`onEntityMove` / `onEntityRemove`）、UUID 集合、
 //   按区块计数与待清扫标记（对应 `PersistentEntitySectionManager.java`）。
+#include "tuff/optimization_controls.hpp"
 #include "tuff/simulation/entity_spatial_index.hpp"
 #include "tuff/simulation/entity_tick_list.hpp"
 #include "tuff/world/level/engine_types.hpp"
@@ -19,6 +20,7 @@ namespace tuff {
 class Entity;
 class World;
 class ItemEntity;
+#if TUFF_OPT_ITEM_MERGE_INDEX
 struct ItemMergeIndex;
 struct WorldEntitySpatialTraits;
 
@@ -27,6 +29,7 @@ template <> struct EntitySectionExtra<WorldEntitySpatialTraits> {
   ~EntitySectionExtra();
   std::unique_ptr<ItemMergeIndex> itemMerges;
 };
+#endif
 
 // `EntitySectionBucketOf` / `EntitySectionStorageOf` 对 `World` 实体 `Entity` 的零开销适配器。
 // 实现于 `entity_section_manager.cpp` 中，并在该 TU 内对下方两个模板做显式实例化。
@@ -35,7 +38,9 @@ struct WorldEntitySpatialTraits {
       Entity &entity, std::uint64_t sectionKey,
       EntitySectionBucketOf<Entity, WorldEntitySpatialTraits> *bucket,
       std::uint32_t index);
+#if TUFF_OPT_ITEM_MERGE_INDEX
   static void syncItem(ItemEntity &entity);
+#endif
   static void updateSlotIndex(Entity &entity, std::uint32_t index) noexcept;
   static void clearSlotIfMatches(
       Entity &entity,
