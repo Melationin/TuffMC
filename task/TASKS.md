@@ -1831,3 +1831,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 本地提交 `423c394`，基线 `39b8631`，实现 tools/mixin 下的 Clang 18 扫描器、SDK 标记、清单与声明解析、目标选择、拓扑排序、组合与冲突检测、示例和测试。同步 PLAN.md、docs/README.md、mixin-syntax.md、mixin-implementation.md，新增 docs/mixin-plan.md。普通 TUFF 工程无新增依赖。
 - WSL2 GCC 13.3 Release 实际编译数据库验证。ItemEntity 第 303 行双包装颠倒输入后报告相同；重定向冲突 MX301 报双方来源；PrimedTnt::tick 不跨入局部类，按预期 MX102。Session::tryDestroyBlock 定位到第 533 行和 6 个返回。五个示例头在普通模式用 GCC 编译通过。
 - 独立工具 11 组测试通过，未注入 TUFF 全量构建及 CTest 200/200，服务端与原基线逐字节相同。只做指定文件集合的静态计划，未接入通用写入、Windows 编译数据库、运行时加载或 Java 差分。复核材料 TUFF-Mixin-plan-39b8631.zip 留在本机。
+
+## 编译期 Mixin 写入、提前退出和双 Mod 构建
+
+- 实现提交 `146a6b7`。CMakeLists.txt、tools/mixin 下的生成器与 SDK、扫描和校验、构建入口、测试、苹果和钻石块保护示例，及 PLAN.md、docs 中的使用说明。以 Session::tryDestroyBlock 的原始返回与 isBeehive 声明为选择点，不改原始引擎 .cpp。
+- Linux GCC 13.3 Release 两个 Mod 同时启用，静态 6+1 处，服务端 SHA-256 为 `7fa8cd41c7cbeaf4b99d562cf23a33438f4882162cea96b34ebe806dcc9fa78f`。完整构建、CTest 201/201。苹果单独构建已用两名协议客户端对照纯版，双 Mod 实服启动后由用户试用。未单独自动验证钻石块取消路径、Windows 或 Java 差分。
+- 复核现有 mod.toml、生成报告和 --version。新增 docs/mod-metadata.md 提案与索引，未变更元信息解析、查询或运行时代码。
