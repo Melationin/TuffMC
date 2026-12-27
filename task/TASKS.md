@@ -1776,3 +1776,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 
 - 基线 `a9d54ff`，`8064c7a` 修改碰撞、移动与物品内核、两种宿主和独立用例。`710f8a4` 修改移动控制器、飞行与流体衰减、跳跃、投物、寻路预算和 CMake，新增 entity_precision。依据 Entity、Mth、ItemEntity、LivingEntity、MoveControl、Ghast、Allay、PathNavigation 和 PathFinder，详见 [F01–F11 记录](../docs/mob-ai-p2.md)。
 - WSL GCC 13.3 Release -O3、jemalloc，定向 9/9，全套 CTest 200/200。新建世界清空默认平台后双端复测 F01–F05、A06 和 C15。旧 F03 服务端结果存在方块挤出干扰，已更正。16,640 组方向的地面偏航、飞行偏航和俯仰与 Java 公式逐项相同。未测 Windows、Viewer、MSPT 或长期自然轨迹。未推送。
+
+## 完整世界与投影世界共享被动物理
+
+- 基线 `ca602c5`，实现 `3acd626`。依据 26.1 ItemEntity.tick、LivingEntity.aiStep/travel、Entity.collide、Attributes、IronGolem 和 AbstractHorse。新增 simulation/living_motion.hpp，修改 simulation/{grid_entities,simple_entity_kernels}.hpp、living_entity.cpp、item/item_entity.cpp、docs/entities.md 和 tests/{entity_precision_tests,standalone_simple_entities_test}.cpp。共享生物移动系数与碰撞后速度计算，流体阈值由物品内核判断，网格复用移动前的流体采样。
+- TuffViewer feature/litematic-world `149d4a3` 接入相同内核，恢复按属性跨步，默认关掉自主行为。原投影农场控制器可显式开启。WSL GCC 13.3 Release -O3、jemalloc 定向 3/3、完整 CTest 200/200。Windows MinGW 查看器与 CLI 编译通过，投影 CTest 4/4，live_smoke 通过。石头、冰、水和岩浆的速度与台阶场景使用两端相同初态和断言，另测物品浮力、属性导入与关停自动行为。
+- 未新增 Brain、完整效果或装备属性修饰符。未做本轮原版服务端差分、长期轨迹或性能测试。两仓库均只在本地提交。
