@@ -1782,3 +1782,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 基线 `ca602c5`，实现 `3acd626`。依据 26.1 ItemEntity.tick、LivingEntity.aiStep/travel、Entity.collide、Attributes、IronGolem 和 AbstractHorse。新增 simulation/living_motion.hpp，修改 simulation/{grid_entities,simple_entity_kernels}.hpp、living_entity.cpp、item/item_entity.cpp、docs/entities.md 和 tests/{entity_precision_tests,standalone_simple_entities_test}.cpp。共享生物移动系数与碰撞后速度计算，流体阈值由物品内核判断，网格复用移动前的流体采样。
 - TuffViewer feature/litematic-world `149d4a3` 接入相同内核，恢复按属性跨步，默认关掉自主行为。原投影农场控制器可显式开启。WSL GCC 13.3 Release -O3、jemalloc 定向 3/3、完整 CTest 200/200。Windows MinGW 查看器与 CLI 编译通过，投影 CTest 4/4，live_smoke 通过。石头、冰、水和岩浆的速度与台阶场景使用两端相同初态和断言，另测物品浮力、属性导入与关停自动行为。
 - 未新增 Brain、完整效果或装备属性修饰符。未做本轮原版服务端差分、长期轨迹或性能测试。两仓库均只在本地提交。
+
+## TickLab E6 同点堆积
+
+- 基线 `4b08a86`，实现与归档 `14a585b`。依据 26.1 ItemEntity.tick、isMergable、areMergable，新增 docs/ticklab/e6.py、e6.md、e6-runs.csv、e6-pulses.csv 和 e6.svg，更新 docs/benchmark.md、docs/ticklab/render.py。未修改引擎。
+- WSL2 复用四端专用服务端，2,048 个同点石头实体，每个 63 件。两组反序各五轮，按每组末两轮等权汇总。四端全部通过前后检查及八份末轮存档复核。另测 120 个三刻区间，未提供单刻峰值。两种游戏版本、进程预热及机器负载限制比较。详见 [E6](../docs/ticklab/e6.md)。
+- 增量构建无需重编，完整 CTest 200/200，验证数据包生成、图表重建和归档离线复算。仅本地提交。
