@@ -37,6 +37,14 @@ foreach(_file IN LISTS TUFF_MIXIN_SOURCES)
     GENERATED TRUE INCLUDE_DIRECTORIES "${_mx_includes}" COMPILE_OPTIONS "-iquote${_dir}")
 endforeach()
 
+# Only advertise targets that are actually linked into the server.
+set(_mx_catalog "${_mx_base}/compiled_mods.cpp")
+if(TARGET tuff_server AND TUFF_MIXIN_TARGET MATCHES "^(tuff_protocol|tuff_core|tuff_server)$")
+  set(_mx_server_manifest "${_mx_catalog}")
+  set(_mx_server_report "${_mx_base}/report.json")
+  add_dependencies(tuff_server tuff-mixin-scan)
+endif()
+
 # Revalidate on every build, including transitive header and manifest changes.
 # Identical generated files keep their timestamps so Ninja can skip compilation.
 add_custom_target(tuff_mixin_generate
@@ -44,7 +52,7 @@ add_custom_target(tuff_mixin_generate
           --root "${CMAKE_SOURCE_DIR}" --build "${CMAKE_BINARY_DIR}"
           --target "${TUFF_MIXIN_TARGET}" --scanner "$<TARGET_FILE:tuff-mixin-scan>"
           --resource-dir "${LLVM18_LIB_ROOT}/llvm-18/lib/clang/18" ${_mx_args}
-  BYPRODUCTS ${_mx_outputs} "${_mx_base}/report.json"
+  BYPRODUCTS ${_mx_outputs} "${_mx_base}/report.json" "${_mx_catalog}"
   DEPENDS tuff-mixin-scan
   VERBATIM)
 set_property(TARGET "${TUFF_MIXIN_TARGET}" PROPERTY SOURCES "${_mx_originals}")

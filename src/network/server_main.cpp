@@ -40,6 +40,7 @@
 #include "tuff/network/session_progression.hpp"
 #include "tuff/network/tick_timing.hpp"
 #include "tuff/server/cli/dialect.hpp"
+#include "tuff/server/compiled_mods.hpp"
 #include "tuff/server/config/effective_config.hpp"
 #include "tuff/server/config/toml_lite.hpp"
 #include "tuff/server/console_input.hpp"
@@ -1561,6 +1562,20 @@ int runServer(int argc, char **argv) {
         std::cout << tuff::server::cli::dedicatedHelpText();
         return 0;
       }
+      if (dopt.listMods) {
+        const auto list = tuff::server::compiledMods();
+        if (dopt.listModsJson) {
+          std::cout << list.json << '\n';
+        } else {
+          std::cout << tuff::server::cli::versionText(TUFF_ALLOCATOR_NAME)
+                    << "Compiled Mods: " << list.entries.size() << '\n';
+          for (const auto &mod : list.entries)
+            std::cout << mod.id << "  " << mod.version << "  " << mod.target
+                      << "  injections=" << mod.injections
+                      << "  sites=" << mod.sites << '\n';
+        }
+        return 0;
+      }
       if (dopt.showVersion) {
         std::cout << tuff::server::cli::versionText(TUFF_ALLOCATOR_NAME);
         return 0;
@@ -1660,6 +1675,11 @@ int runServer(int argc, char **argv) {
 
       serverLogger->info("ServerMain",
                          "Starting TuffMC (Minecraft 26.1, protocol 775, DataVersion 4786)");
+      const auto mods = tuff::server::compiledMods();
+      if (!mods.entries.empty())
+        serverLogger->info("ServerMain", "Compiled Mods: " +
+            std::to_string(mods.entries.size()) + " (manifest " +
+            std::string(mods.digest.substr(0, 12)) + ")");
       serverLogger->info("ServerMain", effectiveConfig->formatStartupSummary());
       for (const auto &w : tomlRes.warnings)
         serverLogger->warn("ServerMain", w);

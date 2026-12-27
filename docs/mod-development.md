@@ -1,0 +1,116 @@
+# TUFF Mod 开发指南
+
+TUFF 的 Mod 是编译期 C++20 Mixin。你在头文件里声明要修改的方法、注入位置和处理器。Clang 在原始源码上定位并复验，CMake 把生成文件交给 GCC 编译。增加、更新或移除 Mod 都需要重新构建并重启服务端。已经运行的进程会继续使用启动时的代码。
+
+## 1. 先编译两个可玩的示例
+
+以下命令在仓库根目录的 Bash 中执行。验证环境为 WSL2、Ubuntu 24.04 x86-64、GCC 13.3、Ninja、Python 3.12 和 Clang/LLVM 18.1.3。Python 需要 3.11 或更高版本。准备 TUFF 的 [常规构建依赖](../README.md)和 [LLVM 开发库](mixin-plan.md#快速开始)。Mod 生成暂时只支持 Linux GCC、单配置 Ninja、关闭 Unity。请只编译可信的 Mod，处理器拥有与服务端相同的进程权限。
+
+```bash
+cmake -S . -B build-mods -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DTUFF_BUILD_VANILLA_SERVER=ON \
+  -DTUFF_UNITY_BUILD=OFF -DTUFF_MIXIN_TARGET=tuff_protocol \
+  -DTUFF_MIXIN_SOURCES=src/network/session_world_interaction.cpp \
+  '-DTUFF_MIXIN_MODS=tools/mixin/examples/apple;tools/mixin/examples/protect_diamond'
+cmake --build build-mods --target tuff_server -j6
+./build-mods/tuff_server --list-mods
+./build-mods/tuff_server --list-mods --json
+```
+
+如果 LLVM 解包在私有目录，配置时增加 `-DLLVM18_LIB_ROOT=/实际路径/usr/lib`。多个路径用分号分隔，整个 CMake 参数用单引号包住。建议把无 Mod 版本放在另一个构建目录。
+
+查询不需要 EULA、世界、游戏资源或旁边的 Mod 文件。上面的文本结果包含以下三行。
+
+```text
+Compiled Mods: 2
+example.apple  0.1.0  tuff_protocol  injections=1  sites=6
+example.protect_diamond  0.1.0  tuff_protocol  injections=1  sites=1
+```
+
+按[服务端指南](guide.md#可选的服务端)准备 26.1 资源和 EULA，在独立测试世界运行 `./build-mods/tuff_server --nogui`。用空手在创造模式挖掉石头，应多一个苹果。挖钻石块时方块应保留，苹果数不变。两个示例共同作用于 [Session::tryDestroyBlock](../src/network/session_world_interaction.cpp#L495)，不会拦截爆炸或 `/setblock`。
+
+## 2. 写自己的第一个 Mod
+
+下面实现一个成功挖掘日志。先创建 `mods/mining_log/`，把以下两个文件放进去。
+
+### mod.toml
+
+```toml
+[mod]
+id = "demo.mining_log"
+version = "0.1.0"
+mixin_api = 1
+targets = ["tuff_protocol"]
+mixins = ["mining_log.hpp"]
+
+[order]
+requires = []
+before = []
+after = []
+```
+
+`id` 在同一构建中唯一，建议用小写命名空间。版本是非空可打印字符串，最多 128 个字符。当前只接受 `mixin_api = 1`。可选的 `engine_revision` 必须等于 TUFF 仓库的完整 Git HEAD，未提交修改不会由它检查。清单路径相对包根目录，生成阶段只支持头文件实现。暂不接受 `name`、`authors`、`schema_version` 等提案字段。
+
+### mining_log.hpp
+
+```cpp
+#pragma once
+#include <cstdio>
+#include <tuff/mixin.hpp>
+#include <tuff/network/session.hpp>
+
+namespace demo::mining_log {
+struct TUFF_MIXIN("tuff::net::Session") MiningLog {
+  TUFF_MODIFY_RETURN_VALUE(id("log_success"),
+                           method("tryDestroyBlock(tuff::Pos)"),
+                           at(return_value()), count(exactly(6)))
+  static bool log(tuff::net::Session &, const tuff::Pos &, bool removed) {
+    if (removed)
+      std::fputs("MiningLog: block removed\n", stderr);
+    return removed;
+  }
+};
+} // namespace demo::mining_log
+```
+
+这里的 `6` 是当前源码里 5 个失败返回和 1 个最终返回。一次执行只会走到其中一处。处理器接收原返回值，记录成功后原样传回。日志用于调试，正式服避免在高频路径逐次输出。
+
+沿用第 1 节的构建目录，改成只启用新包。
+
+```bash
+cmake -S . -B build-mods -DTUFF_MIXIN_MODS=mods/mining_log
+cmake --build build-mods --target tuff_server -j6
+./build-mods/tuff_server --list-mods
+```
+
+确认现在只列出 `demo.mining_log`。要恢复两个示例，重新执行第 1 节。要移除全部 Mod，配置 `-DTUFF_MIXIN_MODS=` 并重新构建。
+
+## 3. 选注入点和处理器
+
+先找到**实际执行逻辑的函数定义**及其所属 CMake 目标。玩家网络交互通常在 `tuff_protocol`，实体和世界行为通常在 `tuff_core`。一次生成只处理一个目标，可以在 `TUFF_MIXIN_SOURCES` 中列出同一编译配置下的多个原始 .cpp。工具只在列出的文件里搜索。
+
+- 用具名命名空间中的 `struct TUFF_MIXIN("完整类名")` 绑定类，处理器写成 `public static`。成员签名带参数类型和必要的 `const`、引用限定。自由函数使用 `TUFF_FILE("src/...cpp")` 和完整限定签名。
+- 非静态方法的首参借用接收者，原来的值参数用 `const T&`，引用参数保留原类型。静态方法和自由函数省略接收者。生成阶段要求外围参数具名，暂不转发右值引用。
+- 注入 ID 在 Mod 内唯一。默认精确命中 1 个位置。升级后数量变化先检查源码，慎用 `ordinal`，使用时必须同时写 `raw_count(exactly(n))`。选择器不会进入局部类或 lambda 的函数体。
+
+| 需要的行为 | 选择 | 例子 |
+| --- | --- | --- |
+| 查看入口或某条完整语句前后的状态 | `TUFF_INJECT` 配 `head()`、`before(...)`、`after(...)` | [破坏方块观察](../tools/mixin/examples/break/hooks.hpp) |
+| 在一次 void 操作前后执行代码 | `TUFF_WRAP_OPERATION` 配 `invoke(...)`，末参 `auto&& next`，顶层调用一次 `next();` | [合并查询](../tools/mixin/examples/merge/merge.hpp) |
+| 观察或改写标量返回值 | `TUFF_MODIFY_RETURN_VALUE` 配 `return_value()`，末参和返回类型均为原结果类型 | [挖矿送苹果](../tools/mixin/examples/apple/apple.hpp) |
+| 拒绝某次操作 | `TUFF_INJECT` 加 `cancellable()` | [保护钻石块](../tools/mixin/examples/protect_diamond/protect_diamond.hpp) |
+
+## 4. 提前退出与多 Mod 组合
+
+保护示例的 [注入位置](../src/network/session_world_interaction.cpp#L533) 在权限和工具检查之后、掉落和世界写入之前。它请求客户端同步方块，再调用 `callback.cancel_with(false)`。调用取消方法会设置标记，处理器本身仍继续执行，需要时显式 `return;`。处理器返回后，生成代码立即从外围方法退出。void 方法的末参为 `mx::Callback&`，用 `cancel()`。标量返回方法用 `mx::CallbackReturn<T>&` 和 `cancel_with(value)`。不要保存回调引用。
+
+**不建议**把取消当成通用的流程跳转。它会跳过剩余处理器与原返回修饰链，已发生的副作用不会回滚。钻石块保护因此可以阻止苹果奖励，无需两个包互相依赖。**不建议**使用 `TUFF_REDIRECT` 或 `TUFF_OVERWRITE`，目前只检查它们的冲突，禁止生成。
+
+`requires` 按 ID 要求依赖存在并先执行。`before`、`after` 只约束实际参与构建的包。同级按 Mod ID、注入 ID 确定顺序。在同一调用点，先执行前置观察，包装器按顺序从外向内调用，正常返回后的观察按逆序执行。不同位置仍按实际控制流执行。
+
+## 5. 复核构建
+
+- 先用[只读规划命令](mixin-plan.md#快速开始)检查定位与组合。生成时，Clang 会复验直接调用绑定、处理器和参数引用。原始源码不会被覆盖。改写产物和 `report.json` 在 `build-mods/tuff-mixin/<目标库>/`。报告中的 `matches` 是匹配统计，`sites` 是按原始位置合并的计划，`warnings` 提示取消等风险。
+- 对准备部署的实际文件执行 `--list-mods --json`。它查询链接进二进制的静态清单，输出契约见[元信息说明](mod-metadata.md)。旧进程不会因磁盘上的文件变化自动更新。清单摘要只标识公开元信息，发布时另记二进制 SHA-256。
+- `MX101` 先查目标库、文件范围和重载，`MX102` 查命中数，`MX201` 查宏、参数和边界，`MX301` 查处理器 ID、依赖或重叠，`MX401` 查改写后的调用和参数绑定。不要直接修改生成文件。
+- 准备完整测试资源后运行 `cmake --build build-mods -j6` 和 `ctest --test-dir build-mods -j5 --output-on-failure`。另测成功、失败、取消和多个 Mod 同时启用的路径。需要协议客户端自动测试时参考 [test_apple.py](../tools/mixin/test_apple.py)。

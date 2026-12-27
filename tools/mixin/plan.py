@@ -11,6 +11,7 @@ import tempfile
 import tomllib
 
 from emit import generate, publish
+from metadata import catalog, translation_unit
 from rules import Problem, check, compose, declaration, select
 
 SDK = Path(__file__).resolve().parent / "include"
@@ -39,6 +40,8 @@ def packages(paths, target, root):
               and name not in mods, f"invalid or duplicate mod id {name}")
         check(isinstance(m.get("version"), str) and m["version"] and type(m.get("mixin_api")) is int
               and m["mixin_api"] == 1, f"{name}: expected version and mixin_api=1")
+        check(m["version"].isprintable() and len(m["version"]) <= 128,
+              f"{name}: version must be printable and at most 128 characters")
         for key, values in [("targets", m.get("targets")), ("mixins", m.get("mixins")),
                             ("sources", m.get("sources", [])), *order.items()]:
             check(isinstance(values, list) and all(isinstance(v, str) and v for v in values)
@@ -50,7 +53,8 @@ def packages(paths, target, root):
                   f"{name}: cannot confirm engine revision {m['engine_revision']}")
         for item in m.get("sources", []):
             inside(base, item)
-        mods[name] = dict(base=base, version=m["version"], order=order, sources=m.get("sources"),
+        mods[name] = dict(base=base, version=m["version"], api=m["mixin_api"],
+                          order=order, sources=m.get("sources"),
                           headers=[inside(base, s) for s in sorted(m["mixins"])])
     deps = {name: set() for name in mods}
     for name, mod in mods.items():
@@ -185,6 +189,8 @@ def plan(args, report):
                      lambda path, text: scan("verify", path, content=text))
     report["ok"] = True
     if args.emit:
+        report["manifest"] = catalog(mods, report)
+        publish(destination / "compiled_mods.cpp", translation_unit(report["manifest"]))
         publish(destination / "report.json", json.dumps(report, sort_keys=True, indent=2).encode())
 
 

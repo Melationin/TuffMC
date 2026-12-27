@@ -18,7 +18,7 @@ bool isDevTriggerFlag(std::string_view flag) noexcept {
 }
 
 bool isDedicatedOnlyFlag(std::string_view flag) noexcept {
-  return flag == "--init-settings" || flag == "--initSettings" ||
+  return flag == "--list-mods" || flag == "--init-settings" || flag == "--initSettings" ||
          flag == "--accept-eula" || flag == "--check-world" ||
          flag == "--forceUpgrade" || flag == "--safeMode" ||
          flag == "--read-only" || flag == "--server-dir" ||
@@ -168,6 +168,12 @@ DedicatedParseResult parseDedicatedCliArgs(const std::vector<std::string> &args)
       res.options.showHelp = true;
       continue;
     }
+    if (flag == "--list-mods") {
+      if (hasInlineVal || res.options.listMods)
+        return fail("error: expected --list-mods [--json]");
+      res.options.listMods = true;
+      continue;
+    }
     if (flag == "--version") {
       if (hasInlineVal)
         return fail("error: option '--version' does not take a value");
@@ -292,6 +298,13 @@ DedicatedParseResult parseDedicatedCliArgs(const std::vector<std::string> &args)
                 "'. Run with --help for usage.");
   }
 
+  if (res.options.listMods) {
+    if (args.size() != (res.options.checkWorldJson ? 2u : 1u))
+      return fail("error: --list-mods accepts only --json");
+    res.options.listModsJson = res.options.checkWorldJson;
+    res.options.checkWorldJson = false;
+    return res;
+  }
   if (res.options.showHelp || res.options.showVersion) {
     return res;
   }
@@ -304,8 +317,8 @@ DedicatedParseResult parseDedicatedCliArgs(const std::vector<std::string> &args)
   if ((res.options.checkWorldFull || res.options.checkWorldJson) &&
       !res.options.checkWorld.has_value()) {
     return fail(
-        "error: '--full' and '--json' can only be used together with "
-        "'--check-world <dir>'.");
+        "error: '--full' requires --check-world. '--json' requires "
+        "--check-world or --list-mods.");
   }
   if (res.options.readOnly && res.options.forceUpgrade) {
     return fail(
@@ -343,6 +356,7 @@ std::string dedicatedHelpText() {
          "信息 / Info:\n"
          "  --help, -h                显示本帮助\n"
          "  --version                 显示版本、资产版本与构建信息\n"
+         "  --list-mods [--json]      列出编入此服务端的 Mod 后退出\n"
          "\n"
          "开发者与测试 / Developer & test (Dev 方言，任一出现即切换):\n"
          "  --ticks N  --world <dir>（只读导入，非原版 level-name 语义）  --schematic <file>\n"

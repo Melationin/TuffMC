@@ -2,6 +2,8 @@
 
 用 [plan.py](../tools/mixin/plan.py) 检查一组 Mod 能否在指定 TUFF 源文件中找到预期的注入点，以及这些注入能否组合。输出是 JSON 计划。成功退出码为 0，失败为 1。默认只读。[编译两个示例 Mod](#编译两个示例-mod)介绍如何启用生成器。 普通 TUFF 构建不需要 Clang 开发库。上次的[固定点变换](mixin-pilot.md)仍是独立实验。
 
+编写和部署新包见 [Mod 开发指南](mod-development.md)，核对服务端中的实际清单见[查询接口](mod-metadata.md)。
+
 ## 快速开始
 
 已验证 WSL2 Ubuntu 24.04 x86-64、Python 3.12、Clang/LLVM 18.1.3、GCC 13.3、单配置 Ninja。需要 Python 3.11+ 和 Ubuntu 的 `llvm-18-dev`、`libclang-18-dev`、`libclang-cpp18`、`libclang-common-18-dev`、`libllvm18`。在 TUFF 仓库根目录运行下面的 Bash 命令。已有相同配置的 TUFF 构建时可直接复用编译数据库。私有解包的 LLVM 将 `lib` 改为解包目录的 `usr/lib`。

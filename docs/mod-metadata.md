@@ -1,15 +1,44 @@
-# 编译期 Mod 元信息提案
+# 编译期 Mod 元信息与查询接口
 
-本页是设计建议。当前 [plan.py](../tools/mixin/plan.py) 对未知字段报错，下面新增的字段需要升级解析器后才能使用。可直接构建的示例见 [apple/mod.toml](../tools/mixin/examples/apple/mod.toml)。
+## 查询一个服务端
 
-## 已有信息和缺口
+对准备部署的 `tuff_server` 文件执行以下任一命令。查询成功返回 0，参数错误返回 2。支持 `--json --list-mods` 的顺序，不接受混用开服、世界检查或其他操作参数。`--version` 仍保持原格式。
 
-- 现有 `mod.toml` 是作者声明。规划器读取 ID、版本、Mixin API、可选引擎提交、目标库、头文件和排序约束。必需依赖只检查 ID，版本只要求非空。生成阶段目前只接受头文件形式的 Mod。
-- [enable.cmake](../tools/mixin/enable.cmake) 还要求用户提供目标库和源文件列表。实际注入关系由构建目录中的 `tuff-mixin/<target>/report.json` 描述。它在生成阶段落盘，无法证明最终链接成功或当前运行的程序来自那次构建。
-- 双 Mod 测试中，`example.apple@0.1.0` 命中 6 个显式返回，`example.protect_diamond@0.1.0` 命中 1 个语句边界。Mod 顺序里苹果在前，实际破坏路径上先经过保护检查。取消会跳过返回修饰，7 个静态位置不代表挖一次触发 7 次。
-- 当前 [服务端版本入口](../src/network/server_main.cpp#L1564) 和启动日志不显示 Mod。单独复制二进制后缺少可靠查询入口。
+```bash
+./tuff_server --list-mods
+./tuff_server --list-mods --json
+```
 
-## 1. 作者只维护一份 mod.toml
+查询在读取配置、EULA、资源和世界之前完成。运行程序只读编入的常量，不访问当前目录的 Mod 或构建报告。复制可执行文件到其他目录后仍能查询，系统动态库依赖仍须满足。命令会检查你指定的文件，无法查询一个已经运行的旧进程。服务端正常启动时，带 Mod 的构建会记录总数及摘要前 12 位，例如 `Compiled Mods: 2 (manifest f8c0f538c63a)`。
+
+### JSON v1
+
+```json
+{
+  "schema_version": 1,
+  "digest": "f8c0f538c63ae4dcf54898d78801b86272547d61ab7c6478c090c5ab91713ff5",
+  "mods": [
+    {"id":"example.apple","version":"0.1.0","target":"tuff_protocol","mixin_api":1,"injections":1,"sites":6},
+    {"id":"example.protect_diamond","version":"0.1.0","target":"tuff_protocol","mixin_api":1,"injections":1,"sites":1}
+  ]
+}
+```
+
+- `schema_version` 是查询结果格式版本，独立于开发者的 `mod.toml` 格式和 `mixin_api`。未编入 Mod 时返回 `{"schema_version":1,"digest":null,"mods":[]}`。
+- `mods` 按规划器确定的顺序排列。每项给出 ID、作者发布版本、编译目标、Mixin API、注入声明数 `injections` 和每项声明最终匹配数量的总和 `sites`。多个处理器命中同一位置时分别计入，统计值不代表运行次数。苹果示例的 6 个返回点每次只执行其中一个，钻石块保护取消时会跳过全部原返回修饰。
+- `digest` 是公开清单摘要。去掉 `digest` 字段，以 Python `json.dumps(data, sort_keys=True, ensure_ascii=True, separators=(",", ":"))` 编码为 ASCII，对结果计算 SHA-256。摘要不包含本机路径和时间戳。逻辑修改若不改变公开字段，摘要也不会变化。核对部署文件请另用 `sha256sum tuff_server`。
+
+### C++ 入口和构建边界
+
+[compiledMods()](../include/tuff/server/compiled_mods.hpp) 返回静态只读视图，可在服务端入口读取 `entries`、`digest` 和 `json`。该符号直接链接到服务端可执行文件。模拟核心和其他独立工具未引入对它的依赖。
+
+[生成器](../tools/mixin/metadata.py) 在计划和变换复验成功后生成 `compiled_mods.cpp`。构建目录的 `tuff-mixin/<target>/report.json` 包含同一份 `manifest` 以及源码定位和诊断信息。开发报告写在链接之前，最终以部署文件的查询结果为准。无 Mod 构建使用[空清单](../src/server/compiled_mods.cpp)，不依赖 Clang 开发库。详细使用见 [Mod 开发指南](mod-development.md)。
+
+## 后续设计，尚未启用
+
+当前 [plan.py](../tools/mixin/plan.py) 对未知字段报错，以下新增字段需要升级解析器后才能使用。可直接构建的示例见 [apple/mod.toml](../tools/mixin/examples/apple/mod.toml)。
+
+### 作者清单 v2
 
 保留已有 `[mod]` 和 `[order]`。旧包不写 `schema_version` 时按 v1 处理。新版解析器先支持 v1 和 v2，旧工具遇到 v2 应明确拒绝。格式版本、作者发布版本、注入 API、TUFF 修订、Minecraft 版本分别处理。
 
@@ -38,15 +67,6 @@ tuff_protocol = ["src/network/session_world_interaction.cpp"]
 - v2 用独立 `[depends]` 表保存硬依赖，首版建议只支持精确版本和 `*`。保留 `[order].before/after` 作为可选排序边，缺包不报错。明确不兼容的 ID 单列 `[conflicts]`，实际 AST 冲突仍由规划器检查。禁止把保护与苹果互设硬依赖，两者应能单独安装。不要在元信息里声明已经可从 AST 推导的注入数量和执行顺序。
 - 改变世界优化前提的 Mod 可后续增加优化开关约束。根据目标构建的有效宏核对，矛盾时诊断并停止，不改用户配置。动态插件使用自己的 ABI 和生命周期信息，只有 PluginLoader 本身属于这里的编译期 Mod。
 
-## 2. 生成构建记录和程序内摘要
+### 后续构建记录
 
-1. 一次解析得到统一的包对象。保留现有开发报告，另外输出确定性机器可读记录，包含实际目标、版本、顺序、声明和源码摘要、处理器头文件及依赖、构建配置、有效优化宏、工具版本、原始与生成源码摘要和诊断。完整的可复现性仍需要锁定依赖闭包及工具链。报告里的主机路径、时间戳不进入公开标识。
-2. 从同一份已验证计划生成只读常量表，按实际目标区分 Mod。最终可执行程序显式引用其所链接目标的表，避免静态库未引用对象被链接器丢弃。无 Mod 构建不依赖 LLVM 或 TOML 库。普通玩家和网络状态响应默认看不到完整清单。
-3. 服务端启动时仅记录总数和摘要短标识。建议新增 `tuff_server --list-mods` 及 `--list-mods --json`，在加载世界前读取程序内数据，保留原 `--version` 输出。只在管理员查询时展示更多字段，后续可加服内命令。运行时不扫描 Mod 目录，不从外部同名文件冒充编入的版本。
-4. 最终链接成功后再写分发清单，包含二进制 SHA-256 和内嵌记录摘要。内嵌表不含最终文件自身的哈希。生成或链接失败不发布新分发清单。修改作者展示信息只需更新摘要对象并重链，修改处理器仍要重新生成和编译相关源文件。
-
-## 3. 建议实施顺序
-
-- 先给现有 v1 包生成内嵌清单和查询入口，验证复制可执行文件、删除构建目录后仍能查询。测试无 Mod、苹果单独、保护单独、两者组合以及上次构建成功后本次链接失败。
-- 接着引入可选展示字段和源文件范围。验证两个包共享一个目标时只编译一份生成文件，修改说明后列表更新且引擎对象没有重编。
-- 最后加入带版本的依赖、冲突、优化约束和多目标汇总。保持同一套依赖解析和冲突诊断，避免构建与查询各维护一份清单。
+建议增加工具链版本、传递依赖、优化宏和精确源码摘要，待最终链接成功后再发布包含二进制哈希的分发清单。后续再加入带版本的依赖、冲突和多目标汇总，并保持单一解析入口。
