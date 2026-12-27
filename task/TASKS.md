@@ -1788,3 +1788,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 基线 `4b08a86`，实现与归档 `14a585b`。依据 26.1 ItemEntity.tick、isMergable、areMergable，新增 docs/ticklab/e6.py、e6.md、e6-runs.csv、e6-pulses.csv 和 e6.svg，更新 docs/benchmark.md、docs/ticklab/render.py。未修改引擎。
 - WSL2 复用四端专用服务端，2,048 个同点石头实体，每个 63 件。两组反序各五轮，按每组末两轮等权汇总。四端全部通过前后检查及八份末轮存档复核。另测 120 个三刻区间，未提供单刻峰值。两种游戏版本、进程预热及机器负载限制比较。详见 [E6](../docs/ticklab/e6.md)。
 - 增量构建无需重编，完整 CTest 200/200，验证数据包生成、图表重建和归档离线复算。仅本地提交。
+
+## E6 掉落物合并检查
+
+- 基线 `e3d7511`，实现 `7745533`。依据 26.1 `ItemEntity.java:205–259`，在 `src/world/entity/item/item_entity.cpp` 和 `include/tuff/simulation/grid_entities.hpp` 去掉同一候选的重复资格检查，`simple_entity_kernels.hpp` 复用候选上限，先判容量再比较组件。未跨候选缓存数量，未改变空间遍历。同步 `docs/entities.md`。
+- `tests/entity_tests.cpp` 的五组新增场景在旧版和新版均通过，覆盖 30+20+20、等量方向、组件不同、容量失败、拾取与年龄限制、自定义上限及部分转移。`tests/standalone_simple_entities_test.cpp` 检查超容量不比较组件。WSL2 GCC 13.3 Release 增量构建，定向 5/5，全量 CTest 200/200。此次未跑 Java 服务端差分。
+- 同机交替顺序 AB、BA、AB、BA，每进程五轮取末两轮，每轮 GT 160–800 计 640 GT。E6 2048×63 同点石头从 1.731 降至 1.386 MSPT（−19.9%）。另测每版 60 个三刻区间，合并窗口中位数 48.58 → 34.64 ms，不能据此推断单刻峰值。12 个进程的末轮存档实体状态（忽略 UUID）和场景区块一致，外围部分生成进度、天空光与时间字段有差异。仅验证这一负载，未改动四端历史基准。
