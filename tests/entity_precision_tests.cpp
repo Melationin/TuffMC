@@ -30,6 +30,53 @@ struct Probe final : Mob {
   }
 };
 
+// Also exercised through the lightweight host with no steering input.
+void passiveTravel(World &w) {
+  for (auto floor : {Blocks::STONE.defaultState(), Blocks::ICE.defaultState()}) {
+    w.rawSetBlock({4, 63, 3}, floor);
+    auto m = createMob(w, "minecraft:pig");
+    m->setPos(4.5, 64, 3.5);
+    m->onGround = true;
+    m->deltaMovement = {0.25, -0.1, 0};
+    m->travel(w, {});
+    const float f = floor.is(Blocks::ICE) ? 0.98f : 0.6f;
+    assert(m->position.x == 4.75 && m->position.y == 64);
+    assert(m->deltaMovement.x == 0.25 * (f * 0.91f));
+    assert(m->deltaMovement.y == -0.08 * 0.98f);
+  }
+  w.rawSetBlock({4, 63, 3}, Blocks::STONE.defaultState());
+  for (auto fluid : {Blocks::WATER.defaultState(), Blocks::LAVA.defaultState()}) {
+    w.rawSetBlock({4, 65, 3}, fluid);
+    auto m = createMob(w, "minecraft:pig");
+    m->setPos(4.5, 65, 3.5);
+    m->updateFluidInteraction(w);
+    m->deltaMovement = {0.125, 0, 0};
+    m->travel(w, {});
+    const bool water = fluid.is(Blocks::WATER);
+    assert(m->deltaMovement.x == 0.125 * (water ? 0.8f : 0.5));
+    assert(m->deltaMovement.y == (water ? -0.005 : -0.02));
+  }
+  w.rawSetBlock({4, 65, 3}, Blocks::AIR.defaultState());
+  auto step = [&](const char *id) {
+    auto m = createMob(w, id);
+    m->setPos(4, 64, 3.5);
+    m->onGround = true;
+    m->deltaMovement = {1.125, -0.08, 0};
+    m->travel(w, {});
+    return m->position.y;
+  };
+  w.rawSetBlock({5, 64, 3}, Blocks::STONE_SLAB.defaultState().with("type", "bottom"));
+  assert(step("minecraft:pig") == 64.5);
+  w.rawSetBlock({5, 64, 3}, Blocks::STONE.defaultState());
+  assert(step("minecraft:pig") == 64);
+  assert(step("minecraft:iron_golem") == 65);
+  assert(step("minecraft:mule") == 65);
+  w.rawSetBlock({5, 67, 3}, Blocks::STONE.defaultState());
+  assert(step("minecraft:iron_golem") == 64);
+  w.rawSetBlock({5, 67, 3}, Blocks::AIR.defaultState());
+  w.rawSetBlock({5, 64, 3}, Blocks::AIR.defaultState());
+}
+
 void items(World &world) {
   // ItemEntity.tick uses the widened 1e-5F, not 1e-5, for grounded idle ticks.
   for (int id = 1; id <= 4; ++id) {
@@ -160,6 +207,7 @@ int main() {
   for (int x = 0; x < 16; x++)
     for (int z = 0; z < 7; z++)
       w.rawSetBlock({x, 63, z}, Blocks::STONE.defaultState());
+  passiveTravel(w);
   items(w);
   navigation();
   controllers(w);

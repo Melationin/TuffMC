@@ -133,6 +133,13 @@ inline void stepPrimedTnt(Hooks &&hooks) {
   }
 }
 
+// Hosts report the actual depth at the feet. ItemEntity owns the threshold,
+// water priority, and the distinction between fluid motion and gravity.
+struct FluidDepths {
+  double water = 0.0;
+  double lava = 0.0;
+};
+
 template <class Hooks>
 concept ItemEntityStepHooks = requires(Hooks &hooks, const Vec3 vecArg) {
   { hooks.isItemEmpty() } -> std::convertible_to<bool>;
@@ -141,8 +148,7 @@ concept ItemEntityStepHooks = requires(Hooks &hooks, const Vec3 vecArg) {
   { hooks.isRemoved() } -> std::convertible_to<bool>;
   { hooks.pickupDelay() } -> std::same_as<int &>;
   { hooks.captureOldPosition() } -> std::convertible_to<Vec3>;
-  { hooks.isInWaterAboveThreshold() } -> std::convertible_to<bool>;
-  { hooks.isInLavaAboveThreshold() } -> std::convertible_to<bool>;
+  { hooks.fluidDepths() } -> std::same_as<FluidDepths>;
   { hooks.isNoGravity() } -> std::convertible_to<bool>;
   { hooks.deltaMovement() } -> std::same_as<Vec3 &>;
   { hooks.refreshNoPhysics() } -> std::convertible_to<bool>;
@@ -176,9 +182,10 @@ inline void stepItemEntity(Hooks &&hooks) {
   if (delay > 0 && delay != kInfinitePickupDelay)
     --delay;
   const Vec3 oldPos = hooks.captureOldPosition();
-  if (hooks.isInWaterAboveThreshold())
+  const FluidDepths depths = hooks.fluidDepths();
+  if (depths.water > 0.1f)
     applyItemFluidMovement(hooks.deltaMovement(), 0.99f);
-  else if (hooks.isInLavaAboveThreshold())
+  else if (depths.lava > 0.1f)
     applyItemFluidMovement(hooks.deltaMovement(), 0.95f);
   else if (!hooks.isNoGravity())
     hooks.deltaMovement().y -= kSimpleEntityGravity;

@@ -95,9 +95,10 @@ struct StrictItemEntityHooks {
   bool isRemoved() const { return false; }
   int &pickupDelay() { return delay; }
   Vec3 captureOldPosition() { return {}; }
-  bool isInWaterAboveThreshold() const { return false; }
-  bool isInLavaAboveThreshold() const { return false; }
-  bool isNoGravity() const { return false; }
+  FluidDepths depths{};
+  bool disabled = false;
+  FluidDepths fluidDepths() const { return depths; }
+  bool isNoGravity() const { return disabled; }
   Vec3 &deltaMovement() { return dm; }
   bool refreshNoPhysics() { return false; }
   void pushOutOfBlocks() {}
@@ -563,13 +564,12 @@ struct MiniPhysicsWorld::WorldTickHooks {
           self.oldPosition = self.position;
           return self.oldPosition;
         }
-        bool isInWaterAboveThreshold() const {
+        FluidDepths fluidDepths() const {
           return w.getBlock({collisionFloorToInt(self.position.x),
                              collisionFloorToInt(self.position.y),
                              collisionFloorToInt(self.position.z)})
-              .is(Blocks::WATER);
+              .is(Blocks::WATER) ? FluidDepths{1.0, 0.0} : FluidDepths{};
         }
-        bool isInLavaAboveThreshold() const { return false; }
         bool isNoGravity() const { return self.noGravity; }
         Vec3 &deltaMovement() { return self.deltaMovement; }
         bool refreshNoPhysics() {
@@ -1142,6 +1142,25 @@ void testReviewRegressionInstantiationsAndBranches() {
     stepItemEntity(itemHooks);
     StrictFallingBlockHooks fbHooks{};
     stepFallingBlock(fbHooks);
+  }
+
+  // Both hosts supply depths. The widened Java float is the strict boundary.
+  {
+    auto velocity = [](FluidDepths depths, bool disabled = false) {
+      StrictItemEntityHooks h;
+      h.depths = depths;
+      h.disabled = disabled;
+      h.dm.x = 1;
+      stepItemEntity(h);
+      return h.dm;
+    };
+    constexpr double limit = 0.1f;
+    const double wet = std::nextafter(limit, 1.0);
+    assert(velocity({limit, limit}).y == -0.04 * 0.98);
+    assert(velocity({limit, 0}, true).y == 0.0);
+    assert(velocity({wet, wet}).x == double(0.99f) * 0.98f);
+    assert(velocity({limit, wet}).x == double(0.95f) * 0.98f);
+    assert(velocity({0, wet}, true).y == double(5.0e-4f) * 0.98);
   }
 
   // P2-5 (TNT): non-zero downward velocity rebound on ground -> y * 0.98 * -0.5.

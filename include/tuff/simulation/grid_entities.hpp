@@ -750,13 +750,16 @@ struct GridEntity {
     return sim::sampleFluids<false>(world, boundingBox())[lava].height;
   }
 
-  template <class W> void updateFluidInteraction(W &world) {
+  // Item travel reuses both depths from the same scan that applied the push.
+  template <class W>
+  FluidDepths updateFluidInteraction(W &world) {
     const auto fluids = sim::sampleFluids<true>(world, boundingBox());
     touchingWater = fluids[0].height > 0;
     if (touchingWater)
       fallDistance = 0;
     fluids[0].push(deltaMovement, 0.014);
     fluids[1].push(deltaMovement, world.fastLava() ? 0.007 : 0.0023333333333333335);
+    return {fluids[0].height, fluids[1].height};
   }
 
   template <class W> void tryToMergeItem(W &world, GridEntity &other) {
@@ -797,9 +800,10 @@ struct GridEntity {
       GridEntity &self;
       bool isItemEmpty() const noexcept { return self.itemStack.empty(); }
       void discard() noexcept { self.discard(); }
+      FluidDepths depths{};
       void baseTick() {
         ++self.tickCount;
-        self.updateFluidInteraction(w);
+        depths = self.updateFluidInteraction(w);
         if (self.position.y < static_cast<double>(w.minY() - 64))
           self.discard();
       }
@@ -809,12 +813,7 @@ struct GridEntity {
         self.oldPosition = self.position;
         return self.oldPosition;
       }
-      bool isInWaterAboveThreshold() const {
-        return self.fluidHeightFor(w, false) > 0.1f;
-      }
-      bool isInLavaAboveThreshold() const {
-        return self.fluidHeightFor(w, true) > 0.1f;
-      }
+      FluidDepths fluidDepths() const { return depths; }
       bool isNoGravity() const noexcept { return self.noGravity; }
       Vec3 &deltaMovement() noexcept { return self.deltaMovement; }
       bool refreshNoPhysics() {

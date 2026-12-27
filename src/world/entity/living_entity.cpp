@@ -1,4 +1,5 @@
 #include "tuff/world/entity/mob/monster.hpp"
+#include "tuff/simulation/living_motion.hpp"
 #include "tuff/world/levelgen/value_providers.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
@@ -2460,21 +2461,7 @@ void LivingEntity::aiStep(World &world) {
   if (noJumpDelay > 0)
     --noJumpDelay;
 
-  Vec3 m = deltaMovement;
-  if (isPlayer()) {
-    if (m.x * m.x + m.z * m.z < 9.0e-6) {
-      m.x = 0.0;
-      m.z = 0.0;
-    }
-  } else {
-    if (std::abs(m.x) < 0.003)
-      m.x = 0.0;
-    if (std::abs(m.z) < 0.003)
-      m.z = 0.0;
-  }
-  if (std::abs(m.y) < 0.003)
-    m.y = 0.0;
-  deltaMovement = m;
+  sim::living::trimMotion(deltaMovement, isPlayer());
 
   // LivingEntity.aiStep applies friction to the previous inputs. MoveControl
   // then supplies this tick's undamped navigation input during serverAiStep.
@@ -2662,10 +2649,9 @@ bool LivingEntity::canAttack(World &world, const LivingEntity &target) const {
 double LivingEntity::getEffectiveGravity() const {
   if (isNoGravity())
     return 0.0;
-  double gravity = attributes_.getValue(AttributeId::Gravity);
-  if (deltaMovement.y <= 0.0 && hasEffect(MobEffectId::SlowFalling))
-    gravity = std::min(gravity, 0.01);
-  return gravity;
+  return sim::living::gravity(
+      attributes_.getValue(AttributeId::Gravity), false,
+      deltaMovement.y <= 0.0 && hasEffect(MobEffectId::SlowFalling));
 }
 
 void LivingEntity::moveRelative(float amount, Vec3 input) {
@@ -2703,29 +2689,18 @@ Vec3 LivingEntity::handleOnClimbable(World &world, Vec3 delta) {
 Vec3 LivingEntity::getFluidFallingAdjustedMovement(double baseGravity,
                                                    bool isFalling,
                                                    Vec3 movement) const {
-  if (baseGravity != 0.0 && !isSprinting()) {
-    double yd = movement.y;
-    if (isFalling && std::abs(movement.y - 0.005) >= 0.003 &&
-        std::abs(movement.y - baseGravity / 16.0) < 0.003) {
-      yd = -0.003;
-    } else {
-      yd = movement.y - baseGravity / 16.0;
-    }
-    return {movement.x, yd, movement.z};
-  }
-  return movement;
+  return sim::living::sink(movement, baseGravity, isFalling, isSprinting());
 }
 
 float LivingEntity::getJumpPower(World &world, float multiplier) const {
   // Matches LivingEntity.getJumpPower (LivingEntity.java:2335-2341):
   // block jump factor scales base JumpStrength BEFORE adding Jump Boost.
-  const float base =
-      static_cast<float>(attributes_.getValue(AttributeId::JumpStrength)) *
-      multiplier * getBlockJumpFactor(world);
-  float boost = 0.0f;
-  if (const auto *jb = getEffect(MobEffectId::JumpBoost))
-    boost = 0.1f * static_cast<float>(jb->amplifier + 1);
-  return base + boost;
+  const float strength =
+      static_cast<float>(attributes_.getValue(AttributeId::JumpStrength));
+  const float factor = getBlockJumpFactor(world);
+  const auto *boost = getEffect(MobEffectId::JumpBoost);
+  return sim::living::jumpPower(
+      strength, multiplier, factor, boost ? 0.1f * (boost->amplifier + 1) : 0.0f);
 }
 
 void LivingEntity::jumpFromGround(World &world) {
@@ -2749,12 +2724,9 @@ void LivingEntity::jumpInLiquid(bool isWater) {
 
 void LivingEntity::jumpOutOfFluid(World &world, double oldY) {
   // Matches LivingEntity.jumpOutOfFluid (LivingEntity.java:2506-2511).
-  const Vec3 m = deltaMovement;
-  if (horizontalCollision &&
-      isFree(world, m.x, m.y + static_cast<double>(0.6f) - position.y + oldY,
-             m.z)) {
-    deltaMovement = {m.x, static_cast<double>(0.3f), m.z};
-  }
+  sim::living::jumpOutOfFluid(
+      deltaMovement, horizontalCollision, position.y, oldY,
+      [&](double x, double y, double z) { return isFree(world, x, y, z); });
 }
 
 void LivingEntity::travel(World &world, Vec3 input) {
@@ -2833,13 +2805,8 @@ void LivingEntity::travelInAir(World &world, Vec3 input) {
   const Pos posBelow = getBlockPosBelowThatAffectsMyMovement(world);
   const float blockFriction =
       onGround ? world.getBlock(posBelow).block().metadata().friction : 1.0f;
-  const float friction = blockFriction * 0.91f;
-
-  const float speed =
-      onGround ? speed_ * (0.21600002f /
-                           (blockFriction * blockFriction * blockFriction))
-               : 0.02f;
-  moveRelative(speed, input);
+  const auto travel = sim::living::air(onGround, blockFriction, speed_);
+  moveRelative(travel.acceleration, input);
   deltaMovement = handleOnClimbable(world, deltaMovement);
   move(world, MoverType::Self, deltaMovement);
 
@@ -2849,13 +2816,9 @@ void LivingEntity::travelInAir(World &world, Vec3 input) {
     moved = {moved.x, 0.2, moved.z};
   }
 
-  double my = moved.y;
-  if (const auto *levitation = getEffect(MobEffectId::Levitation)) {
-    my += (0.05 * static_cast<double>(levitation->amplifier + 1) - my) * 0.2;
-  } else {
-    my -= getEffectiveGravity();
-  }
-  deltaMovement = {moved.x * friction, my * 0.98f, moved.z * friction};
+  const auto *levitation = getEffect(MobEffectId::Levitation);
+  deltaMovement = travel.finish(moved, levitation ? 0.0 : getEffectiveGravity(),
+                                levitation ? levitation->amplifier + 1 : 0);
 }
 
 void LivingEntity::travelInFluid(World &world, Vec3 input) {
@@ -2870,26 +2833,16 @@ void LivingEntity::travelInFluid(World &world, Vec3 input) {
 
 void LivingEntity::travelInWater(World &world, Vec3 input, double baseGravity,
                                  bool isFalling, double oldY) {
-  float slowDown = isSprinting() ? 0.9f : getWaterSlowDown();
-  float waterSpeed = 0.02f;
-  float waterEfficiency =
-      static_cast<float>(attributes_.getValue(AttributeId::WaterMovementEfficiency));
-  if (!onGround)
-    waterEfficiency *= 0.5f;
-  if (waterEfficiency > 0.0f) {
-    slowDown += (0.54600006f - slowDown) * waterEfficiency;
-    waterSpeed += (speed_ - waterSpeed) * waterEfficiency;
-  }
-  if (hasEffect(MobEffectId::DolphinsGrace))
-    slowDown = 0.96f;
-
-  moveRelative(waterSpeed, input);
+  const auto travel = sim::living::water(
+      onGround, speed_,
+      static_cast<float>(attributes_.getValue(AttributeId::WaterMovementEfficiency)),
+      isSprinting(), getWaterSlowDown(), hasEffect(MobEffectId::DolphinsGrace));
+  moveRelative(travel.acceleration, input);
   move(world, MoverType::Self, deltaMovement);
   Vec3 moved = deltaMovement;
   if (horizontalCollision && onClimbable(world))
     moved = {moved.x, 0.2, moved.z};
-  moved = {moved.x * slowDown, moved.y * 0.8f, moved.z * slowDown};
-  deltaMovement = getFluidFallingAdjustedMovement(baseGravity, isFalling, moved);
+  deltaMovement = travel.finish(moved, baseGravity, isFalling, isSprinting());
   jumpOutOfFluid(world, oldY);
 }
 
@@ -2897,16 +2850,9 @@ void LivingEntity::travelInLava(World &world, Vec3 input, double baseGravity,
                                 bool isFalling, double oldY) {
   moveRelative(0.02f, input);
   move(world, MoverType::Self, deltaMovement);
-  if (fluidHeight(true) <= getFluidJumpThreshold()) {
-    const Vec3 scaled{deltaMovement.x * 0.5, deltaMovement.y * 0.8f,
-                      deltaMovement.z * 0.5};
-    deltaMovement =
-        getFluidFallingAdjustedMovement(baseGravity, isFalling, scaled);
-  } else {
-    deltaMovement = deltaMovement * 0.5;
-  }
-  if (baseGravity != 0.0)
-    deltaMovement.y -= baseGravity / 4.0;
+  deltaMovement = sim::living::finishLava(
+      deltaMovement, baseGravity, isFalling, isSprinting(),
+      fluidHeight(true) <= getFluidJumpThreshold());
   jumpOutOfFluid(world, oldY);
 }
 

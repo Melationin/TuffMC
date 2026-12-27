@@ -100,3 +100,11 @@ WSL GCC 13.3、Release `-O3 -DNDEBUG`、jemalloc。全量 CTest 197/197，通过
 ### A–D 的 6 项 P2 与实体浮点审查
 
 [修复清单、双端单步结果与后续浮点建议](mob-ai-p2.md) 列出最近目标排序、避让、激怒、细雪、恶魂和袭击计时的验证范围。同一文档记录 F01–F11 的修复、实测和 F03 初始条件更正。
+
+### 无 AI 宿主的实体物理
+
+[生物移动内核](../include/tuff/simulation/living_motion.hpp)只接收速度、属性与环境数值，不持有世界、寻路器或 Brain。宿主在移动前读取着地状态、支撑方块摩擦力或流体深度，调用原有碰撞移动，再将碰撞后的速度交给对应的空气、水或岩浆分支。没有控制输入的生物也会受到重力和流体推动。完整世界仍负责控制输入、攀爬、效果、骑乘及特殊生物的覆写。
+
+[掉落物内核](../include/tuff/simulation/simple_entity_kernels.hpp)从宿主的 `fluidDepths()` 获取水和岩浆深度。两种深度分别与提升到 double 的 `0.1f` 做严格大于比较，水优先。网格宿主复用本刻移动前施加水流推动的那次采样，移动后按原时序重新检查流体。
+
+[实体精度回归](../tests/entity_precision_tests.cpp)覆盖猪在石头、冰、水和岩浆上的无输入移动，以及猪、铁傀儡与骡子的跨步和低顶阻挡。[简单实体回归](../tests/standalone_simple_entities_test.cpp)覆盖浮力阈值、两种流体优先级和 NoGravity。投影宿主及其导入测试由 TuffViewer 维护。
