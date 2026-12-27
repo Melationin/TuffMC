@@ -9,6 +9,8 @@
 - [服务端使用手册](server_guide.md) · [开发与自动化参数](server_dev_cli.md)
 
 ## 架构与边界
+- [动态插件设计草案](dynamic-plugins.md) — 加载器 Mod、生命周期与 Paper 兼容评估
+- [插件与 Mod 开发计划](plugins-and-mods-plan.md) — 设计草案，含运行时插件与编译期 Mod 的边界、示例和验收条件
 - [架构总览](architecture.md) — TuffMC C++20 分层防火墙、零虚表对象模型、统一 Codec、`World::tick` 流水线、事件与后台服务
 - [轻量世界与共享 Tick 逻辑](simulation.md) — 独立构建、随机刻示例与可替换范围
 - [兼容性边界与验收基线](compatibility.md) — 26.1 刻顺序、更新语义、验证分级与当前能力边界
