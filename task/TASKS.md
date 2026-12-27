@@ -1849,3 +1849,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 本地提交 `d35b5aa`。原版 LivingEntity.java:3368、ItemEntity.java:119,330、ServerGamePacketListenerImpl.java:1280,1996。Session、session_world_interaction、session_gameplay_and_peers 及五个菜单实现统一走玩家抛出，保留普通掉落延时。新增 batch1_gameplay_fixes、station_menus_stage1 回归和 [掉落物对照](../docs/item-entity-parity.md)。
 - WSL2 GCC Release 纯版 CTest 201/201，苹果和钻石保护双 Mod 202/202。临时世界协议 775 Q 键实测，旧纯版 1766057c4e52 初始 10 GT，修复纯版 3c4f5b2e125f 与 26.1 原版服务端 98ab064389a8 初始 40 GT，Age=39 时 1 GT，再贴近推进一刻背包恢复 4 个。未替换现有测试服。
 - 未跑 Windows、所有菜单的 Java 差分或固定随机轨迹回放。其他差异仅记录，未改掉落物物理、合堆、漏斗或投射物。
+
+## 掉落物传送、拾取与进度对齐
+
+- 提交 `5f36455`。修改 world/entity（ItemEntity、LivingEntity、ServerPlayer、Mob 与各生物拾取入口）、world/level（传送与进度）、network（会话、统计、运行服）和 commands（传送、在线进度与选择器）。Java 26.1 依据包括 ItemEntity.java:56–76,330–367、Inventory.java:224–290、Player.java:458–461、Entity.java:1933–1939、FishingHook.java:269、LivingEntity.java:3242–3247、ServerPlayer.java:1489,1989,2085。详见 [掉落物对照](../docs/item-entity-parity.md)。
+- WSL2 GCC Release、jemalloc、合堆索引开启、苹果与钻石保护 Mod，完整构建及 CTest 202/202。新增 portal、entity_stage2、batch1_gameplay_fixes、entity_data_scoreboard_commands 回归。用 26.1 原版与 TUFF 独立测试服核对冻结传送合堆、满包部分装入、创造消耗余量、悦灵投掷者、在线进度命令与 Q 键统计。两端各 7 项命令断言通过。日志在 WSL ~/tmp/tuff-mx-pilot-60b2ada/last-{java,tuff}.log 和 parity-ctest.log。
+- 未替换运行中服务器。跨维度、鱼钩与箭、船上拾取、槽顺序及猪灵捡金等仅做 C++ 回归。未测自然寻路、Windows、无索引版本和性能，未扩展右键直接交易进度或全部数据包谓词。
