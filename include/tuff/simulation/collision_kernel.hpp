@@ -18,6 +18,29 @@ namespace tuff {
 
 inline constexpr double kCollisionEps = 1.0e-7;
 
+// Shapes.joinIsNotEmpty(AND): IndirectMerger folds planes when the lower
+// coordinate is >= upper - 1e-7. Keep this local to shape intersections:
+// entity queries (including hopper inventory searches) use strict AABBs.
+inline bool voxelPartIntersects(const Aabb &a, const Aabb &b,
+                                double eps = kCollisionEps) noexcept {
+  // Compare opposing faces directly. The query's upper planes are invariant
+  // over the shape loop, and separated parts can short-circuit on one axis.
+  return a.minX < b.maxX - eps && b.minX < a.maxX - eps &&
+         a.minY < b.maxY - eps && b.minY < a.maxY - eps &&
+         a.minZ < b.maxZ - eps && b.minZ < a.maxZ - eps;
+}
+
+// BlockCollisions.computeNext uses a strict AABB test for Shapes.block().
+// Static full cubes already bypass the part loop. Contextual shapes can
+// also resolve to a full cube (e.g. powder snow).
+inline double blockShapeEpsilon(BlockCollisionKind kind, const VoxelShape &shape,
+                                double shrinkEps = 0.0) noexcept {
+  if (kind == BlockCollisionKind::Dynamic && shape.size() == 1 &&
+      shape.front() == ShapeBox{0, 0, 0, 16, 16, 16})
+    return shrinkEps;
+  return std::max(shrinkEps, kCollisionEps);
+}
+
 inline int collisionFloorToInt(double v) noexcept {
   return static_cast<int>(std::floor(v));
 }
@@ -239,6 +262,7 @@ bool visitBlockCollisionBoxes(const Reader &reader, const Aabb &box,
             reader.collisionShapeAt(cellPos, stateId, scratch);
         if (shape.empty())
           continue;
+        const double eps = blockShapeEpsilon(kind, shape, shrinkEps);
         for (const auto &b : shape) {
           const double bx0 = b.x0 / 16.0 + x;
           const double by0 = b.y0 / 16.0 + y;
@@ -246,9 +270,7 @@ bool visitBlockCollisionBoxes(const Reader &reader, const Aabb &box,
           const double bx1 = b.x1 / 16.0 + x;
           const double by1 = b.y1 / 16.0 + y;
           const double bz1 = b.z1 / 16.0 + z;
-          if (bx1 > box.minX + shrinkEps && bx0 < box.maxX - shrinkEps &&
-              by1 > box.minY + shrinkEps && by0 < box.maxY - shrinkEps &&
-              bz1 > box.minZ + shrinkEps && bz0 < box.maxZ - shrinkEps) {
+          if (voxelPartIntersects(box, {bx0, by0, bz0, bx1, by1, bz1}, eps)) {
             if (!visit(cellPos, bx0, by0, bz0, bx1, by1, bz1))
               return true;
           }

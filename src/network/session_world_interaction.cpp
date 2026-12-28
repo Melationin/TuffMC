@@ -5,6 +5,7 @@
 #include "tuff/world/entity/vehicles.hpp"
 #include "network/session_internal.hpp"
 #include "tuff/network/session_progression.hpp"
+#include "tuff/simulation/collision_kernel.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/entity/entity_base.hpp"
@@ -1283,14 +1284,14 @@ void Session::useItemOn(Reader &in) {
                             placeTarget.x + box.x1 / 16,
                             placeTarget.y + box.y1 / 16,
                             placeTarget.z + box.z1 / 16};
-          if (!selfSpectator && placed.intersects(player))
+          if (!selfSpectator && voxelPartIntersects(placed, player))
             valid = false;
           // CollisionGetter.isUnobstructed / EntityGetter.isUnobstructed (EntityGetter.java:33-48)
           for (Entity *entity : world_->entitiesIn(placed))
             if (entity && !entity->isRemoved() &&
                 (entity->blocksBuilding || entity->isPlayer()) &&
                 !entity->isSpectator() &&
-                placed.intersects(entity->boundingBox()))
+                voxelPartIntersects(placed, entity->boundingBox()))
               valid = false;
           for (Session *peer : peers) {
             if (!peer || peer == this || &peer->world() != world_ ||
@@ -1300,7 +1301,7 @@ void Session::useItemOn(Reader &in) {
             const Vec3 ppos = peer->playerPosition();
             const Aabb peerBox{ppos.x - 0.3, ppos.y, ppos.z - 0.3,
                                ppos.x + 0.3, ppos.y + 1.8, ppos.z + 0.3};
-            if (placed.intersects(peerBox))
+            if (voxelPartIntersects(placed, peerBox))
               valid = false;
           }
         }

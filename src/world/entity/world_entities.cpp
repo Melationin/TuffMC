@@ -965,6 +965,7 @@ bool World::visitBlockCollisions(const Aabb &box, double shrinkEps,
           collisionShape(const_cast<World &>(*this), {x, y, z}, state, getCtx());
       if (shape.empty())
         return true;
+      const double eps = blockShapeEpsilon(kind, shape, shrinkEps);
       for (const auto &b : shape) {
         const double bx0 = b.x0 / 16.0 + x;
         const double by0 = b.y0 / 16.0 + y;
@@ -972,9 +973,7 @@ bool World::visitBlockCollisions(const Aabb &box, double shrinkEps,
         const double bx1 = b.x1 / 16.0 + x;
         const double by1 = b.y1 / 16.0 + y;
         const double bz1 = b.z1 / 16.0 + z;
-        if (bx1 > box.minX + shrinkEps && bx0 < box.maxX - shrinkEps &&
-            by1 > box.minY + shrinkEps && by0 < box.maxY - shrinkEps &&
-            bz1 > box.minZ + shrinkEps && bz0 < box.maxZ - shrinkEps) {
+        if (voxelPartIntersects(box, {bx0, by0, bz0, bx1, by1, bz1}, eps)) {
           if (!onHit(bx0, by0, bz0, bx1, by1, bz1))
             return false;
         }
@@ -996,6 +995,7 @@ bool World::visitBlockCollisions(const Aabb &box, double shrinkEps,
                  : collisionShape(state);
     if (shape.empty())
       return true;
+    const double eps = blockShapeEpsilon(kind, shape, shrinkEps);
     for (const auto &b : shape) {
       const double bx0 = b.x0 / 16.0 + x;
       const double by0 = b.y0 / 16.0 + y;
@@ -1003,9 +1003,7 @@ bool World::visitBlockCollisions(const Aabb &box, double shrinkEps,
       const double bx1 = b.x1 / 16.0 + x;
       const double by1 = b.y1 / 16.0 + y;
       const double bz1 = b.z1 / 16.0 + z;
-      if (bx1 > box.minX + shrinkEps && bx0 < box.maxX - shrinkEps &&
-          by1 > box.minY + shrinkEps && by0 < box.maxY - shrinkEps &&
-          bz1 > box.minZ + shrinkEps && bz0 < box.maxZ - shrinkEps) {
+      if (voxelPartIntersects(box, {bx0, by0, bz0, bx1, by1, bz1}, eps)) {
         if (!onHit(bx0, by0, bz0, bx1, by1, bz1))
           return false;
       }
@@ -1170,7 +1168,14 @@ double World::collideBlocksOnAxis(int axis, const Aabb &box, double distance,
   int aEnd = computeAEnd(distance);
   const bool haveMovingPistons = hasMovingPistons();
 
-  auto collideSinglePart = [&](const ShapeBox &part) noexcept {
+  // Long sweeps walk one axis at a time. Test the original swept end, not
+  // the progressively clipped distance, just like collectCollisionBoxes.
+  const double endPlane = (positive ? aabbMax(box, axis) : aabbMin(box, axis)) +
+                          distance;
+  auto collideSinglePart = [&](const ShapeBox &part, double eps) noexcept {
+    if (positive ? boxMin(part, axis) >= endPlane - eps
+                 : endPlane >= boxMax(part, axis) - eps)
+      return;
     if (!overlapsOtherAxes(box, part, axis))
       return;
     if (positive) {
@@ -1202,7 +1207,7 @@ double World::collideBlocksOnAxis(int axis, const Aabb &box, double distance,
       const double dx0 = static_cast<double>(x);
       const double dy0 = static_cast<double>(y);
       const double dz0 = static_cast<double>(z);
-      collideSinglePart({dx0, dy0, dz0, dx0 + 1.0, dy0 + 1.0, dz0 + 1.0});
+      collideSinglePart({dx0, dy0, dz0, dx0 + 1.0, dy0 + 1.0, dz0 + 1.0}, 0.0);
       return;
     }
     if (kind == BlockCollisionKind::Empty && !haveMovingPistons)
@@ -1214,10 +1219,11 @@ double World::collideBlocksOnAxis(int axis, const Aabb &box, double distance,
         return;
       const VoxelShape shape =
           collisionShape(const_cast<World &>(*this), {x, y, z}, state, getCtx());
+      const double eps = blockShapeEpsilon(kind, shape);
       for (const auto &b : shape) {
         collideSinglePart({b.x0 / 16.0 + x, b.y0 / 16.0 + y, b.z0 / 16.0 + z,
                            b.x1 / 16.0 + x, b.y1 / 16.0 + y,
-                           b.z1 / 16.0 + z});
+                           b.z1 / 16.0 + z}, eps);
       }
       return;
     }
@@ -1234,9 +1240,10 @@ double World::collideBlocksOnAxis(int axis, const Aabb &box, double distance,
                                              {x, y, z}, state),
                     moving)
                  : collisionShape(state);
+    const double eps = blockShapeEpsilon(kind, shape);
     for (const auto &b : shape) {
       collideSinglePart({b.x0 / 16.0 + x, b.y0 / 16.0 + y, b.z0 / 16.0 + z,
-                         b.x1 / 16.0 + x, b.y1 / 16.0 + y, b.z1 / 16.0 + z});
+                         b.x1 / 16.0 + x, b.y1 / 16.0 + y, b.z1 / 16.0 + z}, eps);
     }
   };
 

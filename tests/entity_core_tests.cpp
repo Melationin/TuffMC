@@ -1224,6 +1224,20 @@ void testHasBlockCollisionParity() {
   assertParity({8.2, 65.1, 2.2, 8.8, 65.4, 2.8}, true);
   assertParity({8.2, 65.5, 2.2, 8.8, 66.0, 2.8}, false);
 
+  // A non-full shape with sub-epsilon penetration is not a sweep candidate.
+  // Check both directions of the long-distance fallback and the shared sweep.
+  for (const double extra : {2e-8, 2e-7}) {
+    const double d = 0.25 + extra;
+    const Aabb west{3.2, 64.1, 2.1, 3.75, 64.4, 2.9};
+    const Aabb east{5.25, 64.1, 2.1, 5.8, 64.4, 2.9};
+    assertParity(west.expandTowards({d, 0, 0}), extra > 1e-7);
+    assertParity(east.expandTowards({-d, 0, 0}), extra > 1e-7);
+    const double expected = extra > 1e-7 ? 0.25 : d;
+    assert(world.collideBlocksOnAxis(0, west, d) == expected);
+    assert(world.collideBlocksOnAxis(0, east, -d) == -expected);
+    assertParity({1.1, 64.1, 2.1, 2.0 + extra, 64.4, 2.9}, true);
+  }
+
   // Moving piston: active shell expands +-1 on all axes.
   world.rawSetBlock({10, 64, 2},
                     defaultState("moving_piston").with("facing", "east"));
