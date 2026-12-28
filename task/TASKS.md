@@ -1855,3 +1855,11 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 提交 `5f36455`。修改 world/entity（ItemEntity、LivingEntity、ServerPlayer、Mob 与各生物拾取入口）、world/level（传送与进度）、network（会话、统计、运行服）和 commands（传送、在线进度与选择器）。Java 26.1 依据包括 ItemEntity.java:56–76,330–367、Inventory.java:224–290、Player.java:458–461、Entity.java:1933–1939、FishingHook.java:269、LivingEntity.java:3242–3247、ServerPlayer.java:1489,1989,2085。详见 [掉落物对照](../docs/item-entity-parity.md)。
 - WSL2 GCC Release、jemalloc、合堆索引开启、苹果与钻石保护 Mod，完整构建及 CTest 202/202。新增 portal、entity_stage2、batch1_gameplay_fixes、entity_data_scoreboard_commands 回归。用 26.1 原版与 TUFF 独立测试服核对冻结传送合堆、满包部分装入、创造消耗余量、悦灵投掷者、在线进度命令与 Q 键统计。两端各 7 项命令断言通过。日志在 WSL ~/tmp/tuff-mx-pilot-60b2ada/last-{java,tuff}.log 和 parity-ctest.log。
 - 未替换运行中服务器。跨维度、鱼钩与箭、船上拾取、槽顺序及猪灵捡金等仅做 C++ 回归。未测自然寻路、Windows、无索引版本和性能，未扩展右键直接交易进度或全部数据包谓词。
+
+## 活塞回缩后矿车旁放置与双漏斗吸取
+
+- 本地提交 `380929b`，基线 `cb85d5e`。Java 26.1 依据为 PistonMovingBlockEntity.java 121–198、258–269，Entity.java 1149–1179，BlockCollisions.java 95–105，Shapes.java 156–185，IndirectMerger.java 36–52，EntityGetter.java 33–48，BlockItem.java 132–135，HopperBlockEntity.java 218–241、369–400。
+- include/tuff/simulation/collision_kernel.hpp、src/world/entity/world_entities.cpp 和 src/network/session_world_interaction.cpp 对放置与非完整形状的扫掠候选比较相对面，按 1e-7 合并边界。完整方块移动仍走严格相交。保留区段过滤、一次收集多轴复用、长距离按轴遍历及实体搜索。没有改矿车尺寸、活塞修正位移、漏斗监听和吸取。
+- tests/batch6_session_sync_test.cpp、tests/entity_core_tests.cpp、tests/standalone_collision_test.cpp 覆盖按钮回缩、放置、越界、双漏斗与蜂箱对照、正负轴和轻量宿主。WSL2 GCC Release、jemalloc、苹果和钻石保护两个 Mod 构建，7 处 Mixin 校验通过，完整 CTest 202/202。修复前放置回归可重现失败。
+- 独立协议 775 客户端对照原版和修复版，矿车旁放置通过，真实越界约 0.001 格时拒绝。预置灵魂沙与蜂箱分别停在 X=6.510000009536743 和 6.509999990463257。16 件石头分别分为 8+8、16+0。旧 TUFF 两组均 16+0。固定矿车位置交叉验证了两端的蜂箱和灵魂沙。日志在 WSL ~/tmp/tuff-mx-pilot-60b2ada/cart-fix-{cart,hopper,bee}.log、hopper-{item,bee}-java.log、hopper-{soul_sand,beehive}-trace2.log、cart-ctest.log。
+- sweep_bench.cpp 直接调用 World::collectCollisionBoxes，绑 CPU 4，18 对交替，每材质每轮 1568×900 次，旧/新单次耗时中位数（ns）石头 35.52/35.86、灵魂沙 60.00/59.94、漏斗 119.98/122.22，逐对比值中位数变化 +0.5%、−0.6%、+3.6%。各组候选总数相同。原始数据见同目录 cart-bench-final.tsv。未测整服 MSPT、Windows、全部动态或复合形状，未替换在用服务器或修改其存档。
