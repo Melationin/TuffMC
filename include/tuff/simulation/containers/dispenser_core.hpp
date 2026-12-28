@@ -3,6 +3,9 @@
 // triggering, item ejection, fluid bucket handling, and core dispense
 // behaviors (zero World / Entity / BlockEntity / tuff_core dependencies):
 // shared identically by `World` and `FixedGridWorld`.
+#ifdef TUFF_CARPET
+#include "mods/carpet/redstone.hpp"
+#endif
 #include "tuff/core/geometry.hpp"
 #include "tuff/core/pos.hpp"
 #include "tuff/generated/tags.hpp"
@@ -830,7 +833,11 @@ inline void dispenserNeighborChangedT(W &world, Pos pos,
                                       const BlockState &state, const BlockRef &,
                                       bool) {
   const bool powered = world.hasNeighborSignal(pos) ||
+#ifdef TUFF_CARPET
+                       carpet::hasQuasiSignal(world, pos);
+#else
                        world.hasNeighborSignal(pos.relative(Direction::Up));
+#endif
   const bool triggered = state.getView("triggered", "false") == "true";
   if (powered && !triggered) {
     world.scheduleTick(pos, state.block(), 4);

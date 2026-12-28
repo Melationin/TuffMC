@@ -1,0 +1,216 @@
+#pragma once
+#include "fake_player.hpp"
+#include "common.hpp"
+#include "rules.hpp"
+#include <numbers>
+#include <type_traits>
+namespace tuff::carpet {
+
+inline std::string folded(std::string name) {
+  for (char &ch : name)
+    if (ch >= 'A' && ch <= 'Z')
+      ch += 'a' - 'A';
+  return name;
+}
+
+inline ServerPlayer *findPlayer(const Context &ctx, const Source &src,
+                                const std::string &name) {
+  auto key = folded(name);
+  ServerPlayer *found = nullptr;
+  forLevels(ctx, src, [&](World &world) {
+    for (auto *entity : world.players()) {
+      auto *player = dynamic_cast<ServerPlayer *>(entity);
+      if (player && !player->isRemoved() && folded(player->username) == key)
+        found = player;
+    }
+  });
+  return found;
+}
+
+inline int spawn(const Context &ctx, Source &src, const Args &args) {
+  const auto &name = args.getString("name");
+  if (name.empty() || name.size() > 16 ||
+      name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string::npos)
+    return fail(src, "Invalid player name");
+  if (findPlayer(ctx, src, name))
+    return fail(src, "Player already online");
+  World *level = src.world ? src.world : ctx.world;
+  if (args.has("dimension")) {
+    auto *dim = ctx.worlds ? ctx.worlds->find(args.getString("dimension")) : nullptr;
+    level = dim ? dim->world.get() : nullptr;
+  }
+  if (!level)
+    return fail(src, "World unavailable");
+  auto pos = args.has("position") ? args.getCoords("position").resolve(src) : src.position;
+  if (!pos.isFinite() || !level->worldBorder().isWithinBounds(pos) || std::abs(pos.x) >= 30000000 || std::abs(pos.z) >= 30000000 ||
+      pos.y < level->minY() || pos.y >= level->maxY())
+    return fail(src, "Spawn outside world bounds");
+  auto *manager = ctx.chunkManagerForWorld ? ctx.chunkManagerForWorld(level) : nullptr;
+  if (!manager && !level->isLoaded({int(std::floor(pos.x)), int(std::floor(pos.y)), int(std::floor(pos.z))}))
+    return fail(src, "Spawn chunk not loaded");
+  auto player = std::make_shared<FakePlayer>(*level, pos, name, manager);
+  auto *sender = dynamic_cast<ServerPlayer *>(src.entity);
+  player->creative = sender ? sender->creative : src.permissionLevel >= 2;
+  if (args.has("mode"))
+    player->creative = args.getString("mode") == "creative";
+  // The base constructor starts in creative. Actions run before the first
+  // ServerPlayer::tick, so survival must lose both reach bonuses immediately.
+  if (!player->creative) {
+    player->attributes().ensure(AttributeId::BlockInteractionRange)
+        .removeModifier("minecraft:creative_mode_block_range");
+    player->attributes().ensure(AttributeId::EntityInteractionRange)
+        .removeModifier("minecraft:creative_mode_entity_range");
+  }
+  player->flying = player->creative && sender && sender->flying;
+  auto [yaw, pitch] = args.has("direction") ? args.getRotation("direction").resolve(src)
+                                            : std::pair{src.yaw, src.pitch};
+  if (!player->face(yaw, pitch))
+    return fail(src, "Invalid rotation");
+  if (!level->addEntity(player))
+    return fail(src, "Could not add player");
+  src.success("Spawned " + name);
+  return 1;
+}
+
+template <class Fn> auto control(Fn fn) {
+  return [fn](const Context &ctx, Source &src, const Args &args) {
+    auto *player = dynamic_cast<FakePlayer *>(findPlayer(ctx, src, args.getString("name")));
+    if (!player || !player->isAlive())
+      return fail(src, "Target must be an active Carpet fake player");
+    if constexpr (std::is_same_v<decltype(fn(*player, args, src)), bool>) {
+      if (!fn(*player, args, src))
+        return fail(src, "Action unavailable for this player or target");
+    } else {
+      fn(*player, args, src);
+    }
+    return 1;
+  };
+}
+
+inline void installPlayer(Dispatcher &dispatcher) {
+  auto target = argument("name", Kind::StringWord);
+  auto create = literal("spawn");
+  create.executes(spawn);
+  auto mode = [] {
+    return argument("mode", Kind::StringWord).suggests({"creative", "survival"})
+        .executes([](const Context &ctx, Source &src, const Args &args) {
+          auto &value = args.getString("mode");
+          if (value != "survival" && value != "creative")
+            return fail(src, "Expected survival or creative");
+          return spawn(ctx, src, args);
+        });
+  };
+  create.then(literal("in").requiresPermission(2).then(mode()));
+  create.then(literal("at").then(argument("position", Kind::Vec3).executes(spawn)
+      .then(literal("facing").then(argument("direction", Kind::Rotation).executes(spawn)
+          .then(literal("in").then(argument("dimension", Kind::Dimension).executes(spawn)
+              .then(literal("in").requiresPermission(2).then(mode()))))))));
+  target.then(std::move(create));
+  target.then(literal("kill").executes(control([](FakePlayer &p, const Args &, const Source &) { p.discard(); })));
+  target.then(literal("stop").executes(control([](FakePlayer &p, const Args &, const Source &) { p.stop(); })));
+  auto mount = [](bool any) {
+    return control([any](FakePlayer &p, const Args &, const Source &) {
+      return p.mountNearby(any);
+    });
+  };
+  target.then(literal("mount").executes(mount(false))
+                  .then(literal("anything").executes(mount(true))));
+  target.then(literal("dismount").executes(control(
+      [](FakePlayer &p, const Args &, const Source &) { p.stopRiding(); })));
+  auto turn = literal("turn");
+  for (std::string dir : {"left", "right", "back"})
+    turn.then(literal(dir).executes(control([dir](FakePlayer &p, const Args &, const Source &) {
+      p.face(p.yaw + (dir == "left" ? -90 : dir == "right" ? 90 : 180), p.pitch);
+    })));
+  turn.then(argument("rotation", Kind::Rotation).executes(control(
+      [](FakePlayer &p, const Args &a, const Source &src) {
+        const auto [yaw, pitch] = a.getRotation("rotation").resolve(src);
+        return p.face(p.yaw + yaw, p.pitch + pitch);
+      })));
+  target.then(std::move(turn));
+  auto look = literal("look");
+  look.then(literal("at").then(argument("position", Kind::Vec3).executes(control(
+      [](FakePlayer &p, const Args &a, const Source &src) {
+        const auto d = a.getCoords("position").resolve(src) - p.eyePosition();
+        if (!d.isFinite() || d.lengthSqr() == 0)
+          return false;
+        constexpr double degrees = 180.0 / std::numbers::pi;
+        p.face(std::atan2(-d.x, d.z) * degrees,
+               -std::atan2(d.y, std::hypot(d.x, d.z)) * degrees);
+        return true;
+      }))));
+  look.then(argument("rotation", Kind::Rotation).executes(control([](FakePlayer &p, const Args &a, const Source &src) {
+    auto [yaw, pitch] = a.getRotation("rotation").resolve(src);
+    return p.face(yaw, pitch);
+  })));
+  for (std::string dir : {"north", "south", "east", "west", "up", "down"})
+    look.then(literal(dir).executes(control([dir](FakePlayer &p, const Args &, const Source &) {
+      if (dir == "up" || dir == "down")
+        p.face(p.yaw, dir == "up" ? -90 : 90);
+      else
+        p.face(dir == "north" ? 180 : dir == "east" ? -90 : dir == "west" ? 90 : 0, 0);
+    })));
+  target.then(std::move(look));
+  auto move = literal("move");
+  move.executes(control([](FakePlayer &p, const Args &, const Source &) { p.stopMovement(); }));
+  for (std::string dir : {"forward", "backward", "left", "right"})
+    move.then(literal(dir).executes(control([dir](FakePlayer &p, const Args &, const Source &) {
+      if (dir == "left" || dir == "right")
+        p.strafe = dir == "left" ? 1 : -1;
+      else
+        p.forward = dir == "forward" ? 1 : -1;
+    })));
+  target.then(std::move(move));
+  for (std::string action : {"sneak", "unsneak", "sprint", "unsprint"})
+    target.then(literal(action).executes(control([action](FakePlayer &p, const Args &, const Source &) {
+      if (action == "sprint")
+        p.setShiftKeyDown(false);
+      if (action == "sneak")
+        p.setSprinting(false);
+      if (action.ends_with("sneak"))
+        p.setShiftKeyDown(action == "sneak");
+      else
+        p.setSprinting(action == "sprint");
+    })));
+  target.then(literal("hotbar").then(argument("slot", Kind::Integer).bounds(1, 9)
+      .executes(control([](FakePlayer &p, const Args &a, const Source &) { p.selectHotbar(a.getInt("slot") - 1); }))));
+  auto schedule = [&](std::string name, Action FakePlayer::*field) {
+    auto start = [field](bool once) {
+      return control([field, once](FakePlayer &p, const Args &a, const Source &) {
+        int period = a.has("ticks") ? a.getInt("ticks") : 1;
+        if (field == &FakePlayer::useAction)
+          p.releaseHeld();
+        p.*field = {period, period, once, !once && !a.has("ticks")};
+      });
+    };
+    auto node = literal(name);
+    node.executes(start(true))
+        .then(literal("once").executes(start(true)))
+        .then(literal("continuous").executes(start(false)))
+        .then(literal("interval").then(argument("ticks", Kind::Integer)
+            .bounds(1, 2147483647).executes(start(false))));
+    if (name == "drop" || name == "dropStack") {
+      auto drop = [stack = name == "dropStack"](int slot) {
+        return control([stack, slot](FakePlayer &p, const Args &a, const Source &) {
+          return p.dropSlot(a.has("slot") ? a.getInt("slot") : slot, stack);
+        });
+      };
+      node.then(literal("mainhand").executes(drop(-1)))
+          .then(literal("offhand").executes(drop(40)))
+          .then(literal("all").executes(drop(-2)))
+          .then(argument("slot", Kind::Integer).bounds(0, 40).executes(drop(0)));
+    }
+    target.then(std::move(node));
+  };
+  schedule("jump", &FakePlayer::jumpAction);
+  schedule("attack", &FakePlayer::attackAction);
+  schedule("use", &FakePlayer::useAction);
+  schedule("drop", &FakePlayer::dropAction);
+  schedule("dropStack", &FakePlayer::dropStackAction);
+  schedule("swapHands", &FakePlayer::swapAction);
+  dispatcher.registerCommand(literal("player")
+      .require([](const Source &src) { return tuff::carpet::enabled(commandPlayer, src); })
+      .then(std::move(target)));
+}
+
+} // namespace tuff::carpet

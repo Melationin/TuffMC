@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/gameplay.hpp"
+#endif
 #include "tuff/world/entity/mob/wither.hpp"
 #include "tuff/world/entity/ai/control/smooth_swimming_move_control.hpp"
 #include "tuff/world/entity/ai/goal/common_goals.hpp"
@@ -456,7 +459,12 @@ void WitherBoss::performRangedAttack(World &world, LivingEntity &target,
 
 void WitherBoss::performRangedAttack(World &world, int head,
                                      const LivingEntity &target) {
+#ifdef TUFF_CARPET
+  const bool dangerous = head == 0 &&
+      (world.random.nextFloat() / (carpet::moreBlueSkulls ? 100.0f : 1.0f) < 0.001f);
+#else
   const bool dangerous = (head == 0) && (world.random.nextFloat() < 0.001f);
+#endif
   performRangedAttack(world, head, target.position.x,
                       target.position.y + target.eyeHeight() * 0.5,
                       target.position.z, dangerous);

@@ -1,5 +1,8 @@
 #include "tuff/world/entity/mob/overworld_monsters.hpp"
 #include "tuff/world/block/block_drops.hpp"
+#ifdef TUFF_CARPET
+#include "mods/carpet/gameplay.hpp"
+#endif
 
 #include "world/level/internal.hpp"
 #include "tuff/world/block/block_transform.hpp"
@@ -172,6 +175,10 @@ void infestedSpawnAfterBreak(World &world, Pos pos, const BlockState &,
   auto silverfish = std::make_shared<Silverfish>();
   silverfish->setPos(pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5);
   world.addEntity(std::move(silverfish));
+#ifdef TUFF_CARPET
+  if (carpet::silverFishDropGravel)
+    world.spawnItem(pos, "minecraft:gravel");
+#endif
 }
 
 // 对应 `MovingPistonBlock.getDrops`：查找活跃的 `PistonMovingBlockEntity`

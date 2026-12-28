@@ -253,13 +253,17 @@ int repairPlayerItems(World &world, ServerPlayer &player, int amount) {
 }
 } // namespace
 
+void awardOrbValue(World &world, ServerPlayer &player, int value) {
+  const int remaining = repairPlayerItems(world, player, value);
+  if (remaining > 0)
+    player.giveExperiencePoints(remaining);
+}
+
 void ExperienceOrb::playerTouch(World &world, ServerPlayer &player) {
   if (player.takeXpDelay > 0 || xpValue <= 0)
     return;
   player.takeXpDelay = 2;
-  const int remaining = repairPlayerItems(world, player, xpValue);
-  if (remaining > 0)
-    player.giveExperiencePoints(remaining);
+  awardOrbValue(world, player, xpValue);
   if (world.observers().entityTakenObserver)
     world.observers().entityTakenObserver(player.id, id, 1);
   --count;

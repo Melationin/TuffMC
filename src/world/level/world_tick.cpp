@@ -1,4 +1,7 @@
 #include "world/level/internal.hpp"
+#ifdef TUFF_CARPET
+#include "mods/carpet/monitor.hpp"
+#endif
 #include "tuff/simulation/block_entity_tick_pass.hpp"
 #include "tuff/simulation/simulation_tick.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
@@ -765,6 +768,9 @@ void World::tick(bool runsNormally) {
     return TickReadyStatus::Ready;
   };
   auto tickChunksPhase = [&] {
+#ifdef TUFF_CARPET
+    carpet::monitor::PhaseTimer timer(carpet::monitor::Chunks);
+#endif
     if (raids_) {
       if (observers_ && observers_->bossBarObserver && raids_->nextId() > 1) {
         struct RaidBarSnap {
@@ -871,6 +877,9 @@ void World::tick(bool runsNormally) {
     return !emptyPaused;
   };
   auto tickEntityPhase = [&] {
+#ifdef TUFF_CARPET
+    carpet::monitor::PhaseTimer timer(carpet::monitor::Entities);
+#endif
     if (runsNormally && dragonFight_)
       dragonFight_->tick(*this);
     // Matches 26.1 ServerLevel.tickNonPassenger / LivingEntity.baseTick:
@@ -880,6 +889,9 @@ void World::tick(bool runsNormally) {
     tickEntities();
   };
   auto tickBlockEntityPhase = [&] {
+#ifdef TUFF_CARPET
+    carpet::monitor::PhaseTimer timer(carpet::monitor::BlockEntities);
+#endif
     if (traceUpdates)
       log.push_back({"block_entities", {}, ""});
     auto &tickers = blockEntityTickers();
@@ -941,11 +953,17 @@ void World::tick(bool runsNormally) {
 
   sim::SimulationTickPhases{
       .blocks = [&](int budget) {
+#ifdef TUFF_CARPET
+        carpet::monitor::PhaseTimer timer(carpet::monitor::Blocks);
+#endif
         tickQueue_->tick(time_, budget, tickReady, [this](Pos p, const Block *b) {
           tickBlockAt(p, b);
         });
       },
       .fluids = [&](int budget) {
+#ifdef TUFF_CARPET
+        carpet::monitor::PhaseTimer timer(carpet::monitor::Fluids);
+#endif
         fluidTickQueue_->tick(time_, budget, tickReady,
                               [this](Pos p, const Fluid *f) { tickFluidAt(p, f); });
       },

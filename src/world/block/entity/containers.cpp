@@ -552,12 +552,6 @@ ContainerEntity *pickRandomContainerEntityAt(World &world, Pos pos,
       world.random.nextInt(static_cast<int>(candidates.size())))];
 }
 
-[[maybe_unused]] bool hopperEjectItems(World &world, Pos pos,
-                                       HopperBlockEntity &self) {
-  return sim::hopperEjectItemsT<World, sim::ContainerWorldTraits<World>>(
-      world, pos, self);
-}
-
 [[maybe_unused]] bool tryTakeInItemFromSlot(
     World &world, HopperBlockEntity &dest, ResolvedContainerView &srcView,
     int slot, Direction direction) {
@@ -1451,6 +1445,12 @@ void tickSingleContainerSlot(World &world, ContainerTickerSlot &slot,
       world.observers().blockEntityMutationObserver) {
     world.observers().blockEntityMutationObserver(pos);
   }
+}
+
+bool sim::ContainerWorldTraits<World>::ejectItems(World &world, Pos pos,
+                                                  HopperBlockEntity &self) {
+  return sim::hopperEjectItemsT<World, sim::ContainerWorldTraits<World>>(
+      world, pos, self);
 }
 
 void tickContainerBlockEntities(World &world) {

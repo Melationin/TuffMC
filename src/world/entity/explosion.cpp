@@ -685,6 +685,12 @@ LivingEntity *explosionBlockIndirectSource(World &world,
   return indirectExplosionSource(world, ctx.sourceEntity);
 }
 
+// Both destructive and trigger explosions keep entity effects independent
+// of the block ray pass. Even an empty pass consumes one sample per ray.
+static bool skipExplosionBlockRays(float radius) {
+  return radius <= 0.0f;
+}
+
 ExplosionResult World::explode(
     Entity *source, Vec3 center, float radius, bool fire,
     const DamageSource *damageSource,
@@ -838,7 +844,7 @@ ExplosionResult World::explode(
     }
     const Explosion2BitCache *grid2bPtr = grid2b.valid ? &grid2b : nullptr;
     const auto &steps = explosionSteps();
-    if (radius <= 0.0f) {
+    if (skipExplosionBlockRays(radius)) {
       for (std::size_t i = 0; i < steps.size(); ++i)
         (void)random.nextFloat();
     } else if (allAirInReach) {
@@ -1232,7 +1238,7 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
 
     // 1. ServerExplosion.calculateExplodedPositions (ServerExplosion.java:122-169)
     const auto &steps = explosionSteps();
-    if (radius <= 0.0f) {
+    if (skipExplosionBlockRays(radius)) {
       for (std::size_t i = 0; i < steps.size(); ++i)
         (void)random.nextFloat();
     } else if (allAirInReach) {

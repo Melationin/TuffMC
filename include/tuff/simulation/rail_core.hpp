@@ -2,6 +2,9 @@
 // 独立铁轨方块核心（零 World / Entity 继承树 / tuff_core 依赖）：
 // 提供 `RailShape` 纯数据查询，以及模板化 `RailStateT<W>` 与普通/动力/探测/激活铁轨的
 // 完整 26.1 放置、邻居更新、移除与计划刻逻辑，供 `World` 与 `FixedGridWorld` 共用。
+#ifdef TUFF_CARPET
+#include "mods/carpet/redstone.hpp"
+#endif
 #include "tuff/core/geometry.hpp"
 #include "tuff/core/pos.hpp"
 #include "tuff/generated/tags.hpp"
@@ -351,7 +354,11 @@ inline BlockState updateDir(W &world, Pos pos, const BlockState &state,
 template <class W>
 inline bool findPoweredRailSignal(W &world, Pos pos, const BlockState &state,
                                   bool forward, int searchDepth) {
+#ifdef TUFF_CARPET
+  if (searchDepth >= carpet::railPowerLimit - 1)
+#else
   if (searchDepth >= 8)
+#endif
     return false;
   int x = pos.x, y = pos.y, z = pos.z;
   bool checkBelow = true;

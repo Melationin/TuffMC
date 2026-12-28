@@ -1,4 +1,7 @@
 #pragma once
+#ifdef TUFF_CARPET
+#include "mods/carpet/redstone.hpp"
+#endif
 // 独立活塞推进与移动方块实体核心（零 World / Entity 继承树 / tuff_core 依赖）：
 // 完整保留原版 26.1 `PistonStructureResolver`、`PistonBaseBlock` 与 `PistonMovingBlockEntity`
 // 的推进、破坏、桶序与实体推动语义，通过 `PistonWorldTraits<W>` 供 `World` 与 `FixedGridWorld` 共用。
@@ -19,6 +22,22 @@
 #include <vector>
 
 namespace tuff::piston_core {
+
+inline PushReaction pistonReaction(const BlockState &s) {
+#ifdef TUFF_CARPET
+  if (carpet::movableAmethyst && s.is(Blocks::BUDDING_AMETHYST))
+    return PushReaction::Normal;
+#endif
+  return pushReactionOf(s);
+}
+
+inline int pushLimit() {
+#ifdef TUFF_CARPET
+  return carpet::pushLimit;
+#else
+  return 12;
+#endif
+}
 
 // 宿主世界适配特征：默认实现直接面向 `FixedGridWorld` 等轻量化网格世界，
 // 音效/游戏事件/世界边界/观察者等非核心旁路默认为零开销内联空操作；
@@ -158,11 +177,19 @@ constexpr std::uint32_t javaBlockPosHash(Pos p) noexcept {
 inline std::uint32_t
 javaHashMapCapacityForPushed(std::span<const Pos> positions) noexcept {
   std::uint32_t cap = 16;
+#ifdef TUFF_CARPET
+  // Beyond 48 keys the load factor alone requires at least 128 buckets.
+  if (positions.size() > 48) {
+    while (positions.size() > (cap * 3u) / 4u)
+      cap <<= 1;
+    return cap;
+  }
+#endif
   std::array<std::uint8_t, 64> counts{};
   for (std::size_t i = 0; i < positions.size(); ++i) {
     const std::uint32_t bucket = javaBlockPosHash(positions[i]) & (cap - 1u);
     ++counts[bucket];
-    if (counts[bucket] >= 8 && cap < 64) {
+    if ((counts[bucket] >= 8 || i + 1 > cap * 3 / 4) && cap < 64) {
       cap <<= 1;
       counts.fill(0);
       for (std::size_t j = 0; j <= i; ++j)
@@ -337,10 +364,14 @@ template <class W> inline bool poweredT(W &w, Pos p, Direction f) {
       return true;
   if (w.getSignal(p, Direction::Down) > 0)
     return true;
+#ifdef TUFF_CARPET
+  return carpet::hasQuasiSignal(w, p);
+#else
   auto above = p.relative(Direction::Up);
   for (auto d : kDirections)
     if (d != Direction::Down && w.getSignal(above.relative(d), d) > 0)
       return true;
+#endif
   return false;
 }
 
@@ -365,7 +396,7 @@ inline bool pistonIsPushableT(W &w, Pos p, const BlockState &s, Direction d,
   if (detail::base(s))
     return !extendedOf(s);
   const auto &metadata = blockMetadata(s);
-  const PushReaction reaction = pushReactionOf(s);
+  const PushReaction reaction = pistonReaction(s);
   // Only imported extension states can override these metadata fields.
   const bool extension = !s.isSchemaState();
   if (metadata.hardness == -1 || reaction == PushReaction::Block ||
@@ -386,11 +417,14 @@ public:
         facing_(f), movement_(e ? f : opposite(f)), extending_(e) {}
 
   bool resolve() {
+#ifdef TUFF_CARPET
+    push_.resize(pushLimit());
+#endif
     pushCount_ = 0;
     destroy_.clear();
     auto s = world_.getBlock(start_);
     if (!pistonIsPushableT(world_, start_, s, movement_, false, facing_)) {
-      if (extending_ && pushReactionOf(s) == PushReaction::Destroy) {
+      if (extending_ && pistonReaction(s) == PushReaction::Destroy) {
         destroy_.push_back(start_);
         return true;
       }
@@ -420,7 +454,7 @@ private:
                     [&](Pos p) { return detail::eq(p, start); }))
       return true;
     int count = 1;
-    if (count + static_cast<int>(pushCount_) > 12)
+    if (count + static_cast<int>(pushCount_) > pushLimit())
       return false;
     while (detail::sticky(s)) {
       auto p = detail::relative(start, opposite(movement_), count);
@@ -431,7 +465,7 @@ private:
                              opposite(movement_)) ||
           detail::eq(p, piston_))
         break;
-      if (++count + static_cast<int>(pushCount_) > 12)
+      if (++count + static_cast<int>(pushCount_) > pushLimit())
         return false;
     }
     int added = 0;
@@ -460,11 +494,11 @@ private:
       if (!pistonIsPushableT(world_, p, s, movement_, true, movement_) ||
           detail::eq(p, piston_))
         return false;
-      if (pushReactionOf(s) == PushReaction::Destroy) {
+      if (pistonReaction(s) == PushReaction::Destroy) {
         destroy_.push_back(p);
         return true;
       }
-      if (pushCount_ >= 12)
+      if (pushCount_ >= static_cast<std::size_t>(pushLimit()))
         return false;
       push_[pushCount_++] = p;
       ++added;
@@ -486,7 +520,11 @@ private:
   Pos piston_, start_;
   Direction facing_, movement_;
   bool extending_;
+#ifdef TUFF_CARPET
+  std::vector<Pos> push_;
+#else
   std::array<Pos, 12> push_{};
+#endif
   std::size_t pushCount_ = 0;
   std::vector<Pos> destroy_;
 };
@@ -504,9 +542,14 @@ inline bool moveBlocksT(W &w, Pos p, Direction f, bool extending,
     return false;
   const auto push = resolver.toPush();
   const auto &destroy = resolver.toDestroy();
+#ifdef TUFF_CARPET
+  std::vector<std::pair<Pos, BlockState>> removedStorage(push.size());
+  std::vector<BlockState> original(push.size()), pushedUpdates(push.size());
+#else
   std::array<std::pair<Pos, BlockState>, 12> removedStorage;
+  std::array<BlockState, 12> original, pushedUpdates;
+#endif
   std::span removed(removedStorage.data(), push.size());
-  std::array<BlockState, 12> original;
   for (std::size_t i = 0; i < push.size(); ++i) {
     const auto q = push[i];
     auto s = w.getBlock(q);
@@ -514,7 +557,6 @@ inline bool moveBlocksT(W &w, Pos p, Direction f, bool extending,
     removed[i] = {q, s};
   }
   auto movement = extending ? f : opposite(f);
-  std::array<BlockState, 12> pushedUpdates;
   std::vector<BlockState> destroyedUpdates;
   destroyedUpdates.reserve(destroy.size());
   const auto forgetRemoved = [&](Pos dest) {
@@ -790,7 +832,7 @@ inline bool pistonBlockEventT(W &w, Pos p, const BlockState &s, int type,
         detail::finalTickT(w, e);
       else if (type != 1 || detail::air(moved) ||
                !pistonIsPushableT(w, two, moved, opposite(f), false, f) ||
-               (pushReactionOf(moved) != PushReaction::Normal &&
+               (pistonReaction(moved) != PushReaction::Normal &&
                 !detail::base(moved)))
         w.setBlock(arm, airState(), 3);
       else

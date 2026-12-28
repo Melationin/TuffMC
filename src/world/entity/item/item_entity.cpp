@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/gameplay.hpp"
+#endif
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "world/entity/internal.hpp"
 #include "tuff/simulation/simple_entity_kernels.hpp"
@@ -220,6 +223,16 @@ bool ItemEntity::hurt(World &world, DamageKind kind, float damage) {
 
 bool ItemEntity::hurtServer(World &world, const DamageSource &source,
                             float damage) {
+#ifdef TUFF_CARPET
+  if (carpet::lightningKillsDropsFix && age <= 8 &&
+      source.kind == DamageKind::LightningBolt && source.directEntity &&
+      source.directEntity->typeName() == "minecraft:lightning_bolt") {
+    // LightningBolt::tick ignites before dispatching the damage.
+    if (remainingFireTicks == 8 * 20)
+      clearFire();
+    return false;
+  }
+#endif
   // Matches ItemEntity.hurtServer (ItemEntity.java:279-297) and
   // Entity.isInvulnerableToBase (Entity.java:2951-2956).
   if (isRemoved() || item.empty())

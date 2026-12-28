@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/gameplay.hpp"
+#endif
 #include "tuff/world/entity/mob/aquatic_mobs.hpp"
 #include "tuff/world/entity/mob/aquatic_mobs.hpp"
 #include "tuff/world/entity/ai/control/smooth_swimming_move_control.hpp"
@@ -1478,6 +1481,26 @@ void Guardian::travel(World &world, Vec3 input) {
 
 bool Guardian::hurtServer(World &world, const DamageSource &source,
                           float amount) {
+#ifdef TUFF_CARPET
+  if (carpet::renewableSponges && source.kind == DamageKind::LightningBolt &&
+      source.directEntity && source.directEntity->typeName() == "minecraft:lightning_bolt" &&
+      !isRemoved() && !dynamic_cast<ElderGuardian *>(this)) {
+    auto elder = std::make_shared<ElderGuardian>();
+    elder->setPos(position.x, position.y, position.z);
+    elder->yaw = yaw;
+    elder->pitch = pitch;
+    elder->setYHeadRot(yaw);
+    elder->finalizeSpawn(world, SpawnGroupData{}, EntitySpawnReason::Conversion);
+    elder->setNoAi(isNoAi());
+    if (customName()) {
+      elder->setCustomNameComponent(customNameComponent());
+      elder->setCustomNameVisible(isCustomNameVisible());
+    }
+    world.addEntity(std::move(elder));
+    discard();
+    return true;
+  }
+#endif
   static thread_local int thornsDepth = 0;
   if (thornsDepth == 0 && !isMoving() && source.kind != DamageKind::Magic &&
       !source.isExplosion) {

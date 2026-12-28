@@ -97,8 +97,12 @@ bool PistonStructureResolver::resolve() {
   const bool ok = impl.resolve();
   const auto pushed = impl.toPush();
   pushCount_ = pushed.size();
+#ifdef TUFF_CARPET
+  push_.assign(pushed.begin(), pushed.end());
+#else
   for (std::size_t i = 0; i < pushCount_; ++i)
     push_[i] = pushed[i];
+#endif
   destroy_ = impl.toDestroy();
   return ok;
 }

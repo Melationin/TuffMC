@@ -179,6 +179,7 @@ template <> struct ContainerWorldTraits<World> {
   // HopperCore Traits
   // -------------------------------------------------------------------------
   using HopperHandle = HopperBlockEntity;
+  static bool ejectItems(World &world, Pos pos, HopperHandle &self);
   using ResolvedView = ResolvedContainerView;
 
   static ContainerKind containerKindOf(BlockEntityType type) noexcept {

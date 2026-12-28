@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/gameplay.hpp"
+#endif
 #include "block_clip.hpp"
 #include "tuff/world/entity/vehicles.hpp"
 #include "tuff/world/entity/item/primed_tnt.hpp"
@@ -479,7 +482,11 @@ int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
       sim::PushSource<Entity>{sx, sz, selfRoot, selfPassenger,
                               selfCanReceivePush},
       {rules.maxEntityCramming, applyPush, hasTeams,
-       anyClimbableBlockPossible_},
+       anyClimbableBlockPossible_
+#ifdef TUFF_CARPET
+       , carpet::maxEntityCollisions
+#endif
+      },
       search, pushCandidatesScratch_, Hooks{*this, self, ownTeam, ownRule});
   selfAccX += push.x;
   selfAccZ += push.z;

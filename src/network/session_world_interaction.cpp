@@ -4,6 +4,9 @@
 #include "tuff/world/entity/decoration/armor_stand.hpp"
 #include "tuff/world/entity/vehicles.hpp"
 #include "network/session_internal.hpp"
+#ifdef TUFF_CARPET
+#include "mods/carpet/building.hpp"
+#endif
 #include "tuff/network/session_progression.hpp"
 #include "tuff/simulation/collision_kernel.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
@@ -600,7 +603,15 @@ bool Session::tryDestroyBlock(Pos targetPos) {
     world_->gameEvent(GameEventId::BlockDestroy, targetPos,
                       GameEventContext::of(playerEntity_.get(), destroyState));
   }
+#ifdef TUFF_CARPET
+  const auto fluid = fluidStateOf(world_->getBlock(targetPos));
+  const bool removed = carpet::interactionUpdates
+      ? world_->removeBlock(targetPos)
+      : world_->setBlock(targetPos, fluid.getType().createLegacyBlock(fluid),
+                         carpet::quietFlags(3));
+#else
   const bool removed = world_->removeBlock(targetPos);
+#endif
   if (nonCreativePlay && removed && !destroyState.isAir()) {
     const bool canHarvest =
         !blockRequiresCorrectToolForDrops(destroyState) ||
@@ -902,6 +913,17 @@ void Session::useItemOn(Reader &in) {
     acknowledge(sequence);
     return;
   }
+#ifdef TUFF_CARPET
+  if (carpet::flippinCactus && hand == 0 && held.id() == "minecraft:cactus" &&
+      playerEntity_ && playerEntity_->mayBuild && canInteract(clicked)) {
+    const auto rotated = carpet::cactusRotation(old, face, hitX, hitY, hitZ);
+    if (rotated != old && world_->setBlock(clicked, rotated, 2 | 16)) {
+      sendBlockUpdate(clicked);
+      acknowledge(sequence);
+      return;
+    }
+  }
+#endif
   bool itemUseFailed = false;
   const auto tryItemUseOn = [&](Pos usePos) -> bool {
     if (held.empty() || !canInteract(usePos))
@@ -1306,8 +1328,20 @@ void Session::useItemOn(Reader &in) {
           }
         }
         if (valid && !isAirState(state)) {
-          const int placeFlags = state.block().isBed() ? 26 : 11;
+          int placeFlags = state.block().isBed() ? 26 : 11;
+#ifdef TUFF_CARPET
+          if (!carpet::interactionUpdates)
+            placeFlags = carpet::quietFlags(placeFlags);
+#endif
           if (world_->setBlock(placeTarget, state, placeFlags)) {
+#ifdef TUFF_CARPET
+            if (carpet::carpets && carpet::carpetAction && held.id().ends_with("_carpet") &&
+                (held.id() != "minecraft:red_carpet" || options_.commandPermissionLevel >= 2)) {
+              auto report = carpet::carpetAction(*world_, placeTarget, held.id());
+              if (!report.empty())
+                sendSystemChat(report);
+            }
+#endif
             BlockState installed = world_->getBlock(placeTarget);
             if (installed.sameBlock(state)) {
               // 1. BlockItem.updateBlockStateFromTag (BlockItem.java:70,118-130)

@@ -1,4 +1,7 @@
 #include "tuff/network/structure_block_packet.hpp"
+#ifdef TUFF_CARPET
+#include "mods/carpet/building.hpp"
+#endif
 
 #include "tuff/network/session.hpp"
 #include "tuff/world/block/block.hpp"
@@ -78,6 +81,11 @@ std::optional<std::string> tryParseStructureIdentifier(std::string_view raw) {
 
 ServerboundSetStructureBlockPacket
 readServerboundSetStructureBlockPacket(Reader &in) {
+#ifdef TUFF_CARPET
+  const int axisLimit = carpet::structureBlockLimit;
+#else
+  constexpr int axisLimit = 48;
+#endif
   ServerboundSetStructureBlockPacket packet;
   packet.pos = in.position();
   const int updateType = in.varInt();
@@ -92,13 +100,13 @@ readServerboundSetStructureBlockPacket(Reader &in) {
   const int offsetX = readI8(in);
   const int offsetY = readI8(in);
   const int offsetZ = readI8(in);
-  packet.offset = {std::clamp(offsetX, -48, 48), std::clamp(offsetY, -48, 48),
-                   std::clamp(offsetZ, -48, 48)};
+  packet.offset = {std::clamp(offsetX, -axisLimit, axisLimit), std::clamp(offsetY, -axisLimit, axisLimit),
+                   std::clamp(offsetZ, -axisLimit, axisLimit)};
   const int sizeX = readI8(in);
   const int sizeY = readI8(in);
   const int sizeZ = readI8(in);
-  packet.size = {std::clamp(sizeX, 0, 48), std::clamp(sizeY, 0, 48),
-                 std::clamp(sizeZ, 0, 48)};
+  packet.size = {std::clamp(sizeX, 0, axisLimit), std::clamp(sizeY, 0, axisLimit),
+                 std::clamp(sizeZ, 0, axisLimit)};
   const int mirror = in.varInt();
   if (mirror < 0 || mirror > 2)
     throw ProtocolError("invalid structure block mirror");
@@ -125,22 +133,27 @@ readServerboundSetStructureBlockPacket(Reader &in) {
 
 void writeServerboundSetStructureBlockPacket(
     Writer &out, const ServerboundSetStructureBlockPacket &packet) {
+#ifdef TUFF_CARPET
+  const int axisLimit = carpet::structureBlockLimit;
+#else
+  constexpr int axisLimit = 48;
+#endif
   out.position(packet.pos);
   out.varInt(static_cast<int>(packet.updateType));
   out.varInt(static_cast<int>(packet.mode));
   out.string(packet.name);
   out.u8(static_cast<std::uint8_t>(
-      static_cast<std::int8_t>(std::clamp(packet.offset.x, -48, 48))));
+      static_cast<std::int8_t>(std::clamp(packet.offset.x, -axisLimit, axisLimit))));
   out.u8(static_cast<std::uint8_t>(
-      static_cast<std::int8_t>(std::clamp(packet.offset.y, -48, 48))));
+      static_cast<std::int8_t>(std::clamp(packet.offset.y, -axisLimit, axisLimit))));
   out.u8(static_cast<std::uint8_t>(
-      static_cast<std::int8_t>(std::clamp(packet.offset.z, -48, 48))));
+      static_cast<std::int8_t>(std::clamp(packet.offset.z, -axisLimit, axisLimit))));
   out.u8(static_cast<std::uint8_t>(
-      static_cast<std::int8_t>(std::clamp(packet.size.x, 0, 48))));
+      static_cast<std::int8_t>(std::clamp(packet.size.x, 0, axisLimit))));
   out.u8(static_cast<std::uint8_t>(
-      static_cast<std::int8_t>(std::clamp(packet.size.y, 0, 48))));
+      static_cast<std::int8_t>(std::clamp(packet.size.y, 0, axisLimit))));
   out.u8(static_cast<std::uint8_t>(
-      static_cast<std::int8_t>(std::clamp(packet.size.z, 0, 48))));
+      static_cast<std::int8_t>(std::clamp(packet.size.z, 0, axisLimit))));
   out.varInt(static_cast<int>(packet.mirror));
   out.varInt(static_cast<int>(packet.rotation));
   out.string(packet.data);

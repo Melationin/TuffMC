@@ -1,0 +1,109 @@
+# TUFF Carpet
+
+面向 Minecraft Java 26.1 的可选 C++ Mod。支持假人、漏斗计数、红石与生存规则、刷怪统计、性能分析和测量命令。玩家可用原版客户端进入。服务端无需 Java 或 Fabric，不加载 Fabric 的 JAR，也不包含 Scarpet。
+
+## 编译与启动
+
+在 Linux 或 WSL2 中按 [Mod 开发指南](../../docs/mod-development.md) 准备 GCC、Ninja、Python 3.11+、LLVM/Clang 18 和 TUFF 构建依赖。在仓库根目录执行以下命令。自定义 LLVM 安装可在第一行追加 `-DLLVM18_LIB_ROOT=/path/to/usr/lib`。
+
+```bash
+bash mods/carpet/configure.sh build-carpet -DTUFF_BUILD_TESTS=ON
+cmake --build build-carpet -j5
+./build-carpet/tuff_server --list-mods
+ctest --test-dir build-carpet -R '^carpet_' --output-on-failure
+```
+
+确认输出包含 `tuff.carpet  0.1.0  tuff_core  injections=6  sites=6`。按[服务端指南](../../docs/guide.md#可选的服务端)准备 26.1 资源和 EULA，再用 `./build-carpet/tuff_server --nogui` 启动。测试需要本地游戏资源。另设构建目录、不传 Mod 配置即可编译普通版。
+
+## 上手
+
+以下命令在游戏聊天栏执行。控制台输入时省略开头的斜线。
+
+```mcfunction
+/carpet list
+/player Helper spawn at ~2 ~ ~ facing 0 0
+/player Helper attack interval 12
+/profile health 100
+/player Helper stop
+/player Helper kill
+```
+
+[假人命令手册](player.md)包含瞄准、移动、骑乘、使用物品、换手、丢弃和定时动作。假人参与世界刻和区块加载，没有持久背包。**移除前先取出物品。** 只允许控制本 Mod 生成的假人，尚无采掘、真人替身、皮肤和容器界面。
+
+## 规则和权限
+
+`/carpet 规则名` 查询当前值，追加值可临时修改。下例把活塞推力上限临时调到 20，保存 16 为启动值，最后删除保存值并立即恢复内置默认值 12。
+
+```mcfunction
+/carpet pushLimit 20
+/carpet setDefault pushLimit 16
+/carpet list defaults
+/carpet removeDefault pushLimit
+```
+
+规则在进程内跨维度共享。受管世界启动时读取世界目录下的 `carpet.conf`，每行写一条 `规则名 值`。单独一行 `locked` 禁止运行中修改。写回时保留未知行和注释。只读和无世界目录的实例不支持写回。日志订阅、性能报告和计数不会跨重启保存。
+
+- `carpetCommandPermissionLevel` 默认为 `ops`，可设 `2` 或 `4`，修改此项需要等级 4。授予规则修改权限也允许调整下列命令权限。
+- `commandPlayer`、`commandTick`、`commandSpawn` 默认为 `ops`（等级至少为 2）。`commandLog`、`commandProfile`、`commandInfo`、`commandDistance`、`commandPerimeterInfo` 默认为 `true`。可选 `true`、`false`、`ops` 和 `0` 到 `4`。规则变更后按新权限执行，客户端命令提示可能需要重连刷新。
+- `customMOTD` 用于新连接的状态查询，`_` 使用原配置。只读模式保留服务器原值。`allowListingFakePlayers` 默认为关闭，开启后状态查询的在线人数包含假人。
+- `defaultLoggers` 对首次建立订阅的玩家生效，可选 `none`（默认）、`tps`、`mobcaps` 或用逗号组合两项。
+
+## 漏斗计数
+
+**开启后，朝向羊毛的漏斗会消耗库存。** 规则从关闭切到开启时唤醒休眠漏斗，电源锁仍然有效。用不同颜色的羊毛区分 16 路计数，多维度共享同色结果。
+
+```mcfunction
+/carpet hopperCounters true
+/counter red reset
+/counter red
+/counter red realtime
+/counter
+/counter reset
+/carpet hopperCounters false
+```
+
+按件数和物品 ID 汇总。默认按游戏时间折算每小时产量，`realtime` 使用实际经过时间。重置需要等级 2。开启 `carpets` 后，真人在羊毛上铺绿地毯查询该颜色，铺红地毯重置该颜色（需要等级 2）。
+
+## 红石和建造
+
+| 规则 | 默认值 | 生效范围 |
+| --- | --- | --- |
+| `pushLimit` | 12 | 活塞推力上限，1–1024 |
+| `railPowerLimit` | 9 | 铁轨传能长度，1–1024 |
+| `quasiConnectivity` | 1 | 活塞、发射器和投掷器向上检查的格数，0–383 |
+| `movableAmethyst` | false | 活塞移动紫水晶母岩，精准采集镐可采集 |
+| `tntDoNotUpdate` | false | 跳过 TNT 放置时的激活检查，保留后续邻居更新 |
+| `tntPrimerMomentumRemoved` | false | 新点燃的 TNT 去除初始水平动量 |
+| `hardcodeTNTangle` | -1 | 固定 TNT 初始角度，弧度范围为 [0, 2π)，优先于去动量。-1 取消固定 |
+| `explosionNoBlockDamage` | false | 跳过爆炸方块射线，保留实体影响 |
+| `xpNoCooldown` | false | 拾取经验球跳过冷却，合并球逐份修补和增加经验 |
+| `forceloadLimit` | 256 | 单次强制加载操作的区块上限，1–20000000。大范围操作可能耗尽内存 |
+| `fillUpdates` | true | 关闭时对 setblock、fill、clone 走 TUFF 的 strict 路径 |
+| `interactionUpdates` | true | 关闭时抑制真人普通放置和破坏的部分更新，特殊交互和假人未全部接入 |
+| `flippinCactus` | false | 真人主手仙人掌旋转支持的方块，包括铁轨、楼梯、台阶和未伸出的活塞 |
+| `structureBlockLimit` | 48 | 结构方块 NBT 和交互包各轴上限，48–127。受协议有符号字节限制，原版客户端界面仍可能限 48 |
+| `structureBlockIgnored` | minecraft:structure_void | 保存结构时额外忽略指定方块，例如 minecraft:air。结构空位仍按 TUFF 原逻辑处理 |
+
+另见 [11 项生存规则和已知差异](gameplay.md)。
+
+额外实测可执行 `python3 -B mods/carpet/test_redstone.py build-carpet/tuff_server`。脚本启动五个临时世界，读取活塞伸出状态和 12 格动力铁轨的充能范围。它独立于 CTest。
+
+## 诊断命令
+
+| 示例 | 输出 |
+| --- | --- |
+| `/tick query` | 复用 TUFF 的 tick 命令和计时器 |
+| `/log tps`、`/log mobcaps nether`、`/log clear` | 玩家订阅，每 20 个服务端刻发聊天消息。TPS 按目标速率和平均 MSPT 估算，未实现客户端 HUD |
+| `/profile health 600` | 采集后续 600 个完整刻，输出平均 MSPT、P95、最大值、超过 50 ms 的刻数，以及跨维度求和的方块刻、流体刻、区块、实体、方块实体平均耗时 |
+| `/profile entities 100`、`/profile report` | 追加每刻平均已加载数量前十的实体类型，或重看最近报告。没有按实体类型拆分 CPU 时间。窗口为 20–24000 刻，默认 100，同时仅允许一份采样 |
+| `/spawn mobcaps`、`/spawn entities monster all` | 数量与上限、按类别列出实体。省略 all 时只统计参与上限计算的实体 |
+| `/spawn tracking start`、`/spawn tracking`、`/spawn tracking stop` | 从各维度自然刷怪统计取差值，按类别累计，排除命令生成 |
+| `/distance from 0 64 0 to 3 64 4` | 测量两点距离，也可分两次输入 from 和 to |
+| `/info block ~ ~-1 ~ grep power` | 方块状态、光照、硬度和红石信号。grep 支持受限正则 |
+| `/perimeterinfo ~ ~ ~` | 扫描 24–128 格内已加载列，估算水中和地面候选空间。缺失列会报告，未逐物种模拟刷新条件。大范围同步扫描可能卡顿 |
+
+## 实现边界
+
+参考 [Fabric Carpet v26.1](https://github.com/gnembon/fabric-carpet/tree/763c0b6273b0cb20018122b549305dfdabbef777/src/main/java/carpet)。[命令注册](install.hpp)和[五个行为注入](hooks.hpp)由 TUFF Mixin 工具生成，其他接入依赖选择此包时启用的 `TUFF_CARPET` 编译分支和 [CMake 源文件](build.cmake)。当前工具一次只处理一个目标，不能与面向 tuff_protocol 的苹果示例一起构建。
+
+[规则注册表](settings.cpp)包含 40 个配置项，其中部分只覆盖上表列出的路径。没有实现 Carpet 客户端协议、脚本、绘图、AI 跟踪和其余未列出的规则。TUFF 本地回归和协议客户端测试只验证本实现，未做 Fabric Carpet 实服逐项差分。

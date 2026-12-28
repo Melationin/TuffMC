@@ -8,13 +8,17 @@
 
 namespace tuff {
 
+static void applyPrimerMotion(PrimedTnt &tnt, Vec3 motion) {
+  tnt.setDeltaMovement(motion);
+}
+
 PrimedTnt::PrimedTnt(World &world, Vec3 pos) : Entity("minecraft:tnt") {
   blocksBuilding = true;
   entityData_.define(kDataFuseId, EntityDataSerializer::Int, fuse);
   entityData_.define(kDataBlockStateId, EntityDataSerializer::BlockState,
                      blockState);
   setPos(pos);
-  setDeltaMovement(initialTntMotion(world.random));
+  applyPrimerMotion(*this, initialTntMotion(world.random));
   oldPosition = position;
 }
 

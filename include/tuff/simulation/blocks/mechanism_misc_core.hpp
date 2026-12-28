@@ -4,6 +4,9 @@
 // 覆盖堆肥桶、下界传送门、顶层雪、大小垂滴叶、脚手架、龙蛋、钟、嗅探兽蛋、
 // 干瘪恶魂、炼药锅滴水石柱填充、避雷针刻复位、箱子双箱连接、漏斗启停、
 // 发射器/投掷器/合成器触发调度与铜傀儡雕像拆除输出刷新。
+#ifdef TUFF_CARPET
+#include "mods/carpet/redstone.hpp"
+#endif
 #include "tuff/core/pos.hpp"
 #include "tuff/generated/tags.hpp"
 #include "tuff/simulation/blocks/aquatic_core.hpp"
@@ -775,7 +778,11 @@ inline void dispenserNeighborChangedT(W &world, Pos pos,
                                       const BlockState &state, const BlockRef &,
                                       bool) {
   const bool powered = world.hasNeighborSignal(pos) ||
+#ifdef TUFF_CARPET
+                       carpet::hasQuasiSignal(world, pos);
+#else
                        world.hasNeighborSignal(pos.relative(Direction::Up));
+#endif
   const bool triggered = state.getView("triggered", "false") == "true";
   if (powered && !triggered) {
     world.scheduleTick(pos, state.block(), 4);

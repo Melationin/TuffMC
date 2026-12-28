@@ -29,6 +29,8 @@
 #include <numbers>
 #include "tuff/world/level/world_observers.hpp"
 
+#include "tuff/world/entity/player_pickup.hpp"
+
 namespace tuff::net {
 namespace session_detail {
 
@@ -711,39 +713,10 @@ void Session::attachPlayerEntity() {
   player->onItemPickup = [this](const ItemStack &item) -> int {
     if (item.empty() || phase_ != Phase::Play)
       return 0;
-    // Inventory.getSlotWithRemainingSpace: selected slot, offhand, main inventory.
-    const int maxStack = std::clamp(item.maxStackSize(), 1, 99);
-    int remaining = item.count;
-    auto mergeAt = [&](int slot) {
-      const auto &target = inventory_[slot];
-      if (remaining <= 0 || target.empty() || target.count >= maxStack ||
-          !target.isSameItemSameComponents(item))
-        return;
-      ItemStack updated = target;
-      const int add = std::min(remaining, maxStack - updated.count);
-      updated.count += add;
-      remaining -= add;
-      setSlot(slot, std::move(updated));
-    };
-    const bool damaged = item.isDamaged();
-    if (!damaged && maxStack > 1) {
-      mergeAt(selectedSlot_);
-      mergeAt(40);
-      for (int slot = 0; slot < 36 && remaining > 0; ++slot)
-        if (slot != selectedSlot_)
-          mergeAt(slot);
-    }
-    for (int slot = 0; slot < 36 && remaining > 0; ++slot) {
-      if (!inventory_[slot].empty())
-        continue;
-      ItemStack updated = item;
-      updated.count = damaged ? remaining : std::min(remaining, maxStack);
-      remaining -= updated.count;
-      setSlot(slot, std::move(updated));
-    }
-    // Inventory.add consumes any uninsertable remainder in creative mode.
-    return playerEntity_ && playerEntity_->creative ? item.count
-                                                     : item.count - remaining;
+    return insertPlayerPickup(
+        item, selectedSlot_, playerEntity_ && playerEntity_->creative,
+        [&](int slot) -> const ItemStack & { return inventory_[slot]; },
+        [&](int slot, ItemStack stack) { setSlot(slot, std::move(stack)); });
   };
   // ServerPlayer.awardStat also updates all objectives for this stat.
   auto award = [this](StatCategory category, std::string_view key, int count) {

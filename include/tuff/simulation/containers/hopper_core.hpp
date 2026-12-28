@@ -637,12 +637,21 @@ inline bool runHopperTransfersT(W &world, Pos pos, const BlockState &state,
   return false;
 }
 
+// Both regular ticks and entity-inside transfers use the same host entry.
+template <class W, class Traits>
+inline bool ejectFromHopper(W &world, Pos pos, typename Traits::HopperHandle &self) {
+  if constexpr (requires { Traits::ejectItems(world, pos, self); })
+    return Traits::ejectItems(world, pos, self);
+  else
+    return hopperEjectItemsT<W, Traits>(world, pos, self);
+}
+
 template <class W, class Traits = ContainerWorldTraits<W>, class Action>
 bool hopperTryMoveItemsT(W &world, Pos pos, const BlockState &state,
                          typename Traits::HopperHandle &self, Action &&suck) {
   return runHopperTransfersT<W, Traits>(
       world, pos, state, self,
-      [&] { return hopperEjectItemsT<W, Traits>(world, pos, self); },
+      [&] { return ejectFromHopper<W, Traits>(world, pos, self); },
       std::forward<Action>(suck));
 }
 
@@ -669,7 +678,7 @@ inline HopperTickStatus hopperPushItemsTickT(
     typename Traits::HopperHandle &self, std::int64_t now) {
   return tickHopperTransfersT<W, Traits>(
       world, pos, state, self, now,
-      [&] { return hopperEjectItemsT<W, Traits>(world, pos, self); },
+      [&] { return ejectFromHopper<W, Traits>(world, pos, self); },
       [&] { return hopperSuckInItemsT<W, Traits>(world, self); });
 }
 

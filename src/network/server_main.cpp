@@ -44,6 +44,9 @@
 #include "tuff/server/config/effective_config.hpp"
 #include "tuff/server/config/toml_lite.hpp"
 #include "tuff/server/console_input.hpp"
+#ifdef TUFF_CARPET
+#include "mods/carpet/rules.hpp"
+#endif
 #include "tuff/server/eula.hpp"
 #include "tuff/server/logging.hpp"
 #include "tuff/server/session_lock.hpp"
@@ -3759,6 +3762,10 @@ int runServer(int argc, char **argv) {
       }
       return nullptr;
     };
+#ifdef TUFF_CARPET
+    carpet::loadSettings(worldSet ? worldSet->worldDir() : std::filesystem::path{},
+                         commandContext, readOnlyMode);
+#endif
     ScopedCommandBlockBinding commandBlockBinding(commands, commandContext,
                                                   enableCommandBlock);
     bool metadataDirty = false;
@@ -4516,6 +4523,9 @@ int runServer(int argc, char **argv) {
                             : playerListStore.opLevel(c.playerUuidStr,
                                                       c.session->username());
       applyOpLevelToConnection(c, opLvl);
+#ifdef TUFF_CARPET
+      carpet::releaseName(commandContext, c.session->username());
+#endif
       return true;
     };
     const auto loadConnectionPlayerDataOnJoin = [&](Connection &c) {
@@ -5580,7 +5590,12 @@ int runServer(int argc, char **argv) {
             if constexpr (requires { opts.maxPlayers; })
               opts.maxPlayers = maxPlayers;
             if constexpr (requires { opts.motd; })
+#ifdef TUFF_CARPET
+              opts.motd = (carpet::customMOTD == "_" || readOnlyMode)
+                              ? motd : carpet::customMOTD;
+#else
               opts.motd = motd;
+#endif
             if constexpr (requires { opts.simulationDistance; })
               opts.simulationDistance = simulationDistance;
             if constexpr (requires { opts.allowFlight; })
@@ -5637,7 +5652,13 @@ int runServer(int argc, char **argv) {
               };
             }
             if constexpr (requires { opts.onlineCount; }) {
-              opts.onlineCount = [&]() -> int { return countPlayPlayers(); };
+              opts.onlineCount = [&]() -> int {
+#ifdef TUFF_CARPET
+                if (carpet::allowListingFakePlayers)
+                  return countPlayPlayers() + carpet::fakeCount(commandContext);
+#endif
+                return countPlayPlayers();
+              };
             }
             if constexpr (requires { opts.peerSessions; }) {
               opts.peerSessions = [&]() -> std::vector<Session *> {
@@ -5940,7 +5961,11 @@ int runServer(int argc, char **argv) {
                 : 0LL;
         bool pausedWhenEmpty = false;
         if (emptyTickThreshold > 0) {
-          if (countPlayPlayers() == 0 && !tickRate.isSprinting()) {
+          if (countPlayPlayers() == 0 && !tickRate.isSprinting()
+#ifdef TUFF_CARPET
+              && carpet::fakeCount(commandContext) == 0
+#endif
+          ) {
             if (emptyTicks <= emptyTickThreshold)
               ++emptyTicks;
           } else {
@@ -6114,6 +6139,16 @@ int runServer(int argc, char **argv) {
             aggregatedTickNanos /
             std::min<std::int64_t>(100, std::max<std::int64_t>(tickCount, 1));
         commandContext.tickTimes = tickTimes;
+#ifdef TUFF_CARPET
+        carpet::monitorTick(commandContext, [&](std::string_view name, std::string_view text) {
+          for (auto &c : connections)
+            if (isConnectionActive(*c) && !c->session->closed() &&
+                c->session->phase() == Phase::Play && c->session->username() == name) {
+              c->session->sendSystemChat(text);
+              break;
+            }
+        });
+#endif
         if (worldSet && worldSet->cleanupManager()) {
           worldSet->cleanupManager()->recordExternalTickTimeMs(milliseconds);
         } else if (world.cleanupManager()) {

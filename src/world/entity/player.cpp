@@ -1,3 +1,4 @@
+#include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/decoration/armor_stand.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
@@ -1854,7 +1855,7 @@ void ServerPlayer::tick(World &world) {
   // unless non-zero impulse/velocity is active (e.g. knockback/riding).
   const Aabb beforeTravelBox = boundingBox();
   if (hurtMarked || !isPassenger()) {
-    if (deltaMovement.lengthSqr() > 1.0e-7) {
+    if (deltaMovement.lengthSqr() > 1.0e-7 || !isClientAuthoritative()) {
       travel(world, {static_cast<double>(xxa), static_cast<double>(yya),
                      static_cast<double>(zza)});
     }

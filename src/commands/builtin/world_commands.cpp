@@ -1,4 +1,7 @@
 #include "tuff/commands/builtin_commands.hpp"
+#ifdef TUFF_CARPET
+#include "mods/carpet/building.hpp"
+#endif
 #include "tuff/commands/command.hpp"
 #include "tuff/commands/command_arguments.hpp"
 #include "tuff/commands/string_reader.hpp"
@@ -46,7 +49,11 @@ int resolveMaxBlockModifications(const Context &ctx,
                                : kMaxBlockModifications);
   return std::max(1, raw);
 }
+#ifdef TUFF_CARPET
+const int &kMaxForceLoadChunks = carpet::forceloadLimit;
+#else
 constexpr int kMaxForceLoadChunks = 256;
+#endif
 constexpr int kMaxHorizontalCoord = 30000000;
 constexpr int kMaxSpawnableY = 20000000;
 
@@ -305,6 +312,9 @@ enum class SetBlockMode { Replace, Destroy };
 int executeSetBlock(const Context &ctx, Source &source, Pos pos,
                     const BlockStateInput &block, SetBlockMode mode,
                     bool keepOnly, bool strict) {
+#ifdef TUFF_CARPET
+  strict |= !carpet::fillUpdates;
+#endif
   World *world = resolveWorld(ctx, source);
   if (!world) {
     source.failure("commands.setblock.failed");
@@ -348,6 +358,9 @@ enum class FillMode { Replace, Outline, Hollow, Destroy };
 int executeFill(const Context &ctx, Source &source, Pos fromPos, Pos toPos,
                 const BlockStateInput &target, FillMode mode, bool keepOnly,
                 const BlockPredicateInput *filter, bool strict) {
+#ifdef TUFF_CARPET
+  strict |= !carpet::fillUpdates;
+#endif
   World *world = resolveWorld(ctx, source);
   if (!world) {
     source.failure("commands.fill.failed");
@@ -498,6 +511,9 @@ struct CloneBlockInfo {
 int executeClone(const Context &ctx, Source &source, const CommandContext &cmd,
                  bool hasSourceDim, bool hasTargetDim,
                  CloneFilterMode filterMode, CloneMode cloneMode, bool strict) {
+#ifdef TUFF_CARPET
+  strict |= !carpet::fillUpdates;
+#endif
   World *fromWorld = hasSourceDim
                          ? findDimensionWorld(ctx, cmd.getString("sourceDimension"))
                          : resolveWorld(ctx, source);
