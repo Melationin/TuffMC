@@ -1872,3 +1872,13 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - --list-mods --json 与 report.json 一致，6 个源码点均复验。WSL 测试服务端 SHA-256 为 `a1e3f59035f73fe57c8ceea0b0e4f7370ede12df3a4dab0b51af8f56e234652f`。本机复核目录为 `~/tmp/tuff-carpet-727e263`，保留 finalbuild.log、finalctest.log、plainbuild.log、redstone.log 及 out/Testing/Temporary/LastTest.log。
 - 6 项 Carpet CTest 覆盖 14 组假人回归、配置存取与权限、13 格活塞、结构保存、物品与生存机制、真实控制台和协议 775。临时世界核对玩家列表与实体的生成移除、漏斗 63 件石头、刷怪上限、距离、方块信息和 20 刻五阶段报告。另用 mods/carpet/test_redstone.py 启动五个临时实例，20 GT 后读取状态。准连接 0/1/2 对应活塞正上方红石块最远 1/2/3 格，12 格动力铁轨单端供电上限 1/3/9 的亮起数量均一致。
 - 未做 Fabric Carpet 对服差分、Windows 原生编译或长时间运行验证。没有 Scarpet、客户端协议、HUD、假人挖掘、真人替身或持久背包。profile entities 按类型报告平均数量，未按类型计时。各实现边界见 [假人](../mods/carpet/player.md) 与 [生存规则](../mods/carpet/gameplay.md)。本轮不推送、不发布。
+
+
+## MOD-PlayerActions 真人与 Carpet 假人共享玩家操作
+
+- 主提交 `2643aedd762164c09035bd1b3c20c6380e293311`，基线 `bd07bcf`，本地分支 feat/plugins-and-mods。[设计、限制与复测](../docs/player-actions.md)和[假人命令](../mods/carpet/player.md)。
+- 源码依据为 Java 26.1 的 ServerPlayerGameMode.java 第 149、265、305、343 行，ServerPlayer.java 第 1176 行，Inventory.java 第 253 行，AbstractContainerMenu.java 第 647 行，以及 Fabric Carpet v26.1 的 EntityPlayerActionPack.java 第 213、369 行。复用 TUFF 现有行为，未追求所有工作站、特殊槽和边界物品与原版完全一致。
+- CMakeLists.txt 将 player_game_mode.cpp、player_block_interaction.cpp 加入 tuff_core，配合 player_menu.hpp 从 Session 提取世界操作。session*.cpp、container_menu.cpp 保留协议适配。server_main.cpp 通过 command::Context 提供非 OP 保护策略。FakePlayer 继承 ServerPlayer，驱动持续挖掘、右键、睡床和普通容器操作，新增 quickMove。三份挖掘示例及相关文档迁到 tuff_core 的 ServerPlayerGameMode。
+- WSL2 GCC 13、Release O2、Ninja、mold、jemalloc、LLVM 18，关闭 Unity。Carpet 构建全部 208 项 CTest 通过（51.71 秒），含 carpet_player、carpet_wire 和 carpet_server。服务端 SHA-256 为 `b749b108cf867a0364fc58ec8c43140ea256234df7b6a89cebf4cdd82479ecec`。无 Mod 构建单独编译受影响的 8 个 C++ 编译单元，未跑无 Mod 全量测试。
+- 组合服启用 tuff.carpet、example.apple 和 example.protect_diamond，13 个注入点，test_list_mods.py 验证内嵌清单与生成报告相同。test_apple.py --protect-diamond --carpet 核对运行进程 SHA-256 为 `280e0f66c706d71970865d09474812ed71e039300d997b179805c70c1787a49d`。两个协议 775 客户端与假人在临时世界中验证钻石块保留、石头消失、苹果各一件、取消与旁观、创造持剑限制及生存满背包的归属回收。首次旧脚本错误期待创造模式溢出回收，可变地形也影响拾取。修订脚本分开检查两种模式，固定种子并清空测试区。
+- 未实测 Windows、官方客户端、Java 原版或 Fabric Carpet 逐刻差分。仍无假人持久背包、真人替身、拖拽、完整交易和工作站界面。网络会话仍负责已发送区块、传送、进度和持续使用的同步。未推送远程。
