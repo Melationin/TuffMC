@@ -322,7 +322,7 @@ void Session::explosion(Vec3 center, float radius, int blockCount,
 void Session::sendBlockDestruction(int breakerEntityId, Pos pos, int progress) {
   if (phase_ != Phase::Play || closed())
     return;
-  if (breakerEntityId == this->breakerEntityId())
+  if (breakerEntityId == (playerEntity_ ? playerEntity_->id : options_.playerId))
     return;
   const double xd = static_cast<double>(pos.x) - position_.x;
   const double yd = static_cast<double>(pos.y) - position_.y;

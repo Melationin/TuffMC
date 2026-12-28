@@ -36,7 +36,7 @@
 | --- | --- | --- |
 | [item_entity.cpp](../src/world/entity/item/item_entity.cpp#L299) | 有头文件声明和源码定义，限定方法体和被调声明的查询恰好命中 1 次，范围 303–307；实参内有一个 lambda | 只处理定义。原地保留 lambda 的函数指针转换和私有访问。其内部 `tryToMerge` 不属于外层方法的直接调用 |
 | [primed_tnt.cpp](../src/world/entity/item/primed_tnt.cpp#L61) | `WorldPrimedTntHooks` 是局部类，其 `explode()` 定义在 77–98 行，内部第 92 行有 `world.explode` | `PrimedTnt::explode` 应报未匹配。搜索 `PrimedTnt::tick` 的直接调用也不应跨局部类命中 |
-| [session_world_interaction.cpp](../src/network/session_world_interaction.cpp#L495) | 定义为 `tuff::net::Session::tryDestroyBlock`，本次观察到 6 个显式返回。第 533 行的 `isBeehive` 在权限和工具检查之后 | 函数返回修饰必须覆盖早退。插件保护需要定位副作用之前的语句，而非最后一个返回点 |
+| [player_game_mode.cpp](../src/world/entity/player_game_mode.cpp#L420) | 定义为 `tuff::ServerPlayerGameMode::tryDestroyBlock`，本次观察到 6 个显式返回。`isBeehive` 在权限和工具检查之后 | 函数返回修饰必须覆盖早退。插件保护需要定位副作用之前的语句，而非最后一个返回点 |
 | [server_main.cpp](../src/network/server_main.cpp#L5947) | 源码检查显示有暂停分支、`worldSet->tick` 和 `world.tick` 两个互斥入口 | 插件管理队列不能只绑定某个维度或仅绑定非暂停分支。需另找覆盖全部状态且每轮只执行一次的安全边界 |
 
 用于第一个目标的实际查询如下。该查询只证明可找到候选。生产工具还必须校验最近的词法函数、签名、文件范围和类型。

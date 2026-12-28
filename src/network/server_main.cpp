@@ -3753,6 +3753,10 @@ int runServer(int argc, char **argv) {
     commandContext.world = &world;
     commandContext.worlds = worldSet ? &*worldSet : nullptr;
     commandContext.worldSeed = worldSet ? worldSet->metadata().seed : 0;
+    commandContext.spawnProtected = [&playerListStore, spawnProtection](const World &w, Pos p) {
+      return !playerListStore.ops().empty() &&
+             withinSpawnProtection(w, w.dimensionId(), p, spawnProtection);
+    };
     commandContext.chunkManagerForWorld = [&](World *w) -> WorldChunkManager * {
       if (!worldSet || !w)
         return nullptr;

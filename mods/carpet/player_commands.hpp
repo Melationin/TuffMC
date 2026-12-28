@@ -49,6 +49,8 @@ inline int spawn(const Context &ctx, Source &src, const Args &args) {
   if (!manager && !level->isLoaded({int(std::floor(pos.x)), int(std::floor(pos.y)), int(std::floor(pos.z))}))
     return fail(src, "Spawn chunk not loaded");
   auto player = std::make_shared<FakePlayer>(*level, pos, name, manager);
+  player->spawnProtected = ctx.spawnProtected;
+  player->clocks = ctx.worldClocks;
   auto *sender = dynamic_cast<ServerPlayer *>(src.entity);
   player->creative = sender ? sender->creative : src.permissionLevel >= 2;
   if (args.has("mode"))
@@ -172,6 +174,10 @@ inline void installPlayer(Dispatcher &dispatcher) {
       else
         p.setSprinting(action == "sprint");
     })));
+  target.then(literal("quickMove").then(argument("slot", Kind::Integer).bounds(0, 89)
+      .executes(control([](FakePlayer &p, const Args &a, const Source &) {
+        return p.quickMove(a.getInt("slot"));
+      }))));
   target.then(literal("hotbar").then(argument("slot", Kind::Integer).bounds(1, 9)
       .executes(control([](FakePlayer &p, const Args &a, const Source &) { p.selectHotbar(a.getInt("slot") - 1); }))));
   auto schedule = [&](std::string name, Action FakePlayer::*field) {

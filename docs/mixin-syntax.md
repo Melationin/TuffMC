@@ -94,14 +94,14 @@ struct TUFF_MIXIN("tuff::ItemEntity") ItemAudit {
 ### 2.3 取消一次玩家操作
 
 ```cpp
-struct TUFF_MIXIN("tuff::net::Session") ProtectionBridge {
+struct TUFF_MIXIN("tuff::ServerPlayerGameMode") ProtectionBridge {
     TUFF_INJECT(
         id("before_break"),
         method("tryDestroyBlock(tuff::Pos)"),
         at(before(local_decl("isBeehive", "const bool"))),
         capture(read("old", "const tuff::BlockState&")),
         cancellable(), count(exactly(1)))
-    static void beforeBreak(tuff::net::Session& self, const tuff::Pos& pos,
+    static void beforeBreak(tuff::ServerPlayerGameMode& self, const tuff::Pos& pos,
                             const tuff::BlockState& old,
                             mx::CallbackReturn<bool>& result) {
         if (protected_by_plugin(self, pos, old))
@@ -110,7 +110,7 @@ struct TUFF_MIXIN("tuff::net::Session") ProtectionBridge {
 };
 ```
 
-此例需要 M2 的局部声明定位与只读捕获。它演示取消的控制流，不是完整的客户端纠正逻辑。真实适配还须处理破坏进度、方块和方块实体同步。选择 [权限校验后、首个可见副作用前](../src/network/session_world_interaction.cpp#L530) 的位置。这里用局部声明定位较脆弱，升级时必须复核控制流。若该位置无法稳定识别，首选上游提取具名函数。
+此例需要 M2 的局部声明定位与只读捕获。它演示取消的控制流，不是完整的客户端纠正逻辑。真实适配还须处理破坏进度、方块和方块实体同步。选择 [权限校验后、首个可见副作用前](../src/world/entity/player_game_mode.cpp#L451) 的位置。这里用局部声明定位较脆弱，升级时必须复核控制流。若该位置无法稳定识别，首选上游提取具名函数。
 
 **不建议**把这个保护事件挂在整个函数的 `HEAD` 后直接返回。它会接收原本不合法的操作，也可能跳过其他注入、客户端纠正和现有检查。普通保护插件只取消加载器发布的一个事件，不需要自己注入该函数。
 

@@ -1,7 +1,11 @@
 #pragma once
 
 #include <tuff/world/block/entity/storage_entities.hpp>
+#include <tuff/world/entity/player_game_mode.hpp>
+#include <tuff/world/entity/player_menu.hpp>
+#include <tuff/world/block/entity/containers.hpp>
 #include <tuff/world/entity/player.hpp>
+#include "tuff/world/entity/player_block_interaction.hpp"
 #include <tuff/world/entity/player_pickup.hpp>
 #include <tuff/world/level/world_chunk_manager.hpp>
 #include <tuff/world/entity/entity_event.hpp>
@@ -47,6 +51,9 @@ public:
     };
   }
 
+  std::function<bool(const World &, Pos)> spawnProtected;
+  const WorldClocks *clocks = nullptr;
+
   bool isClientAuthoritative() const override { return false; }
   void onAddedToWorld(World &level) override {
     ServerPlayer::onAddedToWorld(level);
@@ -57,6 +64,8 @@ public:
   }
 
   void onRemovedFromWorld(World &level) override {
+    abortMining(level);
+    closeMenu(level);
     if (manager_) {
       manager_->removePlayer(ticket());
       manager_ = nullptr;
@@ -132,17 +141,7 @@ public:
       return true;
     if (isUsingItem() && slot == (isUsingOffHand() ? 40 : selectedSlot))
       stopUsingItem();
-    ItemStack thrown = held;
-    if (!wholeStack)
-      thrown.count = 1;
-    held.count -= thrown.count;
-    setInventoryItem(slot, held.count > 0 ? held : ItemStack{});
-    if (!drop(*world, thrown, false, true)) {
-      held.count += thrown.count;
-      setInventoryItem(slot, std::move(held));
-      return false;
-    }
-    return true;
+    return actions(*world).dropSlot(slot, wholeStack);
   }
 
   void releaseHeld() {
@@ -155,15 +154,33 @@ public:
         isAlive() && !isSpectator() && !held.empty() &&
         held.isSameItemSameComponents(useItem()) && held.item() &&
         held.item()->behaviours().releaseUsing) {
-      auto params = airParams(*world, slot);
-      releaseUsingItem(*world, held, params, ticksUsingItem());
-      if (held != getInventoryItem(slot))
-        setInventoryItem(slot, std::move(held));
+      actions(*world).releaseItem(slot, ticksUsingItem());
     }
     stopUsingItem();
   }
 
+  bool quickMove(int index) {
+    auto *level = lastWorldPtr();
+    if (!level || !isAlive() || isSpectator())
+      return false;
+    if (menu_.valid(*level, *this)) {
+      auto view = resolveContainerView(*level, menu_.pos, false);
+      return quickMoveStorage(*level, *this, view, index);
+    }
+    if (vehicleMenu_ && vehicleInRange(*level))
+      for (const auto &e : level->entities)
+        if (e && e->id == *vehicleMenu_)
+          if (auto *storage = dynamic_cast<ContainerEntity *>(e.get()))
+            return quickMoveStorage(*level, *this, *storage, index);
+    return false;
+  }
+
   void stop() {
+    if (auto *level = lastWorldPtr()) {
+      abortMining(*level);
+      closeMenu(*level);
+    }
+    hitDelay_ = 0;
     releaseHeld();
     dropAction = dropStackAction = swapAction = {};
     jumpAction = useAction = attackAction = {};
@@ -180,7 +197,13 @@ public:
     // A player above build height or falling into the void still ticks.
     if (manager_ && !level.isChunkLoaded(chunk_.x, chunk_.z))
       return;
+    if (menu_.size && !menu_.valid(level, *this))
+      closeMenu(level);
+    if (vehicleMenu_ && !vehicleInRange(level))
+      closeMenu(level);
     if (level.runsNormally()) {
+      if (breaking_.active())
+        actions(level).tickBlockBreaking(breaking_);
       if (isUsingItem() && !useAction.continuous)
         releaseHeld();
       // EntityPlayerActionPack.onUpdate: a consumed use takes priority
@@ -199,7 +222,9 @@ public:
         }
       }
       if (!used && attackAction.due() && isAlive() && !isSpectator())
-        attackEntity(level);
+        attackTarget(level);
+      else if (breaking_.current)
+        abortMining(level);
       if (isAlive() && !isSpectator()) {
         if (jumpAction.due() && onGround)
           jumpFromGround(level);
@@ -209,13 +234,7 @@ public:
           dropSlot(-1, true);
         if (swapAction.due()) {
           stopUsingItem();
-          auto main = getInventoryItem(selectedSlot);
-          auto off = getInventoryItem(40);
-          if (main != off) {
-            setInventoryItem(40, std::move(main));
-            setInventoryItem(selectedSlot, std::move(off));
-            level.broadcastEntityEventToTrackingOnly(*this, EntityEvent::SwapHands);
-          }
+          actions(level).swapHands();
         }
       }
     }
@@ -255,230 +274,103 @@ private:
                             });
   }
 
-  void attackEntity(World &level) {
-    const Vec3 origin = eyePosition();
-    const Vec3 reach = getLookAngle() * entityInteractionRange();
-    auto hit = pickEntity(level, origin, reach);
-    if (!hit || !level.worldBorder().isWithinBounds(hit->entity->position) ||
-        clipBlockOutline(level, origin, hit->location).hit ||
-        !isWithinEntityInteractionRange(*hit->entity, 0))
-      return;
-    // Carpet 26.1 ATTACK distinguishes holding attack from repeated clicks.
-    if (!attackAction.continuous)
-      attack(level, *hit->entity);
-    resetAttackStrengthTicker();
+  BlockBreakingState breaking_;
+  float damage_ = 0;
+  int hitDelay_ = 0;
+  PlayerContainer menu_;
+  std::optional<int> vehicleMenu_;
+
+  bool vehicleInRange(World &level) const {
+    for (const auto &target : level.entities)
+      if (target && target->id == *vehicleMenu_)
+        return target->isAlive() && (target->position - position).lengthSqr() <= 64.0;
+    return false;
   }
 
-  ItemUseParams airParams(World &level, int slot) {
-    ItemUseParams params;
-    params.player = this;
-    params.eyePos = eyePosition();
-    params.yaw = yaw;
-    params.pitch = pitch;
-    params.creative = creative;
-    params.sneaking = isShiftKeyDown();
-    params.mainHand = slot != 40;
-    params.reach = blockInteractionRange();
-    params.callerTicksUse = true;
-    params.canVisitBlock = [&level](Pos pos) { return level.isLoaded(pos); };
-    params.canInteract = [&level](Pos pos) {
-      return level.isLoaded(pos) && level.worldBorder().isWithinBounds(pos);
-    };
-    params.creativeGiveItem = [this](const ItemStack &stack) {
-      for (int i = 0; i <= 40; ++i)
-        if (getInventoryItem(i).isSameItemSameComponents(stack))
-          return;
-      onItemPickup(stack);
-    };
-    params.findOrConsumeProjectile = [this](bool consume) -> std::optional<ItemStack> {
-      for (int i = -2; i < 36; ++i) {
-        const int index = i == -2 ? 40 : i == -1 ? selectedSlot : i;
-        auto ammo = getInventoryItem(index);
-        if (ammo.empty() || (ammo.id() != "minecraft:arrow" &&
-            ammo.id() != "minecraft:tipped_arrow" && ammo.id() != "minecraft:spectral_arrow"))
-          continue;
-        if (consume)
-          setInventoryItem(index, --ammo.count > 0 ? ammo : ItemStack{});
-        ammo.count = 1;
-        return ammo;
-      }
-      return std::nullopt;
-    };
-    return params;
-  }
-
-  bool applyUse(int slot, const ItemStack &before, ItemStack &after,
-                const ItemUseResult &result) {
-    if (after != before)
-      setInventoryItem(slot, after.empty() ? ItemStack{} : after);
-    if (!result.consumesAction())
-      return false;
-    int duration = result.useDurationTicks;
-    if (result.outcome == InteractionOutcome::Consume && before.item() &&
-        (before.item()->behavior() == ItemBehaviorKind::Bow ||
-         before.item()->behavior() == ItemBehaviorKind::Trident))
-      duration = 72000;
-    if (duration > 0 && !after.empty())
-      startUsingItem(slot == 40 ? EquipmentSlot::OffHand : EquipmentSlot::MainHand,
-                     after, duration);
-    return true;
-  }
-
-  // TODO: specialized placement (scaffolding, block entity data and multi-block
-  // items) needs the additional handling currently owned by Session.
-  bool placeSimple(World &level, int slot, const ItemStack &held,
-                   const BlockHitResult &hit, const BlockUseContext &use) {
-    const auto name = held.item()->primaryBlockName();
-    if (held.item()->behavior() != ItemBehaviorKind::Block || name.empty() || name != held.id() ||
-        !isSupportedBlock(std::string(name)))
-      return false;
-    const auto &block = blockByName(std::string(name));
-    if (block.blockEntityType() != BlockEntityType::Unknown || block.isBed())
-      return false;
-    BlockPlaceContext ctx;
-    ctx.clickedPos = ctx.targetPos = hit.pos;
-    ctx.clickedFace = hit.direction;
-    ctx.horizontalFacing = use.playerHorizontalFacing;
-    ctx.playerYaw = yaw;
-    ctx.playerPitch = pitch;
-    ctx.hitX = use.hitX;
-    ctx.hitY = use.hitY;
-    ctx.hitZ = use.hitZ;
-    ctx.sneaking = isShiftKeyDown();
-    ctx.heldItem = &held;
-    ctx.sourceEntity = this;
-    ctx.replacingClickedOnBlock = true;
-    const auto clicked = level.getBlock(hit.pos);
-    if (!clicked.block().canBeReplaced(clicked, ctx)) {
-      ctx.replacingClickedOnBlock = false;
-      ctx.targetPos = hit.pos.relative(hit.direction);
-    }
-    const auto pos = ctx.targetPos;
-    if (!level.isLoaded(pos) || !level.worldBorder().isWithinBounds(pos))
-      return false;
-    const auto old = level.getBlock(pos);
-    if (!old.block().canBeReplaced(old, ctx))
-      return false;
-    const auto state = block.getStateForPlacement(level, ctx);
-    if (!state || state->isAir() || !state->block().canSurvive(level, pos, *state))
-      return false;
-    const auto collision = CollisionContext::placementContext(this);
-    for (const auto &box : collisionShape(level, pos, *state, collision)) {
-      const Aabb placed{pos.x + box.x0 / 16, pos.y + box.y0 / 16, pos.z + box.z0 / 16,
-                        pos.x + box.x1 / 16, pos.y + box.y1 / 16, pos.z + box.z1 / 16};
-      for (auto *e : level.entitiesIn(placed))
-        if (e && !e->isRemoved() && !e->isSpectator() && (e->blocksBuilding || e->isPlayer()) &&
-            voxelPartIntersects(placed, e->boundingBox()))
-          return false;
-    }
-    if (!level.setBlock(pos, *state, 11))
-      return false;
-    auto installed = level.getBlock(pos);
-    if (installed.sameBlock(*state)) {
-      const auto modified = applyItemBlockStateComponent(held, installed);
-      if (modified != installed) {
-        level.setBlock(pos, modified, 2);
-        installed = modified;
-      }
-      installed.block().setPlacedBy(level, pos, installed);
-    }
-    level.gameEvent(GameEventId::BlockPlace, pos, GameEventContext::of(this, installed));
-    if (!creative) {
-      auto next = held;
-      setInventoryItem(slot, --next.count > 0 ? next : ItemStack{});
-    }
-    return true;
-  }
-
-  bool useBlock(World &level, const BlockHitResult &hit, int slot, const ItemStack &held) {
-    const auto state = level.getBlock(hit.pos);
-    const auto type = state.block().blockEntityType();
-    if (!canUseGameMasterBlocks() &&
-        (type == BlockEntityType::CommandBlock || type == BlockEntityType::StructureBlock ||
-         type == BlockEntityType::Jigsaw || type == BlockEntityType::TestBlock ||
-         type == BlockEntityType::TestInstanceBlock))
-      return false;
-    BlockUseContext use;
-    use.sourceEntity = this;
-    use.creative = creative;
-    use.sneaking = isShiftKeyDown();
-    use.playerYaw = yaw;
-    use.playerPitch = pitch;
-    constexpr Direction facing[] = {Direction::South, Direction::West,
-                                    Direction::North, Direction::East};
-    use.playerHorizontalFacing = facing[int(std::floor(yaw / 90 + 0.5)) & 3];
-    use.clickedFace = hit.direction;
-    use.hitX = hit.location.x - hit.pos.x;
-    use.hitY = hit.location.y - hit.pos.y;
-    use.hitZ = hit.location.z - hit.pos.z;
-    use.selectedHotbarSlot = selectedSlot;
-    bool consume = false;
-    int count = 0;
-    use.consumeHeldItem = &consume;
-    use.consumeHeldCount = &count;
-    use.heldItem = held.empty() ? nullptr : &held;
-    use.getHotbarSlot = [this](int i) { return getInventoryItem(i); };
-    use.setHotbarSlot = [this](int i, ItemStack item) { setInventoryItem(i, std::move(item)); };
-    // Block callbacks may drop the entire stack on failure. Avoid committing
-    // partial insertion in that case (unlike normal item entity pickup).
-    use.giveItem = [this](const ItemStack &item) {
-      auto staged = inventory;
-      const int accepted = insertPlayerPickup(
-          item, selectedSlot, false,
-          [&](int i) -> const ItemStack & { return staged[i]; },
-          [&](int i, ItemStack next) { staged[i] = std::move(next); });
-      if (accepted != item.count)
-        return false;
-      for (int i = 0; i <= 40; ++i)
-        if (inventory[i] != staged[i])
-          setInventoryItem(i, std::move(staged[i]));
-      return true;
-    };
-    if (!use.sneaking || (getInventoryItem(selectedSlot).empty() && getInventoryItem(40).empty())) {
-      bool used;
-      if (type == BlockEntityType::Shelf)
-        used = shelfUseItemOnHand(level, hit.pos, state, use, slot == 40);
-      else if (type == BlockEntityType::Beehive)
-        used = beehiveUseItemOnHand(level, hit.pos, state, use, slot == 40);
-      else if (state.block().isCauldron())
-        used = cauldronUseItemOnHand(level, hit.pos, state, use, slot == 40);
-      else
-        used = state.block().useItemOn(level, hit.pos, state, use);
-      if (used) {
-        if (!creative && !held.empty() && (consume || count > 0)) {
-          auto next = held;
-          next.count -= std::max(1, count);
-          setInventoryItem(slot, next.count > 0 ? next : ItemStack{});
+  void closeMenu(World &level) {
+    if (menu_.size)
+      menu_.close(level, this);
+    if (vehicleMenu_) {
+      for (const auto &e : level.entities)
+        if (e && e->id == *vehicleMenu_) {
+          actions(level).vehicleMenuEvent(*e, false);
+          break;
         }
-        return true;
-      }
-      if (slot != 40 && state.block().useWithoutItem(level, hit.pos, state, use))
-        return true;
+      vehicleMenu_.reset();
     }
-    if (held.empty() || !held.item() || !mayBuild || isItemOnCooldown(held))
-      return false;
-    const auto adjacent = hit.pos.relative(hit.direction);
-    if (!level.worldBorder().isWithinBounds(adjacent) || !level.isLoaded(adjacent))
-      return false;
-    ItemUseOnParams on;
-    on.clickedPos = hit.pos;
-    on.clickedFace = hit.direction;
-    on.clickLocation = hit.location;
-    on.inside = hit.inside;
-    on.horizontalFacing = use.playerHorizontalFacing;
-    on.playerYaw = yaw;
-    on.playerPitch = pitch;
-    on.creative = creative;
-    on.secondaryActive = use.sneaking;
-    on.mainHand = slot != 40;
-    on.offhandBlocksAttacks = itemHasComponent(getInventoryItem(40), "minecraft:blocks_attacks");
-    on.player = this;
-    on.callerTicksUse = true;
-    auto updated = held;
-    const auto result = useItemOnBlock(level, updated, on);
-    if (applyUse(slot, held, updated, result))
-      return true;
-    return result.outcome == InteractionOutcome::Pass && placeSimple(level, slot, held, hit, use);
+  }
+
+  ServerPlayerGameMode actions(World &level) {
+    ServerPlayerGameMode mode(level, this, selectedSlot);
+    if (spawnProtected)
+      mode.protectedBlock = [this, &level](Pos p) { return spawnProtected(level, p); };
+    return mode;
+  }
+
+  bool openMenu(World &level, Pos p) {
+    ServerPlayerGameMode mode(level, this, selectedSlot);
+    return mode.openContainer(p, menu_, [&] { closeMenu(level); }).valid();
+  }
+
+  void abortMining(World &level) {
+    if (breaking_.active())
+      actions(level).clear(breaking_);
+    damage_ = 0;
+  }
+
+  void attackTarget(World &level) {
+    const auto from = eyePosition();
+    const auto look = getLookAngle();
+    const auto hit = clipBlockOutline(level, from, from + look * blockInteractionRange());
+    auto entity = pickEntity(level, from, look * entityInteractionRange());
+    if (entity && (!hit.hit || (entity->location - from).lengthSqr() <
+                               (hit.location - from).lengthSqr())) {
+      abortMining(level);
+      auto &target = *entity->entity;
+      if (!level.worldBorder().isWithinBounds(target.position) ||
+          !isWithinEntityInteractionRange(target, 0))
+        return;
+      if (!attackAction.continuous)
+        attack(level, target);
+      resetAttackStrengthTicker();
+      return;
+    }
+    if (!hit.hit || !level.isLoaded(hit.pos) || !level.worldBorder().isWithinBounds(hit.pos)) {
+      abortMining(level);
+      return;
+    }
+    if (hitDelay_ > 0) {
+      --hitDelay_;
+      return;
+    }
+    auto mode = actions(level);
+    if (breaking_.current != hit.pos || creative) {
+      abortMining(level);
+      mode.handleBlockBreak(breaking_, DigAction::Start, hit.pos, hit.direction);
+      if (creative)
+        hitDelay_ = 5;
+      return;
+    }
+    // Carpet holds the mouse locally and sends STOP when the client-side
+    // damage reaches 1. The shared server check still handles early stops.
+    damage_ += mode.blockDestroyProgress(level.getBlock(hit.pos), getInventoryItem(selectedSlot));
+    if (damage_ >= 1.0f) {
+      mode.handleBlockBreak(breaking_, DigAction::Stop, hit.pos, hit.direction);
+      damage_ = 0;
+      hitDelay_ = 5;
+    }
+  }
+
+  bool useBlock(World &level, const BlockHitResult &hit, int slot, const ItemStack &) {
+    PlayerBlockInteraction use(level, *this);
+    use.clocks = clocks;
+    if (spawnProtected)
+      use.mode.protectedBlock = [this, &level](Pos p) { return spawnProtected(level, p); };
+    use.openMenu = [this, &level](Pos p, const BlockState &) { (void)openMenu(level, p); };
+    const PlayerBlockHit target{hit.pos, hit.direction, hit.location.x - hit.pos.x,
+                                hit.location.y - hit.pos.y, hit.location.z - hit.pos.z,
+                                hit.inside};
+    return use.useOn(target, slot).consumed;
   }
 
   bool useHeld(World &level) {
@@ -496,27 +388,29 @@ private:
       const auto held = getInventoryItem(slot);
       if (entity) {
         auto &target = *entity->entity;
-        if (slot != 40 && !target.isPlayer() && target.interact(level, *this))
+        ServerPlayerGameMode mode(level, this, selectedSlot);
+        mode.openVehicle = [&](Entity &vehicle) {
+          closeMenu(level);
+          vehicleMenu_ = vehicle.id;
+          mode.vehicleMenuEvent(vehicle, true);
           return true;
-        if (!held.empty() && !isItemOnCooldown(held) && !target.isPlayer()) {
-          if (auto *living = dynamic_cast<LivingEntity *>(&target)) {
-            auto updated = held;
-            const auto result = interactItemOnLivingEntity(level, updated, *this, *living,
-                                                           creative, slot != 40);
-            if (applyUse(slot, held, updated, result))
-              return true;
-          }
-        }
+        };
+        if (!target.isPlayer() && mode.interact(target, entity->location - target.position, slot == 40))
+          return true;
       } else if (hit.hit && useBlock(level, hit, slot, held)) {
         return true;
       }
       if (held.empty() || !held.item() || isItemOnCooldown(held))
         continue;
-      auto updated = held;
-      auto params = airParams(level, slot);
-      const auto result = useItemInAir(level, updated, params);
-      if (applyUse(slot, held, updated, result))
+      auto use = actions(level).useItem(slot);
+      if (use.result.consumesAction()) {
+        const int duration = use.charge ? 72000 : use.result.useDurationTicks;
+        const auto &after = getInventoryItem(slot);
+        if (duration > 0 && !after.empty())
+          startUsingItem(slot == 40 ? EquipmentSlot::OffHand : EquipmentSlot::MainHand,
+                         after, duration);
         return true;
+      }
     }
     return false;
   }

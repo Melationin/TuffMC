@@ -130,9 +130,11 @@ class Client:
         return self.blocks.get(pos)
 
 
-def exercise(cmd, port, apple, expected):
+def exercise(cmd, port, apple, expected, protect_diamond, carpet):
     cmd("forceload add 0 0 15 15")
-    cmd("fill 1 63 1 12 63 12 stone")
+    # Keep the arena open even with a non-void world template.
+    cmd("fill 0 62 0 15 70 15 stone")
+    cmd("fill 1 64 1 14 69 14 air")
     cmd("setworldspawn 5 64 3")
     miner = Client(port, "Miner", apple)
     watcher = Client(port, "Watcher", apple)
@@ -171,16 +173,56 @@ def exercise(cmd, port, apple, expected):
         require(miner.action(8) == 0 and not miner.apples(), "overflow reward bypassed capacity")
         watcher.pump(0.7)
         require(not watcher.apples(), "observer picked up reserved apple")
+        # Creative pickup consumes overflow. Exercise owner-only recovery in
+        # survival, where a full inventory actually rejects the reward.
+        cmd("gamemode survival Miner")
+        cmd("setblock 6 64 5 dirt")
+        require(miner.action(9) not in (0, None), "full survival start")
+        miner.pump(1.5)
+        require(miner.action(10, 2) == 0 and not miner.apples(), "full survival break")
+        watcher.pump(0.5)
+        require(not watcher.apples(), "observer took the survival reward")
         cmd("clear Miner minecraft:stone")
+        # Keep the owner at the reward even if the two overlapping players moved.
+        cmd("tp Miner 5.5 64 3.5")
         miner.pump(0.9)
         watcher.pump(0.2)
         require(miner.apples() == expected and not watcher.apples(), "overflow recovery")
         print("PASS full inventory, owner-only recovery")
         cmd("clear Miner")
+        cmd("gamemode creative Miner")
         cmd("give Miner minecraft:diamond_sword")
         cmd("setblock 6 64 5 stone")
-        require(miner.action(9) == 1 and not miner.apples(), "creative sword restriction")
+        require(miner.action(11) == 1 and not miner.apples(), "creative sword restriction")
         print("PASS creative sword denied")
+        if protect_diamond:
+            cmd("clear Miner")
+            cmd("setblock 6 64 5 diamond_block")
+            require(miner.action(12) not in (0, None) and not miner.apples(), "diamond protection")
+            cmd("setblock 6 64 5 stone")
+            require(miner.action(13) == 0 and miner.apples() == expected, "after protection")
+            print("PASS protected diamond, normal mining resumed")
+            if carpet:
+                cmd("clear Miner")
+                cmd("gamemode spectator Miner")
+                cmd("tp Miner 4.5 64 3.5")
+                cmd("tp Watcher 2.5 64 3.5")
+                cmd("player Helper spawn at 6.5 64 3.5 facing 0 0")
+                cmd("player Helper look at 6.5 64.5 5.5")
+                cmd("setblock 6 64 5 diamond_block")
+                cmd("player Helper attack")
+                require(miner.action(14) not in (0, None), "bot bypassed diamond protection")
+                cmd("player Helper stop")
+                cmd("setblock 6 64 5 stone")
+                cmd("player Helper attack")
+                require(miner.action(15) == 0, "bot failed to mine stone")
+                cmd("player Helper dropStack all")
+                cmd("player Helper kill")
+                cmd("tp Miner 6.5 64 5.5")
+                cmd("gamemode survival Miner")
+                miner.pump(1.5)
+                require(miner.apples() == 1, "expected one apple from bot")
+                print("PASS fake player protection and mining reward")
     finally:
         miner.close()
         watcher.close()
@@ -192,7 +234,11 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--world", type=Path, help="optional clean template copied before launch")
     parser.add_argument("--vanilla", action="store_true", help="test a TUFF build with no Mods")
+    parser.add_argument("--protect-diamond", action="store_true")
+    parser.add_argument("--carpet", action="store_true", help="also exercise the Carpet fake player")
     args = parser.parse_args()
+    if args.carpet and (args.vanilla or not args.protect_diamond):
+        parser.error("--carpet requires both mining examples and --protect-diamond")
     items = (args.assets / "protocol775/items.tsv").read_text().splitlines()
     apple = next(int(line.split()[0]) for line in items if line.endswith("\tminecraft:apple"))
     with tempfile.TemporaryDirectory(prefix="tuff-apple-") as name:
@@ -212,6 +258,7 @@ simulation-distance=3
 spawn-protection=0
 allow-flight=true
 generate-structures=false
+level-seed=314159
 level-type=minecraft:flat
 generator-settings={{"layers":[{{"block":"minecraft:air","height":1}}],"biome":"minecraft:the_void"}}
 """)
@@ -239,7 +286,7 @@ generator-settings={{"layers":[{{"block":"minecraft:air","height":1}}],"biome":"
             binary = Path(f"/proc/{process.pid}/exe")
             require(binary.samefile(args.server), "unexpected executable")
             print("server SHA256", hashlib.sha256(binary.read_bytes()).hexdigest())
-            exercise(command, port, apple, 0 if args.vanilla else 1)
+            exercise(command, port, apple, 0 if args.vanilla else 1, args.protect_diamond, args.carpet)
         finally:
             if process.poll() is None:
                 command("stop")

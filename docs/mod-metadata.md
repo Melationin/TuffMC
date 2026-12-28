@@ -9,17 +9,17 @@
 ./tuff_server --list-mods --json
 ```
 
-查询在读取配置、EULA、资源和世界之前完成。运行程序只读编入的常量，不访问当前目录的 Mod 或构建报告。复制可执行文件到其他目录后仍能查询，系统动态库依赖仍须满足。命令会检查你指定的文件，无法查询一个已经运行的旧进程。服务端正常启动时，带 Mod 的构建会记录总数及摘要前 12 位，例如 `Compiled Mods: 2 (manifest f8c0f538c63a)`。
+查询在读取配置、EULA、资源和世界之前完成。运行程序只读编入的常量，不访问当前目录的 Mod 或构建报告。复制可执行文件到其他目录后仍能查询，系统动态库依赖仍须满足。命令会检查你指定的文件，无法查询一个已经运行的旧进程。服务端正常启动时，带 Mod 的构建会记录总数及摘要前 12 位，例如 `Compiled Mods: 2 (manifest 32ba748535a5)`。
 
 ### JSON v1
 
 ```json
 {
   "schema_version": 1,
-  "digest": "f8c0f538c63ae4dcf54898d78801b86272547d61ab7c6478c090c5ab91713ff5",
+  "digest": "32ba748535a59b0efa2642f44d935cbaa262841c166a4dbdfebfe56396fc9490",
   "mods": [
-    {"id":"example.apple","version":"0.1.0","target":"tuff_protocol","mixin_api":1,"injections":1,"sites":6},
-    {"id":"example.protect_diamond","version":"0.1.0","target":"tuff_protocol","mixin_api":1,"injections":1,"sites":1}
+    {"id":"example.apple","version":"0.1.0","target":"tuff_core","mixin_api":1,"injections":1,"sites":6},
+    {"id":"example.protect_diamond","version":"0.1.0","target":"tuff_core","mixin_api":1,"injections":1,"sites":1}
   ]
 }
 ```
@@ -51,14 +51,14 @@ version = "0.1.0"
 name = "挖矿送苹果"
 description = "成功挖掉方块时奖励挖掘者一个苹果。"
 mixin_api = 1
-targets = ["tuff_protocol"]
+targets = ["tuff_core"]
 mixins = ["apple.hpp"]
 
 [compat]
 minecraft = "26.1"
 
 [files]
-tuff_protocol = ["src/network/session_world_interaction.cpp"]
+tuff_core = ["src/world/entity/player_game_mode.cpp"]
 ```
 
 - ID 是包的稳定身份，展示名称可变且默认回退到 ID。名称、简介、作者列表、许可证标识和项目链接是可选展示数据。禁止控制字符，限制长度，展示时不执行格式代码、不联网。作者、许可证不从仓库所有者自动推断。

@@ -28,7 +28,7 @@ ctest --test-dir build-carpet -R '^carpet_' --output-on-failure
 /player Helper kill
 ```
 
-[假人命令手册](player.md)包含瞄准、移动、骑乘、使用物品、换手、丢弃和定时动作。假人参与世界刻和区块加载，没有持久背包。**移除前先取出物品。** 只允许控制本 Mod 生成的假人，尚无采掘、真人替身、皮肤和容器界面。
+[假人命令手册](player.md)包含瞄准、移动、骑乘、使用物品、换手、丢弃和定时动作。假人参与世界刻和区块加载，没有持久背包。**移除前先取出物品。** 只允许控制本 Mod 生成的假人，可持续采掘、使用物品和快速转移普通容器物品。尚无真人替身、皮肤或完整容器界面。
 
 ## 规则和权限
 
@@ -79,7 +79,7 @@ ctest --test-dir build-carpet -R '^carpet_' --output-on-failure
 | `xpNoCooldown` | false | 拾取经验球跳过冷却，合并球逐份修补和增加经验 |
 | `forceloadLimit` | 256 | 单次强制加载操作的区块上限，1–20000000。大范围操作可能耗尽内存 |
 | `fillUpdates` | true | 关闭时对 setblock、fill、clone 走 TUFF 的 strict 路径 |
-| `interactionUpdates` | true | 关闭时抑制真人普通放置和破坏的部分更新，特殊交互和假人未全部接入 |
+| `interactionUpdates` | true | 关闭时抑制真人和假人普通放置、破坏的部分更新，特殊交互未全部接入 |
 | `flippinCactus` | false | 真人主手仙人掌旋转支持的方块，包括铁轨、楼梯、台阶和未伸出的活塞 |
 | `structureBlockLimit` | 48 | 结构方块 NBT 和交互包各轴上限，48–127。受协议有符号字节限制，原版客户端界面仍可能限 48 |
 | `structureBlockIgnored` | minecraft:structure_void | 保存结构时额外忽略指定方块，例如 minecraft:air。结构空位仍按 TUFF 原逻辑处理 |
@@ -104,6 +104,6 @@ ctest --test-dir build-carpet -R '^carpet_' --output-on-failure
 
 ## 实现边界
 
-参考 [Fabric Carpet v26.1](https://github.com/gnembon/fabric-carpet/tree/763c0b6273b0cb20018122b549305dfdabbef777/src/main/java/carpet)。[命令注册](install.hpp)和[五个行为注入](hooks.hpp)由 TUFF Mixin 工具生成，其他接入依赖选择此包时启用的 `TUFF_CARPET` 编译分支和 [CMake 源文件](build.cmake)。当前工具一次只处理一个目标，不能与面向 tuff_protocol 的苹果示例一起构建。
+参考 [Fabric Carpet v26.1](https://github.com/gnembon/fabric-carpet/tree/763c0b6273b0cb20018122b549305dfdabbef777/src/main/java/carpet)。[命令注册](install.hpp)和[五个行为注入](hooks.hpp)由 TUFF Mixin 工具生成，其他接入依赖选择此包时启用的 `TUFF_CARPET` 编译分支和 [CMake 源文件](build.cmake)。苹果与钻石保护示例也使用 tuff_core，可按[组合测试说明](../../docs/player-actions.md)一起构建。
 
 [规则注册表](settings.cpp)包含 40 个配置项，其中部分只覆盖上表列出的路径。没有实现 Carpet 客户端协议、脚本、绘图、AI 跟踪和其余未列出的规则。TUFF 本地回归和协议客户端测试只验证本实现，未做 Fabric Carpet 实服逐项差分。

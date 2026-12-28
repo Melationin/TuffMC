@@ -1941,19 +1941,11 @@ bool Session::isUnderSpawnProtection(Pos pos) const {
   // Matches 26.1 DedicatedServer.isUnderSpawnProtection (DedicatedServer.java:588-605).
   if (!world_ || options_.spawnProtectionRadius <= 0)
     return false;
-  const std::string &spawnDim = world_->worldSpawnDimension();
-  const std::string effectiveSpawnDim =
-      spawnDim.empty() ? std::string("minecraft:overworld") : spawnDim;
-  if (currentDimensionId_ != effectiveSpawnDim)
-    return false;
   if (options_.hasOperators && !options_.hasOperators())
     return false;
   if (options_.isOperatorSession && options_.isOperatorSession(*this))
     return false;
-  const Pos spawnPos = world_->worldSpawn;
-  const int xd = std::abs(pos.x - spawnPos.x);
-  const int zd = std::abs(pos.z - spawnPos.z);
-  return std::max(xd, zd) <= options_.spawnProtectionRadius;
+  return withinSpawnProtection(*world_, currentDimensionId_, pos, options_.spawnProtectionRadius);
 }
 
 void Session::sendSpawnProtectionMessage(Pos pos) {
@@ -1979,14 +1971,7 @@ bool Session::isWithinBlockInteractionRange(Pos pos, double buffer) const {
   if (playerEntity_ && !playerEntity_->isRemoved()) {
     blockReach = playerEntity_->attributeValue(AttributeId::BlockInteractionRange);
   }
-  const double maxRange = blockReach + buffer;
-  const double dx =
-      std::max({double(pos.x) - eye.x, eye.x - (pos.x + 1.0), 0.0});
-  const double dy =
-      std::max({double(pos.y) - eye.y, eye.y - (pos.y + 1.0), 0.0});
-  const double dz =
-      std::max({double(pos.z) - eye.z, eye.z - (pos.z + 1.0), 0.0});
-  return dx * dx + dy * dy + dz * dz < maxRange * maxRange;
+  return inBlockRange(eye, pos, blockReach + buffer);
 }
 
 void Session::playerInteract(Reader &in) {
@@ -2001,7 +1986,6 @@ void Session::playerInteract(Reader &in) {
     return;
   sneaking_ = secondary;
   playerEntity_->setShiftKeyDown(secondary);
-  const int handSlot = hand ? 40 : selectedSlot_;
   for (const auto &ptr : world_->entities) {
     if (ptr && ptr->id == targetId && !ptr->isRemoved()) {
       // Interactions can spawn entities and reallocate the world's vector.
@@ -2009,123 +1993,15 @@ void Session::playerInteract(Reader &in) {
       if (!playerEntity_->isWithinEntityInteractionRange(*target, 3.0))
         return;
       syncHeldEquipment();
-      // The clicked entity need not be a mount. Container minecarts
-      // are never rideable, and both interaction hands can open them.
-      if (auto *boat = dynamic_cast<ChestBoat *>(target.get());
-          dynamic_cast<AbstractMinecartContainer *>(target.get()) ||
-          (boat && (secondary || !boat->canAddPassenger(*playerEntity_)))) {
-        if (!playerEntity_->spectator)
-          (void)openVehicleInventory(target);
-        return;
-      }
-      if (auto *horse = dynamic_cast<AbstractHorse *>(target.get());
-          horse && secondary && !horse->isVehicle() && !horse->isBaby() &&
-          horse->isTamed() && !playerEntity_->spectator) {
-        (void)openVehicleInventory(target);
-        return;
-      }
-      if (auto *cart = dynamic_cast<MinecartFurnace *>(target.get())) {
-        auto fuel = inventory_[handSlot];
-        if (!playerEntity_->spectator && !fuel.empty() &&
-            cart->addFuel(playerEntity_->position, std::string(fuel.id())) &&
-            !playerEntity_->creative) {
-          if (--fuel.count == 0)
-            fuel = {};
-          setSlot(handSlot, std::move(fuel));
-        }
-        return;
-      }
-      auto *piglin = dynamic_cast<Piglin *>(target.get());
-      bool entityHandled = false;
-      auto tryInteractAt = [&](auto &targetRef) -> bool {
-        if constexpr (requires {
-                        targetRef.interactAt(*world_, *playerEntity_, location,
-                                             hand == 1);
-                      }) {
-          return targetRef.interactAt(*world_, *playerEntity_, location,
-                                      hand == 1);
-        } else {
-          (void)targetRef;
-          return false;
-        }
+      auto action = actions();
+      action.syncingEquipment = &syncingPlayerEquipment_;
+      action.openVehicle = [&](Entity &) { return openVehicleInventory(target); };
+      action.openTrade = [&](AbstractVillager &merchant) {
+        if (openContainer_ && openContainer_->isVehicleInventoryMenu)
+          closeVehicleInventoryContainer(true);
+        openMerchantScreen(merchant);
       };
-      auto interactWithHand = [&](bool offhand) -> bool {
-        if (auto *frame = dynamic_cast<ItemFrame *>(target.get()))
-          return frame->interact(*world_, *playerEntity_, offhand);
-        if (auto *knot = dynamic_cast<LeashFenceKnotEntity *>(target.get()))
-          return knot->interact(*world_, *playerEntity_, offhand);
-        if (piglin)
-          return piglin->interact(*world_, *playerEntity_, offhand);
-        return offhand ? false : target->interact(*world_, *playerEntity_);
-      };
-      if (hand == 0) {
-        const ItemStack beforeMainHand =
-            playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
-        entityHandled = tryInteractAt(*target);
-        if (!entityHandled)
-          entityHandled = interactWithHand(false);
-        const ItemStack &afterMainHand =
-            playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
-        if (afterMainHand != beforeMainHand)
-          setSlot(selectedSlot_, afterMainHand);
-      } else {
-        const ItemStack beforeOffHand =
-            playerEntity_->getItemBySlot(EquipmentSlot::OffHand);
-        entityHandled = tryInteractAt(*target);
-        if (!entityHandled)
-          entityHandled = interactWithHand(true);
-        const ItemStack &afterOffHand =
-            playerEntity_->getItemBySlot(EquipmentSlot::OffHand);
-        if (afterOffHand != beforeOffHand)
-          setSlot(40, afterOffHand);
-      }
-      if (entityHandled) {
-        if (auto *merchant = dynamic_cast<AbstractVillager *>(target.get());
-            merchant &&
-            merchant->getTradingPlayer().get() == playerEntity_.get()) {
-          if (openContainer_ && openContainer_->isVehicleInventoryMenu)
-            closeVehicleInventoryContainer(true);
-          openMerchantScreen(*merchant);
-        }
-      } else {
-        bool livingHandled = false;
-        if (auto *living = dynamic_cast<LivingEntity *>(target.get())) {
-          ItemStack held = inventory_[handSlot];
-          if (!held.empty()) {
-            const ItemUseResult res = interactItemOnLivingEntity(
-                *world_, held, *playerEntity_, *living,
-                playerEntity_->creative, hand == 0);
-            if (res.consumesAction()) {
-              livingHandled = true;
-              if (held != inventory_[handSlot])
-                setSlot(handSlot, std::move(held));
-            }
-          }
-        }
-        if (!livingHandled && !piglin && hand == 1 && !inventory_[40].empty()) {
-          const ItemStack savedMain =
-              playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
-          const ItemStack offBefore = inventory_[40];
-          const bool wasSyncing = std::exchange(syncingPlayerEquipment_, true);
-          playerEntity_->setItemSlot(EquipmentSlot::MainHand, offBefore);
-          const bool offHandled = target->interact(*world_, *playerEntity_);
-          const ItemStack afterSwapMain =
-              playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
-          playerEntity_->setItemSlot(EquipmentSlot::MainHand, savedMain);
-          syncingPlayerEquipment_ = wasSyncing;
-          if (afterSwapMain != offBefore)
-            setSlot(40, afterSwapMain);
-          if (offHandled) {
-            if (auto *merchant = dynamic_cast<AbstractVillager *>(target.get());
-                merchant &&
-                merchant->getTradingPlayer().get() == playerEntity_.get()) {
-              if (openContainer_ && openContainer_->isVehicleInventoryMenu)
-                closeVehicleInventoryContainer(true);
-              openMerchantScreen(*merchant);
-            }
-          }
-        }
-      }
+      action.interact(*target, location, hand == 1);
       return;
     }
   }

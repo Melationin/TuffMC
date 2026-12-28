@@ -1,4 +1,5 @@
 #include "tuff/world/entity/decoration/hanging.hpp"
+#include "tuff/world/entity/player_menu.hpp"
 #include "network/session_internal.hpp"
 #include "tuff/network/protocol_sync.hpp"
 #include "tuff/network/session_progression.hpp"
@@ -704,11 +705,7 @@ bool Session::openVehicleInventory(std::shared_ptr<Entity> veh) {
     nbtText(openOut, hopper ? "Minecart with Hopper" : title);
     send("open_screen", std::move(openOut));
     sendVehicleInventoryContent();
-    if (!hopper) {
-      world_->gameEvent(GameEventId::ContainerOpen, veh->position,
-                        GameEventContext::of(playerEntity_.get()));
-      PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, true);
-    }
+    actions().vehicleMenuEvent(*veh, true);
     return true;
   }
   return false;
@@ -789,8 +786,7 @@ void Session::closeVehicleInventoryContainer(bool notifyClient) {
       openContainer_->type == BlockEntityType::Chest) {
     for (const auto &e : world_->entities) {
       if (e && e->id == openContainer_->vehicleEntityId) {
-        world_->gameEvent(GameEventId::ContainerClose, e->position,
-                          GameEventContext::of(playerEntity_.get()));
+        actions().vehicleMenuEvent(*e, false);
         break;
       }
     }
@@ -973,37 +969,8 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
   };
   auto insertRange = [&](ItemStack &moving, int startSlot, int endExcl,
                          bool reverse) {
-    if (moving.empty())
-      return;
-    const int first = reverse ? (endExcl - 1) : startSlot;
-    const int stop = reverse ? (startSlot - 1) : endExcl;
-    const int step = reverse ? -1 : 1;
-    if (moving.maxStackSize() > 1) {
-      for (int s = first; s != stop && !moving.empty(); s += step) {
-        ItemStack cur = getSlot(s);
-        if (canPlace(s, moving) && !cur.empty() &&
-            cur.isSameItemSameComponents(moving)) {
-          const int limit = slotMaxStack(s, moving);
-          if (cur.count < limit) {
-            const int add = std::min(moving.count, limit - cur.count);
-            cur.count += add;
-            setSlotVal(s, std::move(cur));
-            moving.count -= add;
-          }
-        }
-      }
-    }
-    for (int s = first; s != stop && !moving.empty(); s += step) {
-      if (canPlace(s, moving) && getSlot(s).empty()) {
-        const int put = std::min(moving.count, slotMaxStack(s, moving));
-        ItemStack placed = moving;
-        placed.count = put;
-        setSlotVal(s, std::move(placed));
-        moving.count -= put;
-      }
-    }
-    if (moving.count <= 0)
-      moving = {};
+    insertPlayerMenuRange(moving, startSlot, endExcl, reverse,
+                          getSlot, setSlotVal, canPlace, slotMaxStack);
   };
 
   if (input != 5) {
@@ -1153,6 +1120,10 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
     break;
   }
   case 1: { // QUICK_MOVE
+    if (!isMount) {
+      quickMoveStorageSlot(slotNum, ext, getSlot, setSlotVal, canPlace, slotMaxStack);
+      break;
+    }
     if (!hasSlot(slotNum))
       break;
     ItemStack moving = getSlot(slotNum);
@@ -1978,15 +1949,9 @@ void Session::tick() {
           if (elapsed64 >= activeUse_->useDurationTicks) {
             const ActiveItemUse active = *activeUse_;
             cancelActiveUse();
-            ItemUseParams params;
-            params.eyePos = position_ + Vec3{0, sneaking_ ? 1.27 : 1.62, 0};
-            params.yaw = yaw_;
-            params.pitch = pitch_;
-            params.creative = playerEntity_->creative;
-            params.sneaking = sneaking_;
-            params.mainHand = (active.handSlot != 40);
+            auto mode = actions();
+            auto params = mode.itemParams(active.handSlot);
             params.reach = 5.0;
-            params.player = playerEntity_.get();
             ItemStack updated = held;
             const ItemUseResult res = finishUsingItem(*world_, updated, params);
             if (res.consumesAction()) {
@@ -2003,19 +1968,9 @@ void Session::tick() {
           }
         } else {
           const Item *heldDef = held.item();
-          ItemUseParams params;
-          params.eyePos = position_ + Vec3{0, sneaking_ ? 1.27 : 1.62, 0};
-          params.yaw = yaw_;
-          params.pitch = pitch_;
-          params.creative = playerEntity_->creative;
-          params.sneaking = sneaking_;
-          params.mainHand = (activeUse_->handSlot != 40);
+          auto mode = actions();
+          auto params = mode.itemParams(activeUse_->handSlot);
           params.reach = 5.0;
-          params.player = playerEntity_.get();
-          params.canVisitBlock = [&](Pos p) {
-            return world_->isLoaded(p) && hasChunk(p);
-          };
-          params.canInteract = [&](Pos p) { return canInteract(p); };
           const auto kind = heldDef->behavior();
           if (kind == ItemBehaviorKind::Brush || kind == ItemBehaviorKind::Bundle ||
               kind == ItemBehaviorKind::Crossbow) {
@@ -2028,9 +1983,6 @@ void Session::tick() {
             params.eyePos = playerEntity_->eyePosition();
             params.reach = playerEntity_->blockInteractionRange();
             params.stopUsing = [this]() { cancelActiveUse(); };
-            params.findOrConsumeProjectile = [&](bool consume) {
-              return findOrConsumeArrow(consume);
-            };
             int bundleMenuSlot = -1;
             if (kind == ItemBehaviorKind::Bundle &&
                 (!openContainer_ || handSlot != 40)) {
@@ -2169,67 +2121,8 @@ void Session::tick() {
       clientIsFloating_ = false;
       aboveGroundTickCount_ = 0;
     }
-    if (hasDelayedDestroy_) {
-      if (!world_->isLoaded(delayedDestroyPos_)) {
-        hasDelayedDestroy_ = false;
-        lastSentDestroyState_ = -1;
-        broadcastBlockDestruction(breakerEntityId(), delayedDestroyPos_, -1);
-      } else {
-        const BlockState blockState = world_->getBlock(delayedDestroyPos_);
-        if (blockState.isAir() ||
-            blockState.block().metadata().hardness < 0.0f) {
-          hasDelayedDestroy_ = false;
-          lastSentDestroyState_ = -1;
-          broadcastBlockDestruction(breakerEntityId(), delayedDestroyPos_, -1);
-        } else {
-          ItemStack held = inventory_[selectedSlot_];
-          if (held.empty() && playerEntity_)
-            held = playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
-          const std::int64_t ticksSpent = std::max<std::int64_t>(
-              0, world_->gameTime() - delayedTickStart_);
-          const float destroyProgress =
-              blockDestroyProgress(blockState, held) *
-              static_cast<float>(ticksSpent + 1);
-          const int state = static_cast<int>(destroyProgress * 10.0f);
-          if (state != lastSentDestroyState_) {
-            broadcastBlockDestruction(breakerEntityId(), delayedDestroyPos_,
-                                      state);
-            lastSentDestroyState_ = state;
-          }
-          if (destroyProgress >= 1.0f) {
-            hasDelayedDestroy_ = false;
-            lastSentDestroyState_ = -1;
-            broadcastBlockDestruction(breakerEntityId(), delayedDestroyPos_,
-                                      -1);
-            tryDestroyBlock(delayedDestroyPos_);
-          }
-        }
-      }
-    } else if (isDestroyingBlock_) {
-      if (!world_->isLoaded(destroyPos_)) {
-        clearBlockDestructionProgress();
-      } else {
-        const BlockState blockState = world_->getBlock(destroyPos_);
-        if (blockState.isAir() ||
-            blockState.block().metadata().hardness < 0.0f) {
-          clearBlockDestructionProgress();
-        } else {
-          ItemStack held = inventory_[selectedSlot_];
-          if (held.empty() && playerEntity_)
-            held = playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
-          const std::int64_t ticksSpent = std::max<std::int64_t>(
-              0, world_->gameTime() - destroyStartTick_);
-          const float destroyProgress =
-              blockDestroyProgress(blockState, held) *
-              static_cast<float>(ticksSpent + 1);
-          const int state = static_cast<int>(destroyProgress * 10.0f);
-          if (state != lastSentDestroyState_) {
-            broadcastBlockDestruction(breakerEntityId(), destroyPos_, state);
-            lastSentDestroyState_ = state;
-          }
-        }
-      }
-    }
+    if (breaking_.active())
+      actions().tickBlockBreaking(breaking_);
     refreshChunkView();
     if (openContainer_ && openContainer_->isVehicleInventoryMenu)
       syncVehicleInventoryContainer();

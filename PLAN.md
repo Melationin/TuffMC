@@ -6,6 +6,8 @@
 
 ## 专项设计讨论
 
+- **MOD-PlayerActions 共享玩家操作**　把挖掘、使用、实体交互及普通容器操作从网络会话提取到核心。用协议客户端和 Carpet 假人验证同一入口、注入取消和奖励，保留无 Mod 构建。
+
 - **MOD-Carpet 原生生电工具**　对照 Fabric Carpet v26.1，编译期选择假人、命令与规则，保留不加载 Mod 的构建路径。验收覆盖假人真实玩家列表与实体生命周期、规则切换与持久化、计数和诊断命令、服务端控制台和完整 CTest。Scarpet 和客户端协议不在范围内。具体边界见 [Carpet 手册](mods/carpet/README.md)。
 
 [插件与 Mod 开发计划](docs/plugins-and-mods-plan.md)单独列出待决策项和未来验收条件。编译期 Mod 参见 [Mixin 语法](docs/mixin-syntax.md)与 [AST 实施路线](docs/mixin-implementation.md)。[规划与源码生成](docs/mixin-plan.md)已接入可选 CMake 构建，提供苹果奖励和钻石块保护示例。

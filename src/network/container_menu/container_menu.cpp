@@ -1,4 +1,5 @@
 #include "tuff/world/entity/mob/piglin.hpp"
+#include "tuff/world/entity/player_menu.hpp"
 #include "network/container_menu/menu_internal.hpp"
 #include "tuff/network/beacon_menu.hpp"
 #include "tuff/network/session_progression.hpp"
@@ -12,16 +13,6 @@
 #include <vector>
 
 namespace tuff::net {
-
-namespace {
-struct TrackedOpenContainerEntities {
-  std::weak_ptr<ContainerBlockEntity> first;
-  std::weak_ptr<ContainerBlockEntity> second;
-};
-std::mutex gOpenContainerEntitiesMutex;
-phmap::flat_hash_map<const Session *, TrackedOpenContainerEntities>
-    gOpenContainerEntities;
-} // namespace
 
 void Session::sendContainerContent() {
   if (!openContainer_ || phase_ != Phase::Play)
@@ -103,7 +94,7 @@ void Session::sendContainerContent() {
   }
   ResolvedContainerView view =
       resolveContainerView(*world_, openContainer_->pos, false);
-  if (!view.valid() || view.size() != openContainer_->slotCount) {
+  if (!playerContainer_.matches(view) || view.size() != openContainer_->slotCount) {
     closeOpenContainer(true);
     return;
   }
@@ -277,22 +268,12 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
   const BlockEntityTypeDesc &desc = blockEntityTypeDesc(beType);
   if (!desc.isContainer())
     return;
-  ensureContainerBlockEntity(*world_, pos, state);
-  ResolvedContainerView view =
-      resolveContainerView(*world_, pos, false, false);
+  auto view = actions().openContainer(pos, playerContainer_, [this] {
+    if (openContainer_)
+      closeOpenContainer(false);
+  });
   if (!view.valid())
     return;
-  if (playerEntity_ && playerEntity_->spectator &&
-      ((view.first && view.first->lootTable.has_value()) ||
-       (view.second && view.second->lootTable.has_value()))) {
-    return;
-  }
-  if (view.first)
-    view.first->unpackLootTable(*world_, playerEntity_.get());
-  if (view.second)
-    view.second->unpackLootTable(*world_, playerEntity_.get());
-  if (openContainer_)
-    closeOpenContainer(false);
 
   const int slotCount = view.size();
   const int menuId = desc.menuTypeId(slotCount);
@@ -310,22 +291,6 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
   if (beType == BlockEntityType::Crafter)
     opened.stationKind = StationMenuKind::Crafter;
   openContainer_ = std::move(opened);
-  {
-    std::lock_guard lock(gOpenContainerEntitiesMutex);
-    gOpenContainerEntities[this] =
-        TrackedOpenContainerEntities{view.first, view.second};
-  }
-
-  const double interactionRange =
-      playerEntity_ ? playerEntity_->attributes().getValue(
-                          AttributeId::BlockInteractionRange)
-                    : 4.5;
-  containerUpdateOpenCount(*world_, view, +1, playerEntity_.get(),
-                           interactionRange);
-  if (playerEntity_ && !playerEntity_->creative && !playerEntity_->spectator &&
-      isGuardedByPiglins(*world_, state)) {
-    PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, true);
-  }
 
   Writer openOut;
   openOut.varInt(cid);
@@ -385,7 +350,6 @@ void Session::closeOpenContainer(bool sendPacket) {
   if (!openContainer_)
     return;
   const int cid = openContainer_->containerId;
-  const Pos pos = openContainer_->pos;
   std::array<ItemStack, 2> returnedEnchantSlots;
   const bool wasEnchantmentMenu = openContainer_->isEnchantmentMenu;
   if (wasEnchantmentMenu)
@@ -420,17 +384,6 @@ void Session::closeOpenContainer(bool sendPacket) {
     }
   }
   openContainer_.reset();
-  TrackedOpenContainerEntities trackedEntities;
-  bool hasTrackedEntities = false;
-  {
-    std::lock_guard lock(gOpenContainerEntitiesMutex);
-    if (auto it = gOpenContainerEntities.find(this);
-        it != gOpenContainerEntities.end()) {
-      trackedEntities = std::move(it->second);
-      gOpenContainerEntities.erase(it);
-      hasTrackedEntities = true;
-    }
-  }
   bundleSelectedItems_.clear();
   const bool keepInv = world_ && world_->rules.keepInventory;
   auto returnOrDrop = [&](ItemStack &s, bool keepInPlaceIfUnreturned) {
@@ -501,20 +454,8 @@ void Session::closeOpenContainer(bool sendPacket) {
   }
   if (!carriedItem_.empty())
     returnOrDrop(carriedItem_, true);
-  if (world_ && wasStationKind == StationMenuKind::None && !wasEnchantmentMenu &&
-      !wasMerchantMenu && !wasCraftingMenu && !wasBeaconMenu) {
-    Entity *closer = playerEntity_.get();
-    if (hasTrackedEntities) {
-      if (auto first = trackedEntities.first.lock())
-        containerUpdateOpenCount(*world_, *first, -1, closer);
-      if (auto second = trackedEntities.second.lock())
-        containerUpdateOpenCount(*world_, *second, -1, closer);
-    } else if (world_->isLoaded(pos)) {
-      const BlockState state = world_->getBlock(pos);
-      if (isContainerBlockEntityType(blockEntityTypeForBlock(state)))
-        containerUpdateOpenCount(*world_, pos, state, -1, closer);
-    }
-  }
+  if (world_ && playerContainer_.size)
+    playerContainer_.close(*world_, playerEntity_.get());
   if (sendPacket && phase_ == Phase::Play && !closed() &&
       !detachingFromWorld_) {
     Writer out;
@@ -627,7 +568,7 @@ void Session::syncOpenContainer() {
   }
   const ResolvedContainerView view =
       resolveContainerView(*world_, openContainer_->pos, false);
-  if (!view.valid() || view.size() != openContainer_->slotCount ||
+  if (!playerContainer_.matches(view) || view.size() != openContainer_->slotCount ||
       !isWithinBlockInteractionRange(view.first->pos, 4.0) ||
       (view.second && !isWithinBlockInteractionRange(view.second->pos, 4.0))) {
     closeOpenContainer(true);
@@ -709,7 +650,7 @@ ItemStack Session::activeMenuSlotItem(int slotId) const {
       if (!world_)
         return {};
       ctx.view = resolveContainerView(*world_, openContainer_->pos, false);
-      if (!ctx.view.valid() || ctx.view.size() != ctx.externalCount)
+      if (!playerContainer_.matches(ctx.view) || ctx.view.size() != ctx.externalCount)
         return {};
     }
   }
@@ -932,50 +873,11 @@ int Session::menuSlotMaxStack(const MenuClickContext &ctx, int menuSlot,
 
 void Session::insertMenuRange(MenuClickContext &ctx, ItemStack &moving,
                               int startSlot, int endExclusive, bool reverse) {
-  auto mergeSlot = [&](int s) {
-    if (!canPlaceInMenuSlot(ctx, s, moving))
-      return;
-    ItemStack cur = getMenuSlot(ctx, s);
-    const int maxS = menuSlotMaxStack(ctx, s, cur);
-    if (!cur.empty() && cur.isSameItemSameComponents(moving) &&
-        cur.count < maxS) {
-      const int add = std::min(moving.count, maxS - cur.count);
-      if (add > 0) {
-        cur.count += add;
-        moving.count -= add;
-        if (moving.count <= 0)
-          moving = {};
-        setMenuSlot(ctx, s, cur);
-      }
-    }
-  };
-  auto fillSlot = [&](int s) {
-    if (!canPlaceInMenuSlot(ctx, s, moving))
-      return;
-    if (getMenuSlot(ctx, s).empty()) {
-      const int maxS = menuSlotMaxStack(ctx, s, moving);
-      if (moving.count <= maxS) {
-        setMenuSlot(ctx, s, moving);
-        moving = {};
-      } else {
-        ItemStack part = moving;
-        part.count = maxS;
-        moving.count -= maxS;
-        setMenuSlot(ctx, s, std::move(part));
-      }
-    }
-  };
-  if (!reverse) {
-    for (int s = startSlot; s < endExclusive && !moving.empty(); ++s)
-      mergeSlot(s);
-    for (int s = startSlot; s < endExclusive && !moving.empty(); ++s)
-      fillSlot(s);
-  } else {
-    for (int s = endExclusive - 1; s >= startSlot && !moving.empty(); --s)
-      mergeSlot(s);
-    for (int s = endExclusive - 1; s >= startSlot && !moving.empty(); --s)
-      fillSlot(s);
-  }
+  insertPlayerMenuRange(moving, startSlot, endExclusive, reverse,
+      [&](int s) { return getMenuSlot(ctx, s); },
+      [&](int s, const ItemStack &item) { setMenuSlot(ctx, s, item); },
+      [&](int s, const ItemStack &item) { return canPlaceInMenuSlot(ctx, s, item); },
+      [&](int s, const ItemStack &item) { return menuSlotMaxStack(ctx, s, item); });
 }
 
 int Session::spaceForMenuStackInRange(const MenuClickContext &ctx,
@@ -1181,14 +1083,11 @@ void Session::handleMenuQuickMoveClick(MenuClickContext &ctx, int slotNum) {
     setMenuSlot(ctx, slotNum, moving);
     return;
   }
-  // ChestMenu.java:75-86, ShulkerBoxMenu.java:46-49, DispenserMenu.java:51-54,
-  // HopperMenu.java:42-45: shift-clicking OUT searches player inventory in reverse.
-  if (slotNum < ctx.externalCount)
-    insertMenuRange(ctx, moving, ctx.externalCount, ctx.totalSlots,
-                    /*reverse=*/true);
-  else
-    insertMenuRange(ctx, moving, 0, ctx.externalCount, /*reverse=*/false);
-  setMenuSlot(ctx, slotNum, moving);
+  quickMoveStorageSlot(slotNum, ctx.externalCount,
+      [&](int s) { return getMenuSlot(ctx, s); },
+      [&](int s, const ItemStack &item) { setMenuSlot(ctx, s, item); },
+      [&](int s, const ItemStack &item) { return canPlaceInMenuSlot(ctx, s, item); },
+      [&](int s, const ItemStack &item) { return menuSlotMaxStack(ctx, s, item); });
 }
 
 void Session::handleMenuSwapClick(MenuClickContext &ctx, int slotNum,
@@ -1570,7 +1469,7 @@ void Session::containerClick(Reader &in) {
         return;
       }
       ctx.view = resolveContainerView(*world_, openContainer_->pos, false);
-      if (!ctx.view.valid() || ctx.view.size() != openContainer_->slotCount ||
+      if (!playerContainer_.matches(ctx.view) || ctx.view.size() != openContainer_->slotCount ||
           !isWithinBlockInteractionRange(ctx.view.first->pos, 4.0) ||
           (ctx.view.second &&
            !isWithinBlockInteractionRange(ctx.view.second->pos, 4.0))) {

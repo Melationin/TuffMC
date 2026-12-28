@@ -434,6 +434,8 @@ add_library(tuff_core
   src/world/entity/ai/sensing/sensing.cpp
   src/world/entity/ai/brain/brain.cpp
   src/world/entity/player.cpp
+  src/world/entity/player_game_mode.cpp
+  src/world/entity/player_block_interaction.cpp
   src/world/entity/entity_codec_general.cpp
   src/world/entity/entity_section_manager.cpp
   src/world/entity/player_spatial_grid.cpp

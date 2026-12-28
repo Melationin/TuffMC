@@ -6,6 +6,7 @@
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/player_game_mode.hpp"
 #include "tuff/network/crypto.hpp"
 #include "tuff/network/wire.hpp"
 #include <array>
@@ -484,7 +485,7 @@ private:
   void syncHeldEquipment();
   ItemStack returnItemToInventory(ItemStack stack);
   void sendPlayerInventoryContent();
-  std::optional<ItemStack> findOrConsumeArrow(bool consume);
+  ServerPlayerGameMode actions();
   void encodeItemComponents(
       const ItemStack &, std::vector<std::pair<int, Writer>> &encoded) const;
   void writeExactComponents(Writer &, const ItemStack &) const;
@@ -515,12 +516,7 @@ private:
   bool isUnderSpawnProtection(Pos pos) const;
   void sendSpawnProtectionMessage(Pos pos);
   bool isWithinBlockInteractionRange(Pos pos, double buffer) const;
-  int breakerEntityId() const noexcept;
-  float blockDestroyProgress(const BlockState &state,
-                             const ItemStack &held) const;
-  void broadcastBlockDestruction(int breakerEntityId, Pos pos, int progress);
   void clearBlockDestructionProgress();
-  bool tryDestroyBlock(Pos targetPos);
   void useItemOn(Reader &);
   void useItem(Reader &);
   void playerInteract(Reader &);
@@ -557,7 +553,6 @@ private:
   void setLivingUseFlags(bool active, bool offHand);
   void handlePlayerDied(const DamageSource &source);
   void performRespawn();
-  bool trySleepInBed(Pos bedPos);
   void switchOrRespawnDimension(World &targetWorld, const DimensionStem &stem,
                                 Vec3 spawnPos, float yaw, float pitch,
                                 Vec3 deltaMovement, std::uint8_t dataToKeep);
@@ -841,13 +836,8 @@ private:
   int invQuickCraftMode_ = -1;
   int invQuickCraftEvent_ = 0;
   std::vector<int> invQuickCraftSlots_;
-  bool isDestroyingBlock_ = false;
-  Pos destroyPos_{};
-  std::int64_t destroyStartTick_ = 0;
-  bool hasDelayedDestroy_ = false;
-  Pos delayedDestroyPos_{};
-  std::int64_t delayedTickStart_ = 0;
-  int lastSentDestroyState_ = -1;
+  BlockBreakingState breaking_;
+  PlayerContainer playerContainer_;
   phmap::flat_hash_map<int, TrackedEntity> trackedEntities_;
   std::vector<Entity *> entityScanScratch_;
   std::vector<int> removedEntityIdsScratch_;

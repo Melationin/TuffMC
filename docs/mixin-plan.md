@@ -27,7 +27,7 @@ plan() {
 }
 item=src/world/entity/item/item_entity.cpp
 plan --source "$item" --mod "$m/examples/merge" --mod "$m/examples/timing"
-plan --target tuff_protocol --source src/network/session_world_interaction.cpp \
+plan --target tuff_core --source src/world/entity/player_game_mode.cpp \
   --mod "$m/examples/break"
 ```
 
@@ -49,16 +49,16 @@ plan --source src/world/entity/item/primed_tnt.cpp --mod "$m/examples/nested"
 ```bash
 cmake -S . -B build-apple -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DTUFF_BUILD_VANILLA_SERVER=ON -DTUFF_UNITY_BUILD=OFF \
-  -DTUFF_MIXIN_TARGET=tuff_protocol \
-  -DTUFF_MIXIN_SOURCES=src/network/session_world_interaction.cpp \
+  -DTUFF_MIXIN_TARGET=tuff_core \
+  -DTUFF_MIXIN_SOURCES=src/world/entity/player_game_mode.cpp \
   '-DTUFF_MIXIN_MODS=tools/mixin/examples/apple;tools/mixin/examples/protect_diamond'
 cmake --build build-apple --target tuff_server -j6
 ```
 
-- [苹果奖励](../tools/mixin/examples/apple/apple.hpp)修饰 `tryDestroyBlock` 的 6 个显式返回。只有实际移除成功时才给玩家一个苹果，背包满时生成带目标玩家的掉落物。
+- [苹果奖励](../tools/mixin/examples/apple/apple.hpp)修饰 `tryDestroyBlock` 的 6 个显式返回。只有实际移除成功时才给玩家一个苹果，生存模式背包满时生成带目标玩家的掉落物。创造模式沿用库存的溢出消耗规则。
 - [钻石块保护](../tools/mixin/examples/protect_diamond/protect_diamond.hpp)在权限和工具检查后、声明 `isBeehive` 前调用 `cancel_with(false)`，并请求同步方块状态。仅拦截该玩家挖掘路径，不拦截命令或爆炸。
 - `TUFF_INJECT` 可在入口或完整语句前后声明 `cancellable()`。末参为 `mx::Callback&` 时用 `cancel()` 退出 void 方法，标量返回方法用 `mx::CallbackReturn<T>&` 和 `cancel_with(value)`。回调只在本次同步调用期间有效。取消在处理器返回后生效，直接退出外围函数，跳过后续处理器和原返回值修饰链。它不会回滚已经执行的操作。
-- 生成器支持上述注入、同步 void 包装及标量返回修饰。仅支持头文件形式的 Mod，要求外围函数参数具名且无右值引用。独占操作只能分析。每次构建都会重新规划和复验，同内容保留时间戳。生成文件替代原编译单元，输出位于 `build-apple/tuff-mixin/tuff_protocol/`，其中 `report.json` 记录生成时的匹配与诊断。原源码保持不变。
+- 生成器支持上述注入、同步 void 包装及标量返回修饰。仅支持头文件形式的 Mod，要求外围函数参数具名且无右值引用。独占操作只能分析。每次构建都会重新规划和复验，同内容保留时间戳。生成文件替代原编译单元，输出位于 `build-apple/tuff-mixin/tuff_core/`，其中 `report.json` 记录生成时的匹配与诊断。原源码保持不变。
 - 在独立工具模式给 `plan.py` 传 `--emit` 仅生成和复验，编译使用上面的 CMake 入口。使用独立构建目录保留无 Mod 版本。[苹果真服测试](../tools/mixin/test_apple.py)用两名协议 775 测试玩家和临时世界，参数见 `--help`。
 
 ## 写一个 Mod
@@ -104,5 +104,5 @@ raw_count(exactly(2)), ordinal(1), count(exactly(1))
 
 - [掉落物](../src/world/entity/item/item_entity.cpp#L299)的两个 Mod 共 5 项声明，合为 4 个位置。第 303 行区段查询的包装顺序为 `example.timing#measure` 在外，`example.merge#query` 在内。颠倒两个包的命令行顺序后 JSON 逐字节相同。
 - 将 timing 换成 [conflict](../tools/mixin/examples/conflict/conflict.hpp) 后，MX301 同时指出 `example.conflict#replace`、`example.merge#query` 和 LF 源区间 `[11713,11930)`。
-- [TNT](../src/world/entity/item/primed_tnt.cpp#L61) 的局部类内有爆炸调用，外层 `tick` 命中 0，按预期报 MX102。[玩家破坏](../src/network/session_world_interaction.cpp#L495) 命中第 533 行的 `isBeehive` 和 6 个显式返回。
+- [TNT](../src/world/entity/item/primed_tnt.cpp#L61) 的局部类内有爆炸调用，外层 `tick` 命中 0，按预期报 MX102。[玩家破坏](../src/world/entity/player_game_mode.cpp#L420) 命中`isBeehive` 和 6 个显式返回。
 - 工具独立测试 11 组通过，覆盖重载、依赖、输入乱序、嵌套作用域、跨文件、冲突、宏、错误签名和 UTF-8/CRLF 字节偏移。5 个示例头也通过非分析模式 GCC 编译。未注入 TUFF 全量 CTest 200/200，服务端与初验基线逐字节一致。协议翻译单元有既有的重载隐藏和 class/struct 声明不一致警告。未运行新注入代码或验证原版 Java 行为。

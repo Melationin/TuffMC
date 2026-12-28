@@ -262,6 +262,50 @@ void placement() {
   f.run("Bot use");
   f.world.tick();
   check(f.world.getBlock({4, 65, 5}).nameView() == "minecraft:fire", "use flint and steel");
+
+  Fixture special;
+  special.run("Bot spawn in survival");
+  auto &bot = special.bot();
+  const Pos clicked{4, 65, 7}, target{4, 65, 6};
+  special.world.setBlock(clicked, defaultState("stone"), 3);
+  auto useOnce = [&] {
+    special.run("Bot use");
+    special.world.tick();
+  };
+
+  // The old simple placement path excluded all block entities.
+  ItemComponentData hive;
+  hive.getOrEmplace<ComponentId::BlockState>()["honey_level"] = "3";
+  bot.setInventoryItem(0, withItemComponents(itemStack("minecraft:bee_nest", 1),
+                                             std::move(hive)));
+  useOnce();
+  check(special.world.getBlock(target).is(Blocks::BEE_NEST) &&
+        special.world.getBlock(target).getView("honey_level") == "3" &&
+        special.world.getBlockEntity<BeehiveBlockEntity>(target) &&
+        bot.getInventoryItem(0).empty(), "place bee nest with block state and block entity");
+
+  special.world.setBlock(target, defaultState("air"), 3);
+  bot.mayBuild = false;
+  bot.setInventoryItem(0, itemStack("minecraft:dirt", 2));
+  useOnce();
+  check(special.world.getBlock(target).isAir() && bot.getInventoryItem(0).count == 2,
+        "adventure placement requires can_place_on");
+  ItemComponentData allowed;
+  auto predicate = nbt::Tag::makeCompound();
+  predicate.put("blocks", nbt::Tag::makeString("minecraft:stone"));
+  allowed.setExtra("minecraft:can_place_on", std::move(predicate));
+  bot.setInventoryItem(0, withItemComponents(itemStack("minecraft:dirt", 2),
+                                             std::move(allowed)));
+  useOnce();
+  check(special.world.getBlock(target).is(Blocks::DIRT) && bot.getInventoryItem(0).count == 1,
+        "adventure placement checks clicked stone, not adjacent air");
+
+  bot.mayBuild = true;
+  special.world.setBlock({4, 65, 5}, defaultState("stone"), 3);
+  bot.setInventoryItem(0, itemStack("minecraft:stone", 2));
+  useOnce();
+  check(special.world.getBlock({4, 65, 4}).isAir() && bot.getInventoryItem(0).count == 2,
+        "solid placement intersecting player must not consume a block");
 }
 
 void movement() {
@@ -385,6 +429,141 @@ struct MemoryStore final : RawChunkStore {
   }
 };
 
+void mining() {
+  Fixture f;
+  f.run("Bot spawn in survival");
+  auto &p = f.bot();
+  const Pos target{4, 65, 7};
+  f.world.setBlock(target, defaultState("stone"), 3);
+  p.setInventoryItem(0, itemStack("minecraft:diamond_pickaxe"));
+  f.world.tick();
+  p.mayBuild = false;
+  f.run("Bot attack continuous");
+  for (int i = 0; i < 12; ++i)
+    f.world.tick();
+  check(f.world.getBlock(target).is(Blocks::STONE), "adventure break denied");
+  p.mayBuild = true;
+  for (int i = 0; i < 3; ++i)
+    f.world.tick();
+  f.run("Bot stop");
+  for (int i = 0; i < 10; ++i)
+    f.world.tick();
+  check(f.world.getBlock(target).is(Blocks::STONE) &&
+        p.getInventoryItem(0).damageValue() == 0, "stop aborts survival mining");
+  f.run("Bot attack continuous");
+  for (int i = 0; i < 20 && !f.world.getBlock(target).isAir(); ++i)
+    f.world.tick();
+  check(f.world.getBlock(target).isAir() && p.getInventoryItem(0).damageValue() == 1,
+        "mine stone once with wear");
+  int count = 0;
+  for (const auto &entity : f.world.entities)
+    if (auto *drop = dynamic_cast<ItemEntity *>(entity.get());
+        drop && drop->item.id() == "minecraft:cobblestone")
+      count += drop->item.count;
+  check(count == 1, "survival harvest drops once");
+
+  Fixture creative;
+  creative.run("Bot spawn in creative");
+  creative.world.setBlock(target, defaultState("stone"), 3);
+  creative.run("Bot attack");
+  creative.world.tick();
+  check(creative.world.getBlock(target).isAir(), "instant creative mining");
+  creative.world.setBlock(target, defaultState("command_block"), 3);
+  creative.run("Bot attack continuous");
+  for (int i = 0; i < 10; ++i)
+    creative.world.tick();
+  check(creative.world.getBlock(target).is(Blocks::COMMAND_BLOCK), "game master protection");
+}
+
+void localPolicy() {
+  Fixture f;
+  const Pos target{4, 65, 7};
+  f.world.worldSpawn = {4, 63, 4};
+  bool operators = true;
+  f.ctx.spawnProtected = [&](const World &w, Pos pos) {
+    return operators && withinSpawnProtection(w, w.dimensionId(), pos, 3);
+  };
+  f.run("Bot spawn in creative");
+  auto &p = f.bot();
+  f.world.setBlock(target, defaultState("stone"), 3);
+  f.run("Bot attack");
+  f.world.tick();
+  check(f.world.getBlock(target).is(Blocks::STONE), "creative bot respects protected edge");
+  p.setInventoryItem(0, itemStack("minecraft:dirt", 1));
+  f.run("Bot use");
+  f.world.tick();
+  check(f.world.getBlock({4, 65, 6}).isAir(), "no placement against protected block");
+  f.run("Bot stop");
+  operators = false;
+  f.run("Bot attack");
+  f.world.tick();
+  check(f.world.getBlock(target).isAir(), "operator changes update protection");
+}
+
+void localMenus() {
+  Fixture f;
+  f.run("Bot spawn in survival");
+  auto cart = std::make_shared<MinecartHopper>(f.world, Vec3{4.5, 64, 6.5});
+  cart->enabled = false;
+  cart->setContainerItem(0, itemStack("minecraft:stone", 7));
+  f.world.addEntity(cart);
+  f.run("Bot look at 4.5 64.4 6.5");
+  f.run("Bot use");
+  f.world.tick();
+  f.run("Bot quickMove 0");
+  check(cart->getContainerItem(0).empty() && f.bot().getInventoryItem(8).count == 7,
+        "open hopper minecart and take items");
+  cart->discard();
+  f.run("Bot quickMove 40", false);
+  check(f.bot().getInventoryItem(8).count == 7, "discarded cart cannot accept items");
+
+  Fixture bed;
+  bed.run("Bot spawn in survival");
+  bed.world.setDayTime(14000);
+  auto state = defaultState("red_bed").with("facing", "south");
+  bed.world.setBlock({4, 64, 6}, state.with("part", "foot"), 2);
+  bed.world.setBlock({4, 64, 7}, state.with("part", "head"), 2);
+  bed.run("Bot look at 4.5 64.3 6.5");
+  bed.run("Bot use");
+  bed.world.tick();
+  check(bed.bot().isSleeping() && bed.bot().respawnPos == Pos{4,64,7}, "sleep at bed head");
+}
+
+void storage() {
+  Fixture f;
+  f.run("Bot spawn in survival");
+  auto &p = f.bot();
+  const Pos pos{4, 65, 7};
+  f.world.setBlock(pos, defaultState("chest"), 3);
+  auto chest = f.world.containerEntity(pos);
+  check(bool(chest), "chest exists");
+  chest->setItem(0, itemStack("minecraft:stone", 5));
+  p.setInventoryItem(7, itemStack("minecraft:stone", 63));
+  f.run("Bot quickMove 0", false);
+  f.run("Bot use");
+  f.world.tick();
+  check(chest->openCount == 1, "open chest");
+  f.run("Bot quickMove 0");
+  check(chest->getItem(0).empty() && p.getInventoryItem(7).count == 64 &&
+        p.getInventoryItem(8).count == 4, "merge before reverse hotbar fill");
+  f.run("Bot quickMove 62");
+  check(chest->getItem(0).count == 4 && p.getInventoryItem(8).empty(), "put back");
+  f.run("Bot stop");
+  check(chest->openCount == 0, "close on stop");
+  f.run("Bot use");
+  f.world.tick();
+  f.world.setBlock(pos, defaultState("air"), 3);
+  f.world.setBlock(pos, defaultState("chest"), 3);
+  f.run("Bot quickMove 0", false);
+  f.world.tick();
+  check(f.world.containerEntity(pos)->openCount == 0, "replacement not opened");
+  f.run("Bot use");
+  f.world.tick();
+  f.run("Bot kill");
+  f.world.tick();
+  check(f.world.containerEntity(pos)->openCount == 0, "close on removal");
+}
+
 void dimensions() {
   ServerWorldSet levels;
   auto dimension = std::make_unique<DimensionLevel>();
@@ -443,6 +622,10 @@ int main() try {
   movement();
   interaction();
   pickup();
+  mining();
+  storage();
+  localPolicy();
+  localMenus();
   dimensions();
   tickets();
   std::cout << "Carpet player tests passed\n";

@@ -11,8 +11,8 @@ TUFF 的 Mod 是编译期 C++20 Mixin。你在头文件里声明要修改的方�
 ```bash
 cmake -S . -B build-mods -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DTUFF_BUILD_VANILLA_SERVER=ON \
-  -DTUFF_UNITY_BUILD=OFF -DTUFF_MIXIN_TARGET=tuff_protocol \
-  -DTUFF_MIXIN_SOURCES=src/network/session_world_interaction.cpp \
+  -DTUFF_UNITY_BUILD=OFF -DTUFF_MIXIN_TARGET=tuff_core \
+  -DTUFF_MIXIN_SOURCES=src/world/entity/player_game_mode.cpp \
   '-DTUFF_MIXIN_MODS=tools/mixin/examples/apple;tools/mixin/examples/protect_diamond'
 cmake --build build-mods --target tuff_server -j6
 ./build-mods/tuff_server --list-mods
@@ -25,11 +25,13 @@ cmake --build build-mods --target tuff_server -j6
 
 ```text
 Compiled Mods: 2
-example.apple  0.1.0  tuff_protocol  injections=1  sites=6
-example.protect_diamond  0.1.0  tuff_protocol  injections=1  sites=1
+example.apple  0.1.0  tuff_core  injections=1  sites=6
+example.protect_diamond  0.1.0  tuff_core  injections=1  sites=1
 ```
 
-按[服务端指南](guide.md#可选的服务端)准备 26.1 资源和 EULA，在独立测试世界运行 `./build-mods/tuff_server --nogui`。用空手在创造模式挖掉石头，应多一个苹果。挖钻石块时方块应保留，苹果数不变。两个示例共同作用于 [Session::tryDestroyBlock](../src/network/session_world_interaction.cpp#L495)，不会拦截爆炸或 `/setblock`。
+按[服务端指南](guide.md#可选的服务端)准备 26.1 资源和 EULA，在独立测试世界运行 `./build-mods/tuff_server --nogui`。用空手在创造模式挖掉石头，应多一个苹果。挖钻石块时方块应保留，苹果数不变。两个示例共同作用于 [ServerPlayerGameMode::tryDestroyBlock](../src/world/entity/player_game_mode.cpp#L420)，对真人和 Carpet 假人都生效，不会拦截爆炸或 `/setblock`。
+
+旧版挖掘 Mod 需把目标从 `tuff::net::Session` 迁到 `tuff::ServerPlayerGameMode`，编译目标改为 `tuff_core`。通过 `world()` 读取世界，通过 `playerEntity()` 获取可空玩家指针。操作对象和回调仅在本次调用内有效。详见[玩家操作边界](player-actions.md)。
 
 ## 2. 写自己的第一个 Mod
 
@@ -42,7 +44,7 @@ example.protect_diamond  0.1.0  tuff_protocol  injections=1  sites=1
 id = "demo.mining_log"
 version = "0.1.0"
 mixin_api = 1
-targets = ["tuff_protocol"]
+targets = ["tuff_core"]
 mixins = ["mining_log.hpp"]
 
 [order]
@@ -59,14 +61,14 @@ after = []
 #pragma once
 #include <cstdio>
 #include <tuff/mixin.hpp>
-#include <tuff/network/session.hpp>
+#include <tuff/world/entity/player_game_mode.hpp>
 
 namespace demo::mining_log {
-struct TUFF_MIXIN("tuff::net::Session") MiningLog {
+struct TUFF_MIXIN("tuff::ServerPlayerGameMode") MiningLog {
   TUFF_MODIFY_RETURN_VALUE(id("log_success"),
                            method("tryDestroyBlock(tuff::Pos)"),
                            at(return_value()), count(exactly(6)))
-  static bool log(tuff::net::Session &, const tuff::Pos &, bool removed) {
+  static bool log(tuff::ServerPlayerGameMode &, const tuff::Pos &, bool removed) {
     if (removed)
       std::fputs("MiningLog: block removed\n", stderr);
     return removed;
@@ -89,7 +91,7 @@ cmake --build build-mods --target tuff_server -j6
 
 ## 3. 选注入点和处理器
 
-先找到**实际执行逻辑的函数定义**及其所属 CMake 目标。玩家网络交互通常在 `tuff_protocol`，实体和世界行为通常在 `tuff_core`。一次生成只处理一个目标，可以在 `TUFF_MIXIN_SOURCES` 中列出同一编译配置下的多个原始 .cpp。工具只在列出的文件里搜索。
+先找到**实际执行逻辑的函数定义**及其所属 CMake 目标。网络包处理通常在 `tuff_protocol`，实体和世界行为通常在 `tuff_core`。一次生成只处理一个目标，可以在 `TUFF_MIXIN_SOURCES` 中列出同一编译配置下的多个原始 .cpp。工具只在列出的文件里搜索。
 
 - 用具名命名空间中的 `struct TUFF_MIXIN("完整类名")` 绑定类，处理器写成 `public static`。成员签名带参数类型和必要的 `const`、引用限定。自由函数使用 `TUFF_FILE("src/...cpp")` 和完整限定签名。
 - 非静态方法的首参借用接收者，原来的值参数用 `const T&`，引用参数保留原类型。静态方法和自由函数省略接收者。生成阶段要求外围参数具名，暂不转发右值引用。
@@ -104,7 +106,7 @@ cmake --build build-mods --target tuff_server -j6
 
 ## 4. 提前退出与多 Mod 组合
 
-保护示例的 [注入位置](../src/network/session_world_interaction.cpp#L533) 在权限和工具检查之后、掉落和世界写入之前。它请求客户端同步方块，再调用 `callback.cancel_with(false)`。调用取消方法会设置标记，处理器本身仍继续执行，需要时显式 `return;`。处理器返回后，生成代码立即从外围方法退出。void 方法的末参为 `mx::Callback&`，用 `cancel()`。标量返回方法用 `mx::CallbackReturn<T>&` 和 `cancel_with(value)`。不要保存回调引用。
+保护示例的 [注入位置](../src/world/entity/player_game_mode.cpp#L454) 在权限和工具检查之后、掉落和世界写入之前。它请求客户端同步方块，再调用 `callback.cancel_with(false)`。调用取消方法会设置标记，处理器本身仍继续执行，需要时显式 `return;`。处理器返回后，生成代码立即从外围方法退出。void 方法的末参为 `mx::Callback&`，用 `cancel()`。标量返回方法用 `mx::CallbackReturn<T>&` 和 `cancel_with(value)`。不要保存回调引用。
 
 **不建议**把取消当成通用的流程跳转。它会跳过剩余处理器与原返回修饰链，已发生的副作用不会回滚。钻石块保护因此可以阻止苹果奖励，无需两个包互相依赖。**不建议**使用 `TUFF_REDIRECT` 或 `TUFF_OVERWRITE`，目前只检查它们的冲突，禁止生成。
 
