@@ -1863,3 +1863,12 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - tests/batch6_session_sync_test.cpp、tests/entity_core_tests.cpp、tests/standalone_collision_test.cpp 覆盖按钮回缩、放置、越界、双漏斗与蜂箱对照、正负轴和轻量宿主。WSL2 GCC Release、jemalloc、苹果和钻石保护两个 Mod 构建，7 处 Mixin 校验通过，完整 CTest 202/202。修复前放置回归可重现失败。
 - 独立协议 775 客户端对照原版和修复版，矿车旁放置通过，真实越界约 0.001 格时拒绝。预置灵魂沙与蜂箱分别停在 X=6.510000009536743 和 6.509999990463257。16 件石头分别分为 8+8、16+0。旧 TUFF 两组均 16+0。固定矿车位置交叉验证了两端的蜂箱和灵魂沙。日志在 WSL ~/tmp/tuff-mx-pilot-60b2ada/cart-fix-{cart,hopper,bee}.log、hopper-{item,bee}-java.log、hopper-{soul_sand,beehive}-trace2.log、cart-ctest.log。
 - sweep_bench.cpp 直接调用 World::collectCollisionBoxes，绑 CPU 4，18 对交替，每材质每轮 1568×900 次，旧/新单次耗时中位数（ns）石头 35.52/35.86、灵魂沙 60.00/59.94、漏斗 119.98/122.22，逐对比值中位数变化 +0.5%、−0.6%、+3.6%。各组候选总数相同。原始数据见同目录 cart-bench-final.tsv。未测整服 MSPT、Windows、全部动态或复合形状，未替换在用服务器或修改其存档。
+
+## MOD-Carpet 原生假人、机制规则与诊断命令
+
+- 主提交 `a30f0055d95ae950fdab53ab0e5708f9f085b8a3`，基线 `727e263`，本地分支 feat/plugins-and-mods。参考 [Fabric Carpet v26.1](https://github.com/gnembon/fabric-carpet/tree/763c0b6273b0cb20018122b549305dfdabbef777/src/main/java/carpet) 的 CarpetSettings、PlayerCommand、EntityPlayerActionPack、各命令和 mixins，对照 TUFF 26.1 的实际路径。
+- [mods/carpet](../mods/carpet/README.md) 提供可选 tuff.carpet 0.1.0。CMakeLists.txt 选择 tuff_core，install.hpp、hooks.hpp 声明六个注入，额外的编译分支接入 include/tuff/simulation、src/commands、src/network 和 src/world。settings.cpp 注册 40 个配置项，包含命令权限。覆盖会话假人、漏斗计数、红石与建造、11 项生存规则、刷怪和刻耗时统计。共享 player_pickup.hpp 背包拾取顺序。tests/piston_tests.cpp 重命名同名测试函数，tests/mob_ai_p1_tests.cpp 显式引入实体基类。
+- WSL2 Linux GCC 13、LLVM 18、Release O2、Ninja、mold、jemalloc，增量构建开启 PCH 和快速测试编译，关闭 Unity。使用 bash mods/carpet/configure.sh ../out -DTUFF_BUILD_TESTS=ON、ninja -C ../out -j5 和 ctest --test-dir ../out -j4 --output-on-failure，完整 208/208 通过，40.80 秒。独立无 Mod 配置编译 24 个变更的 cpp 文件通过，未链接整个普通版或重跑其全套测试。
+- --list-mods --json 与 report.json 一致，6 个源码点均复验。WSL 测试服务端 SHA-256 为 `a1e3f59035f73fe57c8ceea0b0e4f7370ede12df3a4dab0b51af8f56e234652f`。本机复核目录为 `~/tmp/tuff-carpet-727e263`，保留 finalbuild.log、finalctest.log、plainbuild.log、redstone.log 及 out/Testing/Temporary/LastTest.log。
+- 6 项 Carpet CTest 覆盖 14 组假人回归、配置存取与权限、13 格活塞、结构保存、物品与生存机制、真实控制台和协议 775。临时世界核对玩家列表与实体的生成移除、漏斗 63 件石头、刷怪上限、距离、方块信息和 20 刻五阶段报告。另用 mods/carpet/test_redstone.py 启动五个临时实例，20 GT 后读取状态。准连接 0/1/2 对应活塞正上方红石块最远 1/2/3 格，12 格动力铁轨单端供电上限 1/3/9 的亮起数量均一致。
+- 未做 Fabric Carpet 对服差分、Windows 原生编译或长时间运行验证。没有 Scarpet、客户端协议、HUD、假人挖掘、真人替身或持久背包。profile entities 按类型报告平均数量，未按类型计时。各实现边界见 [假人](../mods/carpet/player.md) 与 [生存规则](../mods/carpet/gameplay.md)。本轮不推送、不发布。
