@@ -1,5 +1,7 @@
 #include "rules.hpp"
 #include "settings_menu.hpp"
+#include "extra_rules.hpp"
+#include "rotation.hpp"
 #include "common.hpp"
 #include "state.hpp"
 #include "redstone.hpp"
@@ -15,6 +17,33 @@
 #include <sstream>
 
 namespace tuff::carpet {
+namespace menu {
+using Translations = std::map<std::string_view, std::string_view>;
+static const std::map<std::string_view, Translations> languages{
+#include "carpet_translations.inc"
+};
+std::string translate(const std::string &key, const std::string &fallback) {
+  for (std::string_view code : {std::string_view(language), std::string_view("en_us")}) {
+    const auto &table = languages.at(code);
+    if (auto it = table.find(key); it != table.end())
+      return std::string(it->second);
+  }
+  return fallback;
+}
+
+std::string label(std::string_view key, std::string first, std::string second) {
+  auto text = translate("carpet.settings.command." + std::string(key), std::string(key));
+  size_t start = 0;
+  for (auto *arg : {&first, &second}) {
+    auto pos = text.find("%s", start);
+    if (pos == std::string::npos)
+      break;
+    text.replace(pos, 2, *arg);
+    start = pos + arg->size();
+  }
+  return text;
+}
+} // namespace menu
 namespace {
 using namespace std::string_literals;
 using Check = std::function<bool(const std::string &)>;
@@ -25,6 +54,7 @@ struct Rule {
   std::function<void(const std::string &)> write;
   menu::Info info;
   bool numeric = false, boolean = false;
+  mutable std::uint64_t revision = 1;
 };
 std::filesystem::path path;
 bool locked = false;
@@ -63,11 +93,15 @@ std::vector<Rule> describe() {
     }, {"Controls access to /" + command + ". Accepts true, false, ops or a permission level from 0 to 4.",
         {"command"}, {"true", "false", "ops", "0", "1", "2", "3", "4"}});
   };
+  text("language", menu::language, [](const auto &s) { return menu::languages.contains(s); },
+       {"Sets the language for Carpet.", {"feature"}, {"en_us", "fr_fr", "es_ar", "pt_br", "zh_cn", "zh_tw"}});
   text("carpetCommandPermissionLevel", carpetCommandPermissionLevel,
        [](auto &s) { return s == "ops" || s == "2" || s == "4"; },
        {"Sets the permission needed for /carpet. Only level 4 can change this rule.",
         {"creative"}, {"ops", "2", "4"}});
   permission("commandPlayer", commandPlayer, "player");
+  permission("commandDraw", commandDraw, "draw");
+  permission("commandTrackAI", commandTrackAI, "track");
   permission("commandTick", commandTick, "tick");
   permission("commandLog", commandLog, "log");
   permission("commandProfile", commandProfile, "profile");
@@ -79,8 +113,7 @@ std::vector<Rule> describe() {
        {"Overrides the multiplayer server description. Use _ to restore the startup message.",
         {"creative"}, {"_"}});
   text("defaultLoggers", defaultLoggers, [](auto &s) {
-    return s == "none" || s == "tps" || s == "mobcaps" ||
-           s == "tps,mobcaps" || s == "mobcaps,tps";
+    return !s.empty() && s.size() <= 1024;
   }, {"Selects the loggers enabled for new players.", {"creative", "survival"},
       {"none", "tps", "mobcaps", "mobcaps,tps"}});
   integer("pushLimit", pushLimit, 1, 1024,
@@ -97,6 +130,48 @@ std::vector<Rule> describe() {
   text("structureBlockIgnored", structureBlockIgnored,
        [](auto &s) { return findBlockByName(s) != nullptr; },
        {"Skips this block when saving a structure.", {"creative"}, {"minecraft:structure_void", "minecraft:air"}});
+  boolean("superSecretSetting", superSecretSetting,
+          {"Suppress Carpet rule updates after the initial client handshake.", {"experimental"}});
+  boolean("huskSpawningInTemples", huskSpawningInTemples,
+          {"Spawn husks in desert pyramids, even under cover.", {"feature"}});
+  boolean("shulkerSpawningInEndCities", shulkerSpawningInEndCities,
+          {"Allow shulkers to respawn in End city pieces.", {"feature"}});
+  boolean("piglinsSpawningInBastions", piglinsSpawningInBastions,
+          {"Spawn piglins, brutes and hoglins in bastion pieces.", {"feature"}});
+  boolean("summonNaturalLightning", summonNaturalLightning,
+          {"Allow summoned lightning to create skeleton horse traps.", {"creative"}});
+  integer("pingPlayerListLimit", pingPlayerListLimit, 0, std::numeric_limits<int>::max(),
+          {"Maximum player names shown in the multiplayer server list.", {"creative"}, {"0", "12", "20", "40"}});
+  boolean("creativePlayersLoadChunks", creativePlayersLoadChunks,
+          {"Let creative players provide chunk tickets.", {"creative", "feature"}});
+  boolean("rotatorBlock", rotatorBlock,
+          {"Dispensers rotate blocks using a cactus.", {"feature", "dispenser"}});
+  boolean("liquidDamageDisabled", liquidDamageDisabled,
+          {"Stops flowing liquids from breaking blocks.", {"creative"}});
+  boolean("xpFromExplosions", xpFromExplosions,
+          {"Allow blocks destroyed by explosions to drop XP.", {"survival", "feature"}});
+  boolean("mergeTNT", mergeTNT,
+          {"Combine stationary TNT with equal positions and fuses after motion, preserving explosions.", {"tnt"}});
+  integer("sculkSensorRange", sculkSensorRange, 1, 1024,
+          {"Listener radius of regular sculk sensors. Calibrated sensors retain radius 16.", {"creative"}, {"8", "16", "32"}});
+  static bool fogOff = false, smoothClientAnimations = true;
+  static int outlineDistance = 96;
+  static std::string flySpeed = "1.0", flyDrag = "0.09";
+  boolean("fogOff", fogOff, {"Remove Nether and End fog on Carpet clients.", {"client"}});
+  boolean("smoothClientAnimations", smoothClientAnimations,
+          {"Carpet client setting for low-TPS animations in singleplayer.", {"creative", "survival", "client"}});
+  integer("structureBlockOutlineDistance", outlineDistance, 0, std::numeric_limits<int>::max(),
+          {"Structure outline rendering distance on Carpet clients.", {"creative", "client"}, {"96", "192", "2048"}});
+  text("creativeFlySpeed", flySpeed, [](auto &s) {
+    double n;
+    return parse(s, n) && std::isfinite(n) && n >= 0;
+  }, {"Creative flying speed multiplier on Carpet clients.", {"creative", "client"}, {"1.0"}});
+  rules.back().numeric = true;
+  text("creativeFlyDrag", flyDrag, [](auto &s) {
+    double n;
+    return parse(s, n) && n >= 0 && n <= 1;
+  }, {"Creative flying drag on Carpet clients.", {"creative", "client"}, {"0.09", "1.0"}});
+  rules.back().numeric = true;
   boolean("renewableSponges", renewableSponges,
           {"Lightning turns guardians into elder guardians.", {"feature"}});
   boolean("renewableBlackstone", renewableBlackstone,
@@ -210,7 +285,15 @@ int change(const Context &ctx, Source &src, const Args &args, const Rule &rule, 
       return fail(src, "Cannot save carpet.conf (requires writable managed world)");
   }
   const bool wake = !hopperCounters && rule.key == "hopperCounters" && value == "true";
+  const auto previous = rule.read();
   rule.write(value);
+  if (previous != rule.read()) {
+    if (!superSecretSetting)
+      rule.revision = ++rulesRevision;
+    if (rule.key.starts_with("command") || rule.key == "carpetCommandPermissionLevel" ||
+        rule.key == "hopperCounters")
+      ++commandsRevision;
+  }
   if (wake)
     forLevels(ctx, src, [](World &world) {
       for (auto &[_, slot] : world.blockEntityTickers().containerTickerSlots)
@@ -223,9 +306,9 @@ int change(const Context &ctx, Source &src, const Args &args, const Rule &rule, 
   // ExtraCodecs.CHAT_STRING rejects section signs and control characters.
   if (op == Operation::Runtime && !path.empty() && value.find("\xc2\xa7") == std::string::npos &&
       std::ranges::none_of(value, [](unsigned char c) { return c < 32 || c == 127; }))
-    feedback.add(", ").add("[Change permanently?]", "aqua")
+    feedback.add(", ").add("[" + menu::label("change_permanently") + "?]", "aqua")
         .link("setDefault " + rule.key + " " + rule.read(),
-              "click to keep the settings in carpet.conf to save across restarts", true, "white");
+              menu::label("change_permanently_tooltip", "carpet.conf"), true, "white");
   else if (op == Operation::Save)
     feedback.add(" (saved to carpet.conf)", "gray");
   else if (op == Operation::Remove)
@@ -235,13 +318,36 @@ int change(const Context &ctx, Source &src, const Args &args, const Rule &rule, 
 }
 } // namespace
 
+std::string_view version() { return TUFF_CARPET_VERSION; }
+
+nbt::Tag rulePacket(std::uint64_t since) {
+  using nbt::Tag;
+  auto values = Tag::makeCompound();
+  for (const auto &rule : registry()) {
+    if (rule.revision <= since)
+      continue;
+    auto entry = Tag::makeCompound();
+    entry.put("Value", Tag::makeString(rule.read()));
+    entry.put("Manager", Tag::makeString("carpet"));
+    entry.put("Rule", Tag::makeString(rule.key));
+    values.put(rule.key, std::move(entry));
+  }
+  auto packet = Tag::makeCompound();
+  packet.put("Rules", std::move(values));
+  return packet;
+}
+
 void loadSettings(const std::filesystem::path &dir, const Context &, bool readOnly) {
   path = dir.empty() || readOnly ? std::filesystem::path{} : dir / "carpet.conf";
   locked = false;
   defaults.clear();
   extra.clear();
-  for (auto &r : registry())
+  ++commandsRevision;
+  ++rulesRevision;
+  for (auto &r : registry()) {
     r.write(r.initial);
+    r.revision = rulesRevision;
+  }
   if (dir.empty())
     return;
   std::ifstream file(dir / "carpet.conf");
@@ -285,12 +391,12 @@ void installSettings(Dispatcher &dispatcher) {
     return [page, categories](const Context &, Source &src, const Args &args) {
       std::string query, title;
       switch (page) {
-      case Page::Home: title = "Current Carpet Mod settings:"; break;
-      case Page::All: title = "All Carpet Mod settings:"; break;
-      case Page::Saved: title = "Current Carpet Mod Startup Settings from carpet.conf:"; break;
+      case Page::Home: title = menu::label("current_settings_header", "Carpet Mod") + ":"; break;
+      case Page::All: title = menu::label("all_mod_settings", "Carpet Mod") + ":"; break;
+      case Page::Saved: title = menu::label("current_from_file_header", "Carpet Mod", "carpet.conf") + ":"; break;
       case Page::Search:
         query = args.getString("tag");
-        title = "Carpet Mod settings matching \"" + menu::display(query) + "\":";
+        title = menu::label("mod_settings_matching", "Carpet Mod", menu::display(query)) + ":";
         break;
       }
       menu::Line{}.add(title, "white", true).send(src);
@@ -304,7 +410,7 @@ void installSettings(Dispatcher &dispatcher) {
                   !saved && editable(src, rule));
       }
       if (page == Page::Home) {
-        menu::Line{}.add("Carpet Mod version: " TUFF_CARPET_VERSION " (TUFF)", "gray").send(src);
+        menu::Line{}.add("Carpet Mod " + menu::label("version") + ": " TUFF_CARPET_VERSION " (TUFF)", "gray").send(src);
         menu::categories(src, categories, true);
       }
       return 1;

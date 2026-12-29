@@ -2,6 +2,11 @@
 #include "tuff/world/entity/mob/overworld_monsters.hpp"
 #include "tuff/world/entity/vehicle/vehicle.hpp"
 #include "tuff/world/block/entity/containers.hpp"
+#ifdef TUFF_CARPET
+#include "mods/carpet/rotation.hpp"
+#include "tuff/simulation/piston_core.hpp"
+#include "tuff/world/block/entity/piston.hpp"
+#endif
 #include "world/block/blocks/mechanism_world_traits.hpp"
 #include "world/block/entity/container_world_traits.hpp"
 #include "tuff/simulation/blocks/mechanism_misc_core.hpp"
@@ -3139,6 +3144,52 @@ ItemStack dispenseChest(const DispenseSource &source, const Item &item,
   return defaultDispenseItemBehavior(source, item, std::move(stack));
 }
 
+#ifdef TUFF_CARPET
+// Match the Java class hierarchy, not all states with a facing property.
+void rotateCactusTarget(World &world, Pos pos, Direction source) {
+  const BlockState state = world.getBlock(pos);
+  const Block &block = state.block();
+  if (block.isBed())
+    return;
+
+  const Direction face = static_cast<Direction>(facingOf(state));
+  const bool piston = state.is(Blocks::PISTON) || state.is(Blocks::STICKY_PISTON);
+  auto rotate = [&](Direction next) {
+    world.setBlock(pos, state.with("facing", directionName(next)), 3);
+  };
+  if (piston || state.is(Blocks::PISTON_HEAD) || state.is(Blocks::OBSERVER) ||
+      state.is(Blocks::END_ROD) || state.nameView().ends_with("lightning_rod") ||
+      state.is(Blocks::DISPENSER) || state.is(Blocks::DROPPER)) {
+    if (piston && (extendedOf(state) ||
+                   (piston_core::detail::poweredT(world, pos, face) &&
+                    PistonStructureResolver(world, pos, face, true).resolve())))
+      return;
+    rotate(carpet::dispenserRotation(source, face));
+  } else if (block.isButton() || block.isTrapdoor() || block.isFenceGate() ||
+             state.is(Blocks::GRINDSTONE) || state.is(Blocks::LEVER) ||
+             state.is(Blocks::REPEATER) || state.is(Blocks::COMPARATOR) ||
+             state.is(Blocks::CARVED_PUMPKIN) || state.is(Blocks::JACK_O_LANTERN) ||
+             state.is(Blocks::COCOA) || state.is(Blocks::DRIED_GHAST) ||
+             state.is(Blocks::BIG_DRIPLEAF) || state.is(Blocks::BIG_DRIPLEAF_STEM) ||
+             state.is(Blocks::LOOM) || state.nameView().ends_with("_glazed_terracotta")) {
+    rotate(carpet::dispenserRotation(
+        source == Direction::Down ? Direction::Down : Direction::Up, face));
+  } else if (state.is(Blocks::HOPPER) && face != Direction::Down) {
+    rotate(carpet::dispenserRotation(Direction::Up, face));
+  }
+  // Carpet also updates unsupported blocks and downward hoppers.
+  world.neighborChanged(pos, block);
+}
+
+ItemStack dispenseRotator(const DispenseSource &source, const Item &,
+                          ItemStack stack) {
+  rotateCactusTarget(source.world, source.pos.relative(source.facing), source.facing);
+  emitDispenseEvents(source.world, source.pos, source.facing,
+                     LevelEvents::SOUND_DISPENSER_DISPENSE);
+  return stack;
+}
+#endif
+
 struct DispenserRegistry {
   std::vector<DispenseItemBehaviorFn> byItemId;
 
@@ -3150,6 +3201,10 @@ struct DispenserRegistry {
   }
 
   DispenseItemBehaviorFn find(const Item *item) const noexcept {
+#ifdef TUFF_CARPET
+    if (item == &Items::CACTUS && carpet::rotatorBlock)
+      return &dispenseRotator;
+#endif
     if (!item)
       return nullptr;
     const std::size_t idx = static_cast<std::size_t>(item->id());

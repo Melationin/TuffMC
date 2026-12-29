@@ -1,5 +1,8 @@
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/item/enchantment.hpp"
+#ifdef TUFF_CARPET
+#include "mods/carpet/track.hpp"
+#endif
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
@@ -871,6 +874,9 @@ bool Villager::spawnGolemIfNeeded(World &world, std::int64_t gameTime,
 
   const Aabb searchBox = boundingBox().inflate(
       kGolemAgreeDistance, kGolemAgreeDistance, kGolemAgreeDistance);
+#ifdef TUFF_CARPET
+  carpet::trackGolemAttempt(world, *this);
+#endif
   std::vector<Villager *> nearbyVillagers;
   bool seenSelf = false;
   for (Entity *e : world.entitiesIn(searchBox)) {
@@ -950,6 +956,9 @@ bool Villager::spawnGolemIfNeeded(World &world, std::int64_t gameTime,
 }
 
 void Villager::tick(World &world) {
+#ifdef TUFF_CARPET
+  carpet::trackVillagerTick(world, *this);
+#endif
   lastWorld_ = &world;
   AbstractVillager::tick(world);
   const int unhappy = getUnhappyCounter();
@@ -1051,6 +1060,10 @@ void Villager::customServerAiStep(World &world) {
 }
 
 bool Villager::interact(World &world, ServerPlayer &player) {
+#ifdef TUFF_CARPET
+  if (carpet::trackVillagerInteraction(world, *this, player))
+    return false;
+#endif
   lastWorld_ = &world;
   if (!isAlive() || isTrading() || isSleeping())
     return false;

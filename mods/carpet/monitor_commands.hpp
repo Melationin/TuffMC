@@ -2,6 +2,7 @@
 #include <iostream>
 #include "common.hpp"
 #include "monitor.hpp"
+#include "logger.hpp"
 #include "rules.hpp"
 #include <tuff/world/entity/mob_base.hpp>
 #include <tuff/world/entity/player.hpp>
@@ -12,10 +13,16 @@
 
 namespace tuff::carpet {
 namespace monitor {
-struct Subscription {
-  bool tps = false;
-  std::string caps;
-};
+void loggerConnected(std::string_view name) {
+  subscription(std::string(name));
+  connected.emplace(name);
+  refreshAudience();
+}
+void loggerDisconnected(std::string_view name) {
+  connected.erase(std::string(name));
+  pendingHud.erase(std::string(name));
+  refreshAudience();
+}
 
 struct Profile {
   int requested = 0;
@@ -27,7 +34,6 @@ struct Profile {
 };
 
 inline Profile profile;
-inline std::map<std::string, Subscription> subscriptions;
 inline std::map<std::string, NaturalSpawnStats> tracking;
 inline std::size_t ringIndex = 0;
 
@@ -35,20 +41,6 @@ inline std::string decimal(double n) {
   std::ostringstream out;
   out << std::fixed << std::setprecision(3) << n;
   return out.str();
-}
-
-inline Subscription &subscription(const std::string &name) {
-  auto [it, fresh] = subscriptions.try_emplace(name);
-  if (fresh) {
-    std::istringstream csv(defaultLoggers);
-    for (std::string key; std::getline(csv, key, ',');) {
-      if (key == "tps")
-        it->second.tps = true;
-      if (key == "mobcaps")
-        it->second.caps = "dynamic";
-    }
-  }
-  return it->second;
 }
 
 inline World *dimension(const Context &ctx, World *local, std::string id) {
@@ -76,7 +68,9 @@ inline bool counted(Entity &e, World &world) {
   return world.isChunkLoaded(p.x >> 4, p.z >> 4);
 }
 
-inline std::string mobcaps(World &world) {
+// TODO: use the last natural spawn state when World exposes that snapshot.
+// This is the current loaded population, which may change after spawning.
+inline std::string mobcaps(World &world, bool compact = false) {
   std::array<int, kMobCategoryCount> counts{};
   for (const auto &e : world.entities)
     if (e && !e->isRemoved() && e->type().category != MobCategory::Misc &&
@@ -84,35 +78,24 @@ inline std::string mobcaps(World &world) {
       ++counts[mobCategoryIndex(e->type().category)];
   int chunks = world.spawnableChunkCount();
   std::ostringstream out;
-  out << "Mobcaps " << world.dimensionId() << " chunks=" << chunks;
+  if (!compact)
+    out << "Mobcaps " << world.dimensionId() << " chunks=" << chunks;
   for (auto category : kMobCategories) {
     if (category == MobCategory::Misc)
       continue;
     const auto &info = mobCategorySettings(category);
-    out << " " << info.name << "=" << counts[mobCategoryIndex(category)]
-        << "/" << info.maxInstancesPerChunk * chunks / kMobSpawnMagicNumber;
+    const int count = counts[mobCategoryIndex(category)];
+    if (compact) {
+      if (out.tellp() > 0)
+        out << ", ";
+      out << (count ? std::to_string(count) : "-") << "/"
+          << int(chunks * (double(info.maxInstancesPerChunk) / kMobSpawnMagicNumber));
+    } else {
+      out << " " << info.name << "=" << count
+          << "/" << info.maxInstancesPerChunk * chunks / kMobSpawnMagicNumber;
+    }
   }
   return out.str();
-}
-
-inline int logCommand(Source &src, std::string key, std::string option = {}) {
-  auto *player = dynamic_cast<ServerPlayer *>(src.entity);
-  if (!player)
-    return fail(src, "Log subscriptions require a player");
-  auto &sub = subscription(player->username);
-  if (key == "clear")
-    sub = {};
-  if (key == "tps")
-    sub.tps = option.empty() && !sub.tps;
-  if (key == "mobcaps") {
-    if (option.empty())
-      sub.caps = sub.caps.empty() ? "dynamic" : "";
-    else
-      sub.caps = option == "clear" ? "" : option;
-  }
-  src.success(std::string("Log tps=") + (sub.tps ? "on" : "off") +
-              " mobcaps=" + (sub.caps.empty() ? "off" : sub.caps));
-  return 1;
 }
 
 inline int showCaps(const Context &ctx, Source &src, const Args &args) {
@@ -248,24 +231,7 @@ inline void finishProfile() {
 
 inline void installMonitor(Dispatcher &d) {
   using namespace monitor;
-  auto log = literal("log");
-  log.require([](const Source &s) { return enabled(commandLog, s); })
-      .executes([](const Context &, Source &s, const Args &) { return logCommand(s, ""); });
-  for (std::string key : {"clear", "tps", "mobcaps"}) {
-    auto node = literal(key);
-    node.executes([key](const Context &, Source &s, const Args &) { return logCommand(s, key); });
-    if (key != "clear")
-      node.then(literal("clear").executes([key](const Context &, Source &s, const Args &) {
-        return logCommand(s, key, "clear");
-      }));
-    if (key == "mobcaps")
-      for (std::string dim : {"dynamic", "overworld", "nether", "end"})
-        node.then(literal(dim).executes([dim](const Context &, Source &s, const Args &) {
-          return logCommand(s, "mobcaps", dim);
-        }));
-    log.then(std::move(node));
-  }
-  d.registerCommand(std::move(log));
+  installLog(d);
   auto prof = literal("profile");
   prof.require([](const Source &s) { return enabled(commandProfile, s); });
   for (bool entities : {false, true}) {
@@ -327,24 +293,7 @@ void monitorTick(const Context &ctx,
           std::cout << line << std::endl;
     }
   }
-  if (ringIndex % 20 != 0)
-    return;
-  forLevels(ctx, src, [&](World &w) {
-    for (auto *e : w.players()) {
-      auto *p = dynamic_cast<ServerPlayer *>(e);
-      if (!p || p->isRemoved())
-        continue;
-      auto &sub = subscription(p->username);
-      if (sub.tps) {
-        double ms = ctx.averageTickTimeNanos * 1e-6;
-        double target = ctx.ticks ? ctx.ticks->tickrate() : 20;
-        send(p->username, "TPS " + decimal(std::min(target, 1000 / std::max(0.001, ms))) +
-                              " MSPT " + decimal(ms));
-      }
-      if (!sub.caps.empty())
-        if (auto *dim = dimension(ctx, &w, sub.caps))
-          send(p->username, mobcaps(*dim));
-    }
-  });
+  if (ringIndex % 20 == 0)
+    updateHud(ctx, dimension, [](World &world) { return mobcaps(world, true); });
 }
 } // namespace tuff::carpet

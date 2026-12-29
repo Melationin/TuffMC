@@ -1297,12 +1297,11 @@ void MenuController::clickVehicle(const MenuClick &click) {
   }
 }
 
-void Session::runCommand(std::string_view line) {
+int Session::executePlayerCommand(std::string_view line, command::Source &source) {
   if (!commands_ || !commandContext_)
-    return;
+    return -1;
   if (!line.empty() && line.front() == '/')
     line.remove_prefix(1);
-  command::Source source;
   source.permissionLevel = options_.commandPermissionLevel;
   source.name = username_;
   source.world = world_;
@@ -1321,7 +1320,13 @@ void Session::runCommand(std::string_view line) {
       return 0;
     };
   }
-  const int rc = commands_->run(line, source, runCtx);
+  return commands_->run(line, source, runCtx);
+}
+void Session::runCommand(std::string_view line) {
+  if (!commands_ || !commandContext_)
+    return;
+  command::Source source;
+  const int rc = executePlayerCommand(line, source);
   if (rc < 0 && source.messages.empty() && !source.hadFailure) {
     // The client parses against the exported tree before sending, so this is a
     // malformed or unknown line: brigadier would answer with a syntax error.

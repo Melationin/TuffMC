@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/extra_rules.hpp"
+#endif
 #include "tuff/world/entity/projectiles.hpp"
 #include "tuff/simulation/simple_entity_kernels.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
@@ -330,8 +333,11 @@ void defaultExplosionDestroy(World &world, Pos pos, const BlockState &state,
   opts.breaker = ctx.sourceEntity;
   opts.explosionRadius = ctx.explosionRadius;
   const auto *indirectSource = explosionBlockIndirectSource(world, ctx);
-  world.spawnAfterBreak(pos, state, nullptr,
-                        dynamic_cast<const ServerPlayer *>(indirectSource) != nullptr);
+  bool dropXp = dynamic_cast<const ServerPlayer *>(indirectSource) != nullptr;
+#ifdef TUFF_CARPET
+  dropXp |= carpet::xpFromExplosions;
+#endif
+  world.spawnAfterBreak(pos, state, nullptr, dropXp);
   for (const auto &drop : world.getBlockDrops(pos, state, opts)) {
     if (ctx.onDrop)
       ctx.onDrop(ctx.dropUserData, pos, drop);

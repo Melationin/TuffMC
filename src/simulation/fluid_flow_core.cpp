@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "../../mods/carpet/extra_rules.hpp"
+#endif
 #include "tuff/simulation/fluid/fluid_flow_core.hpp"
 
 #include <cmath>
@@ -24,6 +27,10 @@ namespace detail {
 bool canHoldAnyFluid(const BlockState &state) {
   if (state.block().isLiquidContainer())
     return true;
+#ifdef TUFF_CARPET
+  if (carpet::liquidDamageDisabled)
+    return state.isAir() || state.is(Blocks::WATER) || state.is(Blocks::LAVA);
+#endif
   if (blocksMotion(state))
     return false;
   return !state.block().hasClassFlag(BlockClassFlag::Door) &&

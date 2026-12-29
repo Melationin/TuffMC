@@ -55,13 +55,15 @@ int main() {
   world.tick();
   check(h->isEmpty() && h->cooldownTime == 8, "wake, count all slots, apply cooldown");
   run("counter red");
-  check(contains("red: 67 items") && contains("minecraft:stone x 63") &&
-        contains("minecraft:apple x 4"), "counter contents");
+  check(contains("total: 67,") && contains("minecraft:stone: 63") &&
+        contains("minecraft:apple: 4"), "counter contents");
   run("counter blue");
-  check(contains("blue: 0 items"), "independent colors");
+  check(contains("blue hasn't started"), "independent colors");
+  src.permissionLevel = 0;
   run("counter red reset");
+  src.permissionLevel = 4;
   run("counter red realtime");
-  check(contains("red: 0 items"), "reset");
+  check(contains("No items for red yet"), "reset");
   h->setItem(0, itemStack("minecraft:apple", 1));
   h->setChanged(world);
   world.setBlock({3, 64, 2}, defaultState("redstone_block"));
@@ -72,7 +74,7 @@ int main() {
   world.tick();
   check(h->isEmpty(), "unlocked hopper");
   run("counter red");
-  check(contains("red: 1 items"), "only one transfer");
+  check(contains("total: 1,"), "only one transfer");
   run("carpet hopperCounters false");
   PrimedTnt ordinary(world, {1, 70, 1});
   check(ordinary.deltaMovement.horizontalDistanceSqr() > 0, "vanilla primer");

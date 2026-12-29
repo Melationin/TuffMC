@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/events.hpp"
+#endif
 #include "tuff/world/entity/item/falling_block.hpp"
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
@@ -151,6 +154,10 @@ bool FallingBlockEntity::causeFallDamage(World &world, double fallDist,
 }
 
 void FallingBlockEntity::tick(World &world) {
+#ifdef TUFF_CARPET
+  if (carpet::monitor::audience.fallingBlocks)
+    carpet::monitor::sampleTrajectory(*this, true);
+#endif
   struct WorldFallingBlockHooks {
     World &world;
     FallingBlockEntity &self;

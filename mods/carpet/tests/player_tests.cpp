@@ -66,7 +66,7 @@ void commands() {
         p.pitch == 20 && p.creative && p.permissionLevel == 0, "spawn pose or permissions");
   f.run("bot spawn", false);
   f.run("Bot look ~10 ~-5");
-  check(p.yaw == 40 && p.pitch == -5, "look relative to command source");
+  check(p.yaw == -5 && p.pitch == 40, "look relative to command source");
   f.run("bot hotbar 10", false);
   f.run("bot attack interval 0", false);
   f.src.permissionLevel = 1;
@@ -76,6 +76,32 @@ void commands() {
   check(p.isRemoved() && !findPlayer(f.ctx, f.src, "Bot"), "kill");
   f.run("Bot spawn");
   check(f.bot().position.x == 4.5 && f.bot().yaw == 30, "spawn defaults");
+}
+
+void modesAndSuggestions() {
+  Fixture f;
+  f.run("Bot spawn in spectator");
+  auto &p = f.bot();
+  check(p.isSpectator() && p.flying && p.noPhysics && !p.mayBuild && !p.creative,
+        "spectator abilities");
+  auto suggests = [&](std::string line, std::string value) {
+    auto choices = f.dispatcher.suggestions(line, f.src).texts;
+    check(std::count(choices.begin(), choices.end(), value) == 1, "missing suggestion " + value);
+  };
+  for (auto name : {"Steve", "Alex", "Bot"})
+    suggests("player ", name);
+  suggests("player Bot dropS", "dropStack");
+  suggests("player Bot swap", "swapHands");
+  suggests("player Bot spawn in ", "adventure");
+  p.setInventoryItem(0, itemStack("minecraft:stone", 2));
+  f.run("Bot drop once");
+  f.world.tick();
+  check(!p.dropAction.interval && p.getInventoryItem(0).count == 2,
+        "spectator consumes action without executing");
+  f.run("Bot kill");
+  f.run("Bot spawn in adventure");
+  check(f.bot().adventure && !f.bot().mayBuild && !f.bot().flying &&
+        !f.bot().creative && !f.bot().isSpectator(), "adventure abilities");
 }
 
 void permissions() {
@@ -107,7 +133,7 @@ void directions() {
   check(p.yaw == 90, "turn back");
   f.run("Bot turn right");
   f.run("Bot turn 15 100");
-  check(p.yaw == 195 && p.pitch == 90, "turn degrees and clamp");
+  check(p.yaw == 280 && p.pitch == 15, "turn degrees and clamp");
   f.run("Bot look at 7.5 65.62 4.5");
   check(std::abs(p.yaw + 90) < 0.001 && std::abs(p.pitch) < 0.01, "look at eye level");
   f.run("Bot look at 4.5 63 4.5");
@@ -198,6 +224,9 @@ void heldItems() {
   p.setInventoryItem(40, {});
   p.setInventoryItem(0, itemStack("minecraft:apple", 2));
   p.foodData.foodLevel = 10;
+  f.run("Bot use once");
+  f.world.tick();
+  check(!p.isUsingItem() && p.getInventoryItem(0).count == 2, "once releases same tick");
   f.run("Bot use continuous");
   f.world.tick();
   check(p.isUsingItem() && p.foodData.foodLevel == 10, "food consumed instantly");
@@ -343,6 +372,43 @@ void movement() {
   for (int i = 0; i < 30; ++i)
     f.world.tick();
   check(p.onGround && p.position.y == 64, "land after stop");
+}
+
+void actionTiming() {
+  Fixture f;
+  f.run("Bot spawn");
+  auto &p = f.bot();
+  const Pos lever{4, 65, 7}, wall{4, 65, 6};
+  f.world.setBlock({4, 65, 8}, defaultState("stone"), 3);
+  f.world.setBlock(lever, defaultState("lever").with("face", "wall").with("facing", "north"), 3);
+  f.world.setBlock(wall, defaultState("stone"), 3);
+  auto powered = [&] { return f.world.getBlock(lever).getView("powered") == "true"; };
+  f.run("Bot attack once");
+  f.run("Bot use once");
+  f.world.tick();
+  check(f.world.getBlock(wall).isAir() && powered(), "retry use behind broken block");
+  f.run("Bot use interval 1");
+  f.run("Bot attack interval 2");
+  for (int i = 0; i < 4; ++i) {
+    f.world.tick();
+    check(powered() == (i % 2 == 1) && p.attackAction.remaining == 2,
+          "interval 1 taps each tick and suspends attack countdown");
+  }
+  f.run("Bot use interval 3");
+  f.world.tick();
+  check(p.attackAction.remaining == 1, "waiting use should not suspend attack");
+  f.run("Bot stop");
+  f.run("Bot jump continuous");
+  f.world.tick();
+  check(p.jumping, "held jump input");
+  f.run("Bot jump interval 2");
+  check(!p.jumping, "replacement releases held jump immediately");
+  f.world.tick();
+  check(!p.jumping, "jump interval waiting");
+  f.world.tick();
+  check(p.jumping, "jump interval due");
+  f.world.tick();
+  check(!p.jumping, "jump interval released");
 }
 
 void interaction() {
@@ -495,7 +561,10 @@ void localPolicy() {
   check(f.world.getBlock({4, 65, 6}).isAir(), "no placement against protected block");
   f.run("Bot stop");
   operators = false;
-  f.run("Bot attack");
+  f.run("Bot attack continuous");
+  for (int i = 0; i < 5; ++i)
+    f.world.tick();
+  check(f.world.getBlock(target).is(Blocks::STONE), "stop reset creative hit delay");
   f.world.tick();
   check(f.world.getBlock(target).isAir(), "operator changes update protection");
 }
@@ -549,7 +618,9 @@ void storage() {
   f.run("Bot quickMove 62");
   check(chest->getItem(0).count == 4 && p.getInventoryItem(8).empty(), "put back");
   f.run("Bot stop");
-  check(chest->openCount == 0, "close on stop");
+  check(chest->openCount == 1, "stop must leave menus open");
+  f.run("Bot close");
+  check(chest->openCount == 0, "explicit close");
   f.run("Bot use");
   f.world.tick();
   f.world.setBlock(pos, defaultState("air"), 3);
@@ -593,6 +664,12 @@ void tickets() {
   f.bot().setPos({4.5, 64, 4.5});
   f.world.tick();
   check(players.begin()->second.center == ChunkTicketPos{0, 0}, "move ticket");
+  tuff::carpet::creativePlayersLoadChunks = false;
+  f.world.tick();
+  check(players.empty(), "creative chunk tickets disabled");
+  tuff::carpet::creativePlayersLoadChunks = true;
+  f.world.tick();
+  check(players.size() == 1, "creative chunk tickets restored");
   f.run("Bot kill");
   check(players.empty(), "ticket leak");
   manager.addPlayer(1, {0, 0});
@@ -611,6 +688,7 @@ void tickets() {
 
 int main() try {
   commands();
+  modesAndSuggestions();
   permissions();
   directions();
   inventoryActions();
@@ -620,6 +698,7 @@ int main() try {
   useEntity();
   cauldron();
   movement();
+  actionTiming();
   interaction();
   pickup();
   mining();

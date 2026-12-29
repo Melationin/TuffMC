@@ -1,5 +1,5 @@
 # Only built when explicitly requested. Carpet checks are independent of CTest.
-set(checks rules player settings gameplay persistence)
+set(checks rules player settings gameplay persistence logger track extension rotation)
 if(TARGET tuff_protocol)
   list(APPEND checks menu)
 endif()

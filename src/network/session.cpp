@@ -1,6 +1,12 @@
 #include "tuff/world/entity/mob/ender_dragon.hpp"
 #include "tuff/world/entity/decoration/hanging.hpp"
 #include "network/session_internal.hpp"
+#ifdef TUFF_CARPET
+#include "mods/carpet/rules.hpp"
+#include "mods/carpet/monitor.hpp"
+#include "tuff/network/player_list_store.hpp"
+#include <random>
+#endif
 #include "tuff/network/protocol_sync.hpp"
 #include "tuff/network/session_progression.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
@@ -638,6 +644,10 @@ void Session::detachFromWorld() {
   if (worldDetached_ || detachingFromWorld_)
     return;
   detachingFromWorld_ = true;
+#ifdef TUFF_CARPET
+  if (commandRevision_)
+    carpet::monitor::loggerDisconnected(username_);
+#endif
   if (asyncAuth_ && asyncAuth_->cancelled)
     asyncAuth_->cancelled->store(true, std::memory_order_release);
   asyncAuth_.reset();
@@ -1012,6 +1022,9 @@ void Session::enqueue(OutPacket item) {
   outputBytes_ += charge;
   if (output_.empty() && output_.capacity() < 16)
     output_.reserve(16);
+#ifdef TUFF_CARPET
+  carpet::monitor::packetOut();
+#endif
   output_.push_back(std::move(item));
 }
 void Session::queue(Bytes bytes) {
@@ -1104,6 +1117,9 @@ void Session::receive(std::span<const std::uint8_t> bytes) {
         throw ProtocolError("too many packets in one read");
       const bool hadRxCipher = rxCipher_.has_value();
       Reader reader(*body);
+#ifdef TUFF_CARPET
+      carpet::monitor::packetIn();
+#endif
       handle(reader);
       if (!hadRxCipher && rxCipher_ && offset < input_.size()) {
         rxCipher_->decryptInPlace(
@@ -1174,11 +1190,44 @@ void Session::handle(Reader &in) {
         }
       }
       const int maxPlayers = std::max(0, options_.maxPlayers);
+      std::string sample;
+#ifdef TUFF_CARPET
+      if (online && carpet::pingPlayerListLimit > 0) {
+        std::vector<carpet::ListedProfile> profiles;
+        for (Session *peer : collectPeerSessions()) {
+          if (!peer || peer->closed() || peer->phase() != Phase::Play)
+            continue;
+          if (peer->allowsListing_)
+            profiles.emplace_back(peer->username_, PlayerListStore::formatUuid(peer->uuid()));
+          else
+            profiles.emplace_back("Anonymous Player", "00000000-0000-0000-0000-000000000000");
+        }
+        if (commandContext_ && carpet::allowListingFakePlayers)
+          for (auto &profile : carpet::fakeProfiles(*commandContext_))
+            profiles.push_back(std::move(profile));
+        // Status pings must not advance the world's simulation RNG.
+        static thread_local std::mt19937 random(std::random_device{}());
+        const size_t size = std::min<size_t>(profiles.size(), carpet::pingPlayerListLimit);
+        const auto offset = std::uniform_int_distribution<size_t>(0, profiles.size() - size)(random);
+        std::shuffle(profiles.begin() + offset, profiles.begin() + offset + size, random);
+        sample = ",\"sample\":[";
+        for (size_t i = 0; i < size; ++i) {
+          auto &[name, id] = profiles[offset + i];
+          auto json = "{\"name\":\"" + jsonEscape(name) + "\",\"id\":\"" + id + "\"}";
+          if (sample.size() + json.size() > 30000)
+            break;
+          if (i)
+            sample += ',';
+          sample += json;
+        }
+        sample += ']';
+      }
+#endif
       Writer out;
       out.string("{\"version\":{\"name\":\"26.1 Tuff\",\"protocol\":775},"
                  "\"players\":{\"max\":" +
                  std::to_string(maxPlayers) +
-                 ",\"online\":" + std::to_string(online) +
+                 ",\"online\":" + std::to_string(online) + sample +
                  "},\"description\":{\"text\":\"" + jsonEscape(options_.motd) +
                  "\"},\"enforcesSecureChat\":false}");
       send("status_response", out);
@@ -1584,12 +1633,22 @@ void Session::join() {
   out.u8(13);
   out.f32(0);
   packet(data_.playClientbound.gameEvent, std::move(out));
+#ifdef TUFF_CARPET
+  // Keep the initial entity bundles at the end of the join sequence.
+  commandRevision_ = carpet::commandsRevision;
+  auto greeting = nbt::Tag::makeCompound();
+  greeting.put("69", nbt::Tag::makeString(carpet::version()));
+  sendCarpetPayload(greeting);
+#endif
   sendChunkBatch();
   if (awaitingLightChunks_.empty())
     finishJoin();
   else
     joinPositionPending_ = true;
   broadcastPeerJoin();
+#ifdef TUFF_CARPET
+  carpet::monitor::loggerConnected(username_);
+#endif
 }
 void Session::finishJoin() {
   joinPositionPending_ = false;
@@ -2721,6 +2780,10 @@ void Session::play(int id, Reader &in) {
     }
   } else if (is("client_information")) {
     handleClientInformation(in);
+#ifdef TUFF_CARPET
+  } else if (is("custom_payload")) {
+    handleCarpetPayload(in);
+#endif
   } else if (is("client_tick_end") || is("player_loaded") ||
              is("custom_payload") || is("chat_session_update") ||
              is("pong")) {

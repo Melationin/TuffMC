@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/events.hpp"
+#endif
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/projectiles.hpp"
@@ -1276,6 +1279,10 @@ void ThrowableItemProjectile::applyInertia(World &world) {
 }
 
 void ThrowableItemProjectile::tick(World &world) {
+#ifdef TUFF_CARPET
+  if (carpet::monitor::audience.projectiles)
+    carpet::monitor::sampleTrajectory(*this, false);
+#endif
   // Matches ThrowableProjectile.java:46-66: first-tick bubble column, pre-sweep
   // gravity & inertia, sweep move vector, setPos, rotate, block effects,
   // Projectile::tick, then hitTargetOrDeflectSelf.

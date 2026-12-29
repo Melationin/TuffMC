@@ -1,4 +1,7 @@
 #include "tuff/world/level/spawning/mobs_at.hpp"
+#ifdef TUFF_CARPET
+#include "mods/carpet/extra_rules.hpp"
+#endif
 
 #include "tuff/world/chunk/local_section_cache.hpp"
 #include "tuff/world/levelgen/random_source.hpp"
@@ -213,10 +216,25 @@ structureSpawnOverrideAt(World &world,
   for (const auto &[structureId, references] : data->references) {
     const worldgen::StructureSpawnSettings *settings =
         registries.findStructureSpawnSettings(structureId);
-    if (settings == nullptr)
-      continue;
     const worldgen::StructureSpawnOverride *override =
-        settings->overrideFor(category);
+        settings ? settings->overrideFor(category) : nullptr;
+#ifdef TUFF_CARPET
+    if (category == MobCategory::Monster) {
+      using Box = worldgen::StructureSpawnBoundingBox;
+      using Override = worldgen::StructureSpawnOverride;
+      static const Override pyramid{Box::Structure, {{"minecraft:husk", 1, 1, 1}}};
+      static const Override city{Box::Piece, {{"minecraft:shulker", 4, 4, 1}}};
+      static const Override bastion{Box::Piece, {{"minecraft:piglin_brute", 1, 2, 5},
+                                                {"minecraft:piglin", 2, 4, 10},
+                                                {"minecraft:hoglin", 1, 2, 2}}};
+      if (carpet::huskSpawningInTemples && structureId == "minecraft:desert_pyramid")
+        override = &pyramid;
+      if (carpet::shulkerSpawningInEndCities && structureId == "minecraft:end_city")
+        override = &city;
+      if (carpet::piglinsSpawningInBastions && structureId == "minecraft:bastion_remnant")
+        override = &bastion;
+    }
+#endif
     if (override == nullptr)
       continue;
     for (const ChunkTicketPos &reference : references) {

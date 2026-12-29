@@ -1,13 +1,15 @@
 """Exercise /player via Minecraft 26.1 and verify the visible player lifecycle."""
 from pathlib import Path
 import io
+import json
+import socket
 import subprocess
 import sys
 import tempfile
 
 root = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(root / "tools/mixin"))
-from test_apple import Client, number, require, string
+from test_apple import Client, number, require, string, vi
 
 
 class Observer(Client):
@@ -30,16 +32,16 @@ class Observer(Client):
         return io.BytesIO(hits[0])
 
 
-def chat_parts(packet):
-    """Decode the subset of 775 anonymous NBT used by the Carpet menu."""
-    data = io.BytesIO(packet)
-
+def read_nbt(data):
+    """Subset of 775 anonymous NBT used by Carpet."""
     def integer(size):
         return int.from_bytes(data.read(size), "big")
 
     def read(kind):
         if kind == 1:
             return integer(1)
+        if kind == 3:
+            return integer(4)
         if kind == 8:
             return data.read(integer(2)).decode()
         if kind == 9:
@@ -53,7 +55,12 @@ def chat_parts(packet):
             return fields
         raise AssertionError(f"unexpected NBT type {kind}")
 
-    root = read(integer(1))
+    return read(integer(1))
+
+
+def chat_parts(packet):
+    data = io.BytesIO(packet)
+    root = read_nbt(data)
     require(data.read() == b"\0", "expected non-overlay system chat")
     return root.get("extra", [])
 
@@ -101,9 +108,83 @@ def verify_settings(client):
     print("PASS protocol 775 interactive /carpet home, tags, detail, change and restore")
 
 
-def verify(client):
+def verify_carpet_protocol(client):
+    channel = string("carpet:hello")
+
+    def payloads(start):
+        return [read_nbt(io.BytesIO(data[len(channel):])) for kind, data in client.events[start:]
+                if kind == 24 and data.startswith(channel)]
+
+    def text(value):
+        raw = value.encode()
+        return len(raw).to_bytes(2, "big") + raw
+
+    def field(key, value):
+        return b"\x08" + text(key) + text(value)
+
+    def send(data):
+        start = len(client.events)
+        client.send(22, channel + b"\x0a" + data + b"\0")
+        client.pump(0.4)
+        return payloads(start)
+
+    greeting, = payloads(0)
+    require(greeting.get("69"), greeting)
+    request = b"\x0a" + text("clientCommand") + field("id", "abc") + field("command", "carpet") + b"\0"
+    require(not send(request), "command before hello")
+    response, = send(field("420", "26.1"))
+    rules = response["Rules"]
+    require(rules["pushLimit"] == {"Manager": "carpet", "Rule": "pushLimit", "Value": "12"}, rules)
+    require(len(rules) >= 50, len(rules))
+    start = len(client.events)
+    client.command("carpet pushLimit 13")
+    delta, = payloads(start)
+    require(list(delta["Rules"]) == ["pushLimit"] and delta["Rules"]["pushLimit"]["Value"] == "13", delta)
+    reply, = send(request)
+    result = reply["clientCommand"]
+    require(result["id"] == "abc" and result["return"] >= 1 and
+            any("pushLimit" in x for x in result["output"]), result)
+    client.command("carpet pushLimit 12")
+    start = len(client.events)
+    client.command("carpet hopperCounters true")
+    require(any(kind == 16 and string("counter") in data for kind, data in client.events[start:]),
+            "missing refreshed command tree")
+    client.command("carpet hopperCounters false")
+    client.command("carpet language zh_cn")
+    start = len(client.events)
+    client.command("carpet")
+    require(any(k == 121 and "浏览分类".encode() in p for k, p in client.events[start:]), "language")
+    client.command("carpet language en_us")
+    start = len(client.events)
+    client.command("log tps")
+    client.pump(1.1)
+    require(any(k == 122 and b"TPS:" in p for k, p in client.events[start:]), "missing tab footer")
+    client.command("log clear")
+    client.command("log tnt full")
+    client.command("log explosions full")
+    start = len(client.events)
+    client.command("summon minecraft:tnt 4 72 4 {fuse:3s}")
+    lines = [p for k, p in client.events[start:] if k == 121]
+    require(any(b" P " in p or b"P [" in p for p in lines) and
+            any(b"power:" in p for p in lines), lines)
+    client.command("log clear")
+    print("PASS carpet:hello", greeting, len(rules), "rules, delta, RPC, commands, language, HUD, TNT, explosions")
+
+
+def status(port):
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as conn:
+        handshake = b"\0" + vi(775) + string("localhost") + port.to_bytes(2, "big") + b"\x01"
+        conn.sendall(vi(len(handshake)) + handshake + b"\x01\0")
+        with conn.makefile("rb") as stream:
+            data = io.BytesIO(stream.read(number(stream)))
+            require(number(data) == 0, "expected status response")
+            return json.loads(data.read(number(data)))["players"]
+
+
+def verify(client, port):
     client.only(16, string("carpet"))
     verify_settings(client)
+    verify_carpet_protocol(client)
     client.command("player Helper spawn at 6.5 65 6.5 facing 0 0")
     info = client.only(70, string("Helper"))
     info.read(1)
@@ -112,6 +193,17 @@ def verify(client):
     entity = client.only(1, uuid)
     ident = number(entity)
     require(entity.read(16) == uuid and number(entity) == 155, "wrong player entity")
+    players = status(port)
+    require(players["online"] == 1 and all(e["name"] != "Helper" for e in players.get("sample", [])), players)
+    client.command("carpet allowListingFakePlayers true")
+    players = status(port)
+    require(players["online"] == 2 and any(e["name"] == "Helper" for e in players["sample"]), players)
+    client.command("carpet pingPlayerListLimit 0")
+    players = status(port)
+    require(players["online"] == 2 and not players.get("sample"), players)
+    client.command("carpet pingPlayerListLimit 12")
+    client.command("carpet allowListingFakePlayers false")
+    print("PASS status sample, fake visibility and list limit")
     client.command("player Helper move forward")
     client.command("player Helper stop")
     client.command("player Helper kill")
@@ -129,7 +221,7 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         with subprocess.Popen(
             [Path(sys.argv[1]).resolve(), "--port", "0", "--bind", "127.0.0.1",
-             "--ticks", "320", "--chunk", "0,0", "--no-tick-report",
+             "--ticks", "680", "--chunk", "0,0", "--no-tick-report",
              "--spawn", "8.5,65,8.5", "--assets", root / "assets/protocol775",
              "--no-online-mode", "--compression-threshold", "-1", "--command-permission-level", "4"],
             cwd=temp, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -145,7 +237,7 @@ def main():
                     raise RuntimeError("Server did not start")
                 client = Observer(port)
                 try:
-                    verify(client)
+                    verify(client, port)
                 finally:
                     client.close()
             finally:

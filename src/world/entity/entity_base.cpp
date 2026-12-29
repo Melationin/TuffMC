@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/events.hpp"
+#endif
 #include "team_check.hpp"
 #include "world/entity/internal.hpp"
 #include "tuff/world/level/player_data_storage.hpp"
@@ -326,6 +329,10 @@ void Entity::setSharedFlag(int flag, bool value) {
 }
 void Entity::discard() {
   discardOnce([&] {
+#ifdef TUFF_CARPET
+    if (carpet::monitor::audience.fallingBlocks || carpet::monitor::audience.projectiles)
+      carpet::monitor::finishTrajectory(*this);
+#endif
     unRide();
     if (levelCallback_ != nullptr) {
       EntitySectionManager *cb = levelCallback_;

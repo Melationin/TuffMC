@@ -52,9 +52,15 @@ inline int spawn(const Context &ctx, Source &src, const Args &args) {
   player->spawnProtected = ctx.spawnProtected;
   player->clocks = ctx.worldClocks;
   auto *sender = dynamic_cast<ServerPlayer *>(src.entity);
-  player->creative = sender ? sender->creative : src.permissionLevel >= 2;
+  auto mode = sender ? static_cast<GameMode>(sender->effectiveGameMode())
+                     : src.permissionLevel >= 2 ? GameMode::Creative : GameMode::Survival;
   if (args.has("mode"))
-    player->creative = args.getString("mode") == "creative";
+    mode = args.getGameMode("mode");
+  player->creative = mode == GameMode::Creative;
+  player->adventure = mode == GameMode::Adventure;
+  player->setSpectator(mode == GameMode::Spectator);
+  player->noPhysics = player->isSpectator();
+  player->mayBuild = player->creative || mode == GameMode::Survival;
   // The base constructor starts in creative. Actions run before the first
   // ServerPlayer::tick, so survival must lose both reach bonuses immediately.
   if (!player->creative) {
@@ -63,7 +69,7 @@ inline int spawn(const Context &ctx, Source &src, const Args &args) {
     player->attributes().ensure(AttributeId::EntityInteractionRange)
         .removeModifier("minecraft:creative_mode_entity_range");
   }
-  player->flying = player->creative && sender && sender->flying;
+  player->flying = player->isSpectator() || (player->creative && sender && sender->flying);
   auto [yaw, pitch] = args.has("direction") ? args.getRotation("direction").resolve(src)
                                             : std::pair{src.yaw, src.pitch};
   if (!player->face(yaw, pitch))
@@ -96,17 +102,23 @@ template <class Fn> auto control(Fn fn) {
 
 inline void installPlayer(Dispatcher &dispatcher) {
   auto target = argument("name", Kind::StringWord);
+  target.suggests([](const Context *ctx, const Source &src, const Args &) {
+    std::vector<std::string> names{"Steve", "Alex"};
+    auto collect = [&](World &world) {
+      for (auto *e : world.players())
+        if (auto *p = dynamic_cast<ServerPlayer *>(e); p && !p->isRemoved() &&
+            std::find(names.begin(), names.end(), p->username) == names.end())
+          names.push_back(p->username);
+    };
+    if (ctx)
+      forLevels(*ctx, src, collect);
+    else if (src.world)
+      collect(*src.world);
+    return names;
+  });
   auto create = literal("spawn");
   create.executes(spawn);
-  auto mode = [] {
-    return argument("mode", Kind::StringWord).suggests({"creative", "survival"})
-        .executes([](const Context &ctx, Source &src, const Args &args) {
-          auto &value = args.getString("mode");
-          if (value != "survival" && value != "creative")
-            return fail(src, "Expected survival or creative");
-          return spawn(ctx, src, args);
-        });
-  };
+  auto mode = [] { return argument("mode", Kind::GameMode).executes(spawn); };
   create.then(literal("in").requiresPermission(2).then(mode()));
   create.then(literal("at").then(argument("position", Kind::Vec3).executes(spawn)
       .then(literal("facing").then(argument("direction", Kind::Rotation).executes(spawn)
@@ -132,7 +144,8 @@ inline void installPlayer(Dispatcher &dispatcher) {
   turn.then(argument("rotation", Kind::Rotation).executes(control(
       [](FakePlayer &p, const Args &a, const Source &src) {
         const auto [yaw, pitch] = a.getRotation("rotation").resolve(src);
-        return p.face(p.yaw + yaw, p.pitch + pitch);
+        // Carpet 26.1 passes Vec2.x (pitch) as yaw and Vec2.y as pitch.
+        return p.face(p.yaw + pitch, p.pitch + yaw);
       })));
   target.then(std::move(turn));
   auto look = literal("look");
@@ -148,7 +161,7 @@ inline void installPlayer(Dispatcher &dispatcher) {
       }))));
   look.then(argument("rotation", Kind::Rotation).executes(control([](FakePlayer &p, const Args &a, const Source &src) {
     auto [yaw, pitch] = a.getRotation("rotation").resolve(src);
-    return p.face(yaw, pitch);
+    return p.face(pitch, yaw);
   })));
   for (std::string dir : {"north", "south", "east", "west", "up", "down"})
     look.then(literal(dir).executes(control([dir](FakePlayer &p, const Args &, const Source &) {
@@ -247,9 +260,7 @@ inline void installPlayer(Dispatcher &dispatcher) {
     auto start = [field](bool once) {
       return control([field, once](FakePlayer &p, const Args &a, const Source &) {
         int period = a.has("ticks") ? a.getInt("ticks") : 1;
-        if (field == &FakePlayer::useAction)
-          p.releaseHeld();
-        p.*field = {period, period, once, !once && !a.has("ticks")};
+        p.startAction(field, {period, period, once, !once && !a.has("ticks")});
       });
     };
     auto node = literal(name);

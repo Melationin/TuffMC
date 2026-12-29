@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/events.hpp"
+#endif
 #include "tuff/simulation/explosion_kernel.hpp"
 #include "tuff/simulation/explosion_exposure.hpp"
 #include "tuff/world/entity/vehicles.hpp"
@@ -1138,6 +1141,11 @@ ExplosionResult World::explode(
   lastExplosionResult_ = result;
   if (observers().explosionObserver)
     observers().explosionObserver(center, radius, result.blockCount);
+#ifdef TUFF_CARPET
+  if (carpet::monitor::audience.explosions)
+    carpet::monitor::explosion(center, radius, fire, result.blockCount,
+                               static_cast<int>(result.hitPlayers.size()), gameTime());
+#endif
   return result;
 }
 
@@ -1411,6 +1419,11 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
   lastExplosionResult_ = result;
   if (observers().explosionObserver)
     observers().explosionObserver(center, radius, result.blockCount);
+#ifdef TUFF_CARPET
+  if (carpet::monitor::audience.explosions)
+    carpet::monitor::explosion(center, radius, false, result.blockCount,
+                               static_cast<int>(result.hitPlayers.size()), gameTime());
+#endif
   return result;
 }
 

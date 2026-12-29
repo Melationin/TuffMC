@@ -527,6 +527,10 @@ public:
   // 绑定指令树与运行时上下文：两者的宿主都在服务端主循环中，生命周期覆盖所有会话。
   void attachCommands(const command::Dispatcher *, const command::Context *);
   void sendCommands();
+#ifdef TUFF_CARPET
+  void syncCarpetSettings();
+  void sendCarpetFooter(const nbt::Tag &footer);
+#endif
   const std::string &currentDimensionId() const noexcept {
     return currentDimensionId_;
   }
@@ -771,7 +775,13 @@ private:
   void handleVehicleInventoryContainerClose(Reader &in);
   void assertWorldThread(const char *context) const noexcept;
   void detachPlayerEntity();
+  int executePlayerCommand(std::string_view line, command::Source &source);
   void runCommand(std::string_view line);
+#ifdef TUFF_CARPET
+  void sendCarpetPayload(const nbt::Tag &data);
+  void handleCarpetPayload(Reader &in);
+  std::uint64_t carpetRevision_ = 0, commandRevision_ = 0;
+#endif
   void sendSuggestions(int requestId, std::string_view line);
   World *homeWorld_;
   const ProtocolData &data_;

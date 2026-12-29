@@ -1,6 +1,6 @@
 # TUFF Carpet
 
-面向 Minecraft Java 26.1 的可选 C++ Mod。支持假人、漏斗计数、红石与生存规则、刷怪统计、性能分析和测量命令。玩家可用原版客户端进入。服务端无需 Java 或 Fabric，不加载 Fabric 的 JAR，也不包含 Scarpet。
+面向 Minecraft Java 26.1 的可选 C++ Mod。支持[交互规则菜单、日志与 HUD、假人、计数、建造和村民追踪](../../docs/carpet.md)。玩家可用原版客户端进入。服务端无需 Java 或 Fabric，不加载 Fabric 的 JAR，也不包含 Scarpet。
 
 ## 编译与启动
 
@@ -22,7 +22,7 @@ cmake --build build-carpet --target tuff_server -j5
 cmake --build build-carpet --target carpet_check -j5
 ```
 
-该目标运行规则、假人、设置、生存行为、背包持久化和菜单六组 C++ 测试，并启动临时服检查控制台、客户端协议和红石行为。只构建核心库时，运行其中的五组核心测试。Linux 上可另外用已有的 EULA 文件验证假人背包跨重启恢复。
+完整服务端构建运行 10 组 C++ 测试和 3 组临时服测试，覆盖规则、假人、设置、生存行为、持久化、日志、村民、扩展规则、旋转、菜单及控制台、网络和红石。只构建核心库时运行 9 组 C++ 测试。Linux 上可另外用已有的 EULA 文件验证假人背包跨重启恢复。
 
 ```bash
 python3 -B mods/carpet/tests/test_menu_restart.py --server build-carpet/tuff_server --assets assets --eula /path/to/eula.txt
@@ -34,6 +34,8 @@ python3 -B mods/carpet/tests/test_menu_restart.py --server build-carpet/tuff_ser
 
 ```mcfunction
 /carpet
+/carpet language zh_cn
+/log tps
 /player Helper spawn at ~2 ~ ~ facing 0 0
 /player Helper attack interval 12
 /profile health 100
@@ -61,9 +63,9 @@ python3 -B mods/carpet/tests/test_menu_restart.py --server build-carpet/tuff_ser
 规则在进程内跨维度共享。受管世界启动时读取世界目录下的 `carpet.conf`，每行写一条 `规则名 值`。单独一行 `locked` 禁止运行中修改。写回时保留未知行和注释。只读和无世界目录的实例不支持写回。日志订阅、性能报告和计数不会跨重启保存。
 
 - `carpetCommandPermissionLevel` 默认为 `ops`，可设 `2` 或 `4`，修改此项需要等级 4。授予规则修改权限也允许调整下列命令权限。
-- `commandPlayer`、`commandTick`、`commandSpawn` 默认为 `ops`（等级至少为 2）。`commandLog`、`commandProfile`、`commandInfo`、`commandDistance`、`commandPerimeterInfo` 默认为 `true`。可选 `true`、`false`、`ops` 和 `0` 到 `4`。规则变更后按新权限执行，客户端命令提示可能需要重连刷新。
-- `customMOTD` 用于新连接的状态查询，`_` 使用原配置。只读模式保留服务器原值。`allowListingFakePlayers` 默认为关闭，开启后状态查询的在线人数包含假人。
-- `defaultLoggers` 对首次建立订阅的玩家生效，可选 `none`（默认）、`tps`、`mobcaps` 或用逗号组合两项。
+- `commandPlayer`、`commandTick`、`commandSpawn`、`commandDraw`、`commandTrackAI` 默认为 `ops`（等级至少为 2）。`commandLog`、`commandProfile`、`commandInfo`、`commandDistance`、`commandPerimeterInfo` 默认为 `true`。可选 `true`、`false`、`ops` 和 `0` 到 `4`。规则变更后按新权限执行，在线客户端会收到更新后的命令树。
+- `customMOTD` 用于新连接的状态查询，`_` 使用原配置。只读模式保留服务器原值。`allowListingFakePlayers` 默认为关闭，开启后状态查询的在线人数和名称样本包含假人。`pingPlayerListLimit` 控制样本数，默认 12，0 隐藏样本。
+- `defaultLoggers` 对首次建立订阅的玩家生效，默认 `none`，可用逗号组合，如 `tps,mobcaps,counter red`。
 
 ## 漏斗计数
 
@@ -79,7 +81,7 @@ python3 -B mods/carpet/tests/test_menu_restart.py --server build-carpet/tuff_ser
 /carpet hopperCounters false
 ```
 
-按件数和物品 ID 汇总。默认按游戏时间折算每小时产量，`realtime` 使用实际经过时间。重置需要等级 2。开启 `carpets` 后，真人在羊毛上铺绿地毯查询该颜色，铺红地毯重置该颜色（需要等级 2）。
+按件数和物品 ID 汇总。默认按游戏时间折算每小时产量，`realtime` 使用实际经过时间。启用计数后所有玩家均可通过命令或点击 `[X]` 重置。开启 `carpets` 后，真人在羊毛上铺绿地毯查询该颜色，铺红地毯重置该颜色（需要等级 2）。
 
 ## 红石和建造
 
@@ -110,7 +112,7 @@ python3 -B mods/carpet/tests/test_menu_restart.py --server build-carpet/tuff_ser
 | 示例 | 输出 |
 | --- | --- |
 | `/tick query` | 复用 TUFF 的 tick 命令和计时器 |
-| `/log tps`、`/log mobcaps nether`、`/log clear` | 玩家订阅，每 20 个服务端刻发聊天消息。TPS 按目标速率和平均 MSPT 估算，未实现客户端 HUD |
+| `/log tps`、`/log mobcaps nether`、`/log clear` | 用 `/log` 点击订阅。每 20 个服务端刻更新 TAB 页脚，TPS 按目标速率和平均 MSPT 估算 |
 | `/profile health 600` | 采集后续 600 个完整刻，输出平均 MSPT、P95、最大值、超过 50 ms 的刻数，以及跨维度求和的方块刻、流体刻、区块、实体、方块实体平均耗时 |
 | `/profile entities 100`、`/profile report` | 追加每刻平均已加载数量前十的实体类型，或重看最近报告。没有按实体类型拆分 CPU 时间。窗口为 20–24000 刻，默认 100，同时仅允许一份采样 |
 | `/spawn mobcaps`、`/spawn entities monster all` | 数量与上限、按类别列出实体。省略 all 时只统计参与上限计算的实体 |
@@ -123,4 +125,4 @@ python3 -B mods/carpet/tests/test_menu_restart.py --server build-carpet/tuff_ser
 
 参考 [Fabric Carpet v26.1](https://github.com/gnembon/fabric-carpet/tree/763c0b6273b0cb20018122b549305dfdabbef777/src/main/java/carpet)。[命令注册](install.hpp)和[五个行为注入](hooks.hpp)由 TUFF Mixin 工具生成，其他接入依赖选择此包时启用的 `TUFF_CARPET` 编译分支和 [CMake 源文件](build.cmake)。苹果与钻石保护示例也使用 tuff_core，可按[组合测试说明](../../docs/player-actions.md)一起构建。
 
-[规则注册表](settings.cpp)包含 40 个配置项，其中部分只覆盖上表列出的路径。没有实现 Carpet 客户端协议、脚本、绘图、AI 跟踪和其余未列出的规则。TUFF 本地回归和协议客户端测试只验证本实现，未做 Fabric Carpet 实服逐项差分。
+[规则注册表](settings.cpp)包含 60 项，其中 5 项仅供客户端使用。详见[命令、规则和已知差异](../../docs/carpet.md)。没有实现 Scarpet，也不包含 TIS Addition。

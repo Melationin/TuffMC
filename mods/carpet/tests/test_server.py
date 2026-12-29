@@ -56,8 +56,8 @@ def exercise(proc):
     if float(report[1]) <= 0 or not any(map(float, phases.groups())):
         raise RuntimeError("Empty health profile")
     send("counter red\nplayer Helper stop\nplayer Helper kill\nstop\n")
-    wait_for("red: 63 items,")
-    wait_for("minecraft:stone x 63$")
+    wait_for("Items for red .*total: 63,")
+    wait_for(" - minecraft:stone: 63, .*/h$")
     wait_for("STOPPED")
     if proc.wait():
         raise RuntimeError(f"Server exited with status {proc.returncode}")

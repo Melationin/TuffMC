@@ -33,18 +33,19 @@
 
 ```text
 spawn
-spawn in survival|creative
-spawn at X Y Z [facing YAW PITCH [in DIMENSION [in survival|creative]]]
+spawn in survival|creative|adventure|spectator
+spawn at X Y Z [facing YAW PITCH [in DIMENSION [in survival|creative|adventure|spectator]]]
 look north|south|east|west|up|down
-look YAW PITCH
+look A B
 look at X Y Z
 turn left|right|back
-turn YAW PITCH
+turn A B
 ```
 
-- 省略坐标或朝向时沿用命令源。默认继承玩家的创造或生存状态。无玩家的命令源达到 2 级时默认创造，否则默认生存。非受管世界要求区块已加载。
+- 省略坐标或朝向时沿用命令源。默认继承玩家的游戏模式。冒险模式使用核心的建造限制，旁观模式强制飞行、无碰撞，定时动作计时但不执行。无玩家的命令源达到 2 级时默认创造，否则默认生存。非受管世界要求区块已加载。
 - 例如 `/player Helper spawn at 4.5 64 4.5 facing 90 0 in minecraft:overworld in survival`。位置须在世界边界和建筑高度内。
 - `look at` 从假人眼睛瞄准指定位置。`look` 设置角度，`turn` 叠加角度，相对参数 `~` 先按命令源解析。正俯仰角朝下。
+- 注意 Carpet v26.1 的参数次序。生成时 facing 用偏航、俯仰。数字 `look A B` 和 `turn A B` 先按偏航、俯仰解析，再按上游 `Vec2.x/y` 传入，实际用 B 作偏航、A 作俯仰。例如 `look 0 90` 朝西，`turn 0 -90` 左转。
 
 ## 移动和骑乘
 
@@ -56,7 +57,7 @@ turn YAW PITCH
 | `mount` | 在包围盒水平扩展 3 格、垂直扩展 1 格内选最近的可骑矿车、普通船或马类，马类调用实体交互 |
 | `mount anything` | 放宽实体类型，仍排除玩家和当前载具，受核心骑乘限制 |
 | `dismount` | 下车 |
-| `stop` | 清除移动和定时动作，中止挖掘，关闭容器并松开使用中的物品。不会消除惯性或自动下车 |
+| `stop` | 清除移动和定时动作，中止挖掘并松开使用中的物品。保留已打开的菜单与破坏方块后的冷却。不会消除惯性或自动下车 |
 
 ## 定时动作和背包
 
@@ -68,6 +69,9 @@ turn YAW PITCH
 | `continuous` | 持续按住。连续使用成功后间隔 3 刻再次尝试 |
 | `interval N` | 每 N 游戏刻尝试一次，首次在第 N 刻，N 至少为 1 |
 
+- 同刻顺序为 `use`、`attack`、`jump`、`drop`、`dropStack`、`swapHands`。右键成功或处于持续使用冷却时暂停攻击倒计时。当刻右键尝试失败且攻击成功会同刻再尝试一次右键。
+- `once` 当刻执行后即松开。`interval 1` 每刻先松开再按，较长间隔在等待刻松开。连续右键成功的节奏为第 1、5、9… 刻。创造破坏后需等待 5 次瞄准方块的攻击尝试，`stop` 不清零。
+- `jump once` 落地时起跳，空中且不在攀爬时尝试鞘翅滑翔。重复跳跃通过生物移动逻辑处理液体与连跳间隔。
 - 持续挖方块用 `attack continuous`，换目标或执行 `stop` 会清除旧进度。生存模式按工具和方块计算破坏速度、掉落与耐久。创造模式可用 `attack once`。
 - 重复攻击实体用 `attack interval 12` 等。按 Carpet 26.1 的逻辑，`attack continuous` 对准实体时重置攻击蓄力，不会逐刻挥击。
 - `hotbar 1` 至 `hotbar 9` 选择快捷栏。`swapHands` 交换主副手。
@@ -99,7 +103,7 @@ turn YAW PITCH
 | `rename [名字]` | 设置铁砧名称，省略时清空输入 |
 | `crafter N enable` 或 `crafter N disable` | 切换合成器 0–8 的格子 |
 | `beacon 主效果 [副效果]` | 按效果注册表数字 ID 确认信标选择 |
-| `close` | 只关闭界面，处理光标和暂存输入。要同时停止定时动作请用 `stop` |
+| `close` | 只关闭界面，处理光标和暂存输入。要同时停止定时动作请另执行 `stop` |
 
 例如，假人已打开村民菜单，先检查第一个报价和库存，再完成一次交易。
 
@@ -122,5 +126,7 @@ turn YAW PITCH
 ## 实现范围
 
 [共享玩家操作](../../docs/player-actions.md)沿用 TUFF 的服务端菜单逻辑。假人通过命令操作菜单，没有可观看的客户端窗口。菜单命令为 TUFF 扩展。尚无配方书自动填充、真人替身、皮肤或完整跨维度传送。没有逐种验证所有物品、配方与载具。
+
+名字补全提供 Steve、Alex 和命令源所在维度的在线玩家。当前补全接口未传多维度上下文，执行命令仍可跨维度查找。上游 `shadow` 与真人控制未接入。保留本地名字、权限、区块、世界边界和骑乘保护。射线长度按创造 5 格、其他 4.5 格，实际交互及伤害仍受 TUFF 核心检查。没有逐项对齐物品展示框、挥手动画、特殊载具或失败命令返回值。
 
 行为参考 [Carpet v26.1 PlayerCommand](https://github.com/gnembon/fabric-carpet/blob/v26.1/src/main/java/carpet/commands/PlayerCommand.java) 和 [EntityPlayerActionPack](https://github.com/gnembon/fabric-carpet/blob/v26.1/src/main/java/carpet/helpers/EntityPlayerActionPack.java)。[定向测试](tests/player_tests.cpp) 直接安装命令并推进 TUFF 世界刻，未做 Fabric Carpet 实服差分。

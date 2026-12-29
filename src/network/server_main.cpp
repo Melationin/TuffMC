@@ -46,6 +46,7 @@
 #include "tuff/server/console_input.hpp"
 #ifdef TUFF_CARPET
 #include "mods/carpet/rules.hpp"
+#include "mods/carpet/monitor.hpp"
 #include "mods/carpet/player_persistence.hpp"
 #endif
 #include "tuff/server/eula.hpp"
@@ -3064,6 +3065,10 @@ int runServer(int argc, char **argv) {
     const auto flushConnection = [&](const std::shared_ptr<Connection> &c) {
       if (!c->session)
         return;
+#ifdef TUFF_CARPET
+      if (!c->session->closed() && c->session->phase() == Phase::Play)
+        c->session->syncCarpetSettings();
+#endif
       if (c->session->closedByBackpressure()) {
         writer.recordBackpressureDisconnect(*c->transport);
         return;
@@ -3619,6 +3624,13 @@ int runServer(int argc, char **argv) {
         };
       }
     };
+    const auto providesPlayerTicket = []([[maybe_unused]] int mode) {
+#ifdef TUFF_CARPET
+      return mode != 1 || carpet::creativePlayersLoadChunks;
+#else
+      return true;
+#endif
+    };
     const auto sessionIsSpectator = [](const net::Session &session) -> bool {
       if (auto pe = session.playerEntity())
         return pe->isSpectator() || session.gameMode() == 3;
@@ -3675,7 +3687,7 @@ int runServer(int argc, char **argv) {
                 const ChunkTicketPos targetCenter{
                     static_cast<int>(std::floor(req.transition.position.x)) >> 4,
                     static_cast<int>(std::floor(req.transition.position.z)) >> 4};
-                (void)req.targetChunkManager->setPlayer(pid, true, targetCenter,
+                (void)req.targetChunkManager->setPlayer(pid, providesPlayerTicket(owner->session->gameMode()), targetCenter,
                                                         spectator);
                 (void)req.targetChunkManager->pump();
               }
@@ -3708,7 +3720,7 @@ int runServer(int argc, char **argv) {
               const ChunkTicketPos targetCenter{
                   static_cast<int>(std::floor(req.transition.position.x)) >> 4,
                   static_cast<int>(std::floor(req.transition.position.z)) >> 4};
-              (void)req.targetChunkManager->setPlayer(pid, true, targetCenter,
+              (void)req.targetChunkManager->setPlayer(pid, providesPlayerTicket(owner->session->gameMode()), targetCenter,
                                                       spectator);
               (void)req.targetChunkManager->pump();
               auto *targetMgr = req.targetChunkManager;
@@ -3833,7 +3845,7 @@ int runServer(int argc, char **argv) {
                   static_cast<int>(std::floor(pos.x)) >> 4,
                   static_cast<int>(std::floor(pos.z)) >> 4};
               (void)targetLevel->chunkManager->setPlayer(
-                  pid, true, targetCenter,
+                  pid, providesPlayerTicket(owner->session->gameMode()), targetCenter,
                   sessionIsSpectator(*owner->session));
               (void)targetLevel->chunkManager->pump();
               auto *targetMgr = targetLevel->chunkManager.get();
@@ -3981,11 +3993,11 @@ int runServer(int argc, char **argv) {
               if (!level || !level->chunkManager)
                 continue;
               if (level->world.get() == &c->session->world())
-                (void)level->chunkManager->setPlayer(pid, true, center,
+                (void)level->chunkManager->setPlayer(pid, providesPlayerTicket(mode), center,
                                                      spectator);
             }
           } else {
-            const bool active =
+            const bool active = providesPlayerTicket(mode) &&
                 !(spectator && !world.rules.spectatorsGenerateChunks);
             (void)ticketSources.setPlayer(pid, active, center);
           }
@@ -4584,7 +4596,7 @@ int runServer(int argc, char **argv) {
               const ChunkTicketPos center{
                   static_cast<int>(std::floor(player->position.x)) >> 4,
                   static_cast<int>(std::floor(player->position.z)) >> 4};
-              (void)targetMgr->setPlayer(pid, true, center,
+              (void)targetMgr->setPlayer(pid, providesPlayerTicket(loaded->gameMode), center,
                                          loaded->gameMode == 3);
               (void)targetMgr->pump();
               c.session->setManagedResidencyProvider(
@@ -5784,7 +5796,7 @@ int runServer(int argc, char **argv) {
                   return net::Session::RespawnDimensionTarget{
                       targetLevel->world.get(),
                       &targetLevel->stem,
-                      [srcMgr, dstMgr, session, sessionIsSpectator](Vec3 targetPos) {
+                      [srcMgr, dstMgr, session, sessionIsSpectator, providesPlayerTicket](Vec3 targetPos) {
                         const auto pid =
                             static_cast<std::uint64_t>(session->playerId());
                         if (srcMgr)
@@ -5793,7 +5805,7 @@ int runServer(int argc, char **argv) {
                           const ChunkTicketPos center{
                               static_cast<int>(std::floor(targetPos.x)) >> 4,
                               static_cast<int>(std::floor(targetPos.z)) >> 4};
-                          (void)dstMgr->setPlayer(pid, true, center,
+                          (void)dstMgr->setPlayer(pid, providesPlayerTicket(session->gameMode()), center,
                                                   sessionIsSpectator(*session));
                           (void)dstMgr->pump();
                           session->setManagedResidencyProvider(
@@ -5851,7 +5863,7 @@ int runServer(int argc, char **argv) {
       for (const auto &connection : connections) {
         if (!connection->session)
           continue;
-        const bool present = ticketPlayerDemandActive(
+        const bool present = providesPlayerTicket(connection->session->gameMode()) && ticketPlayerDemandActive(
             connection->session->phase() == Phase::Play,
             connection->transport->dead.load(std::memory_order_acquire),
             connection->transport->closing.load(std::memory_order_acquire),
@@ -6165,6 +6177,22 @@ int runServer(int argc, char **argv) {
             if (isConnectionActive(*c) && !c->session->closed() &&
                 c->session->phase() == Phase::Play && c->session->username() == name) {
               c->session->sendSystemChat(text);
+              break;
+            }
+        });
+        carpet::monitor::flushEvents([&](std::string_view name, const nbt::Tag &line) {
+          for (auto &c : connections)
+            if (isConnectionActive(*c) && !c->session->closed() &&
+                c->session->phase() == Phase::Play && c->session->username() == name) {
+              c->session->sendSystemComponent(line);
+              break;
+            }
+        });
+        carpet::monitor::flushHud([&](std::string_view name, std::string_view text) {
+          for (auto &c : connections)
+            if (isConnectionActive(*c) && !c->session->closed() &&
+                c->session->phase() == Phase::Play && c->session->username() == name) {
+              c->session->sendCarpetFooter(nbt::Tag::makeString(text));
               break;
             }
         });

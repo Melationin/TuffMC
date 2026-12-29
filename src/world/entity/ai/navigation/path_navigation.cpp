@@ -1,3 +1,7 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/events.hpp"
+#include <chrono>
+#endif
 #include "tuff/world/entity/ai/navigation/path_navigation.hpp"
 #include "world/entity/ai/pathfinder/node_budget.hpp"
 #include "tuff/world/block/block.hpp"
@@ -125,9 +129,21 @@ PathNavigation::createPath(World &world, const std::vector<Pos> &targets,
   if (!pathFinder_) {
     return nullptr;
   }
+#ifdef TUFF_CARPET
+  using Clock = std::chrono::steady_clock;
+  auto start = carpet::monitor::audience.pathfinding ? Clock::now() : Clock::time_point{};
+#endif
   auto result =
       pathFinder_->findPath(world, mob_, targets, maxPathLength, accuracy,
                             maxVisitedNodesMultiplier_, &mob_.pathfindingMalus());
+#ifdef TUFF_CARPET
+  if (carpet::monitor::audience.pathfinding) {
+    const auto ms = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count() / 1000.0f;
+    if (ms >= 1)
+      for (const Pos pos : targets)
+        carpet::monitor::slowPath(mob_, {pos.x + 0.5, double(pos.y), pos.z + 0.5}, ms, !!result);
+  }
+#endif
   if (result) {
     targetPos_ = result->getTarget();
     reachRange_ = accuracy;

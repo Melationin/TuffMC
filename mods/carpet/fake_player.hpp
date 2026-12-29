@@ -1,6 +1,7 @@
 #pragma once
 
 #include "player_persistence.hpp"
+#include "rules.hpp"
 #include <tuff/world/entity/local_player_menu.hpp>
 
 #include <tuff/world/block/entity/storage_entities.hpp>
@@ -60,10 +61,7 @@ public:
   bool isClientAuthoritative() const override { return false; }
   void onAddedToWorld(World &level) override {
     ServerPlayer::onAddedToWorld(level);
-    if (manager_) {
-      chunk_ = currentChunk();
-      manager_->addPlayer(ticket(), chunk_);
-    }
+    updateTicket();
   }
 
   void onRemovedFromWorld(World &level) override {
@@ -122,8 +120,6 @@ public:
   }
 
   void selectHotbar(int slot) {
-    if (slot != selectedSlot && isUsingItem() && !isUsingOffHand())
-      stopUsingItem();
     setSelectedSlot(slot);
   }
 
@@ -144,8 +140,6 @@ public:
     ItemStack held = getInventoryItem(slot);
     if (held.empty())
       return true;
-    if (isUsingItem() && slot == (isUsingOffHand() ? 40 : selectedSlot))
-      stopUsingItem();
     return actions(*world).dropSlot(slot, wholeStack);
   }
 
@@ -203,13 +197,23 @@ public:
     return false;
   }
 
+  void startAction(Action FakePlayer::*field, Action next) {
+    // Replacing an active action runs its stop hook immediately.
+    if (field == &FakePlayer::useAction)
+      releaseHeld();
+    if (field == &FakePlayer::attackAction && lastWorldPtr())
+      abortMining(*lastWorldPtr());
+    if (field == &FakePlayer::jumpAction)
+      jumping = false;
+    this->*field = next;
+  }
+
   void stop() {
-    if (auto *level = lastWorldPtr()) {
-      abortMining(*level);
-      closeMenu(*level);
-    }
-    hitDelay_ = 0;
     releaseHeld();
+    if (auto *level = lastWorldPtr())
+      abortMining(*level);
+    // blockHitDelay belongs to the pack and survives stopAll.
+    jumping = false;
     dropAction = dropStackAction = swapAction = {};
     jumpAction = useAction = attackAction = {};
     stopMovement();
@@ -236,12 +240,26 @@ public:
     if (level.runsNormally()) {
       if (breaking_.active())
         actions(level).tickBlockBreaking(breaking_);
-      if (isUsingItem() && !useAction.continuous)
-        releaseHeld();
-      // EntityPlayerActionPack.onUpdate: a consumed use takes priority
-      // over attack. Only holding use retains the three intervening ticks.
+      // Carpet Action.tick: inactive on waiting ticks and BEFORE interval 1
+      // (except continuous). A one-shot also stops immediately after execute.
+      auto tickAction = [&](Action &action, auto inactive, auto execute) {
+        if (!action.interval || !isAlive())
+          return false;
+        const bool tap = action.interval == 1 && !action.continuous;
+        const bool due = action.due();
+        if (isSpectator())
+          return false;
+        if (!due || tap)
+          inactive();
+        if (!due)
+          return false;
+        execute();
+        if (action.once)
+          inactive();
+        return true;
+      };
       bool used = false;
-      if (useAction.due() && !isSpectator()) {
+      auto use = [&] {
         if (useAction.cooldown > 0) {
           --useAction.cooldown;
           used = true;
@@ -249,26 +267,35 @@ public:
           used = true;
         } else if (useHeld(level)) {
           used = true;
-          if (useAction.continuous)
-            useAction.cooldown = 3;
+          useAction.cooldown = 3;
         }
+      };
+      const bool attempted = tickAction(useAction, [&] {
+        useAction.cooldown = 0;
+        releaseHeld();
+      }, use);
+      // Successful use freezes attack including its countdown and mining.
+      if (!used) {
+        bool attacked = false;
+        tickAction(attackAction, [&] { abortMining(level); },
+                   [&] { attacked = attackTarget(level); });
+        if (attempted && attacked && isAlive() && !isSpectator())
+          use(); // Action.retry does not advance the interval a second time.
       }
-      if (!used && attackAction.due() && isAlive() && !isSpectator())
-        attackTarget(level);
-      else if (breaking_.current)
-        abortMining(level);
-      if (isAlive() && !isSpectator()) {
-        if (jumpAction.due() && onGround)
+      tickAction(jumpAction, [&] { jumping = false; }, [&] {
+        if (!jumpAction.once)
+          jumping = true; // LivingEntity::aiStep handles liquids and noJumpDelay.
+        else if (onGround)
           jumpFromGround(level);
-        if (dropAction.due())
-          dropSlot(-1, false);
-        if (dropStackAction.due())
-          dropSlot(-1, true);
-        if (swapAction.due()) {
-          stopUsingItem();
-          actions(level).swapHands();
-        }
-      }
+        else if (!onClimbable(level))
+          tryToStartFallFlying(level);
+      });
+      tickAction(dropAction, [] {}, [&] { dropSlot(-1, false); });
+      tickAction(dropStackAction, [] {}, [&] { dropSlot(-1, true); });
+      tickAction(swapAction, [] {}, [&] {
+        // The normal held-item tick cancels use if the item type changed.
+        actions(level).swapHands();
+      });
     }
     const float scale = isShiftKeyDown() ? 0.3f : 1.0f;
     xxa = strafe * scale;
@@ -292,9 +319,13 @@ private:
   }
 
   void updateTicket() {
-    if (manager_ && chunk_ != currentChunk()) {
+    if (!manager_)
+      return;
+    const bool active = !creative || creativePlayersLoadChunks;
+    if (active != ticketActive_ || chunk_ != currentChunk()) {
+      ticketActive_ = active;
       chunk_ = currentChunk();
-      manager_->movePlayer(ticket(), chunk_);
+      manager_->setPlayer(ticket(), active, chunk_, isSpectator());
     }
   }
 
@@ -375,38 +406,38 @@ private:
     damage_ = 0;
   }
 
-  void attackTarget(World &level) {
+  // EntityPlayerActionPack.getTarget uses the same ray length for both types.
+  double targetReach() const { return creative ? 5.0 : 4.5; }
+
+  bool attackTarget(World &level) {
     const auto from = eyePosition();
     const auto look = getLookAngle();
-    const auto hit = clipBlockOutline(level, from, from + look * blockInteractionRange());
-    auto entity = pickEntity(level, from, look * entityInteractionRange());
+    const auto hit = clipBlockOutline(level, from, from + look * targetReach());
+    auto entity = pickEntity(level, from, look * targetReach());
     if (entity && (!hit.hit || (entity->location - from).lengthSqr() <
                                (hit.location - from).lengthSqr())) {
-      abortMining(level);
       auto &target = *entity->entity;
-      if (!level.worldBorder().isWithinBounds(target.position) ||
-          !isWithinEntityInteractionRange(target, 0))
-        return;
+      if (!level.worldBorder().isWithinBounds(target.position))
+        return false;
       if (!attackAction.continuous)
         attack(level, target);
       resetAttackStrengthTicker();
-      return;
+      return true;
     }
     if (!hit.hit || !level.isLoaded(hit.pos) || !level.worldBorder().isWithinBounds(hit.pos)) {
-      abortMining(level);
-      return;
+      return false;
     }
     if (hitDelay_ > 0) {
       --hitDelay_;
-      return;
+      return false;
     }
     auto mode = actions(level);
     if (breaking_.current != hit.pos || creative) {
       abortMining(level);
-      mode.handleBlockBreak(breaking_, DigAction::Start, hit.pos, hit.direction);
+      const bool broken = mode.handleBlockBreak(breaking_, DigAction::Start, hit.pos, hit.direction);
       if (creative)
         hitDelay_ = 5;
-      return;
+      return creative || broken;
     }
     // Carpet holds the mouse locally and sends STOP when the client-side
     // damage reaches 1. The shared server check still handles early stops.
@@ -415,10 +446,15 @@ private:
       mode.handleBlockBreak(breaking_, DigAction::Stop, hit.pos, hit.direction);
       damage_ = 0;
       hitDelay_ = 5;
+      return true;
     }
+    return false;
   }
 
   bool useBlock(World &level, const BlockHitResult &hit, int slot, const ItemStack &) {
+    // Java getMaxY is inclusive, TUFF maxY is exclusive.
+    if (hit.pos.y >= level.maxY() - 1 - (hit.direction == Direction::Up ? 1 : 0))
+      return false;
     PlayerBlockInteraction use(level, *this);
     use.clocks = clocks;
     if (spawnProtected)
@@ -432,11 +468,10 @@ private:
 
   bool useHeld(World &level) {
     const Vec3 from = eyePosition();
-    const auto reach = getLookAngle() * blockInteractionRange();
+    const auto reach = getLookAngle() * targetReach();
     const auto hit = clipBlockOutline(level, from, from + reach);
     auto entity = pickEntity(level, from, hit.hit ? hit.location - from : reach);
-    if (entity && (!isWithinEntityInteractionRange(*entity->entity, 0) ||
-                   !level.worldBorder().isWithinBounds(entity->entity->position)))
+    if (entity && !level.worldBorder().isWithinBounds(entity->entity->position))
       return false;
     if (!entity && hit.hit && (!level.isLoaded(hit.pos) ||
                                !level.worldBorder().isWithinBounds(hit.pos)))
@@ -476,6 +511,7 @@ private:
     return false;
   }
 
+  bool ticketActive_ = false;
   WorldChunkManager *manager_;
   ChunkTicketPos chunk_{};
 };
