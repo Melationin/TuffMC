@@ -14,12 +14,25 @@
 
 普通容器通过 `PlayerContainer` 弱引用打开时的方块实体，大箱子分别记录两半。替换容器后不能继续操作旧菜单，关闭只更新原容器。专用服为命令生成的假人提供非 OP 出生点保护回调。独立嵌入时如需同样策略，宿主须设置 `command::Context::spawnProtected`。
 
+## 菜单和背包
+
+Fabric Carpet v26.1 的 [EntityPlayerMPFake](https://github.com/gnembon/fabric-carpet/blob/763c0b6273b0cb20018122b549305dfdabbef777/src/main/java/carpet/patches/EntityPlayerMPFake.java#L103) 继承 ServerPlayer，走玩家登录和数据加载路径。[FakeClientConnection](https://github.com/gnembon/fabric-carpet/blob/763c0b6273b0cb20018122b549305dfdabbef777/src/main/java/carpet/patches/FakeClientConnection.java#L30) 忽略发送。TUFF 复用玩家和服务端菜单规则，另外提供命令控制，避免为假人分配连接。
+
+- 协议层的 [MenuController](../src/network/container_menu/menu_controller.cpp) 维护光标、输入槽、结果槽与交易状态。真人由 Session 解码输入并同步客户端。专用服通过 `command::Context::createLocalMenu` 提供 [LocalPlayerMenu](../include/tuff/world/entity/local_player_menu.hpp)，假人直接调用同一控制器。只链接核心且未提供工厂的宿主仍可操作普通储物容器。
+- [假人存档](../mods/carpet/player_persistence.cpp) 独立于真人身份，以世界目录和小写名字为键，按 gzip NBT 写入并保留上个不同版本。世界保存时读取快照，假人移除时关闭菜单并保存。启动后同名生成时恢复物品和经验，不恢复在线状态、位置或定时操作。物品文件和区块文件之间没有跨文件事务保证。
+
+在 Linux 通过以下脚本用临时世界检查工作台、持有光标物品时保存、重启、交易和同名恢复。使用已接受 EULA 的本地文件。脚本核对 `/proc` 中实际执行的服务端，不连接外部服务器。
+
+```bash
+python3 -B mods/carpet/test_menu_restart.py --server build-carpet/tuff_server --assets assets --eula /path/to/eula.txt
+```
+
 ## 使用和限制
 
 参见[假人命令](../mods/carpet/player.md)。瞄准方块后用 `/player Helper attack continuous` 持续挖掘，用 `/player Helper stop` 中止。瞄准普通箱子或漏斗矿车后用 `/player Helper use` 打开，等世界执行动作后用 `/player Helper quickMove 0` 取出第一格。
 
-- 真人还需要连接计时、蓄力状态同步、进度、地图、告示牌和专用菜单。假人使用实体刻，不模拟网络延迟、窗口状态号或客户端可见区块。两者的目标选择和输入时刻可能不同。
-- 假人只提供普通储物操作，没有交易、拖拽、马具、末影箱或完整工作站界面。熔炉、酿造台的特殊槽位暂不支持假人快速转移。普通转移保留 TUFF 的跨槽填充方式。特殊槽位限制和超常堆叠没有逐一验证原版等价性。
+- 真人还需要连接计时、蓄力状态同步、进度、地图、告示牌和界面同步。假人使用实体刻，不模拟网络延迟、窗口状态号或客户端可见区块。两者的目标选择和输入时刻可能不同。
+- TUFF 专用服的假人和真人共享工作站、末影箱、交易和容器操作。假人通过命令读写菜单，没有客户端窗口或配方书自动填充。特殊槽位限制、超常堆叠和配方未逐一验证原版等价性。
 - 沿用已有放置支持范围。不能从共享入口推断所有特殊物品、放置边界和每个载具都与原版一致。
 
 ## 复测

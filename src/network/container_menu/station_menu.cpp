@@ -554,7 +554,7 @@ bool canPlaceInStationSlot(BlockEntityType type, int menuSlot,
 
 } // namespace menu_internal
 
-void Session::sendEnchantmentMenuData() {
+void MenuController::sendEnchantmentMenuData() {
   if (!openContainer_ || !openContainer_->isEnchantmentMenu ||
       phase_ != Phase::Play) {
     return;
@@ -576,7 +576,7 @@ void Session::sendEnchantmentMenuData() {
              openContainer_->enchantLevelClues[static_cast<std::size_t>(i)]);
 }
 
-void Session::sendBrewingStandMenuData(bool force) {
+void MenuController::sendBrewingStandMenuData(bool force) {
   if (!openContainer_ ||
       openContainer_->type != BlockEntityType::BrewingStand ||
       phase_ != Phase::Play || !world_) {
@@ -602,7 +602,7 @@ void Session::sendBrewingStandMenuData(bool force) {
   }
 }
 
-void Session::sendFurnaceMenuData(bool force) {
+void MenuController::sendFurnaceMenuData(bool force) {
   if (!openContainer_ || !isFurnaceType(openContainer_->type) ||
       phase_ != Phase::Play || !world_) {
     return;
@@ -637,7 +637,7 @@ void Session::sendFurnaceMenuData(bool force) {
   }
 }
 
-void Session::updateEnchantmentMenuSlots() {
+void MenuController::updateEnchantmentMenuSlots() {
   if (!openContainer_ || !openContainer_->isEnchantmentMenu || !world_)
     return;
   const ItemStack &target = openContainer_->transientSlots[0];
@@ -690,6 +690,10 @@ void Session::containerButtonClick(Reader &in) {
   const int buttonId = in.varInt();
   if (!in.empty())
     throw ProtocolError("invalid container_button_click");
+  pressButton(cid, buttonId);
+}
+
+void MenuController::pressButton(int cid, int buttonId) {
   if (!openContainer_ || cid != openContainer_->containerId ||
       phase_ != Phase::Play || !world_) {
     return;
@@ -833,7 +837,7 @@ void Session::containerButtonClick(Reader &in) {
         *progression_->advancementRegistry(), progression_->advancements(),
         trigCtx, &world_->tagBundle());
     for (const Bytes &frame : progression_->flushDirtyFrames(
-             data_, world_->rules.showAdvancementMessages)) {
+             client()->data_, world_->rules.showAdvancementMessages)) {
       sendSyncedPacket(frame);
     }
   }
@@ -854,6 +858,10 @@ void Session::containerSlotStateChanged(Reader &in) {
   const bool newState = in.bool_();
   if (!in.empty())
     throw ProtocolError("invalid container_slot_state_changed");
+  setCrafterSlot(slotId, cid, newState);
+}
+
+void MenuController::setCrafterSlot(int slotId, int cid, bool newState) {
   if (!openContainer_ || cid != openContainer_->containerId ||
       phase_ != Phase::Play || !world_ ||
       openContainer_->stationKind != StationMenuKind::Crafter ||
@@ -872,7 +880,7 @@ void Session::containerSlotStateChanged(Reader &in) {
   sendCrafterMenuData(false);
 }
 
-void Session::handleStationQuickMove(MenuClickContext &ctx, int slotNum,
+void MenuController::handleStationQuickMove(MenuClickContext &ctx, int slotNum,
                                      ItemStack &moving) {
   if (ctx.stationKind == StationMenuKind::Loom) {
     if (slotNum == 3) {
@@ -1026,7 +1034,7 @@ void Session::handleStationQuickMove(MenuClickContext &ctx, int slotNum,
   setMenuSlot(ctx, slotNum, moving);
 }
 
-void Session::awardFurnaceXpOnOutputTake(int furnaceSlot2Before,
+void MenuController::awardFurnaceXpOnOutputTake(int furnaceSlot2Before,
                                          const MenuClickContext &ctx) {
   if (ctx.isPlayerInv || !openContainer_ ||
       !isFurnaceType(openContainer_->type)) {
@@ -1042,13 +1050,13 @@ void Session::awardFurnaceXpOnOutputTake(int furnaceSlot2Before,
           getFurnaceRecipesToAwardAndPopExperience(*world_, *furnace, dropPos);
       if (progression_ && !awardedRecipes.empty()) {
         std::vector<Bytes> frames;
-        progression_->grantRecipes(awardedRecipes, data_, frames);
+        progression_->grantRecipes(awardedRecipes, client()->data_, frames);
         for (const Bytes &frame : frames)
           sendSyncedPacket(frame);
         // TODO(S3C-P1-11): CriteriaTriggerId::RecipeCrafted is not yet modeled
         // in advancement_system.hpp; grantRecipes dispatches RecipeUnlocked.
         for (const Bytes &frame : progression_->flushDirtyFrames(
-                 data_, world_ ? world_->rules.showAdvancementMessages : true)) {
+                 client()->data_, world_ ? world_->rules.showAdvancementMessages : true)) {
           sendSyncedPacket(frame);
         }
       }
@@ -1178,7 +1186,7 @@ void Session::sendUpdateRecipes() {
   send("update_recipes", std::move(out));
 }
 
-void Session::sendAnvilMenuData() {
+void MenuController::sendAnvilMenuData() {
   if (!openContainer_ || openContainer_->stationKind != StationMenuKind::Anvil ||
       phase_ != Phase::Play) {
     return;
@@ -1191,7 +1199,7 @@ void Session::sendAnvilMenuData() {
   send("container_set_data", std::move(out));
 }
 
-void Session::sendStonecutterMenuData() {
+void MenuController::sendStonecutterMenuData() {
   if (!openContainer_ ||
       openContainer_->stationKind != StationMenuKind::Stonecutter ||
       phase_ != Phase::Play) {
@@ -1204,7 +1212,7 @@ void Session::sendStonecutterMenuData() {
   send("container_set_data", std::move(out));
 }
 
-void Session::sendSmithingMenuData() {
+void MenuController::sendSmithingMenuData() {
   if (!openContainer_ ||
       openContainer_->stationKind != StationMenuKind::Smithing ||
       phase_ != Phase::Play) {
@@ -1217,7 +1225,7 @@ void Session::sendSmithingMenuData() {
   send("container_set_data", std::move(out));
 }
 
-void Session::sendLoomMenuData() {
+void MenuController::sendLoomMenuData() {
   if (!openContainer_ || openContainer_->stationKind != StationMenuKind::Loom ||
       phase_ != Phase::Play) {
     return;
@@ -1229,7 +1237,7 @@ void Session::sendLoomMenuData() {
   send("container_set_data", std::move(out));
 }
 
-void Session::sendCrafterMenuData(bool force) {
+void MenuController::sendCrafterMenuData(bool force) {
   if (!openContainer_ ||
       openContainer_->stationKind != StationMenuKind::Crafter ||
       phase_ != Phase::Play || !world_) {
@@ -1266,6 +1274,10 @@ void Session::renameItem(Reader &in) {
   const std::string rawName = in.string();
   if (!in.empty())
     throw ProtocolError("invalid rename_item");
+  renameAnvil(rawName);
+}
+
+void MenuController::renameAnvil(const std::string &rawName) {
   if (!openContainer_ || openContainer_->stationKind != StationMenuKind::Anvil ||
       phase_ != Phase::Play || !world_) {
     return;
@@ -1299,7 +1311,7 @@ void Session::renameItem(Reader &in) {
   }
 }
 
-void Session::updateAnvilResult() {
+void MenuController::updateAnvilResult() {
   if (!openContainer_ || openContainer_->stationKind != StationMenuKind::Anvil)
     return;
   const ItemStack input = openContainer_->stationSlots[0];
@@ -1473,7 +1485,7 @@ void Session::updateAnvilResult() {
   openContainer_->stationSlots[2] = std::move(result);
 }
 
-void Session::updateGrindstoneResult() {
+void MenuController::updateGrindstoneResult() {
   if (!openContainer_ ||
       openContainer_->stationKind != StationMenuKind::Grindstone) {
     return;
@@ -1542,7 +1554,7 @@ void Session::updateGrindstoneResult() {
   openContainer_->stationSlots[2] = grindstoneRemoveNonCurses(std::move(merged));
 }
 
-void Session::updateStonecutterSlots(bool inputChanged) {
+void MenuController::updateStonecutterSlots(bool inputChanged) {
   if (!openContainer_ ||
       openContainer_->stationKind != StationMenuKind::Stonecutter) {
     return;
@@ -1570,7 +1582,7 @@ void Session::updateStonecutterSlots(bool inputChanged) {
   sendStonecutterMenuData();
 }
 
-void Session::updateSmithingResult() {
+void MenuController::updateSmithingResult() {
   if (!openContainer_ ||
       openContainer_->stationKind != StationMenuKind::Smithing) {
     return;
@@ -1589,7 +1601,7 @@ void Session::updateSmithingResult() {
   sendSmithingMenuData();
 }
 
-void Session::setupLoomResultSlot(std::string_view patternId) {
+void MenuController::setupLoomResultSlot(std::string_view patternId) {
   if (!openContainer_ || openContainer_->stationKind != StationMenuKind::Loom)
     return;
   const ItemStack &bannerStack = openContainer_->stationSlots[0];
@@ -1617,7 +1629,7 @@ void Session::setupLoomResultSlot(std::string_view patternId) {
   openContainer_->stationSlots[3] = std::move(result);
 }
 
-void Session::updateLoomSlots() {
+void MenuController::updateLoomSlots() {
   if (!openContainer_ || openContainer_->stationKind != StationMenuKind::Loom)
     return;
   const ItemStack &bannerStack = openContainer_->stationSlots[0];
@@ -1673,7 +1685,7 @@ void Session::updateLoomSlots() {
   sendLoomMenuData();
 }
 
-void Session::updateCartographyResult() {
+void MenuController::updateCartographyResult() {
   if (!openContainer_ ||
       openContainer_->stationKind != StationMenuKind::Cartography || !world_) {
     return;
@@ -1723,7 +1735,7 @@ void Session::updateCartographyResult() {
   }
 }
 
-void Session::updateOpenStationAfterMutation(bool slot0ItemChanged) {
+void MenuController::updateOpenStationAfterMutation(bool slot0ItemChanged) {
   if (!openContainer_)
     return;
   switch (openContainer_->stationKind) {
@@ -1751,7 +1763,7 @@ void Session::updateOpenStationAfterMutation(bool slot0ItemChanged) {
   }
 }
 
-bool Session::canTakeStationResult(int slotNum) const {
+bool MenuController::canTakeStationResult(int slotNum) const {
   if (!openContainer_ || slotNum != stationResultSlot(openContainer_->stationKind))
     return false;
   const ItemStack &res =
@@ -1769,7 +1781,7 @@ bool Session::canTakeStationResult(int slotNum) const {
   return true;
 }
 
-void Session::takeStationResult(MenuClickContext &ctx) {
+void MenuController::takeStationResult(MenuClickContext &ctx) {
   if (!openContainer_ || !world_)
     return;
   const Pos pos = openContainer_->pos;
@@ -1903,7 +1915,7 @@ void Session::takeStationResult(MenuClickContext &ctx) {
   }
 }
 
-void Session::handleStationResultPickup(MenuClickContext &ctx, int buttonNum) {
+void MenuController::handleStationResultPickup(MenuClickContext &ctx, int buttonNum) {
   const int rSlot = stationResultSlot(ctx.stationKind);
   if (rSlot < 0 || !canTakeStationResult(rSlot))
     return;
@@ -1926,7 +1938,7 @@ void Session::handleStationResultPickup(MenuClickContext &ctx, int buttonNum) {
   }
 }
 
-void Session::handleStationResultSwap(MenuClickContext &ctx, int invIdx) {
+void MenuController::handleStationResultSwap(MenuClickContext &ctx, int invIdx) {
   const int rSlot = stationResultSlot(ctx.stationKind);
   if (rSlot < 0 || !canTakeStationResult(rSlot) || !inventory_[invIdx].empty())
     return;
@@ -1937,7 +1949,7 @@ void Session::handleStationResultSwap(MenuClickContext &ctx, int invIdx) {
   takeStationResult(ctx);
 }
 
-void Session::handleStationResultThrow(MenuClickContext &ctx) {
+void MenuController::handleStationResultThrow(MenuClickContext &ctx) {
   const int rSlot = stationResultSlot(ctx.stationKind);
   if (rSlot < 0 || !canTakeStationResult(rSlot) ||
       !world_->isChunkLoaded(chunkCoord(position_.x),
@@ -1971,7 +1983,7 @@ void Session::handleStationResultThrow(MenuClickContext &ctx) {
   }
 }
 
-void Session::handleStationResultQuickMove(MenuClickContext &ctx) {
+void MenuController::handleStationResultQuickMove(MenuClickContext &ctx) {
   const int rSlot = stationResultSlot(ctx.stationKind);
   if (rSlot < 0)
     return;

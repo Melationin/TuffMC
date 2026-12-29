@@ -80,7 +80,7 @@ void Session::creativeSlot(Reader &in) {
   }
 }
 
-void Session::dropFromHand(const ItemStack &stack) {
+void MenuController::dropFromHand(const ItemStack &stack) {
   if (playerEntity_) {
     playerEntity_->drop(*world_, stack, false, true);
     return;

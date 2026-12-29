@@ -68,8 +68,13 @@ inline int spawn(const Context &ctx, Source &src, const Args &args) {
                                             : std::pair{src.yaw, src.pitch};
   if (!player->face(yaw, pitch))
     return fail(src, "Invalid rotation");
+  player->createMenu = ctx.createLocalMenu;
+  std::vector<ItemStack> menuItems;
+  if (!loadFakePlayer(*player, menuItems))
+    return fail(src, "Cannot load fake player inventory. Check the server log.");
   if (!level->addEntity(player))
     return fail(src, "Could not add player");
+  player->restoreMenuItems(std::move(menuItems));
   src.success("Spawned " + name);
   return 1;
 }
@@ -174,6 +179,64 @@ inline void installPlayer(Dispatcher &dispatcher) {
       else
         p.setSprinting(action == "sprint");
     })));
+  target.then(literal("menu").executes(control(
+      [](FakePlayer &p, const Args &, Source &src) {
+        if (auto *m = p.screens()) {
+          src.success(m->describe());
+          return true;
+        }
+        return false;
+      })));
+  target.then(literal("close").executes(control(
+      [](FakePlayer &p, const Args &, const Source &) { p.closeCurrentMenu(); })));
+  auto screen = [](auto fn) {
+    return control([fn](FakePlayer &p, const Args &a, const Source &) {
+      auto *m = p.screens();
+      return m && !p.isSpectator() && fn(*m, a);
+    });
+  };
+  auto click = argument("slot", Kind::Integer).bounds(-999, 89);
+  auto pickup = [&](int button, int type) {
+    return screen([=](LocalPlayerMenu &m, const Args &a) {
+      return m.click(a.getInt("slot"), button, type);
+    });
+  };
+  click.executes(pickup(0, 0))
+      .then(literal("left").executes(pickup(0, 0)))
+      .then(literal("right").executes(pickup(1, 0)))
+      .then(literal("throw").executes(pickup(0, 4)))
+      .then(literal("throwStack").executes(pickup(1, 4)))
+      .then(literal("clone").executes(pickup(2, 3)))
+      .then(literal("collect").executes(pickup(0, 6)))
+      .then(literal("swap").then(argument("hotbar", Kind::Integer).bounds(1, 9)
+          .executes(screen([](LocalPlayerMenu &m, const Args &a) {
+            return m.click(a.getInt("slot"), a.getInt("hotbar") - 1, 2);
+          }))))
+      .then(literal("offhand").executes(pickup(40, 2)))
+      .then(literal("drag").then(argument("mask", Kind::Integer).bounds(0, 10)
+          .executes(screen([](LocalPlayerMenu &m, const Args &a) {
+            const int mask = a.getInt("mask");
+            return (mask & 3) != 3 && m.click(a.getInt("slot"), mask, 5);
+          }))));
+  target.then(literal("click").then(std::move(click)));
+  target.then(literal("button").then(argument("id", Kind::Integer).bounds(0, 65535)
+      .executes(screen([](LocalPlayerMenu &m, const Args &a) { return m.button(a.getInt("id")); }))));
+  target.then(literal("selectTrade").then(argument("offer", Kind::Integer).bounds(0, 65535)
+      .executes(screen([](LocalPlayerMenu &m, const Args &a) { return m.select(a.getInt("offer")); }))));
+  target.then(literal("rename").executes(screen([](LocalPlayerMenu &m, const Args &) {
+      return m.rename("");
+    })).then(argument("text", Kind::StringGreedy)
+      .executes(screen([](LocalPlayerMenu &m, const Args &a) { return m.rename(a.getString("text")); }))));
+  auto crafter = argument("slot", Kind::Integer).bounds(0, 8);
+  for (bool enabled : {false, true})
+    crafter.then(literal(enabled ? "enable" : "disable").executes(
+        screen([enabled](LocalPlayerMenu &m, const Args &a) { return m.crafter(a.getInt("slot"), enabled); })));
+  target.then(literal("crafter").then(std::move(crafter)));
+  auto beacon = screen([](LocalPlayerMenu &m, const Args &a) {
+    return m.beacon(a.getInt("primary"), a.has("secondary") ? a.getInt("secondary") : -1);
+  });
+  target.then(literal("beacon").then(argument("primary", Kind::Integer).bounds(0, 255)
+      .executes(beacon).then(argument("secondary", Kind::Integer).bounds(0, 255).executes(beacon))));
   target.then(literal("quickMove").then(argument("slot", Kind::Integer).bounds(0, 89)
       .executes(control([](FakePlayer &p, const Args &a, const Source &) {
         return p.quickMove(a.getInt("slot"));

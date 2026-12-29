@@ -7,7 +7,7 @@
 
 namespace tuff::net {
 
-AbstractVillager *Session::findOpenMerchant() const {
+AbstractVillager *MenuController::findOpenMerchant() const {
   if (!openContainer_ || !openContainer_->isMerchantMenu || !world_)
     return nullptr;
   for (const auto &e : world_->entities) {
@@ -18,7 +18,7 @@ AbstractVillager *Session::findOpenMerchant() const {
   return nullptr;
 }
 
-void Session::openMerchantScreen(AbstractVillager &merchant) {
+void MenuController::openMerchantScreen(AbstractVillager &merchant) {
   if (phase_ != Phase::Play || !world_)
     return;
   if (openContainer_)
@@ -47,7 +47,7 @@ void Session::openMerchantScreen(AbstractVillager &merchant) {
   sendContainerContent();
 }
 
-void Session::sendMerchantOffers(AbstractVillager &merchant) {
+void MenuController::sendMerchantOffers(AbstractVillager &merchant) {
   if (!openContainer_ || !openContainer_->isMerchantMenu ||
       phase_ != Phase::Play || !world_) {
     return;
@@ -59,8 +59,15 @@ void Session::sendMerchantOffers(AbstractVillager &merchant) {
   const bool showProgress = (villager != nullptr);
   const bool canRestock = merchant.canRestock();
 
+  if (!client()) {
+    openContainer_->lastMerchantOffersCount = offers.offers.size();
+    openContainer_->lastMerchantXp = xp;
+    openContainer_->lastMerchantLevel = level;
+    openContainer_->lastSeenModCount = merchant.offersRevision();
+    return;
+  }
   auto writeItemCost = [&](Writer &out, const ItemStack &cost) {
-    out.varInt(data_.registry.itemId(cost.item()));
+    out.varInt(client()->data_.registry.itemId(cost.item()));
     out.varInt(std::max(1, cost.count));
     writeExactComponents(out, cost);
   };
@@ -97,7 +104,7 @@ void Session::sendMerchantOffers(AbstractVillager &merchant) {
   openContainer_->lastSeenModCount = merchant.offersRevision();
 }
 
-void Session::updateMerchantSellItem() {
+void MenuController::updateMerchantSellItem() {
   if (!openContainer_ || !openContainer_->isMerchantMenu || !world_)
     return;
   AbstractVillager *merchant = findOpenMerchant();
@@ -155,7 +162,7 @@ void Session::updateMerchantSellItem() {
   }
 }
 
-void Session::selectTrade(int tradeIndex) {
+void MenuController::selectTrade(int tradeIndex) {
   if (!openContainer_ || !openContainer_->isMerchantMenu || !world_ ||
       phase_ != Phase::Play) {
     return;
@@ -244,11 +251,12 @@ void Session::selectTrade(int tradeIndex) {
     }
   }
   updateMerchantSellItem();
+  syncHeldEquipment();
   ++openContainer_->stateId;
   sendContainerContent();
 }
 
-std::optional<ItemStack> Session::performOneMerchantTrade() {
+std::optional<ItemStack> MenuController::performOneMerchantTrade() {
   AbstractVillager *merchant = findOpenMerchant();
   if (!merchant || !openContainer_->activeMerchantOfferIdx)
     return std::nullopt;
@@ -268,7 +276,7 @@ std::optional<ItemStack> Session::performOneMerchantTrade() {
   return out;
 }
 
-void Session::handleMerchantPickupOutput(int buttonNum) {
+void MenuController::handleMerchantPickupOutput(int buttonNum) {
   const ItemStack &preview = openContainer_->merchantSlots[2];
   const bool canHold =
       carriedItem_.empty() ||
@@ -287,7 +295,7 @@ void Session::handleMerchantPickupOutput(int buttonNum) {
   }
 }
 
-void Session::handleMerchantQuickMove(MenuClickContext &ctx, int slotNum,
+void MenuController::handleMerchantQuickMove(MenuClickContext &ctx, int slotNum,
                                       ItemStack &moving) {
   if (slotNum == 2) {
     bool tradedAny = false;
@@ -326,7 +334,7 @@ void Session::handleMerchantQuickMove(MenuClickContext &ctx, int slotNum,
   setMenuSlot(ctx, slotNum, moving);
 }
 
-void Session::handleMerchantSwapOutput(int invIdx) {
+void MenuController::handleMerchantSwapOutput(int invIdx) {
   if (!inventory_[invIdx].empty())
     return;
   if (auto bought = performOneMerchantTrade()) {
@@ -337,7 +345,7 @@ void Session::handleMerchantSwapOutput(int invIdx) {
   }
 }
 
-void Session::handleMerchantThrowOutput() {
+void MenuController::handleMerchantThrowOutput() {
   if (!world_->isChunkLoaded(chunkCoord(position_.x),
                              chunkCoord(position_.z))) {
     return;

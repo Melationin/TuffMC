@@ -916,6 +916,7 @@ if(TUFF_BUILD_VANILLA_SERVER)
     src/network/session.cpp
     src/network/session_gameplay_and_peers.cpp
     src/network/session_world_interaction.cpp
+    src/network/container_menu/menu_controller.cpp
     src/network/container_menu/container_menu.cpp
     src/network/container_menu/crafting_menu.cpp
     src/network/container_menu/station_menu.cpp

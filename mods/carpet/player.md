@@ -12,15 +12,14 @@
 /player Helper use interval 20
 ```
 
-完成后停止动作、扔出库存、移除假人。
+停止动作并移除假人。可写存档中，下次用同名假人即可取回背包。
 
 ```mcfunction
 /player Helper stop
-/player Helper dropStack all
 /player Helper kill
 ```
 
-**移除前先取走物品。** `kill` 直接移除并释放玩家票。假人没有持久玩家存档，移除或重启后不会保留库存。
+`kill` 会关闭菜单并释放玩家票。要把东西留在地面，可以在移除前执行 `/player Helper dropStack all`。
 
 ## 权限
 
@@ -75,20 +74,53 @@ turn YAW PITCH
 - `drop` 从主手丢一件，`dropStack` 从主手丢整堆。追加 `mainhand`、`offhand`、`all` 或 `0` 至 `40` 会立即执行，不附加定时后缀。槽位 0 至 8 是快捷栏，9 至 35 是背包，36 至 39 是脚到头的装备，40 是副手。`drop all` 每个非空槽只丢一件。
 - `use` 按视线选择目标，先尝试主手，再尝试副手。可拨拉杆、使用打火石、向悦灵交物、投雪球、用水桶装满炼药锅和放置普通方块。进食或蓄弓用 `use continuous`，蓄弓后用 `stop` 放箭。命令成功表示已安排动作，结果取决于距离、遮挡、物品、冷却和目标状态。
 
-## 容器
+## 操作菜单
 
-瞄准箱子或漏斗矿车后执行下列命令。每条命令分开发送，等 `use` 在世界刻中执行后再转移。
+让假人瞄准目标，执行 `/player Helper use`，至少等一个游戏刻再查 `/player Helper menu`。返回值包含当前菜单、槽数、光标和非空槽位。工作站会列出可选项或费用，交易界面会列出报价和已使用次数。没有打开外部菜单时显示个人背包。这里的编号从 0 开始，和 `drop` 的物品栏编号不同。
+
+| 菜单 | 槽位 |
+| --- | --- |
+| 个人背包 | 0 合成结果，1–4 合成格，5–8 装备，9–35 背包，36–44 快捷栏，45 副手 |
+| 工作台 | 0 合成结果，1–9 合成格，10–36 背包，37–45 快捷栏 |
+| 单箱 | 0–26 箱内，27–53 背包，54–62 快捷栏 |
+| 村民交易 | 0、1 支付，2 结果，3–29 背包，30–38 快捷栏 |
+
+以下动作都接在 `/player Helper` 后面。
+
+| 动作 | 用途 |
+| --- | --- |
+| `click N` 或 `click N left`、`click N right` | 左键或右键操作槽 N。`-999` 表示窗口外，手持物可能被丢出 |
+| `quickMove N` | Shift 点击，例如从箱中取物、向熔炉转移物品或连续取出合成结果 |
+| `click N swap 1`、`click N offhand` | 与快捷栏 1–9 或副手交换 |
+| `click N throw`、`throwStack`、`collect`、`clone` | 丢一件、丢整组、双击收集或创造模式复制。每个选项都跟在 `click N` 后 |
+| `click N drag M` | 左拖分配依次用 `-999 drag 0`、每个目标槽 `N drag 1`、`-999 drag 2`。右拖用 4、5、6，创造填充用 8、9、10 |
+| `selectTrade I` | 选择从 0 编号的报价，尝试用背包物品填入支付槽。取出结果才成交 |
+| `button I` | 切石机、织布机、附魔台按菜单选项编号操作。讲台 1 上一页、2 下一页、3 取书，100 加页码跳页 |
+| `rename [名字]` | 设置铁砧名称，省略时清空输入 |
+| `crafter N enable` 或 `crafter N disable` | 切换合成器 0–8 的格子 |
+| `beacon 主效果 [副效果]` | 按效果注册表数字 ID 确认信标选择 |
+| `close` | 只关闭界面，处理光标和暂存输入。要同时停止定时动作请用 `stop` |
+
+例如，假人已打开村民菜单，先检查第一个报价和库存，再完成一次交易。
 
 ```mcfunction
-/player Helper use
-/player Helper quickMove 0
-/player Helper stop
+/player Helper menu
+/player Helper selectTrade 0
+/player Helper click 2
+/player Helper menu
+/player Helper close
 ```
 
-`quickMove` 是 TUFF 扩展，效果类似 Shift 点击。菜单从 0 编号，先是容器的 N 格，再是背包 27 格和快捷栏 9 格。例如单箱的快捷栏是 54 至 62。没有打开容器、原容器被替换、目标超距或无法转移时，命令失败。
+把 `click 2` 换成 `quickMove 2` 可按支付槽余量、库存和背包空间连续交易。切换目标、超距或容器失效后请重新打开。
 
-## 覆盖边界
+## 持久背包
 
-[共享玩家操作](../../docs/player-actions.md)覆盖挖掘、放置、床、物品与实体交互和普通储物菜单。尚未提供真人替身、身份认证、皮肤、完整跨维度传送或客户端界面。假人没有光标拖拽、交易、马具或工作站结果槽操作，暂不支持熔炉与酿造台的快速转移。没有逐种验证所有物品和载具。
+可写世界将物品、组件、装备、副手、选中槽、末影箱、经验和附魔种子写入 `<世界>/carpet/fake_players/player-<小写名字>.dat`，与真人数据隔离。自动保存不会关闭菜单。临时输入和光标物品会一并记录，结果预览和外部容器库存不会重复保存。重新生成时收回暂存物品，不会重新打开旧菜单。死亡时按 `keepInventory` 处理背包。
+
+服务器重启后需要手动 `spawn`。只读模式不会写回，没有存档目录时也不会落盘。主文件异常时检查服务器报错和 `.dat_old` 备份，避免用空背包覆盖。请限制 `commandPlayer` 权限，有权控制假人的人也能操作其历史库存。
+
+## 实现范围
+
+[共享玩家操作](../../docs/player-actions.md)沿用 TUFF 的服务端菜单逻辑。假人通过命令操作菜单，没有可观看的客户端窗口。菜单命令为 TUFF 扩展。尚无配方书自动填充、真人替身、皮肤或完整跨维度传送。没有逐种验证所有物品、配方与载具。
 
 行为参考 [Carpet v26.1 PlayerCommand](https://github.com/gnembon/fabric-carpet/blob/v26.1/src/main/java/carpet/commands/PlayerCommand.java) 和 [EntityPlayerActionPack](https://github.com/gnembon/fabric-carpet/blob/v26.1/src/main/java/carpet/helpers/EntityPlayerActionPack.java)。[定向测试](player_tests.cpp) 直接安装命令并推进 TUFF 世界刻，未做 Fabric Carpet 实服差分。

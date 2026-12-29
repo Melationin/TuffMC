@@ -1,6 +1,7 @@
 #pragma once
 // 容器/工作台/功能站/交易界面子系统内部共享辅助工具与点击上下文。
 #include "network/session_internal.hpp"
+#include "tuff/world/item/item_wire_codec.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/item/enchantment.hpp"
@@ -9,6 +10,12 @@
 #include <vector>
 
 namespace tuff::net {
+
+struct MenuClick {
+  int cid = 0, clientStateId = 0, slotNum = 0, buttonNum = 0, input = 0;
+  std::vector<std::pair<int, HashedStack>> changedSlots;
+  HashedStack clientCarried;
+};
 
 struct MenuClickContext {
   ResolvedContainerView view;

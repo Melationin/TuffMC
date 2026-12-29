@@ -1,5 +1,8 @@
 #pragma once
 
+#include "player_persistence.hpp"
+#include <tuff/world/entity/local_player_menu.hpp>
+
 #include <tuff/world/block/entity/storage_entities.hpp>
 #include <tuff/world/entity/player_game_mode.hpp>
 #include <tuff/world/entity/player_menu.hpp>
@@ -66,6 +69,8 @@ public:
   void onRemovedFromWorld(World &level) override {
     abortMining(level);
     closeMenu(level);
+    saveRemovedFakePlayer(*this, level);
+    screens_.reset();
     if (manager_) {
       manager_->removePlayer(ticket());
       manager_ = nullptr;
@@ -159,10 +164,33 @@ public:
     stopUsingItem();
   }
 
+  std::unique_ptr<LocalPlayerMenu> (*createMenu)(World &, ServerPlayer &) = nullptr;
+
+  LocalPlayerMenu *screens() {
+    if (!screens_ && createMenu && lastWorldPtr())
+      screens_ = createMenu(*lastWorldPtr(), *this);
+    return screens_.get();
+  }
+  void closeCurrentMenu() {
+    if (auto *level = lastWorldPtr())
+      closeMenu(*level);
+  }
+  std::vector<ItemStack> pendingMenuItems() const {
+    auto items = screens_ ? screens_->pending() : std::vector<ItemStack>{};
+    items.insert(items.end(), recovery_.begin(), recovery_.end());
+    return items;
+  }
+  void restoreMenuItems(std::vector<ItemStack> items) {
+    recovery_ = std::move(items);
+    returnPendingItems();
+  }
+
   bool quickMove(int index) {
     auto *level = lastWorldPtr();
     if (!level || !isAlive() || isSpectator())
       return false;
+    if (auto *menu = screens())
+      return menu->click(index, 0, 1);
     if (menu_.valid(*level, *this)) {
       auto view = resolveContainerView(*level, menu_.pos, false);
       return quickMoveStorage(*level, *this, view, index);
@@ -197,6 +225,10 @@ public:
     // A player above build height or falling into the void still ticks.
     if (manager_ && !level.isChunkLoaded(chunk_.x, chunk_.z))
       return;
+    if (!recovery_.empty())
+      returnPendingItems();
+    if (screens_)
+      screens_->tick();
     if (menu_.size && !menu_.valid(level, *this))
       closeMenu(level);
     if (vehicleMenu_ && !vehicleInRange(level))
@@ -277,6 +309,25 @@ private:
   BlockBreakingState breaking_;
   float damage_ = 0;
   int hitDelay_ = 0;
+  std::unique_ptr<LocalPlayerMenu> screens_;
+  std::vector<ItemStack> recovery_;
+
+  void returnPendingItems() {
+    auto *level = lastWorldPtr();
+    for (auto &item : recovery_) {
+      // Never let creative inventory semantics swallow overflow on restore.
+      const int n = insertPlayerPickup(item, selectedSlot, false,
+          [&](int i) -> const ItemStack & { return getInventoryItem(i); },
+          [&](int i, ItemStack stack) { setInventoryItem(i, std::move(stack)); });
+      item.count -= n;
+      if (!item.empty() && level && level->isChunkLoaded(currentChunk().x, currentChunk().z)
+          && drop(*level, item, false, false))
+        item = {};
+    }
+    std::erase_if(recovery_, [](const ItemStack &item) { return item.empty(); });
+  }
+
+  // Core-only embedders without a menu host retain basic storage operations.
   PlayerContainer menu_;
   std::optional<int> vehicleMenu_;
 
@@ -288,6 +339,8 @@ private:
   }
 
   void closeMenu(World &level) {
+    if (screens_)
+      screens_->close();
     if (menu_.size)
       menu_.close(level, this);
     if (vehicleMenu_) {
@@ -308,6 +361,10 @@ private:
   }
 
   bool openMenu(World &level, Pos p) {
+    if (auto *menu = screens()) {
+      menu->openBlock(p);
+      return true;
+    }
     ServerPlayerGameMode mode(level, this, selectedSlot);
     return mode.openContainer(p, menu_, [&] { closeMenu(level); }).valid();
   }
@@ -389,7 +446,11 @@ private:
       if (entity) {
         auto &target = *entity->entity;
         ServerPlayerGameMode mode(level, this, selectedSlot);
+        if (createMenu)
+          mode.openTrade = [this](AbstractVillager &merchant) { screens()->openTrade(merchant); };
         mode.openVehicle = [&](Entity &vehicle) {
+          if (auto *menu = screens())
+            return menu->openVehicle(vehicle);
           closeMenu(level);
           vehicleMenu_ = vehicle.id;
           mode.vehicleMenuEvent(vehicle, true);

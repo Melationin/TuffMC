@@ -1,3 +1,4 @@
+#include "network/container_menu/menu_internal.hpp"
 #include "tuff/world/entity/decoration/hanging.hpp"
 #include "tuff/world/entity/player_menu.hpp"
 #include "network/session_internal.hpp"
@@ -553,7 +554,7 @@ void Session::restoreUnreturnedMenuItems(const std::vector<ItemStack> &items) {
   }
 }
 
-void Session::closeCurrentContainer(bool notifyClient) {
+void MenuController::closeCurrentContainer(bool notifyClient) {
   if (openContainer_) {
     if (openContainer_->isVehicleInventoryMenu)
       closeVehicleInventoryContainer(notifyClient);
@@ -567,7 +568,7 @@ void Session::closeCurrentContainer(bool notifyClient) {
   // nor be dropped into a loaded chunk.
   const bool keepInv = world_ && world_->rules.keepInventory;
   const bool dropInsteadOfReturn =
-      playerEntity_ && !playerEntity_->isAlive() && !keepInv;
+      playerEntity_ && playerEntity_->isDeadOrDying() && !keepInv;
   auto returnOrDrop = [&](ItemStack &s) {
     if (s.empty())
       return;
@@ -611,7 +612,7 @@ void Session::closeCurrentContainer(bool notifyClient) {
   }
 }
 
-Entity *Session::findOpenVehicle() const {
+Entity *MenuController::findOpenVehicle() const {
   if (!openContainer_ || !openContainer_->isVehicleInventoryMenu || !world_ ||
       !playerEntity_ || playerEntity_->isRemoved()) {
     return nullptr;
@@ -637,7 +638,7 @@ Entity *Session::findOpenVehicle() const {
   return nullptr;
 }
 
-bool Session::openVehicleInventory(std::shared_ptr<Entity> veh) {
+bool MenuController::openVehicleInventory(std::shared_ptr<Entity> veh) {
   if (phase_ != Phase::Play || !world_ || !playerEntity_ ||
       playerEntity_->isRemoved()) {
     return false;
@@ -711,7 +712,7 @@ bool Session::openVehicleInventory(std::shared_ptr<Entity> veh) {
   return false;
 }
 
-void Session::sendVehicleInventoryContent() {
+void MenuController::sendVehicleInventoryContent() {
   if (!openContainer_ || !openContainer_->isVehicleInventoryMenu ||
       phase_ != Phase::Play) {
     return;
@@ -755,7 +756,7 @@ void Session::sendVehicleInventoryContent() {
   send("container_set_content", std::move(out));
 }
 
-void Session::syncVehicleInventoryContainer() {
+void MenuController::syncVehicleInventoryContainer() {
   if (!openContainer_ || !openContainer_->isVehicleInventoryMenu ||
       phase_ != Phase::Play) {
     return;
@@ -778,7 +779,7 @@ void Session::syncVehicleInventoryContainer() {
   }
 }
 
-void Session::closeVehicleInventoryContainer(bool notifyClient) {
+void MenuController::closeVehicleInventoryContainer(bool notifyClient) {
   if (!openContainer_ || !openContainer_->isVehicleInventoryMenu)
     return;
   // Do not reapply the menu's reach check here: walking away closes it too.
@@ -795,7 +796,7 @@ void Session::closeVehicleInventoryContainer(bool notifyClient) {
   openContainer_.reset();
   bundleSelectedItems_.clear();
   if (!carriedItem_.empty()) {
-    if (playerEntity_ && !playerEntity_->isAlive() && world_ &&
+    if (playerEntity_ && playerEntity_->isDeadOrDying() && world_ &&
         !world_->rules.keepInventory) {
       if (EnchantmentHelper::shouldVanishOnDeath(carriedItem_)) {
         carriedItem_ = {};
@@ -833,24 +834,8 @@ void Session::handleVehicleInventoryContainerClose(Reader &in) {
   }
 }
 
-void Session::handleVehicleInventoryContainerClick(Reader &in) {
-  const int cid = in.varInt();
-  const int clientStateId = in.varInt();
-  const int slotNum = in.i16();
-  const int buttonNum = static_cast<int>(static_cast<std::int8_t>(in.u8()));
-  const int input = in.varInt();
-  const int changedCount = in.varInt();
-  if (changedCount < 0 || changedCount > 128)
-    throw ProtocolError("invalid container_click slot count");
-  std::vector<std::pair<int, HashedStack>> changedSlots;
-  changedSlots.reserve(static_cast<std::size_t>(changedCount));
-  for (int i = 0; i < changedCount; ++i) {
-    const int changedSlot = in.i16();
-    changedSlots.emplace_back(changedSlot, readHashedStack(in));
-  }
-  const HashedStack clientCarried = readHashedStack(in);
-  if (!in.empty())
-    throw ProtocolError("trailing container_click data");
+void MenuController::clickVehicle(const MenuClick &click) {
+  const auto &[cid, clientStateId, slotNum, buttonNum, input, changedSlots, clientCarried] = click;
 
   if (!openContainer_ || !openContainer_->isVehicleInventoryMenu ||
       cid != openContainer_->containerId) {
@@ -1289,17 +1274,19 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
     bundleSelectedItems_.erase(kCursorBundleSelection);
   syncHeldEquipment();
 
+  if (!client())
+    return;
   const bool hasClientHashes = !changedSlots.empty() || clientCarried.present;
   bool hashMismatch = (clientStateId != openContainer_->stateId);
   for (const auto &[changedSlotIdx, hashed] : changedSlots) {
     if (!hasSlot(changedSlotIdx) ||
-        !hashedStackMatches(data_.registry, hashed, getSlot(changedSlotIdx))) {
+        !hashedStackMatches(client()->data_.registry, hashed, getSlot(changedSlotIdx))) {
       hashMismatch = true;
       break;
     }
   }
   if (!hashMismatch &&
-      !hashedStackMatches(data_.registry, clientCarried, carriedItem_)) {
+      !hashedStackMatches(client()->data_.registry, clientCarried, carriedItem_)) {
     hashMismatch = true;
   }
   if (!hasClientHashes || hashMismatch) {

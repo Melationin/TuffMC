@@ -585,7 +585,7 @@ int ProtocolData::dimensionTypeId(std::string_view id) const {
 }
 
 Session::Session(World &world, const ProtocolData &data, ServerOptions options)
-    : world_(&world), homeWorld_(&world), data_(data),
+    : MenuController(world, this, options.spawn), homeWorld_(&world), data_(data),
       options_(std::move(options)), worldThreadId_(std::this_thread::get_id()),
       currentDimensionId_(options_.dimensionId.empty()
                                 ? world.dimensionId()
@@ -594,8 +594,7 @@ Session::Session(World &world, const ProtocolData &data, ServerOptions options)
           options_.dimensionTypeId.empty()
               ? (world.dimension().id.empty() ? currentDimensionId_
                                               : world.dimension().id)
-              : normalizeDimensionId(options_.dimensionTypeId)),
-      position_(options_.spawn) {
+              : normalizeDimensionId(options_.dimensionTypeId)) {
   options_.viewDistance = std::clamp(options_.viewDistance, 2, maxViewDistance);
   effectiveViewDistance_ = options_.viewDistance;
   clientViewDistance_ = options_.viewDistance;
@@ -1832,7 +1831,7 @@ void Session::writeComponentPatch(Writer &out, const ItemStack &item) const {
 void Session::stack(Writer &out, const ItemStack &item) const {
   tuff::net::writeItemStack(out, data_.registry, item);
 }
-void Session::syncHeldEquipment() {
+void MenuController::syncHeldEquipment() {
   if (!playerEntity_)
     return;
   syncingPlayerEquipment_ = true;
@@ -2421,15 +2420,7 @@ void Session::play(int id, Reader &in) {
       batchQuota_ = 1.0f;
     maxUnacknowledgedBatches_ = 10;
   } else if (is("container_click")) {
-    if (openContainer_ && openContainer_->isVehicleInventoryMenu) {
-      handleVehicleInventoryContainerClick(in);
-    } else if (openContainer_ &&
-               (openContainer_->isEnderChestMenu ||
-                openContainer_->isLecternMenu)) {
-      handleEnderOrLecternContainerClick(in);
-    } else {
-      containerClick(in);
-    }
+    containerClick(in);
   } else if (is("set_beacon")) {
     handleSetBeaconPacket(in);
   } else if (is("set_command_block")) {

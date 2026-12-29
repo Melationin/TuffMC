@@ -227,9 +227,220 @@ struct ServerOptions {
 // 按 OutPacket 描述将包体编码/压缩并（按需在更新 txCipher 后）加密追加写入 dst。
 void appendEncodedOutPacket(Bytes &dst, OutPacket &packet,
                             std::optional<crypto::Aes128Cfb8> &txCipher);
+// Shared menu state and authoritative actions. A local menu has no Session,
+// socket, registry or simulated packet stream. Session owns the wire adapter.
+std::unique_ptr<LocalPlayerMenu> createLocalMenu(World &, ServerPlayer &);
+struct MenuClick;
+class MenuController {
+protected:
+  MenuController(World &world, Session *client, Vec3 position)
+      : world_(&world), position_(position), client_(client) {}
+  Session *client() const noexcept { return client_; }
+  bool closed() const noexcept { return phase_ == Phase::Closed; }
+  bool hasChunk(Pos) const;
+  bool isWithinBlockInteractionRange(Pos, double) const;
+  ServerPlayerGameMode actions();
+  void send(std::string_view, Writer &&);
+  void stack(Writer &, const ItemStack &) const;
+  void writeExactComponents(Writer &, const ItemStack &) const;
+  void sendExperience();
+  void sendSyncedPacket(const Bytes &);
+  void setSlot(int, ItemStack);
+  void dropFromHand(const ItemStack &stack);
+  void applyClick(const MenuClick &);
+  void clickContainer(const MenuClick &);
+  void clickEnderOrLectern(const MenuClick &);
+  void clickVehicle(const MenuClick &);
+  void pressButton(int cid, int buttonId);
+  void setCrafterSlot(int slot, int cid, bool enabled);
+  void renameAnvil(const std::string &rawName);
+  void configureBeacon(std::optional<int>, std::optional<int>);
+  void syncHeldEquipment();
+  ItemStack returnItemToInventory(ItemStack stack);
+  void sendPlayerInventoryContent();
+  void openContainerScreen(Pos, const BlockState &);
+  void openEnderChestScreen(Pos pos);
+  void openLecternScreen(Pos pos);
+  void closeOpenContainer(bool sendPacket);
+  void closeEnderOrLecternContainer(bool sendPacket);
+  void closeAnyOpenContainer(bool sendPacket);
+  void syncOpenContainer();
+  void syncEnderOrLecternContainer();
+  void syncAnyOpenContainer();
+  void sendContainerContent();
+  void sendEnderOrLecternContent();
+  void sendLecternMenuData(bool force = false);
+  void handleLecternButtonClick(int buttonId);
+  void sendEnchantmentMenuData();
+  void sendBrewingStandMenuData(bool force = false);
+  void sendBeaconMenuData(bool force = false);
+  void sendFurnaceMenuData(bool force = false);
+  void sendAnvilMenuData();
+  void sendStonecutterMenuData();
+  void sendSmithingMenuData();
+  void sendLoomMenuData();
+  void sendCrafterMenuData(bool force = false);
+  void updateEnchantmentMenuSlots();
+  void updateCraftingOutput();
+  void updateAnvilResult();
+  void updateGrindstoneResult();
+  void updateStonecutterSlots(bool inputChanged);
+  void updateSmithingResult();
+  void updateLoomSlots();
+  void setupLoomResultSlot(std::string_view patternId);
+  void updateCartographyResult();
+  void updateOpenStationAfterMutation(bool slot0ItemChanged);
+  bool canTakeStationResult(int slotNum) const;
+  void takeStationResult(MenuClickContext &ctx);
+  void handleStationResultPickup(MenuClickContext &ctx, int buttonNum);
+  void handleStationResultSwap(MenuClickContext &ctx, int invIdx);
+  void handleStationResultThrow(MenuClickContext &ctx);
+  void handleStationResultQuickMove(MenuClickContext &ctx);
+  AbstractVillager *findOpenMerchant() const;
+  void openMerchantScreen(AbstractVillager &merchant);
+  void sendMerchantOffers(AbstractVillager &merchant);
+  void updateMerchantSellItem();
+  void selectTrade(int tradeIndex);
+  int activeMenuSlotCount() const noexcept;
+  ItemStack activeMenuSlotItem(int slotId) const;
+  ItemStack getMenuSlot(const MenuClickContext &ctx, int menuSlot) const;
+  void setMenuSlot(MenuClickContext &ctx, int menuSlot, const ItemStack &val);
+  bool canPlaceInMenuSlot(const MenuClickContext &ctx, int menuSlot,
+                          const ItemStack &st) const;
+  bool canTakeFromMenuSlot(const MenuClickContext &ctx, int menuSlot) const;
+  int menuSlotMaxStack(const MenuClickContext &ctx, int menuSlot,
+                       const ItemStack &st) const;
+  void insertMenuRange(MenuClickContext &ctx, ItemStack &moving, int startSlot,
+                       int endExclusive, bool reverse = false);
+  int spaceForMenuStackInRange(const MenuClickContext &ctx, const ItemStack &st,
+                               int startSlot, int endExclusive) const;
+  void closePlayerInventoryMenu();
+  std::optional<ItemStack> performOneCraft(MenuClickContext &ctx);
+  void handleCraftingPickupOutput(MenuClickContext &ctx, int buttonNum);
+  void handleCraftingSwapOutput(MenuClickContext &ctx, int invIdx);
+  void handleCraftingThrowOutput(MenuClickContext &ctx);
+  void handlePlayerInvQuickMove(MenuClickContext &ctx, int slotNum,
+                                ItemStack &moving);
+  void handleCraftingMenuQuickMove(MenuClickContext &ctx, int slotNum,
+                                   ItemStack &moving);
+  void handleStationQuickMove(MenuClickContext &ctx, int slotNum,
+                              ItemStack &moving);
+  void awardFurnaceXpOnOutputTake(int furnaceSlot2Before,
+                                  const MenuClickContext &ctx);
+  std::optional<ItemStack> performOneMerchantTrade();
+  void handleMerchantPickupOutput(int buttonNum);
+  void handleMerchantQuickMove(MenuClickContext &ctx, int slotNum,
+                               ItemStack &moving);
+  void handleMerchantSwapOutput(int invIdx);
+  void handleMerchantThrowOutput();
+  void handleMenuPickupClick(MenuClickContext &ctx, int slotNum, int buttonNum);
+  void handleMenuQuickMoveClick(MenuClickContext &ctx, int slotNum);
+  void handleMenuSwapClick(MenuClickContext &ctx, int slotNum, int buttonNum);
+  void handleMenuCloneClick(MenuClickContext &ctx, int slotNum);
+  void handleMenuThrowClick(MenuClickContext &ctx, int slotNum, int buttonNum);
+  void handleMenuQuickCraftClick(MenuClickContext &ctx, int slotNum,
+                                 int buttonNum);
+  void handleMenuPickupAllClick(MenuClickContext &ctx, int slotNum,
+                                int buttonNum);
+  void closeCurrentContainer(bool notifyClient);
+  Entity *findOpenVehicle() const;
+  bool openVehicleInventory(std::shared_ptr<Entity> vehicle);
+  void sendVehicleInventoryContent();
+  void syncVehicleInventoryContainer();
+  void closeVehicleInventoryContainer(bool notifyClient);
+  struct OpenContainer {
+    int containerId = 0;
+    int menuTypeId = 0;
+    Pos pos{};
+    BlockEntityType type = BlockEntityType::Chest;
+    int slotCount = 0;
+    int stateId = 1;
+    std::uint64_t lastSeenModCount = 0;
+    int quickCraftMode = -1;
+    int quickCraftEvent = 0;
+    std::vector<int> quickCraftSlots;
+    StationMenuKind stationKind = StationMenuKind::None;
+    bool isEnchantmentMenu = false;
+    std::array<ItemStack, 2> transientSlots{};
+    std::array<ItemStack, 4> stationSlots{};
+    std::optional<std::string> anvilItemName;
+    int anvilCost = 0;
+    int anvilRepairItemCountCost = 0;
+    bool anvilOnlyRenaming = false;
+    int stonecutterSelectedRecipe = -1;
+    ItemStack stonecutterLastInput;
+    std::vector<const StonecutterRecipe *> stonecutterVisibleRecipes;
+    std::int64_t stonecutterLastSoundTime = -1;
+    int smithingRecipeError = 0;
+    int loomSelectedPatternIndex = -1;
+    std::vector<std::string> loomSelectablePatterns;
+    std::int64_t loomLastSoundTime = -1;
+    std::int64_t cartographyLastSoundTime = -1;
+    std::array<int, 9> lastCrafterSlotStates{
+        {-1, -1, -1, -1, -1, -1, -1, -1, -1}};
+    int lastCrafterTriggered = -1;
+    std::array<int, 3> enchantCosts{0, 0, 0};
+    std::array<int, 3> enchantClues{-1, -1, -1};
+    std::array<int, 3> enchantLevelClues{-1, -1, -1};
+    int enchantmentSeed = 0;
+    int lastBrewTime = -1;
+    int lastFuel = -1;
+    bool isMerchantMenu = false;
+    int merchantEntityId = 0;
+    std::array<ItemStack, 3> merchantSlots{};
+    int merchantSelectionHint = -1;
+    std::optional<std::size_t> activeMerchantOfferIdx;
+    std::size_t lastMerchantOffersCount = 0;
+    int lastMerchantXp = 0;
+    int lastMerchantLevel = 0;
+    bool isCraftingMenu = false;
+    bool isBeaconMenu = false;
+    bool isEnderChestMenu = false;
+    bool isLecternMenu = false;
+    bool isVehicleInventoryMenu = false;
+    bool isMountMenu = false;
+    int vehicleEntityId = 0;
+    std::vector<ItemStack> vehicleContents;
+    int mountInventoryColumns = 0;
+    int lastLecternPage = -1;
+    std::array<int, 3> lastBeaconData{{-1, -1, -1}};
+    std::array<ItemStack, 10> craftingSlots{};
+    int lastFurnaceLitTime = -1;
+    int lastFurnaceLitTotal = -1;
+    int lastFurnaceCookTime = -1;
+    int lastFurnaceCookTotal = -1;
+  };
+  std::optional<OpenContainer> openContainer_;
+  std::array<ItemStack, 27> enderChestFallback_{};
+  bool syncingPlayerEquipment_ = false;
+  int nextContainerId_ = 1;
+  int invStateId_ = 0;
+  ItemStack carriedItem_;
+  phmap::flat_hash_map<int, int> bundleSelectedItems_;
+  std::array<ItemStack, 4> craftingGrid_{};
+  ItemStack craftingOutput_;
+  std::vector<ItemStack> unreturnedOverflowItems_;
+  int invQuickCraftMode_ = -1;
+  int invQuickCraftEvent_ = 0;
+  std::vector<int> invQuickCraftSlots_;
+  World *world_;
+  bool detachingFromWorld_ = false;
+  std::shared_ptr<ServerPlayer> playerEntity_;
+  Phase phase_ = Phase::Handshake;
+  int gameMode_ = 1;
+  Vec3 position_;
+  std::array<ItemStack, 41> inventory_{};
+  int selectedSlot_ = 0;
+  PlayerContainer playerContainer_;
+  SessionProgression *progression_ = nullptr;
+private:
+  Session *client_;
+};
+
 // 单条连接的确定性协议状态机，与底层 Socket I/O 完全解耦，便于独立单测与无锁主循环推进。
 // 所有成员调用以及 World::tick 均在服务端主线程上串行执行。
-class Session {
+class Session : private MenuController {
+  friend class MenuController;
 public:
   Session(World &, const ProtocolData &, ServerOptions);
   ~Session();
@@ -482,9 +693,6 @@ private:
   void acknowledge(int sequence);
   void sendBlockUpdate(Pos);
   void setSlot(int slot, ItemStack stack);
-  void syncHeldEquipment();
-  ItemStack returnItemToInventory(ItemStack stack);
-  void sendPlayerInventoryContent();
   ServerPlayerGameMode actions();
   void encodeItemComponents(
       const ItemStack &, std::vector<std::pair<int, Writer>> &encoded) const;
@@ -522,20 +730,6 @@ private:
   void playerInteract(Reader &);
   void playerAction(Reader &);
   void creativeSlot(Reader &);
-  void openContainerScreen(Pos, const BlockState &);
-  void openEnderChestScreen(Pos pos);
-  void openLecternScreen(Pos pos);
-  void closeOpenContainer(bool sendPacket);
-  void closeEnderOrLecternContainer(bool sendPacket);
-  void closeAnyOpenContainer(bool sendPacket);
-  void syncOpenContainer();
-  void syncEnderOrLecternContainer();
-  void syncAnyOpenContainer();
-  void sendContainerContent();
-  void sendEnderOrLecternContent();
-  void sendLecternMenuData(bool force = false);
-  void handleLecternButtonClick(int buttonId);
-  void handleEnderOrLecternContainerClick(Reader &in);
   void handleEnderOrLecternContainerClose(Reader &in);
   void handleSignUpdatePacket(Reader &in);
   void tryOpenSignEditorAfterUse(Pos pos, const BlockState &state);
@@ -547,7 +741,6 @@ private:
   void syncPlayerMobEffects();
   void syncSelfEntityData();
   void sendOverlayTranslation(std::string_view key);
-  void dropFromHand(const ItemStack &stack);
   void tryPickItem(const ItemStack &wanted);
   void cancelActiveUse();
   void setLivingUseFlags(bool active, bool offHand);
@@ -556,9 +749,6 @@ private:
   void switchOrRespawnDimension(World &targetWorld, const DimensionStem &stem,
                                 Vec3 spawnPos, float yaw, float pitch,
                                 Vec3 deltaMovement, std::uint8_t dataToKeep);
-  void sendEnchantmentMenuData();
-  void sendBrewingStandMenuData(bool force = false);
-  void sendBeaconMenuData(bool force = false);
   void handleSetBeaconPacket(Reader &in);
   void handleSetCommandBlockPacket(Reader &in);
   void handleSetStructureBlockPacket(Reader &in);
@@ -569,33 +759,6 @@ private:
   void handleTeleportToEntityPacket(Reader &in);
   void handleSetCommandMinecartPacket(Reader &in);
   bool noBlocksAroundPlayer() const;
-  void sendFurnaceMenuData(bool force = false);
-  void sendAnvilMenuData();
-  void sendStonecutterMenuData();
-  void sendSmithingMenuData();
-  void sendLoomMenuData();
-  void sendCrafterMenuData(bool force = false);
-  void updateEnchantmentMenuSlots();
-  void updateCraftingOutput();
-  void updateAnvilResult();
-  void updateGrindstoneResult();
-  void updateStonecutterSlots(bool inputChanged);
-  void updateSmithingResult();
-  void updateLoomSlots();
-  void setupLoomResultSlot(std::string_view patternId);
-  void updateCartographyResult();
-  void updateOpenStationAfterMutation(bool slot0ItemChanged);
-  bool canTakeStationResult(int slotNum) const;
-  void takeStationResult(MenuClickContext &ctx);
-  void handleStationResultPickup(MenuClickContext &ctx, int buttonNum);
-  void handleStationResultSwap(MenuClickContext &ctx, int invIdx);
-  void handleStationResultThrow(MenuClickContext &ctx);
-  void handleStationResultQuickMove(MenuClickContext &ctx);
-  AbstractVillager *findOpenMerchant() const;
-  void openMerchantScreen(AbstractVillager &merchant);
-  void sendMerchantOffers(AbstractVillager &merchant);
-  void updateMerchantSellItem();
-  void selectTrade(int tradeIndex);
   void sendUpdateRecipes();
   void renameItem(Reader &);
   void containerClick(Reader &);
@@ -603,74 +766,23 @@ private:
   void containerSlotStateChanged(Reader &);
   void containerClose(Reader &);
   void handlePlaceRecipe(Reader &);
-  int activeMenuSlotCount() const noexcept;
-  ItemStack activeMenuSlotItem(int slotId) const;
-  ItemStack getMenuSlot(const MenuClickContext &ctx, int menuSlot) const;
-  void setMenuSlot(MenuClickContext &ctx, int menuSlot, const ItemStack &val);
-  bool canPlaceInMenuSlot(const MenuClickContext &ctx, int menuSlot,
-                          const ItemStack &st) const;
-  bool canTakeFromMenuSlot(const MenuClickContext &ctx, int menuSlot) const;
-  int menuSlotMaxStack(const MenuClickContext &ctx, int menuSlot,
-                       const ItemStack &st) const;
-  void insertMenuRange(MenuClickContext &ctx, ItemStack &moving, int startSlot,
-                       int endExclusive, bool reverse = false);
-  int spaceForMenuStackInRange(const MenuClickContext &ctx, const ItemStack &st,
-                               int startSlot, int endExclusive) const;
-  void closePlayerInventoryMenu();
-  std::optional<ItemStack> performOneCraft(MenuClickContext &ctx);
-  void handleCraftingPickupOutput(MenuClickContext &ctx, int buttonNum);
-  void handleCraftingSwapOutput(MenuClickContext &ctx, int invIdx);
-  void handleCraftingThrowOutput(MenuClickContext &ctx);
-  void handlePlayerInvQuickMove(MenuClickContext &ctx, int slotNum,
-                                ItemStack &moving);
-  void handleCraftingMenuQuickMove(MenuClickContext &ctx, int slotNum,
-                                   ItemStack &moving);
-  void handleStationQuickMove(MenuClickContext &ctx, int slotNum,
-                              ItemStack &moving);
-  void awardFurnaceXpOnOutputTake(int furnaceSlot2Before,
-                                  const MenuClickContext &ctx);
-  std::optional<ItemStack> performOneMerchantTrade();
-  void handleMerchantPickupOutput(int buttonNum);
-  void handleMerchantQuickMove(MenuClickContext &ctx, int slotNum,
-                               ItemStack &moving);
-  void handleMerchantSwapOutput(int invIdx);
-  void handleMerchantThrowOutput();
-  void handleMenuPickupClick(MenuClickContext &ctx, int slotNum, int buttonNum);
-  void handleMenuQuickMoveClick(MenuClickContext &ctx, int slotNum);
-  void handleMenuSwapClick(MenuClickContext &ctx, int slotNum, int buttonNum);
-  void handleMenuCloneClick(MenuClickContext &ctx, int slotNum);
-  void handleMenuThrowClick(MenuClickContext &ctx, int slotNum, int buttonNum);
-  void handleMenuQuickCraftClick(MenuClickContext &ctx, int slotNum,
-                                 int buttonNum);
-  void handleMenuPickupAllClick(MenuClickContext &ctx, int slotNum,
-                                int buttonNum);
   void registerAdminBroadcast();
   void unregisterAdminBroadcast();
-  void closeCurrentContainer(bool notifyClient);
-  Entity *findOpenVehicle() const;
-  bool openVehicleInventory(std::shared_ptr<Entity> vehicle);
-  void sendVehicleInventoryContent();
-  void syncVehicleInventoryContainer();
-  void closeVehicleInventoryContainer(bool notifyClient);
-  void handleVehicleInventoryContainerClick(Reader &in);
   void handleVehicleInventoryContainerClose(Reader &in);
   void assertWorldThread(const char *context) const noexcept;
   void detachPlayerEntity();
   void runCommand(std::string_view line);
   void sendSuggestions(int requestId, std::string_view line);
-  World *world_;
   World *homeWorld_;
   const ProtocolData &data_;
   ServerOptions options_;
   std::thread::id worldThreadId_;
   bool worldDetached_ = false;
-  bool detachingFromWorld_ = false;
   bool backpressureClosed_ = false;
   bool transferringDimension_ = false;
   bool peerRegistered_ = false;
   bool joinedPeerNotified_ = false;
   bool leaveHookNotified_ = false;
-  std::shared_ptr<ServerPlayer> playerEntity_;
   struct UuidHash {
     std::size_t operator()(const Uuid &u) const noexcept {
       std::size_t h = 14695981039346656037ull;
@@ -690,7 +802,6 @@ private:
   const WorldClocks *worldClocks_ = nullptr;
   bool advanceTime_ = true;
   enum class LoginState { Hello, Key, Verifying, Finished };
-  Phase phase_ = Phase::Handshake;
   LoginState loginState_ = LoginState::Hello;
   std::optional<crypto::AsyncAuthRequest> asyncAuth_;
   bool awaitingKnownPacks_ = false, finishSent_ = false,
@@ -718,7 +829,6 @@ private:
   std::vector<crypto::AuthProfileProperty> loginProperties_;
   std::optional<crypto::Aes128Cfb8> rxCipher_, txCipher_;
   bool sneaking_ = false;
-  int gameMode_ = 1;
   int effectiveViewDistance_ = 3;
   std::string clientLanguage_ = "en_us";
   int clientViewDistance_ = 3;
@@ -737,11 +847,8 @@ private:
   std::size_t outputBytes_ = 0;
   std::string username_, error_;
   Uuid uuid_{};
-  Vec3 position_;
   Vec3 respawnMotion_{};
   float yaw_ = 0, pitch_ = 0;
-  std::array<ItemStack, 41> inventory_{};
-  int selectedSlot_ = 0;
   struct ActiveItemUse {
     int handSlot = -1;
     std::int64_t startTick = 0;
@@ -761,83 +868,7 @@ private:
   bool wasSleeping_ = false;
   std::function<std::optional<RespawnDimensionTarget>(std::string_view)>
       respawnDimensionResolver_;
-  struct OpenContainer {
-    int containerId = 0;
-    int menuTypeId = 0;
-    Pos pos{};
-    BlockEntityType type = BlockEntityType::Chest;
-    int slotCount = 0;
-    int stateId = 1;
-    std::uint64_t lastSeenModCount = 0;
-    int quickCraftMode = -1;
-    int quickCraftEvent = 0;
-    std::vector<int> quickCraftSlots;
-    StationMenuKind stationKind = StationMenuKind::None;
-    bool isEnchantmentMenu = false;
-    std::array<ItemStack, 2> transientSlots{};
-    std::array<ItemStack, 4> stationSlots{};
-    std::optional<std::string> anvilItemName;
-    int anvilCost = 0;
-    int anvilRepairItemCountCost = 0;
-    bool anvilOnlyRenaming = false;
-    int stonecutterSelectedRecipe = -1;
-    ItemStack stonecutterLastInput;
-    std::vector<const StonecutterRecipe *> stonecutterVisibleRecipes;
-    std::int64_t stonecutterLastSoundTime = -1;
-    int smithingRecipeError = 0;
-    int loomSelectedPatternIndex = -1;
-    std::vector<std::string> loomSelectablePatterns;
-    std::int64_t loomLastSoundTime = -1;
-    std::int64_t cartographyLastSoundTime = -1;
-    std::array<int, 9> lastCrafterSlotStates{
-        {-1, -1, -1, -1, -1, -1, -1, -1, -1}};
-    int lastCrafterTriggered = -1;
-    std::array<int, 3> enchantCosts{0, 0, 0};
-    std::array<int, 3> enchantClues{-1, -1, -1};
-    std::array<int, 3> enchantLevelClues{-1, -1, -1};
-    int enchantmentSeed = 0;
-    int lastBrewTime = -1;
-    int lastFuel = -1;
-    bool isMerchantMenu = false;
-    int merchantEntityId = 0;
-    std::array<ItemStack, 3> merchantSlots{};
-    int merchantSelectionHint = -1;
-    std::optional<std::size_t> activeMerchantOfferIdx;
-    std::size_t lastMerchantOffersCount = 0;
-    int lastMerchantXp = 0;
-    int lastMerchantLevel = 0;
-    bool isCraftingMenu = false;
-    bool isBeaconMenu = false;
-    bool isEnderChestMenu = false;
-    bool isLecternMenu = false;
-    bool isVehicleInventoryMenu = false;
-    bool isMountMenu = false;
-    int vehicleEntityId = 0;
-    std::vector<ItemStack> vehicleContents;
-    int mountInventoryColumns = 0;
-    int lastLecternPage = -1;
-    std::array<int, 3> lastBeaconData{{-1, -1, -1}};
-    std::array<ItemStack, 10> craftingSlots{};
-    int lastFurnaceLitTime = -1;
-    int lastFurnaceLitTotal = -1;
-    int lastFurnaceCookTime = -1;
-    int lastFurnaceCookTotal = -1;
-  };
-  std::optional<OpenContainer> openContainer_;
-  std::array<ItemStack, 27> enderChestFallback_{};
-  bool syncingPlayerEquipment_ = false;
-  int nextContainerId_ = 1;
-  int invStateId_ = 0;
-  ItemStack carriedItem_;
-  phmap::flat_hash_map<int, int> bundleSelectedItems_;
-  std::array<ItemStack, 4> craftingGrid_{};
-  ItemStack craftingOutput_;
-  std::vector<ItemStack> unreturnedOverflowItems_;
-  int invQuickCraftMode_ = -1;
-  int invQuickCraftEvent_ = 0;
-  std::vector<int> invQuickCraftSlots_;
   BlockBreakingState breaking_;
-  PlayerContainer playerContainer_;
   phmap::flat_hash_map<int, TrackedEntity> trackedEntities_;
   std::vector<Entity *> entityScanScratch_;
   std::vector<int> removedEntityIdsScratch_;
@@ -877,6 +908,5 @@ private:
   std::chrono::steady_clock::time_point keepAliveSentWall_{};
   std::uint64_t syncGeneration_ = 0;
   std::optional<std::int64_t> keepAlive_;
-  SessionProgression *progression_ = nullptr;
 };
 } // namespace tuff::net

@@ -30,6 +30,7 @@ class ServerPlayer;
 class ServerWorldSet;
 struct TriggerStore;
 class World;
+class LocalPlayerMenu;
 class WorldChunkManager;
 class WorldClocks;
 struct WorldGameRules;
@@ -176,6 +177,7 @@ struct Context {
       waypointChanged;
   // Server policy for non-operator local players created by commands.
   std::function<bool(const World &, Pos)> spawnProtected;
+  std::unique_ptr<LocalPlayerMenu> (*createLocalMenu)(World &, ServerPlayer &) = nullptr;
 };
 
 // 指令执行源（对应 CommandSourceStack 的权限、位置/朝向/锚点与输出收集）。

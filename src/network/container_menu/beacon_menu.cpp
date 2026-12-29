@@ -38,7 +38,7 @@ bool BeaconMenu::updateEffects(std::optional<MobEffectId> primary,
   return true;
 }
 
-void Session::sendBeaconMenuData(bool force) {
+void MenuController::sendBeaconMenuData(bool force) {
   if (!openContainer_ || !openContainer_->isBeaconMenu ||
       phase_ != Phase::Play || !world_)
     return;
@@ -74,6 +74,10 @@ void Session::handleSetBeaconPacket(Reader &in) {
     secondaryId = in.varInt();
   if (!in.empty())
     throw ProtocolError("invalid set_beacon");
+  configureBeacon(primaryId, secondaryId);
+}
+
+void MenuController::configureBeacon(std::optional<int> primaryId, std::optional<int> secondaryId) {
 
   if (!openContainer_ || !openContainer_->isBeaconMenu || !world_ ||
       phase_ != Phase::Play)

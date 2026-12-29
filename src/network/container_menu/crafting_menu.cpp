@@ -67,7 +67,7 @@ bool isCraftingRecipeAllowed(const CraftingRecipeMatch &match,
 
 } // namespace
 
-void Session::updateCraftingOutput() {
+void MenuController::updateCraftingOutput() {
   if (openContainer_ && openContainer_->isCraftingMenu) {
     std::span<const ItemStack> grid(openContainer_->craftingSlots.data() + 1, 9);
     auto match = defaultRecipeRegistry().matchCrafting(3, 3, grid, world_);
@@ -83,7 +83,7 @@ void Session::updateCraftingOutput() {
   craftingOutput_ = match ? std::move(match->result) : ItemStack{};
 }
 
-void Session::sendPlayerInventoryContent() {
+void MenuController::sendPlayerInventoryContent() {
   syncHeldEquipment();
   if (phase_ != Phase::Play)
     return;
@@ -106,7 +106,7 @@ void Session::sendPlayerInventoryContent() {
   send("container_set_content", std::move(out));
 }
 
-void Session::closePlayerInventoryMenu() {
+void MenuController::closePlayerInventoryMenu() {
   if (!carriedItem_.empty()) {
     returnItemToInventory(std::move(carriedItem_));
     carriedItem_ = {};
@@ -187,7 +187,7 @@ void Session::handlePlaceRecipe(Reader &in) {
   }
 }
 
-std::optional<ItemStack> Session::performOneCraft(MenuClickContext &ctx) {
+std::optional<ItemStack> MenuController::performOneCraft(MenuClickContext &ctx) {
   if (!ctx.isPlayerInv && !ctx.isCraftingMenu)
     return std::nullopt;
   std::span<ItemStack> grid =
@@ -212,7 +212,7 @@ std::optional<ItemStack> Session::performOneCraft(MenuClickContext &ctx) {
   return std::move(match->result);
 }
 
-void Session::handleCraftingPickupOutput(MenuClickContext &ctx, int buttonNum) {
+void MenuController::handleCraftingPickupOutput(MenuClickContext &ctx, int buttonNum) {
   const ItemStack preview = getMenuSlot(ctx, 0);
   const bool canHold =
       carriedItem_.empty() ||
@@ -229,14 +229,14 @@ void Session::handleCraftingPickupOutput(MenuClickContext &ctx, int buttonNum) {
   }
 }
 
-void Session::handleCraftingSwapOutput(MenuClickContext &ctx, int invIdx) {
+void MenuController::handleCraftingSwapOutput(MenuClickContext &ctx, int invIdx) {
   if (!inventory_[invIdx].empty())
     return;
   if (auto crafted = performOneCraft(ctx))
     inventory_[invIdx] = std::move(*crafted);
 }
 
-void Session::handleCraftingThrowOutput(MenuClickContext &ctx) {
+void MenuController::handleCraftingThrowOutput(MenuClickContext &ctx) {
   if (!world_->isChunkLoaded(chunkCoord(position_.x),
                              chunkCoord(position_.z))) {
     return;
@@ -263,7 +263,7 @@ void Session::handleCraftingThrowOutput(MenuClickContext &ctx) {
   }
 }
 
-void Session::handlePlayerInvQuickMove(MenuClickContext &ctx, int slotNum,
+void MenuController::handlePlayerInvQuickMove(MenuClickContext &ctx, int slotNum,
                                        ItemStack &moving) {
   if (slotNum == 0) {
     std::optional<ItemStack> expected;
@@ -326,7 +326,7 @@ void Session::handlePlayerInvQuickMove(MenuClickContext &ctx, int slotNum,
   setMenuSlot(ctx, slotNum, moving);
 }
 
-void Session::handleCraftingMenuQuickMove(MenuClickContext &ctx, int slotNum,
+void MenuController::handleCraftingMenuQuickMove(MenuClickContext &ctx, int slotNum,
                                           ItemStack &moving) {
   if (slotNum == 0) {
     std::optional<ItemStack> expected;

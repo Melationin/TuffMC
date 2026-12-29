@@ -46,6 +46,7 @@
 #include "tuff/server/console_input.hpp"
 #ifdef TUFF_CARPET
 #include "mods/carpet/rules.hpp"
+#include "mods/carpet/player_persistence.hpp"
 #endif
 #include "tuff/server/eula.hpp"
 #include "tuff/server/logging.hpp"
@@ -3753,6 +3754,7 @@ int runServer(int argc, char **argv) {
     commandContext.world = &world;
     commandContext.worlds = worldSet ? &*worldSet : nullptr;
     commandContext.worldSeed = worldSet ? worldSet->metadata().seed : 0;
+    commandContext.createLocalMenu = &tuff::net::createLocalMenu;
     commandContext.spawnProtected = [&playerListStore, spawnProtection](const World &w, Pos p) {
       return !playerListStore.ops().empty() &&
              withinSpawnProtection(w, w.dimensionId(), p, spawnProtection);
@@ -3767,6 +3769,9 @@ int runServer(int argc, char **argv) {
       return nullptr;
     };
 #ifdef TUFF_CARPET
+    // The binding is destroyed before World teardown. Flush explicitly below
+    // while menus, chunk managers and world observers are still available.
+    carpet::FakePlayerPersistence fakeInventories(ticketedWorldPath, readOnlyMode);
     carpet::loadSettings(worldSet ? worldSet->worldDir() : std::filesystem::path{},
                          commandContext, readOnlyMode);
 #endif
@@ -4693,6 +4698,10 @@ int runServer(int argc, char **argv) {
         if (c && isConnectionActive(*c))
           saveConnectionPlayerData(*c);
       }
+      bool playersSaved = true;
+#ifdef TUFF_CARPET
+      playersSaved = fakeInventories.saveAll(commandContext);
+#endif
       if (worldSet && !readOnlyMode) {
         (void)worldSet->saveAllChunks(flush, force);
         if (gameRulesDirty && !ticketedWorldPath.empty()) {
@@ -4700,6 +4709,7 @@ int runServer(int argc, char **argv) {
           gameRulesDirty = false;
         }
       }
+      return playersSaved;
     };
     const auto enforceWhitelistOnline = [&]() {
       // Aligns with 26.1 MinecraftServer.kickUnlistedPlayers (MinecraftServer.java:1701-1712):
@@ -5314,14 +5324,20 @@ int runServer(int argc, char **argv) {
               .executes([&](const Context &, Source &src,
                             const CommandContext &) -> int {
                 src.success("commands.save.saving");
-                saveAllWorldAndPlayerData(false, true);
+                if (!saveAllWorldAndPlayerData(false, true)) {
+                  src.failure("Could not save Carpet fake player inventories");
+                  return 0;
+                }
                 src.success("commands.save.success", {}, true);
                 return 1;
               })
               .then(literal("flush").executes(
                   [&](const Context &, Source &src, const CommandContext &) {
                     src.success("commands.save.saving");
-                    saveAllWorldAndPlayerData(true, true);
+                    if (!saveAllWorldAndPlayerData(true, true)) {
+                      src.failure("Could not save Carpet fake player inventories");
+                      return 0;
+                    }
                     src.success("commands.save.success", {}, true);
                     return 1;
                   })));
@@ -6230,6 +6246,10 @@ int runServer(int argc, char **argv) {
           detachConnection(*c);
     }
     retryPendingDisconnectSaves();
+    bool shutdownPlayersSaved = true;
+#ifdef TUFF_CARPET
+    shutdownPlayersSaved = fakeInventories.saveAll(commandContext);
+#endif
     if (worldSet && !readOnlyMode) {
       if (!prewarmTickets.empty() && primaryTicketedLevel &&
           primaryTicketedLevel->chunkManager) {
@@ -6380,7 +6400,7 @@ int runServer(int argc, char **argv) {
               << " backpressure_disconnects=" << writer.backpressureDisconnects() << '\n';
     // NetworkWriter holds only ConnectionTransport handles until its final join;
     // all Sessions were already detached and cleared on the main/world thread.
-    return 0;
+    return shutdownPlayersSaved ? 0 : 1;
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

@@ -76,9 +76,8 @@ std::string stripMinecraftFormatting(std::string_view input) {
   return out;
 }
 
-ItemStack &enderSlotRef(Session *self, ServerPlayer *player,
+ItemStack &enderSlotRef(ServerPlayer *player,
                         std::array<ItemStack, 27> &fallback, int idx) {
-  (void)self;
   if (player)
     return player->enderChest[static_cast<std::size_t>(idx)];
   return fallback[static_cast<std::size_t>(idx)];
@@ -94,7 +93,7 @@ const ItemStack &enderSlotConstRef(const ServerPlayer *player,
 
 } // namespace
 
-void Session::openEnderChestScreen(Pos pos) {
+void MenuController::openEnderChestScreen(Pos pos) {
   if (phase_ != Phase::Play || !world_ || !world_->isLoaded(pos))
     return;
   const BlockState state = world_->getBlock(pos);
@@ -132,7 +131,7 @@ void Session::openEnderChestScreen(Pos pos) {
   sendEnderOrLecternContent();
 }
 
-void Session::openLecternScreen(Pos pos) {
+void MenuController::openLecternScreen(Pos pos) {
   if (phase_ != Phase::Play || !world_ || !world_->isLoaded(pos))
     return;
   const BlockState state = world_->getBlock(pos);
@@ -168,7 +167,7 @@ void Session::openLecternScreen(Pos pos) {
   sendLecternMenuData(true);
 }
 
-void Session::closeAnyOpenContainer(bool sendPacket) {
+void MenuController::closeAnyOpenContainer(bool sendPacket) {
   if (!openContainer_)
     return;
   if (openContainer_->isEnderChestMenu || openContainer_->isLecternMenu) {
@@ -178,7 +177,7 @@ void Session::closeAnyOpenContainer(bool sendPacket) {
   }
 }
 
-void Session::syncAnyOpenContainer() {
+void MenuController::syncAnyOpenContainer() {
   if (!openContainer_)
     return;
   if (openContainer_->isEnderChestMenu || openContainer_->isLecternMenu) {
@@ -188,7 +187,7 @@ void Session::syncAnyOpenContainer() {
   }
 }
 
-void Session::closeEnderOrLecternContainer(bool sendPacket) {
+void MenuController::closeEnderOrLecternContainer(bool sendPacket) {
   if (!openContainer_ ||
       (!openContainer_->isEnderChestMenu && !openContainer_->isLecternMenu)) {
     return;
@@ -208,7 +207,7 @@ void Session::closeEnderOrLecternContainer(bool sendPacket) {
   bundleSelectedItems_.clear();
 
   if (!carriedItem_.empty()) {
-    if (!playerEntity_ || (!playerEntity_->isAlive() && !world_->rules.keepInventory)) {
+    if (!playerEntity_ || (playerEntity_->isDeadOrDying() && !world_->rules.keepInventory)) {
       if (!EnchantmentHelper::shouldVanishOnDeath(carriedItem_) && world_ &&
           world_->isChunkLoaded(chunkCoord(position_.x), chunkCoord(position_.z))) {
         if (playerEntity_)
@@ -218,8 +217,7 @@ void Session::closeEnderOrLecternContainer(bool sendPacket) {
       }
       carriedItem_ = {};
     } else {
-      returnItemToInventory(std::move(carriedItem_));
-      carriedItem_ = {};
+      carriedItem_ = returnItemToInventory(std::move(carriedItem_));
       if (playerEntity_)
         playerEntity_->syncInventoryFromSession(inventory_, selectedSlot_);
     }
@@ -233,7 +231,7 @@ void Session::closeEnderOrLecternContainer(bool sendPacket) {
   }
 }
 
-void Session::sendEnderOrLecternContent() {
+void MenuController::sendEnderOrLecternContent() {
   if (!openContainer_ || phase_ != Phase::Play || !world_)
     return;
   if (openContainer_->isEnderChestMenu) {
@@ -268,7 +266,7 @@ void Session::sendEnderOrLecternContent() {
   }
 }
 
-void Session::sendLecternMenuData(bool force) {
+void MenuController::sendLecternMenuData(bool force) {
   if (!openContainer_ || !openContainer_->isLecternMenu ||
       phase_ != Phase::Play || !world_) {
     return;
@@ -286,7 +284,7 @@ void Session::sendLecternMenuData(bool force) {
   }
 }
 
-void Session::syncEnderOrLecternContainer() {
+void MenuController::syncEnderOrLecternContainer() {
   if (!openContainer_ || phase_ != Phase::Play || !world_)
     return;
   if (!world_->isLoaded(openContainer_->pos) || !hasChunk(openContainer_->pos) ||
@@ -314,7 +312,7 @@ void Session::syncEnderOrLecternContainer() {
   }
 }
 
-void Session::handleLecternButtonClick(int buttonId) {
+void MenuController::handleLecternButtonClick(int buttonId) {
   if (!openContainer_ || !openContainer_->isLecternMenu ||
       phase_ != Phase::Play || !world_) {
     return;
@@ -377,24 +375,8 @@ void Session::handleEnderOrLecternContainerClose(Reader &in) {
     closeEnderOrLecternContainer(false);
 }
 
-void Session::handleEnderOrLecternContainerClick(Reader &in) {
-  const int cid = in.varInt();
-  const int clientStateId = in.varInt();
-  const int slotNum = in.i16();
-  const int buttonNum = static_cast<int>(static_cast<std::int8_t>(in.u8()));
-  const int input = in.varInt();
-  const int changedCount = in.varInt();
-  if (changedCount < 0 || changedCount > 128)
-    throw ProtocolError("invalid container_click slot count");
-  std::vector<std::pair<int, HashedStack>> changedSlots;
-  changedSlots.reserve(static_cast<std::size_t>(changedCount));
-  for (int i = 0; i < changedCount; ++i) {
-    const int changedSlot = in.i16();
-    changedSlots.emplace_back(changedSlot, readHashedStack(in));
-  }
-  const HashedStack clientCarried = readHashedStack(in);
-  if (!in.empty())
-    throw ProtocolError("trailing container_click data");
+void MenuController::clickEnderOrLectern(const MenuClick &click) {
+  const auto &[cid, clientStateId, slotNum, buttonNum, input, changedSlots, clientCarried] = click;
 
   if (!openContainer_ || cid != openContainer_->containerId ||
       (!openContainer_->isEnderChestMenu && !openContainer_->isLecternMenu)) {
@@ -416,16 +398,18 @@ void Session::handleEnderOrLecternContainerClick(Reader &in) {
     }
     const bool hasClientHashes =
         !changedSlots.empty() || clientCarried.present;
+    if (!client())
+      return;
     bool hashMismatch = (clientStateId != openContainer_->stateId);
     for (const auto &[changedSlotIdx, hashed] : changedSlots) {
       if (changedSlotIdx != 0 ||
-          !hashedStackMatches(data_.registry, hashed, lectern->book)) {
+          !hashedStackMatches(client()->data_.registry, hashed, lectern->book)) {
         hashMismatch = true;
         break;
       }
     }
     if (!hashMismatch &&
-        !hashedStackMatches(data_.registry, clientCarried, carriedItem_)) {
+        !hashedStackMatches(client()->data_.registry, clientCarried, carriedItem_)) {
       hashMismatch = true;
     }
     if (!hasClientHashes || hashMismatch) {
@@ -460,7 +444,7 @@ void Session::handleEnderOrLecternContainerClick(Reader &in) {
   };
   auto setSlotVal = [&](int menuSlot, const ItemStack &val) {
     if (menuSlot >= 0 && menuSlot < kExternalCount) {
-      enderSlotRef(this, playerEntity_.get(), enderChestFallback_, menuSlot) = val;
+      enderSlotRef(playerEntity_.get(), enderChestFallback_, menuSlot) = val;
     } else if (menuSlot >= kExternalCount && menuSlot < kExternalCount + 27) {
       inventory_[static_cast<std::size_t>(9 + (menuSlot - kExternalCount))] = val;
     } else if (menuSlot >= kExternalCount + 27 && menuSlot < kTotalSlots) {
@@ -769,17 +753,19 @@ void Session::handleEnderOrLecternContainerClick(Reader &in) {
 
   syncHeldEquipment();
 
+  if (!client())
+    return;
   const bool hasClientHashes = !changedSlots.empty() || clientCarried.present;
   bool hashMismatch = (clientStateId != openContainer_->stateId);
   for (const auto &[changedSlotIdx, hashed] : changedSlots) {
     if (changedSlotIdx < 0 || changedSlotIdx >= kTotalSlots ||
-        !hashedStackMatches(data_.registry, hashed, getSlot(changedSlotIdx))) {
+        !hashedStackMatches(client()->data_.registry, hashed, getSlot(changedSlotIdx))) {
       hashMismatch = true;
       break;
     }
   }
   if (!hashMismatch &&
-      !hashedStackMatches(data_.registry, clientCarried, carriedItem_)) {
+      !hashedStackMatches(client()->data_.registry, clientCarried, carriedItem_)) {
     hashMismatch = true;
   }
   if (!hasClientHashes || hashMismatch) {
