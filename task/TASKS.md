@@ -1891,3 +1891,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - WSL2 在 Carpet 构建中运行 ninja -j6 和 ctest -j4 --output-on-failure，最终 210/210 通过，40.44 秒。menu_tests.cpp 与 persistence_tests.cpp 覆盖合成及特殊工作站、交易结算、拖拽、末影箱、矿车、关窗、存档恢复、死亡保留、溢出与损坏文件保护。无 Mod 配置仅编译相关 12 个单元。
 - test_menu_restart.py 使用临时世界和实际控制台，启动和重启均核对服务端 SHA-256 `8f3229652b25527939b3f7d78a1bb1c21a51a14cc12f783e11b5a02e9a65f60a`。工作台未关闭时保存，重启后 2 原木、4 木板、5 绿宝石，无预览复制。新手零经验村民离开工作站时可能失业，最终测试使用有 1 经验且 AI 开启的村民。支付 2 绿宝石换 3 苹果，次数 1/1，关窗、移除与同名生成后剩 3 绿宝石、3 苹果，原木和木板不变。
 - 未跑原生 Windows、Java 26.1 或 Fabric Carpet 实服差分。未穷举所有配方、载具或特殊物品。无图形客户端接管、配方书自动填充和重启自动登录，未推送。
+
+## Alpha 4 默认关闭掉落物合并索引
+
+- 基于 727e263，代码提交 `b4a4e5b`。CMakeLists.txt 将 TUFF_OPT_ITEM_MERGE_INDEX 的默认值改为 OFF，docs/optimization-controls.md 说明显式开启和旧缓存处理。保留普通合并与容量检查。没有更改 Java 26.1 ItemEntity.mergeWithNeighbours 或 tryToMerge 的对应规则。
+- Windows x64 Clang 19.1.7、LLD 和 WSL2 Ubuntu 24.04 GCC 13.3、mold 分别清除选项缓存后重新配置，CMake 均为 OFF，生成宏为 0。Release 静态 jemalloc、无 Mod。两端完整 CTest 各 200/200，entity 测试包含关闭索引时的候选遍历断言。打包的 CLI、服务端、推挤程序均与构建文件匹配。两端从压缩包验证 9 帧示例、512 实体、空 Mod 清单、26.1 资源提取、存档预检和专用服保存关停。
+- 两端解压后的服务端均用协议 775 客户端复测 380929b 的装置，旁侧放置成功，实际越界时拒绝，灵魂沙下 8+8、蜂箱下 16+0。原版对照沿用 727e263 的记录。未测长期多人或发布包性能差异。日志在 Windows %TEMP%/tuff-a4-727e263 和 WSL ~/tmp/tuff-a4-727e263 的 package.log、cart.log、hopper.log、bee.log、win-ctest.log 或 ctest.log。测试用副本，未替换原运行服。

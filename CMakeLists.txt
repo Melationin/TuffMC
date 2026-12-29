@@ -20,7 +20,7 @@ if(TUFF_KERNELS_ONLY)
   set(TUFF_SIMULATION_ONLY ON)
 endif()
 # Simulation optimization controls. See docs/optimization-controls.md.
-option(TUFF_OPT_ITEM_MERGE_INDEX "Index item merge candidates in dense world sections" ON)
+option(TUFF_OPT_ITEM_MERGE_INDEX "Index item merge candidates in dense world sections" OFF)
 option(TUFF_USE_PCH "Use precompiled headers to accelerate compilation" ON)
 option(TUFF_FAST_TEST_COMPILE "Compile test driver TUs with -O0 (MSVC /Od) in non-Debug builds while keeping libraries optimized" ON)
 option(TUFF_UNITY_BUILD "Enable CMake Unity Build for core libraries to speed up cold/CI builds" OFF)
