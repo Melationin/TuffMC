@@ -1863,3 +1863,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - tests/batch6_session_sync_test.cpp、tests/entity_core_tests.cpp、tests/standalone_collision_test.cpp 覆盖按钮回缩、放置、越界、双漏斗与蜂箱对照、正负轴和轻量宿主。WSL2 GCC Release、jemalloc、苹果和钻石保护两个 Mod 构建，7 处 Mixin 校验通过，完整 CTest 202/202。修复前放置回归可重现失败。
 - 独立协议 775 客户端对照原版和修复版，矿车旁放置通过，真实越界约 0.001 格时拒绝。预置灵魂沙与蜂箱分别停在 X=6.510000009536743 和 6.509999990463257。16 件石头分别分为 8+8、16+0。旧 TUFF 两组均 16+0。固定矿车位置交叉验证了两端的蜂箱和灵魂沙。日志在 WSL ~/tmp/tuff-mx-pilot-60b2ada/cart-fix-{cart,hopper,bee}.log、hopper-{item,bee}-java.log、hopper-{soul_sand,beehive}-trace2.log、cart-ctest.log。
 - sweep_bench.cpp 直接调用 World::collectCollisionBoxes，绑 CPU 4，18 对交替，每材质每轮 1568×900 次，旧/新单次耗时中位数（ns）石头 35.52/35.86、灵魂沙 60.00/59.94、漏斗 119.98/122.22，逐对比值中位数变化 +0.5%、−0.6%、+3.6%。各组候选总数相同。原始数据见同目录 cart-bench-final.tsv。未测整服 MSPT、Windows、全部动态或复合形状，未替换在用服务器或修改其存档。
+
+## Alpha 4 默认关闭掉落物合并索引
+
+- 基于 727e263，代码提交 `b4a4e5b`。CMakeLists.txt 将 TUFF_OPT_ITEM_MERGE_INDEX 的默认值改为 OFF，docs/optimization-controls.md 说明显式开启和旧缓存处理。保留普通合并与容量检查。没有更改 Java 26.1 ItemEntity.mergeWithNeighbours 或 tryToMerge 的对应规则。
+- Windows x64 Clang 19.1.7、LLD 和 WSL2 Ubuntu 24.04 GCC 13.3、mold 分别清除选项缓存后重新配置，CMake 均为 OFF，生成宏为 0。Release 静态 jemalloc、无 Mod。两端完整 CTest 各 200/200，entity 测试包含关闭索引时的候选遍历断言。打包的 CLI、服务端、推挤程序均与构建文件匹配。两端从压缩包验证 9 帧示例、512 实体、空 Mod 清单、26.1 资源提取、存档预检和专用服保存关停。
+- 两端解压后的服务端均用协议 775 客户端复测 380929b 的装置，旁侧放置成功，实际越界时拒绝，灵魂沙下 8+8、蜂箱下 16+0。原版对照沿用 727e263 的记录。未测长期多人或发布包性能差异。日志在 Windows %TEMP%/tuff-a4-727e263 和 WSL ~/tmp/tuff-a4-727e263 的 package.log、cart.log、hopper.log、bee.log、win-ctest.log 或 ctest.log。测试用副本，未替换原运行服。
