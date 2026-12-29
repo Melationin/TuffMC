@@ -65,7 +65,7 @@ def exercise(proc):
 
 def main():
     server = Path(sys.argv[1]).resolve()
-    assets = Path(__file__).resolve().parents[2] / "assets" / "protocol775"
+    assets = Path(__file__).resolve().parents[3] / "assets" / "protocol775"
     with tempfile.TemporaryDirectory() as scratch:
         with subprocess.Popen(
             [server, "--port", "0", "--bind", "127.0.0.1", "--ticks", "240",

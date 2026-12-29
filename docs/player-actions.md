@@ -24,7 +24,7 @@ Fabric Carpet v26.1 的 [EntityPlayerMPFake](https://github.com/gnembon/fabric-c
 在 Linux 通过以下脚本用临时世界检查工作台、持有光标物品时保存、重启、交易和同名恢复。使用已接受 EULA 的本地文件。脚本核对 `/proc` 中实际执行的服务端，不连接外部服务器。
 
 ```bash
-python3 -B mods/carpet/test_menu_restart.py --server build-carpet/tuff_server --assets assets --eula /path/to/eula.txt
+python3 -B mods/carpet/tests/test_menu_restart.py --server build-carpet/tuff_server --assets assets --eula /path/to/eula.txt
 ```
 
 ## 使用和限制
@@ -37,13 +37,13 @@ python3 -B mods/carpet/test_menu_restart.py --server build-carpet/tuff_server --
 
 ## 复测
 
-先按 [Carpet 编译说明](../mods/carpet/README.md) 构建仅包含 Carpet 的版本并执行全套 CTest。定向测试可用以下命令。
+先按 [Carpet 编译说明](../mods/carpet/README.md) 配置仅包含 Carpet 的版本。单独运行 Mod 的测试，包含假人操作、菜单、背包及服务端协议检查。
 
 ```bash
-ctest --test-dir build-carpet -R '^carpet_(player|server|wire)$' --output-on-failure
+cmake --build build-carpet --target carpet_check -j5
 ```
 
-[玩家回归](../mods/carpet/player_tests.cpp)覆盖采掘中断、单次掉落和耐久、冒险模式、出生点保护、带组件放置、碰撞、床、箱子替换、快速转移和漏斗矿车移除等路径。
+[玩家回归](../mods/carpet/tests/player_tests.cpp)覆盖采掘中断、单次掉落和耐久、冒险模式、出生点保护、带组件放置、碰撞、床、箱子替换、快速转移和漏斗矿车移除等路径。
 
 另建组合服以验证两个挖掘 Mod。按 [Mod 开发指南](mod-development.md)准备依赖及游戏资源，在仓库根目录运行。把最后一行的文件路径换成已接受 EULA 的测试配置。
 

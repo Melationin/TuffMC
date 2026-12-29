@@ -123,4 +123,4 @@ turn YAW PITCH
 
 [共享玩家操作](../../docs/player-actions.md)沿用 TUFF 的服务端菜单逻辑。假人通过命令操作菜单，没有可观看的客户端窗口。菜单命令为 TUFF 扩展。尚无配方书自动填充、真人替身、皮肤或完整跨维度传送。没有逐种验证所有物品、配方与载具。
 
-行为参考 [Carpet v26.1 PlayerCommand](https://github.com/gnembon/fabric-carpet/blob/v26.1/src/main/java/carpet/commands/PlayerCommand.java) 和 [EntityPlayerActionPack](https://github.com/gnembon/fabric-carpet/blob/v26.1/src/main/java/carpet/helpers/EntityPlayerActionPack.java)。[定向测试](player_tests.cpp) 直接安装命令并推进 TUFF 世界刻，未做 Fabric Carpet 实服差分。
+行为参考 [Carpet v26.1 PlayerCommand](https://github.com/gnembon/fabric-carpet/blob/v26.1/src/main/java/carpet/commands/PlayerCommand.java) 和 [EntityPlayerActionPack](https://github.com/gnembon/fabric-carpet/blob/v26.1/src/main/java/carpet/helpers/EntityPlayerActionPack.java)。[定向测试](tests/player_tests.cpp) 直接安装命令并推进 TUFF 世界刻，未做 Fabric Carpet 实服差分。

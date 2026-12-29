@@ -18,6 +18,6 @@
 
 ## 验证
 
-[生存回归](gameplay_tests.cpp)通过命令分发器切换规则，检查实际方块、实体和物品。深板岩用 Y=-1 和 Y=0 的接触与下落用例，沙砾包含关闭方块掉落的负例。雷击用真实 LightningBolt 作为伤害来源直接调用受击入口，未覆盖天气刻。未对 Fabric Carpet 实服做差分。
+[生存回归](tests/gameplay_tests.cpp)通过命令分发器切换规则，检查实际方块、实体和物品。深板岩用 Y=-1 和 Y=0 的接触与下落用例，沙砾包含关闭方块掉落的负例。雷击用真实 LightningBolt 作为伤害来源直接调用受击入口，未覆盖天气刻。未对 Fabric Carpet 实服做差分。
 
 本模块未提供 liquidDamageDisabled 和 sculkSensorRange。

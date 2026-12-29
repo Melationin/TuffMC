@@ -7,13 +7,26 @@
 在 Linux 或 WSL2 中按 [Mod 开发指南](../../docs/mod-development.md) 准备 GCC、Ninja、Python 3.11+、LLVM/Clang 18 和 TUFF 构建依赖。在仓库根目录执行以下命令。自定义 LLVM 安装可在第一行追加 `-DLLVM18_LIB_ROOT=/path/to/usr/lib`。
 
 ```bash
-bash mods/carpet/configure.sh build-carpet -DTUFF_BUILD_TESTS=ON
-cmake --build build-carpet -j5
+bash mods/carpet/configure.sh build-carpet
+cmake --build build-carpet --target tuff_server -j5
 ./build-carpet/tuff_server --list-mods
-ctest --test-dir build-carpet -R '^carpet_' --output-on-failure
 ```
 
 确认输出包含 `tuff.carpet  0.1.0  tuff_core  injections=6  sites=6`。按[服务端指南](../../docs/guide.md#可选的服务端)准备 26.1 资源和 EULA，再用 `./build-carpet/tuff_server --nogui` 启动。测试需要本地游戏资源。另设构建目录、不传 Mod 配置即可编译普通版。
+
+## 单独测试 Carpet
+
+在上面的构建目录中，按需执行 [Carpet 测试](tests/)。普通构建不会编译这些测试，TUFF 的 CTest 也不会收集它们。无需开启 `TUFF_BUILD_TESTS` 或 `BUILD_TESTING`。
+
+```bash
+cmake --build build-carpet --target carpet_check -j5
+```
+
+该目标运行规则、假人、设置、生存行为、背包持久化和菜单六组 C++ 测试，并启动临时服检查控制台、客户端协议和红石行为。只构建核心库时，运行其中的五组核心测试。Linux 上可另外用已有的 EULA 文件验证假人背包跨重启恢复。
+
+```bash
+python3 -B mods/carpet/tests/test_menu_restart.py --server build-carpet/tuff_server --assets assets --eula /path/to/eula.txt
+```
 
 ## 上手
 
@@ -86,7 +99,7 @@ ctest --test-dir build-carpet -R '^carpet_' --output-on-failure
 
 另见 [11 项生存规则和已知差异](gameplay.md)。
 
-额外实测可执行 `python3 -B mods/carpet/test_redstone.py build-carpet/tuff_server`。脚本启动五个临时世界，读取活塞伸出状态和 12 格动力铁轨的充能范围。它独立于 CTest。
+单独检查红石规则可执行 `python3 -B mods/carpet/tests/test_redstone.py build-carpet/tuff_server`。脚本启动五个临时世界，读取活塞伸出状态和 12 格动力铁轨的充能范围。它独立于 CTest。
 
 ## 诊断命令
 

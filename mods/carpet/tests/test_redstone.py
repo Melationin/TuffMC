@@ -6,7 +6,7 @@ import sys
 import tempfile
 from threading import Timer
 
-assets = Path(__file__).resolve().parents[2] / "assets/protocol775"
+assets = Path(__file__).resolve().parents[3] / "assets/protocol775"
 
 
 def test(server, qc, limit):

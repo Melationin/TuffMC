@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 
-root = Path(__file__).resolve().parents[2]
+root = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(root / "tools/mixin"))
 from test_apple import Client, number, require, string
 
