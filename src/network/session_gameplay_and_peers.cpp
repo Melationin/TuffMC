@@ -56,6 +56,8 @@ void Session::attachCommands(const command::Dispatcher *dispatcher,
   commandContext_ = context;
 }
 void Session::sendCommandMessage(const command::Message &message) {
+  if (message.component)
+    return sendSystemComponent(*message.component);
   if (phase_ != Phase::Play)
     return;
   Writer out;

@@ -30,8 +30,80 @@ class Observer(Client):
         return io.BytesIO(hits[0])
 
 
+def chat_parts(packet):
+    """Decode the subset of 775 anonymous NBT used by the Carpet menu."""
+    data = io.BytesIO(packet)
+
+    def integer(size):
+        return int.from_bytes(data.read(size), "big")
+
+    def read(kind):
+        if kind == 1:
+            return integer(1)
+        if kind == 8:
+            return data.read(integer(2)).decode()
+        if kind == 9:
+            element = integer(1)
+            return [read(element) for _ in range(integer(4))]
+        if kind == 10:
+            fields = {}
+            while child := integer(1):
+                key = read(8)
+                fields[key] = read(child)
+            return fields
+        raise AssertionError(f"unexpected NBT type {kind}")
+
+    root = read(integer(1))
+    require(data.read() == b"\0", "expected non-overlay system chat")
+    return root.get("extra", [])
+
+
+def verify_settings(client):
+    def page(command):
+        start = len(client.events)
+        client.command(command.removeprefix("/"))
+        return [part for kind, packet in client.events[start:] if kind == 121
+                for part in chat_parts(packet)]
+
+    def find(parts, text):
+        hits = [p for p in parts if p["text"].strip() == text]
+        require(len(hits) == 1, (text, [p["text"] for p in parts]))
+        return hits[0]
+
+    def click(part, action, command):
+        require(part["click_event"] == {"action": action, "command": command}, part)
+        hover = part["hover_event"]
+        require(hover["action"] == "show_text" and hover["value"]["text"], hover)
+        return part["click_event"]["command"]
+
+    home = page("/carpet")
+    require(find(home, "Current Carpet Mod settings:")["bold"], home)
+    require(any(p["text"].startswith("Carpet Mod version: ") and p["color"] == "gray"
+                for p in home), home)
+    require(not any("pushLimit" in p["text"] for p in home), home)
+    find(home, "Browse categories:")
+    category = find(home, "[TNT]")
+    require(category["color"] == "aqua", category)
+    rules = page(click(category, "run_command", "/carpet list tnt"))
+    require(not any("pushLimit" in p["text"] for p in rules), rules)
+    name = find(rules, "- tntDoNotUpdate")
+    detail = page(click(name, "run_command", "/carpet tntDoNotUpdate"))
+    find(detail, "false (default value)")
+    selected = find(detail, "false")
+    require(selected["underlined"] and selected["bold"] and "click_event" not in selected, selected)
+    command = click(find(detail, "true"), "suggest_command", "/carpet tntDoNotUpdate true")
+    page(command)
+    changed = page("/carpet")
+    find(changed, "- tntDoNotUpdate")
+    require(find(changed, "[true]")["underlined"], changed)
+    page(click(find(changed, "[false]"), "suggest_command", "/carpet tntDoNotUpdate false"))
+    require(not any("tntDoNotUpdate" in p["text"] for p in page("/carpet")), "reset failed")
+    print("PASS protocol 775 interactive /carpet home, tags, detail, change and restore")
+
+
 def verify(client):
     client.only(16, string("carpet"))
+    verify_settings(client)
     client.command("player Helper spawn at 6.5 65 6.5 facing 0 0")
     info = client.only(70, string("Helper"))
     info.read(1)

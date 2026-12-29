@@ -33,7 +33,7 @@ python3 -B mods/carpet/tests/test_menu_restart.py --server build-carpet/tuff_ser
 以下命令在游戏聊天栏执行。控制台输入时省略开头的斜线。
 
 ```mcfunction
-/carpet list
+/carpet
 /player Helper spawn at ~2 ~ ~ facing 0 0
 /player Helper attack interval 12
 /profile health 100
@@ -44,6 +44,10 @@ python3 -B mods/carpet/tests/test_menu_restart.py --server build-carpet/tuff_ser
 [假人命令手册](player.md)包含瞄准、移动、骑乘、采掘、定时动作、工作站和村民交易。假人参与世界刻和区块加载。可写世界按名字保存背包和末影箱，重启后需要重新生成。`/player Helper menu` 查看当前菜单。只能控制本 Mod 生成的假人，暂不支持真人替身或皮肤。
 
 ## 规则和权限
+
+在游戏里输入 `/carpet` 打开交互菜单。首页列出与内置默认值不同的规则、TUFF Carpet 版本和已注册的分类。点击青色分类查看列表，悬停规则名查看说明，点击规则名查看详情。下划线表示当前值。点其他值会把命令填入聊天栏，按回车才会生效。在可写的受管世界里，点 `[Change permanently?]` 并确认命令可保存启动值。
+
+`/carpet list` 列出全部规则。`/carpet list tnt` 按分类筛选，也可以输入规则名片段或英文说明中的单词。`/carpet list defaults` 查看已保存的启动值。控制台收到纯文本。菜单基于原版聊天组件，无需客户端 Mod，不包含 TIS Addition 等扩展。
 
 `/carpet 规则名` 查询当前值，追加值可临时修改。下例把活塞推力上限临时调到 20，保存 16 为启动值，最后删除保存值并立即恢复内置默认值 12。
 

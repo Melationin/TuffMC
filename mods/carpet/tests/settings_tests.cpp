@@ -46,15 +46,51 @@ int main() {
         return true;
     return false;
   };
+  auto suggests = [&](std::string command) {
+    for (const auto &message : src.messages) {
+      const auto *parts = message.component ? message.component->get("extra") : nullptr;
+      if (!parts)
+        continue;
+      for (const auto &part : parts->asList()) {
+        const auto *click = part.get("click_event");
+        if (click && click->get("action")->asString() == "suggest_command" &&
+            click->get("command")->asString() == command)
+          return true;
+      }
+    }
+    return false;
+  };
   auto temp = fs::temp_directory_path() / ("tuff-carpet-" +
       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
   check(fs::create_directory(temp), "scratch");
   std::ofstream(temp / "carpet.conf") << "pushLimit 14\notherMod keep\n";
   carpet::loadSettings(temp, ctx, false);
   check(carpet::pushLimit == 14, "read carpet.conf");
+  run("carpet");
+  check(has("- pushLimit ") && !has("hopperCounters") && has("Browse categories:"), "home overrides");
+  run("carpet list defaults");
+  check(has("[14]") && !has("hopperCounters"), "startup values");
+  run("carpet list PUSHL");
+  check(has("- pushLimit ") && !has("railPowerLimit"), "search by name");
+  run("carpet list piston");
+  check(has("- pushLimit "), "search by description");
+  src.silent = true;
+  run("carpet");
+  check(src.messages.empty(), "silent source");
+  src.silent = false;
+  src.permissionLevel = 2;
+  run("carpet carpetCommandPermissionLevel");
+  check(!suggests("/carpet carpetCommandPermissionLevel 4"), "restricted rule");
+  src.permissionLevel = 4;
+  run("carpet customMOTD \xc2\xa7" "bHello");
+  check(!has("Change permanently"), "disallowed character in click command");
+  run("carpet customMOTD _");
   run("carpet pushLimit 0", false);
   run("carpet pushLimit 1025", false);
   run("carpet pushLimit 12");
+  check(suggests("/carpet setDefault pushLimit 12"), "save suggestion");
+  run("carpet list defaults");
+  check(has("[14]"), "viewing and runtime changes preserve startup values");
   for (int x = 2; x < 15; ++x)
     w.setBlock({x, 66, 4}, defaultState("stone"));
   auto resolve = [&] {
@@ -118,9 +154,13 @@ int main() {
   run("profile report");
   check(has("MSPT=7."), "profile mean");
   carpet::loadSettings(temp, ctx, true);
+  run("carpet pushLimit 15");
+  check(!has("Change permanently"), "no save offer in read-only mode");
   run("carpet setDefault pushLimit 15", false);
   std::ofstream(temp / "carpet.conf") << "locked\npushLimit 18\n";
   carpet::loadSettings(temp, ctx, false);
+  run("carpet pushLimit");
+  check(!suggests("/carpet pushLimit 12"), "locked view");
   run("carpet pushLimit 8", false);
   check(carpet::pushLimit == 18, "locked file");
   fs::remove(temp / "carpet.conf");

@@ -94,6 +94,8 @@ struct Message {
   // 对应 CommandSourceStack.sendSuccess(message, broadcast)：true 表示广播给所有有权限
   // 查看指令的玩家，false 表示仅发送给指令发起者。
   bool broadcast = false;
+  // Optional rich player feedback. Console and command storage keep the text fallback.
+  std::shared_ptr<const nbt::Tag> component{};
 };
 
 // 供内置指令访问与修改的服务端状态；由调用方在每个 tick 刷新耗时统计并注入跨维度/会话回调。
