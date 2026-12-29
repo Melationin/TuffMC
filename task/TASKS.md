@@ -1915,3 +1915,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 主提交 960851462974da8bb2c613cae80aafa8d87c72c9，基线 b94aee1。对照 Fabric Carpet v26.1 763c0b6273b0cb20018122b549305dfdabbef777 的 CarpetSettings、CarpetServer、ServerNetworkHandler、LoggerRegistry、各命令和行为注入。在 mods/carpet、src/network、src/commands、src/world、src/simulation 及相关头文件接入握手、规则同步、翻译、命令与日志、假人、区块票、旋转、爆炸、感测体及结构刷怪等。上游 83 个启用项扣除 6 个脚本项后共 77，当前注册 60 项（含 5 个客户端设置）。命令、17 个缺项及行为限制见 docs/carpet.md。
 - WSL2 GCC 13 Release、Ninja、jemalloc、TUFF_OPT_ITEM_MERGE_INDEX=ON。carpet_check 独立通过 10 组 C++、3 组临时服测试。协议 775 测试验证 60 条规则、增量、RPC、命令树、中文菜单、TAB、TNT 与爆炸、假人实体及服务器列表。另以 test_menu_restart.py 通过菜单、自动保存、重启、交易与再生成。首次引擎回归暴露登录握手插在实体包之后，调整握手位置并保留断言后 CTest 202/202 通过，45.68 秒。
 - 测试服核对 /carpet 分类及运行文件 SHA256 b15d8c3c7e9973962af8bece07a062f37615998c50d01839911a39c18070cd45，按用户要求保存并停服，unsaved=0。未用图形客户端或 Fabric Carpet 实服做逐项差分。本批未另测无 Mod 构建。未推送。
+
+## MOD-Carpet 创造飞行与八项规则
+
+- 主提交 03f687d1b2f73c2b92c6a7e21cd9ae47d070ee9d，基线 de68584。对照 Fabric Carpet v26.1 763c0b6273b0cb20018122b549305dfdabbef777 的 CarpetSettings、Player、LivingEntity、Direction、活塞、潜影盒、物品放置、反作弊、屏障与珊瑚 Mixin 以及 Java 26.1 Player.aiStep、ServerGamePacketListenerImpl.handleMovePlayer。修改 mods/carpet 规则、协议、翻译、测试，src/network、src/world、include/tuff/simulation 接入视距与票、穿墙、放置、日志、交互、链条活塞、更新余量与珊瑚生成。共注册非脚本规则 69/77。详见 docs/carpet.md。
+- WSL2 GCC 13 Release、Ninja、jemalloc。6 处 Mixin 验证通过。carpet_check 独立通过 11 组 C++ 及 3 组临时服测试，包括实体占位、姿态条件、传送门、推动、命名死亡日志、链条、屏障、珊瑚及 775 协议的视距包和飞行位置校正。临时受管存档重启验证 viewDistance 4、simulationDistance 4、creativeNoClip true 的写入和恢复，以及假人菜单与交易。二进制 SHA256 62abcc0a84dcb537ddb5ef1d6f67723d00999f3e0c7c455eb49f0d8eb224cfa0。无 Mod 的 19 个改动核心及网络源文件通过语法检查，未另做整套无 Mod 链接。
+- 回归中修正独立 head yaw、外部 noPhysics 被覆盖的问题。tests/protocol_tests.cpp 调整附魔书架排列，保留原坐标和水下挖掘断言，新增 15 个书架及入口净空断言。最终 CTest 202/202 通过，33.10 秒。未启动用户测试服，未使用图形客户端或 Java Carpet 实服差分。未实现其他 P1 或 P2，未推送。
