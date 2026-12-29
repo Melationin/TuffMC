@@ -1897,3 +1897,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 基于 727e263，代码提交 `b4a4e5b`。CMakeLists.txt 将 TUFF_OPT_ITEM_MERGE_INDEX 的默认值改为 OFF，docs/optimization-controls.md 说明显式开启和旧缓存处理。保留普通合并与容量检查。没有更改 Java 26.1 ItemEntity.mergeWithNeighbours 或 tryToMerge 的对应规则。
 - Windows x64 Clang 19.1.7、LLD 和 WSL2 Ubuntu 24.04 GCC 13.3、mold 分别清除选项缓存后重新配置，CMake 均为 OFF，生成宏为 0。Release 静态 jemalloc、无 Mod。两端完整 CTest 各 200/200，entity 测试包含关闭索引时的候选遍历断言。打包的 CLI、服务端、推挤程序均与构建文件匹配。两端从压缩包验证 9 帧示例、512 实体、空 Mod 清单、26.1 资源提取、存档预检和专用服保存关停。
 - 两端解压后的服务端均用协议 775 客户端复测 380929b 的装置，旁侧放置成功，实际越界时拒绝，灵魂沙下 8+8、蜂箱下 16+0。原版对照沿用 727e263 的记录。未测长期多人或发布包性能差异。日志在 Windows %TEMP%/tuff-a4-727e263 和 WSL ~/tmp/tuff-a4-727e263 的 package.log、cart.log、hopper.log、bee.log、win-ctest.log 或 ctest.log。测试用副本，未替换原运行服。
+
+## MOD-Carpet 独立测试
+
+- 主提交 2bc7aa48922b6bd040cadd0b2d7960b04f217423，基线 2680a86。根 CMakeLists.txt 移除 Carpet 测试定义。mods/carpet/build.cmake 引入排除默认构建的 tests 子目录，六个 C++ 测试和四个 Python 脚本迁入其中。更新 Mod 手册、docs/player-actions.md 和 PLAN.md。无模拟或 Java 行为变更。
+- WSL2 / GCC / Ninja 增量验证，沿用 TUFF_OPT_ITEM_MERGE_INDEX=ON。BUILD_TESTING 与 TUFF_BUILD_TESTS 同时关闭时，carpet_check 通过六组 C++ 和三组临时服检查。另用已有 EULA 跑 test_menu_restart.py 通过，覆盖菜单、重启与交易。无服务端配置仅核对五组核心测试的构建图。
+- 开启 TUFF_BUILD_TESTS 后默认构建不包含 Carpet 测试，ctest -N -R '^carpet_' 为 0 项，剩余全套 CTest 202/202 通过，38.84 秒。未跑 Windows。未推送。
