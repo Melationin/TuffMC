@@ -1882,3 +1882,12 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - WSL2 GCC 13、Release O2、Ninja、mold、jemalloc、LLVM 18，关闭 Unity。Carpet 构建全部 208 项 CTest 通过（51.71 秒），含 carpet_player、carpet_wire 和 carpet_server。服务端 SHA-256 为 `b749b108cf867a0364fc58ec8c43140ea256234df7b6a89cebf4cdd82479ecec`。无 Mod 构建单独编译受影响的 8 个 C++ 编译单元，未跑无 Mod 全量测试。
 - 组合服启用 tuff.carpet、example.apple 和 example.protect_diamond，13 个注入点，test_list_mods.py 验证内嵌清单与生成报告相同。test_apple.py --protect-diamond --carpet 核对运行进程 SHA-256 为 `280e0f66c706d71970865d09474812ed71e039300d997b179805c70c1787a49d`。两个协议 775 客户端与假人在临时世界中验证钻石块保留、石头消失、苹果各一件、取消与旁观、创造持剑限制及生存满背包的归属回收。首次旧脚本错误期待创造模式溢出回收，可变地形也影响拾取。修订脚本分开检查两种模式，固定种子并清空测试区。
 - 未实测 Windows、官方客户端、Java 原版或 Fabric Carpet 逐刻差分。仍无假人持久背包、真人替身、拖拽、完整交易和工作站界面。网络会话仍负责已发送区块、传送、进度和持续使用的同步。未推送远程。
+
+## MOD-PlayerMenus 共享菜单和假人持久背包
+
+- 主提交 `35d34c7aade2fbbbde6c8b1a1bf6c0f55b42be09`，基线 `62a6bf4`，分支 feat/plugins-and-mods。[命令与存档](../mods/carpet/player.md)及[复测步骤](../docs/player-actions.md)。
+- 参考 Fabric Carpet v26.1 提交 `763c0b6273b0cb20018122b549305dfdabbef777` 的 EntityPlayerMPFake.java、FakeClientConnection.java、PlayerCommand.java。保留 ServerPlayer 继承，复用 TUFF 26.1 服务端菜单。命令控制和独立存档是 TUFF 扩展。
+- include/tuff/network/session.hpp、src/network/container_menu/ 和 session*.cpp 抽取 MenuController，Session 处理协议。command.hpp、local_player_menu.hpp、server_main.cpp 为假人注入本地菜单。mods/carpet/ 下 fake_player.hpp、player_commands.hpp、player_persistence.* 处理菜单、库存和生命周期，更新构建与文档。
+- WSL2 在 Carpet 构建中运行 ninja -j6 和 ctest -j4 --output-on-failure，最终 210/210 通过，40.44 秒。menu_tests.cpp 与 persistence_tests.cpp 覆盖合成及特殊工作站、交易结算、拖拽、末影箱、矿车、关窗、存档恢复、死亡保留、溢出与损坏文件保护。无 Mod 配置仅编译相关 12 个单元。
+- test_menu_restart.py 使用临时世界和实际控制台，启动和重启均核对服务端 SHA-256 `8f3229652b25527939b3f7d78a1bb1c21a51a14cc12f783e11b5a02e9a65f60a`。工作台未关闭时保存，重启后 2 原木、4 木板、5 绿宝石，无预览复制。新手零经验村民离开工作站时可能失业，最终测试使用有 1 经验且 AI 开启的村民。支付 2 绿宝石换 3 苹果，次数 1/1，关窗、移除与同名生成后剩 3 绿宝石、3 苹果，原木和木板不变。
+- 未跑原生 Windows、Java 26.1 或 Fabric Carpet 实服差分。未穷举所有配方、载具或特殊物品。无图形客户端接管、配方书自动填充和重启自动登录，未推送。
