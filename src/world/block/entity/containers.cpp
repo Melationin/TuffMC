@@ -1,9 +1,13 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/player_rules.hpp"
+#endif
 #include "tuff/world/entity/decoration/armor_stand.hpp"
 #include "tuff/world/entity/mob/overworld_monsters.hpp"
 #include "tuff/world/entity/vehicle/vehicle.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #ifdef TUFF_CARPET
 #include "mods/carpet/rotation.hpp"
+#include "tuff/simulation/blocks/aquatic_core.hpp"
 #include "tuff/simulation/piston_core.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #endif
@@ -655,6 +659,10 @@ void shulkerBoxDoNeighborUpdates(World &world, Pos pos,
 }
 
 bool entityIgnoresPistonPush(const Entity &entity) noexcept {
+#ifdef TUFF_CARPET
+  if (carpet::phases(entity))
+    return true;
+#endif
   if (const auto *stand = dynamic_cast<const ArmorStand *>(&entity))
     return stand->isMarker();
   const std::string_view type = entity.typeName();
@@ -1912,9 +1920,24 @@ ItemStack dispenseBoneMeal(const DispenseSource &source, const Item &item,
     return stack;
   }
   const BlockState targetState = source.world.getBlock(target);
-  const bool grew =
-      targetState.block().performBonemeal(source.world, target, targetState) ||
-      growWaterPlant(source.world, target, std::nullopt);
+  const bool grew = [&] {
+#ifdef TUFF_CARPET
+    // DispenseItemBehavior uses BoneMealItem.growCrop: a valid coral target
+    // consumes one meal even on a failed success roll or failed placement.
+    const Block &block = targetState.block();
+    if (aquatic_sim::isCoralPlantBlock(block) ||
+        aquatic_sim::isLiveCoralFan(block)) {
+      if (!block.isValidBonemealTarget(source.world, target, targetState))
+        return false;
+      if (block.isBonemealSuccess(source.world, source.world.random, target,
+                                  targetState))
+        (void)block.performBonemeal(source.world, target, targetState);
+      return true;
+    }
+#endif
+    return targetState.block().performBonemeal(source.world, target, targetState) ||
+           growWaterPlant(source.world, target, std::nullopt);
+  }();
   if (grew) {
     source.world.levelEvent(LevelEvents::PARTICLES_AND_SOUND_PLANT_GROWTH,
                             target, 15);

@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/player_rules.hpp"
+#endif
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/entity/decoration/armor_stand.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
@@ -3067,7 +3070,7 @@ int runServer(int argc, char **argv) {
         return;
 #ifdef TUFF_CARPET
       if (!c->session->closed() && c->session->phase() == Phase::Play)
-        c->session->syncCarpetSettings();
+        c->session->syncCarpetSettings(options.viewDistance, simulationDistance);
 #endif
       if (c->session->closedByBackpressure()) {
         writer.recordBackpressureDisconnect(*c->transport);
@@ -3786,6 +3789,34 @@ int runServer(int argc, char **argv) {
     carpet::FakePlayerPersistence fakeInventories(ticketedWorldPath, readOnlyMode);
     carpet::loadSettings(worldSet ? worldSet->worldDir() : std::filesystem::path{},
                          commandContext, readOnlyMode);
+    const int startupView = options.viewDistance;
+    const int startupTickets = options.ticketViewDistance;
+    const int startupSimulation = simulationDistance;
+    auto applyCarpetDistances = [&] {
+      const int view = carpet::viewDistance >= 2 ? carpet::viewDistance : startupView;
+      const int tickets = carpet::viewDistance >= 2 ? carpet::viewDistance : startupTickets;
+      const int sim = carpet::simulationDistance >= 2 ? carpet::simulationDistance : startupSimulation;
+      if (options.viewDistance == view && options.ticketViewDistance == tickets &&
+          simulationDistance == sim)
+        return;
+      auto resize = [&](auto &manager) {
+        if (options.ticketViewDistance != tickets)
+          (void)manager.setViewDistance(tickets);
+        if (simulationDistance != sim)
+          (void)manager.setSimulationDistance(sim);
+      };
+      if (worldSet) {
+        for (auto &level : worldSet->levels())
+          if (level->chunkManager)
+            resize(*level->chunkManager);
+      } else {
+        resize(ticketSources);
+      }
+      options.viewDistance = view;
+      options.ticketViewDistance = tickets;
+      simulationDistance = sim;
+    };
+    applyCarpetDistances();
 #endif
     ScopedCommandBlockBinding commandBlockBinding(commands, commandContext,
                                                   enableCommandBlock);
@@ -5491,6 +5522,9 @@ int runServer(int argc, char **argv) {
                 << std::endl;
     while (!stopRequested && !tuff::server::isStopRequested() &&
            (!maxTicks || ticks < maxTicks)) {
+#ifdef TUFF_CARPET
+      applyCarpetDistances();
+#endif
       if (worldSet) {
         worldSet->pumpAll();
         for (auto &c : connections)

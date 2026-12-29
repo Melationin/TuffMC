@@ -36,7 +36,7 @@
 
 ## 规则覆盖
 
-按上游 CarpetSettings.java 启用的 83 项扣除 6 个脚本设置，剩下 77 项。[TUFF 注册表](../mods/carpet/settings.cpp)有 60 项。这里计规则名，不代表分支或效果等价。原有 40 项见 [Mod 手册](../mods/carpet/README.md)及[生存规则](../mods/carpet/gameplay.md)。本批新增如下。
+按上游 CarpetSettings.java 启用的 83 项扣除 6 个脚本设置，剩下 77 项。[TUFF 注册表](../mods/carpet/settings.cpp)有 69 项。这里计规则名，不代表分支或效果等价。原有 40 项见 [Mod 手册](../mods/carpet/README.md)及[生存规则](../mods/carpet/gameplay.md)。其中 20 个扩展设置如下。
 
 | 范围 | 新增设置与作用 |
 | --- | --- |
@@ -47,11 +47,33 @@
 | 生成 | huskSpawningInTemples、piglinsSpawningInBastions、shulkerSpawningInEndCities 接入结构刷怪表。summonNaturalLightning 让召唤闪电有机会生成骷髅马陷阱。依赖世界结构信息和生成条件 |
 | 客户端 | fogOff、structureBlockOutlineDistance、creativeFlySpeed、creativeFlyDrag、smoothClientAnimations 只提供设置和协议同步。原版客户端不会因此改变渲染或飞行，最后一项涉及集成服 |
 
-**尚未注册的 17 项**按用途列出。个别底层行为可能由 TUFF 本身提供，不能通过同名 Carpet 开关切换。
+## 创造飞行穿墙
 
-- 交互与玩家有 allowSpawningOfflinePlayers、antiCheatDisabled、creativeNoClip、persistentParrots、placementRotationFix。
-- 红石与方块有 chainStone、fastRedstoneDust、movableBlockEntities、renewableCoral、updateSuppressionBlock。
-- 模拟与管理有 cleanLogs、lagFreeSpawning、optimizedTNT、perfPermissionLevel、simulationDistance、tntRandomRange、viewDistance。
+```mcfunction
+/carpet creativeNoClip true
+/gamemode creative
+```
+
+在装有 Fabric Carpet 26.1 的客户端上开启飞行，进入一格厚的墙再飞出。要关掉穿墙，先移到空处，再结束飞行或执行 `/carpet creativeNoClip false`。保持创造模式，仍可使用物品、打开容器及建造。不需要放宽反作弊。若开启 superSecretSetting，在线客户端可能收不到增量更新。
+
+- [Player_creativeNoClipMixin](https://github.com/gnembon/fabric-carpet/blob/763c0b6273b0cb20018122b549305dfdabbef777/src/main/java/carpet/mixins/Player_creativeNoClipMixin.java) 在 tick、aiStep、updatePlayerPose 中局部扩展旁观者判断。TUFF 的 [ServerPlayer](../src/world/entity/player.cpp) 使用同一飞行条件处理物理、着地、拾取和姿态，传送门检查也排除穿墙者。
+- 活塞、蜂蜜块、潜影盒各自有主动移动路径。TUFF 在推动前跳过穿墙者。放置时只排除操作者自身，其他玩家仍能挡住方块。
+- 客户端负责预测移动和渲染。上游 LevelRenderer 的可见性判断只要求创造模式及规则开启，物理穿墙才额外要求飞行。TUFF 通过规则协议发送开关，原版客户端不会自行增加这些逻辑。
+- 已用协议 775 测试客户端核对飞行、进入墙体、关飞行和服务器位置纠正。尚未用图形客户端检查渲染和实际操作手感。
+
+## 另外八个设置
+
+| 规则 | 行为与限制 |
+| --- | --- |
+| `viewDistance`、`simulationDistance` | 2–32 修改各维度区块票及在线玩家视距包，0 或 1 恢复启动设置。可见距离同时受客户端偏好约束。静态世界只展示已加载区块 |
+| `placementRotationFix` | 默认用头部视线排序，开启后用当前 yaw，影响快速转向同刻的放置。水平朝向与告示牌旋转不套用该替换 |
+| `cleanLogs` | 依据 26.1 LivingEntity_cleanLogsMixin 的实际正向条件，只有开启且 show_death_messages 为真才记录命名生物死亡。日志是 TUFF 的名称、类型及坐标，未复刻 Java 战斗追踪器文本。客户端声音日志由客户端负责 |
+| `antiCheatDisabled` | 放宽悬空计数、载具位移、玩家移动残差和鞘翅起飞检查。常规互动检查放宽到眼睛距方块中心或实体包围盒严格小于 32 格。保留权限、保护区、新碰撞体、非法坐标及独立的移动速度检查。TUFF 无独立载具悬空计数器。只建议在可信玩家环境中启用 |
+| `chainStone` | true 按链条轴向、同向链、末地烛及支撑面判断黏性。stick_to_all 沿长轴黏住更多方块，仍遵守不可移动判断 |
+| `updateSuppressionBlock` | -1 关闭。屏障收到邻居更新且上方为未通电的激活铁轨时设置本轮剩余更新数，并安排下一刻重新充能。保留 TUFF 队列运行保护，不模拟负计数引发的递归重入 |
+| `renewableCoral` | true 支持活珊瑚植株，expanded 增加地面珊瑚扇。支持手持和发射器骨粉、三类地物及湿海绵机会。非原版标签成员的颜色取决于 TUFF 的地图颜色实现 |
+
+**尚未注册的 8 项**包括 allowSpawningOfflinePlayers、persistentParrots、lagFreeSpawning、perfPermissionLevel，以及本次范围之外的 movableBlockEntities、fastRedstoneDust、optimizedTNT、tntRandomRange。
 
 ## 协议与复核
 

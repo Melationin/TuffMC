@@ -2488,11 +2488,15 @@ int main(int argc, char **argv) {
       for (int dz = -2; dz <= 2 && shelves < 15; ++dz) {
         if (std::abs(dx) != 2 && std::abs(dz) != 2)
           continue;
+        // Keep the entrance free for the movement packet and later water test.
+        if (dx == 0 && dz == -2)
+          continue;
         ew.setBlock({tablePos.x + dx, 64, tablePos.z + dz},
                     defaultState("bookshelf"), 3);
         ++shelves;
       }
     }
+    assert(shelves == 15 && ew.getBlock({6, 64, 6}).isAir());
     ServerOptions eOpts;
     eOpts.chunks = {{0, 0}};
     eOpts.spawnPlayerEntity = true;

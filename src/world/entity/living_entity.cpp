@@ -1,3 +1,7 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/player_rules.hpp"
+#include <iostream>
+#endif
 #include "tuff/world/entity/mob/monster.hpp"
 #include "tuff/simulation/living_motion.hpp"
 #include "tuff/world/levelgen/value_providers.hpp"
@@ -2212,6 +2216,16 @@ void LivingEntity::die(World &world, const DamageSource &source) {
     stopSleeping(world);
   stopUsingItem();
   dead_ = true;
+#ifdef TUFF_CARPET
+  // LivingEntity_cleanLogsMixin gates the named mob log on the positive flag.
+  if (carpet::cleanLogs && world.rules.showDeathMessages && customName()) {
+    std::string name = *customName();
+    for (char &c : name)
+      if (static_cast<unsigned char>(c) < 32) c = ' ';
+    std::clog << "Named entity " << typeName() << " [" << id << "] " << name
+              << " died at " << position.x << ' ' << position.y << ' ' << position.z << '\n';
+  }
+#endif
   if (!isRemoved()) {
     if (auto *creeper = dynamic_cast<Creeper *>(source.causingEntity))
       creeper->onKilledEntity(world, *this, source);

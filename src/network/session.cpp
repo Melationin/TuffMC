@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/player_rules.hpp"
+#endif
 #include "tuff/world/entity/mob/ender_dragon.hpp"
 #include "tuff/world/entity/decoration/hanging.hpp"
 #include "network/session_internal.hpp"
@@ -601,7 +604,11 @@ Session::Session(World &world, const ProtocolData &data, ServerOptions options)
               ? (world.dimension().id.empty() ? currentDimensionId_
                                               : world.dimension().id)
               : normalizeDimensionId(options_.dimensionTypeId)) {
+#ifdef TUFF_CARPET
+  options_.viewDistance = std::clamp(options_.viewDistance, 2, 32);
+#else
   options_.viewDistance = std::clamp(options_.viewDistance, 2, maxViewDistance);
+#endif
   effectiveViewDistance_ = options_.viewDistance;
   clientViewDistance_ = options_.viewDistance;
   keepAliveLastWall_ = std::chrono::steady_clock::now();
@@ -713,6 +720,9 @@ void Session::attachPlayerEntity() {
   player->noPhysics = (gameMode_ == 3);
   player->mayBuild = (gameMode_ == 0 || gameMode_ == 1);
   player->flying = (gameMode_ == 1 || gameMode_ == 3);
+#ifdef TUFF_CARPET
+  carpet::syncPhysics(*player);
+#endif
   player->entityData().set(ServerPlayer::kDataPlayerMainHandId,
                            playerMainHand_);
   player->entityData().set(
@@ -2293,9 +2303,11 @@ void Session::play(int id, Reader &in) {
       }
 
       const Vec3 delta = pos - startPos;
-      if (!playerEntity_->noPhysics && !playerEntity_->creative &&
-          !playerEntity_->isSpectator() &&
-          !playerEntity_->isChangingDimension()) {
+      if (!playerEntity_->noPhysics && !playerEntity_->isSpectator()
+#ifndef TUFF_CARPET
+          && !playerEntity_->creative && !playerEntity_->isChangingDimension()
+#endif
+      ) {
         const Aabb oldBox = playerEntity_->boundingBox();
         const Vec3 resolved =
             playerEntity_->resolveMoveCollision(*world_, delta);
@@ -2309,7 +2321,14 @@ void Session::play(int id, Reader &in) {
           ry = 0.0;
         const double rz = delta.z - resolved.z;
         const double residualSq = rx * rx + ry * ry + rz * rz;
-        const bool fail = residualSq > 0.0625;
+        // Carpet redirects isChangingDimension only in handleMovePlayer,
+        // not in shouldCheckPlayerMovement or the new-collision check.
+        const bool fail = residualSq > 0.0625
+#ifdef TUFF_CARPET
+            && !playerEntity_->creative && !playerEntity_->isChangingDimension()
+            && !carpet::antiCheatDisabled
+#endif
+            ;
         const bool oldFree =
             world_->noCollision(playerEntity_.get(), oldBox);
         const Aabb newBox = oldBox.move(delta.x, delta.y, delta.z);
@@ -2639,6 +2658,9 @@ void Session::play(int id, Reader &in) {
     if (playerEntity_) {
       const bool canFly = playerEntity_->creative || playerEntity_->spectator;
       playerEntity_->flying = ((flags & 0x02) != 0) && canFly;
+#ifdef TUFF_CARPET
+      carpet::syncPhysics(*playerEntity_);
+#endif
       if (playerEntity_->flying)
         playerEntity_->resetFallDistance();
     }
@@ -2716,7 +2738,11 @@ void Session::play(int id, Reader &in) {
     }
     const double movedDist = (pos - root.position).lengthSqr();
     const double expectedDist = root.deltaMovement.lengthSqr();
-    if (!playerEntity_->creative && movedDist - expectedDist > 100.0) {
+    if (!playerEntity_->creative &&
+#ifdef TUFF_CARPET
+        !carpet::antiCheatDisabled &&
+#endif
+        movedDist - expectedDist > 100.0) {
       Writer mv;
       mv.f64(root.position.x);
       mv.f64(root.position.y);

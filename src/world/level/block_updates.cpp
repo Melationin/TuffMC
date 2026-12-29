@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/mechanisms.hpp"
+#endif
 #include "world/level/internal.hpp"
 #include "tuff/simulation/block_entity_lifecycle.hpp"
 #include "tuff/simulation/containers/hopper_core.hpp"
@@ -989,6 +992,16 @@ void World::executeNeighbor(Pos p, const BlockState &state,
     log.push_back({"neighbor", p, source.str()});
   if (state.isAir())
     return;
+#ifdef TUFF_CARPET
+  // BarrierBlock_updateSuppressionBlockMixin does not filter the source.
+  if (state.is(Blocks::BARRIER) && carpet::updateSuppressionBlock >= 0) {
+    const auto rail = getBlock(p.relative(Direction::Up));
+    if (rail.is(Blocks::ACTIVATOR_RAIL) && !poweredOf(rail)) {
+      scheduleTick(p, Blocks::BARRIER, 1);
+      neighborUpdater_->setRemainingUpdates(carpet::updateSuppressionBlock);
+    }
+  }
+#endif
   state.block().neighborChanged(*this, p, state, source, movedByPiston);
 }
 int World::getDirectSignal(Pos p, Direction d) const {

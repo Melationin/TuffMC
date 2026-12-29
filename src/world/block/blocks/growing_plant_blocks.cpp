@@ -346,7 +346,7 @@ vineGetStateForPlacement(World &world, const Block &block,
   const BlockState existing = world.getBlock(ctx.targetPos);
   const bool clickedVine = existing.is(Blocks::VINE);
   const BlockState result = clickedVine ? existing : block.defaultState();
-  for (Direction d : lookingDirections(ctx.playerYaw, ctx.playerPitch)) {
+  for (Direction d : placementDirections(ctx)) {
     if (d != Direction::Down) {
       const std::string_view prop = detail::facePropertyName(d);
       const bool occupied = clickedVine && existing.getView(prop, "false") == "true";

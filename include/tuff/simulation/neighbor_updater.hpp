@@ -67,7 +67,20 @@ concept NeighborUpdateHooks = requires(
 };
 
 class CollectingNeighborUpdater {
+#ifdef TUFF_CARPET
+  using Count = std::int64_t; // max - remaining may be negative
+#else
+  using Count = std::uint64_t;
+#endif
 public:
+#ifdef TUFF_CARPET
+  // Only change the active chain. Keep its pending entries and reset on exit.
+  void setRemainingUpdates(int remaining) noexcept {
+    if (running_ && maxUpdates_ >= 0 && remaining >= 0)
+      updateCount_ = static_cast<Count>(maxUpdates_) - remaining;
+  }
+#endif
+
   explicit CollectingNeighborUpdater(int maxUpdates = 1000000) noexcept;
   CollectingNeighborUpdater(const CollectingNeighborUpdater &) = delete;
   CollectingNeighborUpdater &
@@ -87,9 +100,9 @@ public:
 
     const bool tooMany =
         maxUpdates_ >= 0 &&
-        updateCount_ >= static_cast<std::uint64_t>(maxUpdates_);
-    const std::uint64_t previousCount = updateCount_;
-    if (updateCount_ < std::numeric_limits<std::uint64_t>::max()) {
+        updateCount_ >= static_cast<Count>(maxUpdates_);
+    const Count previousCount = updateCount_;
+    if (updateCount_ < std::numeric_limits<Count>::max()) {
       ++updateCount_;
     }
 
@@ -100,7 +113,7 @@ public:
         stack_.push_back(std::move(entry));
       }
     } else if (maxUpdates_ >= 0 &&
-               previousCount == static_cast<std::uint64_t>(maxUpdates_)) {
+               previousCount == static_cast<Count>(maxUpdates_)) {
       hooks.onUpdateLimitExceeded(entry.pos);
     }
 
@@ -235,7 +248,7 @@ private:
   }
 
   int maxUpdates_ = 1000000;
-  std::uint64_t updateCount_ = 0;
+  Count updateCount_ = 0;
   bool running_ = false;
   std::vector<NeighborUpdateEntry> stack_;
   std::vector<NeighborUpdateEntry> added_;

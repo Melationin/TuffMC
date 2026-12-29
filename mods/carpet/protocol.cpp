@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/player_rules.hpp"
+#endif
 #include "rules.hpp"
 #include <tuff/network/protocol_sync.hpp>
 #include <tuff/network/session.hpp>
@@ -16,7 +19,25 @@ void Session::sendCarpetFooter(const Tag &footer) {
   sendSyncedPacket(encodeTabList(Tag::makeString(), footer, data_));
 }
 
-void Session::syncCarpetSettings() {
+void Session::syncCarpetSettings(int view, int simulation) {
+  if (options_.viewDistance != view) {
+    options_.viewDistance = view;
+    const int effective = std::min(clientViewDistance_, view);
+    if (effectiveViewDistance_ != effective) {
+      effectiveViewDistance_ = effective;
+      Writer radius;
+      radius.varInt(effective);
+      send("set_chunk_cache_radius", std::move(radius));
+      refreshChunkView(true);
+    }
+  }
+  if (options_.simulationDistance != simulation) {
+    options_.simulationDistance = simulation;
+    sendSyncedPacket(encodeSetSimulationDistance(simulation, data_));
+  }
+  if (playerEntity_ && playerEntity_->creative && !playerEntity_->isRemoved() &&
+      playerEntity_->noPhysics != (playerEntity_->isSpectator() || carpet::phases(*playerEntity_)))
+    carpet::syncPhysics(*playerEntity_);
   if (commandRevision_ != carpet::commandsRevision) {
     commandRevision_ = carpet::commandsRevision;
     sendCommands();

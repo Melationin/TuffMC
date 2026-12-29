@@ -1,7 +1,11 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/player_rules.hpp"
+#endif
 #include "rules.hpp"
 #include "settings_menu.hpp"
 #include "extra_rules.hpp"
 #include "rotation.hpp"
+#include "mechanisms.hpp"
 #include "common.hpp"
 #include "state.hpp"
 #include "redstone.hpp"
@@ -130,6 +134,26 @@ std::vector<Rule> describe() {
   text("structureBlockIgnored", structureBlockIgnored,
        [](auto &s) { return findBlockByName(s) != nullptr; },
        {"Skips this block when saving a structure.", {"creative"}, {"minecraft:structure_void", "minecraft:air"}});
+  integer("viewDistance", viewDistance, 0, 32,
+          {"Change the server view distance. Values below 2 restore startup settings.", {"creative"}, {"0", "12", "16", "32"}});
+  integer("simulationDistance", simulationDistance, 0, 32,
+          {"Change the simulation distance. Values below 2 restore startup settings.", {"creative"}, {"0", "12", "16", "32"}});
+  boolean("creativeNoClip", creativeNoClip,
+          {"Phase through blocks in creative flight. Requires Carpet on the client as well.", {"creative", "client"}});
+  boolean("cleanLogs", cleanLogs,
+          {"Log named entity deaths only when death messages are enabled.", {"survival", "client"}});
+  boolean("placementRotationFix", placementRotationFix,
+          {"Use current rotation for directional placement during fast turns.", {"bugfix"}});
+  boolean("antiCheatDisabled", antiCheatDisabled,
+          {"Relax flight, vehicle and interaction checks, including reach up to 32 blocks.", {"creative", "survival"}});
+  integer("updateSuppressionBlock", updateSuppressionBlock, -1, std::numeric_limits<int>::max(),
+          {"Set remaining neighbor updates when an activator rail above a barrier turns off.", {"creative"}, {"-1", "0", "10", "50"}});
+  text("chainStone", chainStone, [](const auto &s) {
+    return s == "true" || s == "false" || s == "stick_to_all";
+  }, {"Let chains stick along their axis.", {"experimental", "feature"}, {"true", "false", "stick_to_all"}});
+  text("renewableCoral", renewableCoral, [](const auto &s) {
+    return s == "true" || s == "false" || s == "expanded";
+  }, {"Grow coral structures with bone meal. Expanded includes coral fans.", {"feature"}, {"false", "true", "expanded"}});
   boolean("superSecretSetting", superSecretSetting,
           {"Suppress Carpet rule updates after the initial client handshake.", {"experimental"}});
   boolean("huskSpawningInTemples", huskSpawningInTemples,

@@ -3,6 +3,7 @@ from pathlib import Path
 import io
 import json
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -135,7 +136,9 @@ def verify_carpet_protocol(client):
     response, = send(field("420", "26.1"))
     rules = response["Rules"]
     require(rules["pushLimit"] == {"Manager": "carpet", "Rule": "pushLimit", "Value": "12"}, rules)
-    require(len(rules) >= 50, len(rules))
+    additions = {"cleanLogs", "placementRotationFix", "updateSuppressionBlock", "chainStone",
+                 "antiCheatDisabled", "creativeNoClip", "simulationDistance", "viewDistance", "renewableCoral"}
+    require(additions <= rules.keys(), additions - rules.keys())
     start = len(client.events)
     client.command("carpet pushLimit 13")
     delta, = payloads(start)
@@ -154,6 +157,8 @@ def verify_carpet_protocol(client):
     start = len(client.events)
     client.command("carpet")
     require(any(k == 121 and "浏览分类".encode() in p for k, p in client.events[start:]), "language")
+    client.command("carpet creativeNoClip")
+    require(any(k == 121 and "创造玩家".encode() in p for k, p in client.events[start:]), "translated no clip")
     client.command("carpet language en_us")
     start = len(client.events)
     client.command("log tps")
@@ -171,6 +176,48 @@ def verify_carpet_protocol(client):
     print("PASS carpet:hello", greeting, len(rules), "rules, delta, RPC, commands, language, HUD, TNT, explosions")
 
 
+def verify_movement(client):
+    # Packet IDs from assets/protocol775/packet_ids.tsv. Send a real client
+    # preference above the default server cap, then reduce and restore both.
+    client.send(14, string("en_us") + bytes([16, 0, 1, 127, 1, 0, 1, 0]))
+    client.pump(.25)
+    for key, value, kind, expected in [
+        ("viewDistance", 12, 95, 12), ("viewDistance", 20, 95, 16),
+        ("viewDistance", 0, 95, 3), ("simulationDistance", 5, 111, 5),
+        ("simulationDistance", 0, 111, 10)
+    ]:
+        start = len(client.events)
+        client.command(f"carpet {key} {value}")
+        updates = [data for k, data in client.events[start:] if k == kind]
+        require(updates == [vi(expected)], (key, value, updates))
+
+    client.command("gamemode creative Observer")
+    client.command("tp Observer 8.5 65 8.5")
+    client.command("setblock 9 65 8 stone")
+    client.send(40, b"\x02")
+    client.pump(.25)
+
+    def move(x, rejected):
+        before = client.teleports
+        client.send(30, struct.pack(">dddB", x, 65., 8.5, 0))
+        client.pump(.4)
+        require(client.teleports - before == int(rejected), ("movement", x, rejected, client.teleports - before))
+
+    move(9.5, True)
+    client.command("carpet antiCheatDisabled true")
+    move(9.5, True)
+    client.command("carpet antiCheatDisabled false")
+    client.command("carpet creativeNoClip true")
+    move(9.5, False)
+    move(8.5, False)
+    client.send(40, b"\0")
+    client.pump(.25)
+    move(9.5, True)
+    client.command("carpet creativeNoClip false")
+    client.command("setblock 9 65 8 air")
+    print("PASS dynamic view and simulation packets, creative flight, wall and landing")
+
+
 def status(port):
     with socket.create_connection(("127.0.0.1", port), timeout=3) as conn:
         handshake = b"\0" + vi(775) + string("localhost") + port.to_bytes(2, "big") + b"\x01"
@@ -185,6 +232,7 @@ def verify(client, port):
     client.only(16, string("carpet"))
     verify_settings(client)
     verify_carpet_protocol(client)
+    verify_movement(client)
     client.command("player Helper spawn at 6.5 65 6.5 facing 0 0")
     info = client.only(70, string("Helper"))
     info.read(1)
@@ -221,7 +269,7 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         with subprocess.Popen(
             [Path(sys.argv[1]).resolve(), "--port", "0", "--bind", "127.0.0.1",
-             "--ticks", "680", "--chunk", "0,0", "--no-tick-report",
+             "--ticks", "1100", "--view-distance", "3", "--simulation-distance", "10", "--chunk", "0,0", "--no-tick-report",
              "--spawn", "8.5,65,8.5", "--assets", root / "assets/protocol775",
              "--no-online-mode", "--compression-threshold", "-1", "--command-permission-level", "4"],
             cwd=temp, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

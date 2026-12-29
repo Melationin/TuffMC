@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/player_rules.hpp"
+#endif
 #include "tuff/simulation/blocks/piston_callbacks.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
 #include "tuff/world/entity/decoration/armor_stand.hpp"
@@ -57,6 +60,10 @@ template <> struct piston_core::PistonWorldTraits<World> {
       w.observers().pistonEntityMutationObserver(p);
   }
   static bool entityIgnoresPistonPush(const Entity &entity) {
+#ifdef TUFF_CARPET
+    if (carpet::phases(entity))
+      return true;
+#endif
     if (const auto *stand = dynamic_cast<const ArmorStand *>(&entity))
       return stand->isMarker();
     const std::string_view type = entity.typeName();
@@ -126,6 +133,10 @@ bool pistonBlockEvent(World &w, Pos p, const BlockState &s, int type,
 
 void moveEntityByPiston(World &world, Direction pistonDirection, Entity &entity,
                         double delta, Direction movement) {
+#ifdef TUFF_CARPET
+  if (carpet::phases(entity))
+    return;
+#endif
   piston_core::moveEntityByPistonT(world, pistonDirection, entity, delta,
                                    movement);
 }

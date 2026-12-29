@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/player_rules.hpp"
+#endif
 #include "network/container_menu/menu_internal.hpp"
 #include "tuff/world/entity/decoration/hanging.hpp"
 #include "tuff/world/entity/player_menu.hpp"
@@ -1543,6 +1546,9 @@ void Session::setGameMode(int mode) {
       playerEntity_->flying = false;
     else if (mode == 3)
       playerEntity_->flying = true;
+#ifdef TUFF_CARPET
+    carpet::syncPhysics(*playerEntity_);
+#endif
   }
   if (mode == 1 || mode == 3) {
     clientIsFloating_ = false;
@@ -2089,6 +2095,10 @@ void Session::tick() {
               encodeDirtyLivingAttributes(*playerEntity_, data_)) {
         sendSyncedPacket(*dirtyAttrs);
       }
+#ifdef TUFF_CARPET
+      if (carpet::antiCheatDisabled && aboveGroundTickCount_ > 70)
+        --aboveGroundTickCount_;
+#endif
       if (clientIsFloating_ && !playerEntity_->isSleeping() &&
           !playerEntity_->isPassenger() && playerEntity_->isAlive() &&
           !playerEntity_->isSpectator() && !playerEntity_->creative &&

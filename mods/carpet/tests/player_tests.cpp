@@ -1,7 +1,11 @@
 #include "player_commands.hpp"
+#include <tuff/world/entity/player_block_interaction.hpp>
+#include "world/block/placement_directions.hpp"
 #include <tuff/world/entity/item/item_entity.hpp>
 #include <tuff/world/entity/mob/allay.hpp>
 #include <iostream>
+#include <sstream>
+#include <tuff/world/block/entity/piston.hpp>
 #include <stdexcept>
 
 namespace {
@@ -43,6 +47,98 @@ struct Fixture {
     return *p;
   }
 };
+
+void namedDeaths() {
+  Fixture f;
+  auto log = [&](bool clean, bool messages) {
+    cleanLogs = clean;
+    f.world.rules.showDeathMessages = messages;
+    auto mob = std::make_shared<Allay>();
+    mob->setPos({5,64,5});
+    mob->setCustomName("Spike");
+    f.world.addEntity(mob);
+    std::ostringstream output;
+    auto *old = std::clog.rdbuf(output.rdbuf());
+    mob->die(f.world, DamageSource::fromKind(DamageKind::Generic));
+    std::clog.rdbuf(old);
+    return output.str().find("Spike") != std::string::npos;
+  };
+  check(!log(false,true) && !log(true,false) && log(true,true), "named death rule and gamerule");
+  cleanLogs = false;
+}
+
+void pushFlight(bool enabled, bool box) {
+  Fixture f;
+  f.run("Bot spawn in creative");
+  auto &p = f.bot();
+  creativeNoClip = enabled;
+  p.flying = true;
+  syncPhysics(p);
+  if (box) {
+    const Pos pos{4,63,4};
+    f.world.setBlock(pos, defaultState("shulker_box").with("facing", "up"), 3);
+    auto shulker = f.world.getBlockEntity<ShulkerBoxBlockEntity>(pos);
+    check(bool(shulker), "missing shulker box");
+    shulker->animationStatus = ShulkerAnimationStatus::Opening;
+    f.world.tick();
+    check(shulker->progress > 0 && (enabled ? p.position.y == 64 : p.position.y > 64),
+          "shulker displacement");
+  } else {
+    const Pos pos{4,64,4};
+    f.world.setBlock(pos, defaultState("moving_piston").with("facing", "east"), 3);
+    f.world.setPistonEntity(pos, std::make_shared<PistonMovingBlockEntity>(
+        pos, defaultState("stone"), Direction::East, false, false));
+    pistonTickBlockEntities(f.world);
+    check(enabled ? p.position.x == 4.5 : p.position.x < 4.5, "piston displacement");
+  }
+  creativeNoClip = false;
+}
+
+void creativePhysics() {
+  Fixture f;
+  f.run("Bot spawn in creative");
+  auto &p = f.bot();
+  p.flying = true;
+  p.onGround = true;
+  creativeNoClip = true;
+  f.world.tick();
+  check(p.noPhysics && !p.onGround && !p.isSpectator() && !p.canUsePortal(true),
+        "creative flight must phase without becoming spectator");
+  p.setInventoryItem(0, itemStack("minecraft:stone", 4));
+  auto place = [&] {
+    PlayerBlockInteraction(f.world, p).useOn({{4,63,4}, Direction::Up, .5,1,.5,false}, 0);
+    return f.world.getBlock({4,64,4}).is(Blocks::STONE);
+  };
+  check(place(), "creative flight may place in self");
+  f.world.setBlock({4,64,4}, defaultState("air"), 3);
+  auto other = std::make_shared<ServerPlayer>(f.world, p.position, "Other");
+  f.world.addEntity(other);
+  check(!place(), "another player must still obstruct placement");
+  other->setPos({9,64,9});
+  p.flying = false;
+  syncPhysics(p);
+  check(!p.noPhysics && p.canUsePortal(false) && !place(), "landing restores collision");
+  p.flying = true;
+  p.creative = false;
+  syncPhysics(p);
+  check(!p.noPhysics, "survival flight must not phase");
+  creativeNoClip = false;
+  BlockPlaceContext ctx;
+  ctx.sourceEntity = &p;
+  ctx.playerYaw = p.yaw = 90;
+  p.setYHeadRot(0);
+  check(placementDirections(ctx)[0] == Direction::South, "view yaw before aiStep");
+  placementRotationFix = true;
+  check(placementDirections(ctx)[0] == Direction::West, "current yaw when fixed");
+  placementRotationFix = false;
+  const Aabb target{25,64,4,26,66,5};
+  check(!inBlockRange({.5,.5,.5},{31,0,0},5) && !p.isWithinEntityInteractionRange(target,0),
+        "ordinary reach");
+  antiCheatDisabled = true;
+  check(inBlockRange({.5,.5,.5},{31,0,0},5) && !inBlockRange({.5,.5,.5},{32,0,0},5)
+        && p.isWithinEntityInteractionRange(target,0), "extended reach strict limit");
+  antiCheatDisabled = false;
+}
 
 void commands() {
   Fixture f;
@@ -687,6 +783,12 @@ void tickets() {
 } // namespace
 
 int main() try {
+  namedDeaths();
+  for (bool enabled : {false, true}) {
+    pushFlight(enabled, false);
+    pushFlight(enabled, true);
+  }
+  creativePhysics();
   commands();
   modesAndSuggestions();
   permissions();

@@ -1,4 +1,7 @@
 #ifdef TUFF_CARPET
+#include "mods/carpet/player_rules.hpp"
+#endif
+#ifdef TUFF_CARPET
 #include "mods/carpet/events.hpp"
 #endif
 #include "team_check.hpp"
@@ -469,6 +472,10 @@ int Entity::dimensionChangingDelay() const {
 }
 // 26.1 Entity.java:3134-3136: (ignorePassenger || !this.isPassenger()) && this.isAlive()
 bool Entity::canUsePortal(bool allowVehicles) const {
+#ifdef TUFF_CARPET
+  if (carpet::phases(*this))
+    return false;
+#endif
   return (allowVehicles || !isPassenger()) && isAlive();
 }
 // 26.1 Entity.java:3138-3148: prevent End->Overworld vehicle transfer while a player rider has not seenCredits.

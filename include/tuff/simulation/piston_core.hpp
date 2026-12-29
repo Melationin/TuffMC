@@ -1,5 +1,6 @@
 #pragma once
 #ifdef TUFF_CARPET
+#include "mods/carpet/mechanisms.hpp"
 #include "mods/carpet/redstone.hpp"
 #endif
 // 独立活塞推进与移动方块实体核心（零 World / Entity 继承树 / tuff_core 依赖）：
@@ -149,11 +150,63 @@ inline Direction facing(const BlockState &s) {
 }
 inline bool air(const BlockState &s) noexcept { return stateIsAir(s); }
 
+#ifdef TUFF_CARPET
+// ChainBlock and WeatheringCopperChainBlock, independent of data pack tags.
+inline bool chain(const BlockState &s) noexcept {
+  return s.is(Blocks::IRON_CHAIN) || s.is(Blocks::COPPER_CHAIN) ||
+         s.is(Blocks::EXPOSED_COPPER_CHAIN) ||
+         s.is(Blocks::WEATHERED_COPPER_CHAIN) ||
+         s.is(Blocks::OXIDIZED_COPPER_CHAIN) ||
+         s.is(Blocks::WAXED_COPPER_CHAIN) ||
+         s.is(Blocks::WAXED_EXPOSED_COPPER_CHAIN) ||
+         s.is(Blocks::WAXED_WEATHERED_COPPER_CHAIN) ||
+         s.is(Blocks::WAXED_OXIDIZED_COPPER_CHAIN);
+}
+#endif
+
 inline bool sticky(const BlockState &s) noexcept {
+#ifdef TUFF_CARPET
+  if (carpet::chainStone != "false" && chain(s))
+    return true;
+#endif
   return s.is(Blocks::SLIME_BLOCK) || s.is(Blocks::HONEY_BLOCK);
 }
 
-inline bool sticks(const BlockState &a, const BlockState &b) noexcept {
+// Both Carpet redirects test the sticky origin, even though vanilla passes
+// the neighbour first in addBranchingBlocks. Slime can still grab a chain side.
+template <class W>
+inline bool sticks(W &world, const BlockState &a, const BlockState &b,
+                   Pos neighbor, Direction dir) {
+#ifdef TUFF_CARPET
+  if (carpet::chainStone != "false" && chain(a)) {
+    // detail::axis orders Y,Z,X; PropertyKind::Axis encodes X,Y,Z.
+    constexpr std::array<unsigned, 3> pillarAxis{1, 2, 0};
+    const auto chainAxis = propertyValue(a, PropertyKind::Axis);
+    if (chainAxis != pillarAxis[axis(dir)])
+      return false;
+    if (carpet::chainStone == "stick_to_all")
+      return true;
+    if (b.is(a.block()))
+      return chainAxis == propertyValue(b, PropertyKind::Axis);
+    if (b.is(Blocks::END_ROD))
+      return axis(dir) == axis(facing(b));
+    const Direction face = opposite(dir);
+    if (face == Direction::Down) {
+      if constexpr (requires { world.hasTag(b, BlockTag::UnstableBottomCenter); }) {
+        if (world.hasTag(b, BlockTag::UnstableBottomCenter))
+          return false;
+      } else if (b.block().isFenceGate()) {
+        return false;
+      }
+    }
+    return shapes_detail::faceSturdyDispatch(world, neighbor, b, face,
+                                             SupportType::Center);
+  }
+#else
+  (void)world;
+  (void)neighbor;
+  (void)dir;
+#endif
   return !((a.is(Blocks::HONEY_BLOCK) && b.is(Blocks::SLIME_BLOCK)) ||
            (a.is(Blocks::SLIME_BLOCK) && b.is(Blocks::HONEY_BLOCK))) &&
          (sticky(a) || sticky(b));
@@ -460,7 +513,8 @@ private:
       auto p = detail::relative(start, opposite(movement_), count);
       auto previous = s;
       s = world_.getBlock(p);
-      if (detail::air(s) || !detail::sticks(previous, s) ||
+      if (detail::air(s) ||
+          !detail::sticks(world_, previous, s, p, opposite(movement_)) ||
           !pistonIsPushableT(world_, p, s, movement_, false,
                              opposite(movement_)) ||
           detail::eq(p, piston_))
@@ -510,7 +564,8 @@ private:
     for (auto d : detail::kDirections)
       if (detail::axis(d) != detail::axis(movement_)) {
         auto q = p.relative(d);
-        if (detail::sticks(world_.getBlock(q), s) && !addBlockLine(q, d))
+        if (detail::sticks(world_, s, world_.getBlock(q), q, d) &&
+            !addBlockLine(q, d))
           return false;
       }
     return true;

@@ -2,6 +2,7 @@
 // 方块家族内部共享头：提供 SIOF 安全的函数指针绑定表与跨家族共享的轻量辅助函数。
 // 仅限 `src/world/block/` 内部使用，不对外暴露。
 
+#include "world/block/placement_directions.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/random_tick.hpp"
 #include "tuff/world/fluid/fluid.hpp"
@@ -175,7 +176,7 @@ inline BlockState applyStandardWaterlogging(const World &world, Pos target,
 
 inline std::array<Direction, 6>
 orderedPlacementDirections(const BlockPlaceContext &ctx) {
-  auto directions = lookingDirections(ctx.playerYaw, ctx.playerPitch);
+  auto directions = placementDirections(ctx);
   if (ctx.targetPos != ctx.clickedPos) {
     auto it = std::find(directions.begin(), directions.end(),
                         opposite(ctx.clickedFace));

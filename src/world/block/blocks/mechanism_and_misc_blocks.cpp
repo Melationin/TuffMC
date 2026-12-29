@@ -1323,7 +1323,7 @@ std::optional<BlockState>
 pointedDripstoneGetStateForPlacement(World &world, const Block &block,
                                       const BlockPlaceContext &ctx) {
   Direction nearestVertical = Direction::Down;
-  for (Direction d : lookingDirections(ctx.playerYaw, ctx.playerPitch)) {
+  for (Direction d : placementDirections(ctx)) {
     if (d == Direction::Up || d == Direction::Down) {
       nearestVertical = d;
       break;
@@ -2099,7 +2099,7 @@ void bindMechanismAndMiscInteractions(Block &block,
             -> std::optional<BlockState> {
           return barrelPlacementState(
               b.defaultState(),
-              lookingDirections(ctx.playerYaw, ctx.playerPitch)[0]);
+              placementDirections(ctx)[0]);
         };
       };
 
@@ -2220,7 +2220,7 @@ void bindMechanismAndMiscInteractions(Block &block,
              -> std::optional<BlockState> {
            return crafterPlacementState(
                w, ctx.targetPos, b.defaultState(),
-               lookingDirections(ctx.playerYaw, ctx.playerPitch)[0],
+               placementDirections(ctx)[0],
                ctx.horizontalFacing);
          };
          ib.setPlacedBy = &crafterSetPlacedBy;
@@ -2244,7 +2244,7 @@ void bindMechanismAndMiscInteractions(Block &block,
            return b.defaultState().with(
                "facing",
                directionName(
-                   lookingDirections(ctx.playerYaw, ctx.playerPitch)[0]));
+                   placementDirections(ctx)[0]));
          };
        }},
       {&Blocks::REDSTONE_LAMP,

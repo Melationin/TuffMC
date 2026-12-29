@@ -528,7 +528,7 @@ public:
   void attachCommands(const command::Dispatcher *, const command::Context *);
   void sendCommands();
 #ifdef TUFF_CARPET
-  void syncCarpetSettings();
+  void syncCarpetSettings(int view, int simulation);
   void sendCarpetFooter(const nbt::Tag &footer);
 #endif
   const std::string &currentDimensionId() const noexcept {

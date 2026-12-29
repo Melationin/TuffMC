@@ -22,7 +22,7 @@ cmake --build build-carpet --target tuff_server -j5
 cmake --build build-carpet --target carpet_check -j5
 ```
 
-完整服务端构建运行 10 组 C++ 测试和 3 组临时服测试，覆盖规则、假人、设置、生存行为、持久化、日志、村民、扩展规则、旋转、菜单及控制台、网络和红石。只构建核心库时运行 9 组 C++ 测试。Linux 上可另外用已有的 EULA 文件验证假人背包跨重启恢复。
+完整服务端构建运行 11 组 C++ 测试和 3 组临时服测试，覆盖规则、假人、设置、生存行为、持久化、日志、村民、扩展规则、旋转、菜单及控制台、网络和红石。只构建核心库时运行 10 组 C++ 测试。Linux 上可另外用已有的 EULA 文件验证假人背包跨重启恢复。
 
 ```bash
 python3 -B mods/carpet/tests/test_menu_restart.py --server build-carpet/tuff_server --assets assets --eula /path/to/eula.txt
@@ -83,6 +83,10 @@ python3 -B mods/carpet/tests/test_menu_restart.py --server build-carpet/tuff_ser
 
 按件数和物品 ID 汇总。默认按游戏时间折算每小时产量，`realtime` 使用实际经过时间。启用计数后所有玩家均可通过命令或点击 `[X]` 重置。开启 `carpets` 后，真人在羊毛上铺绿地毯查询该颜色，铺红地毯重置该颜色（需要等级 2）。
 
+## 创造飞行穿墙
+
+客户端安装对应版本的 Fabric Carpet，进入创造模式，执行 `/carpet creativeNoClip true` 并双击跳跃进入飞行。落地或关闭飞行后恢复碰撞。仅用原版客户端时，本地移动仍会受阻。无需开启 `antiCheatDisabled`。详见[穿墙与其他规则](../../docs/carpet.md#创造飞行穿墙)。
+
 ## 红石和建造
 
 | 规则 | 默认值 | 生效范围 |
@@ -125,4 +129,4 @@ python3 -B mods/carpet/tests/test_menu_restart.py --server build-carpet/tuff_ser
 
 参考 [Fabric Carpet v26.1](https://github.com/gnembon/fabric-carpet/tree/763c0b6273b0cb20018122b549305dfdabbef777/src/main/java/carpet)。[命令注册](install.hpp)和[五个行为注入](hooks.hpp)由 TUFF Mixin 工具生成，其他接入依赖选择此包时启用的 `TUFF_CARPET` 编译分支和 [CMake 源文件](build.cmake)。苹果与钻石保护示例也使用 tuff_core，可按[组合测试说明](../../docs/player-actions.md)一起构建。
 
-[规则注册表](settings.cpp)包含 60 项，其中 5 项仅供客户端使用。详见[命令、规则和已知差异](../../docs/carpet.md)。没有实现 Scarpet，也不包含 TIS Addition。
+[规则注册表](settings.cpp)包含 69 项，其中 5 项仅供客户端使用。详见[命令、规则和已知差异](../../docs/carpet.md)。没有实现 Scarpet，也不包含 TIS Addition。

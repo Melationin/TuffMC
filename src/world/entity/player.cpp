@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/player_rules.hpp"
+#endif
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/decoration/armor_stand.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
@@ -20,6 +23,23 @@
 #include <numbers>
 
 namespace tuff {
+#ifdef TUFF_CARPET
+bool carpet::phases(const Entity &entity) noexcept {
+  if (!creativeNoClip || !entity.isPlayer())
+    return false;
+  auto *player = dynamic_cast<const ServerPlayer *>(&entity);
+  return player && player->creative && player->flying;
+}
+
+void carpet::syncPhysics(ServerPlayer &player) noexcept {
+  // Mode changes separately clear spectator/creative abilities. Preserve
+  // independent physics overrides on survival and adventure players.
+  if (player.isSpectator() || player.creative)
+    player.noPhysics = player.isSpectator() || phases(player);
+  if (player.noPhysics || player.isPassenger())
+    player.onGround = false;
+}
+#endif
 
 ServerPlayer::~ServerPlayer() = default;
 
@@ -891,7 +911,12 @@ bool ServerPlayer::isWithinEntityInteractionRange(const Aabb &box,
   const double dx = std::max({box.minX - eye.x, 0.0, eye.x - box.maxX});
   const double dy = std::max({box.minY - eye.y, 0.0, eye.y - box.maxY});
   const double dz = std::max({box.minZ - eye.z, 0.0, eye.z - box.maxZ});
-  return (dx * dx + dy * dy + dz * dz) < maxRange * maxRange;
+  const double distance = dx * dx + dy * dy + dz * dz;
+#ifdef TUFF_CARPET
+  if (carpet::antiCheatDisabled && maxRange * maxRange < 1024 && distance < 1024)
+    return true;
+#endif
+  return distance < maxRange * maxRange;
 }
 
 Vec3 ServerPlayer::knownSpeed() const {
@@ -938,6 +963,9 @@ void ServerPlayer::updatePlayerPose(World &world) {
     const Pose desired = getDesiredPose();
     Pose actual = Pose::Standing;
     if (isSpectator() || isPassenger() ||
+#ifdef TUFF_CARPET
+        carpet::phases(*this) ||
+#endif
         canPlayerFitWithinBlocksAndEntitiesWhen(world, desired)) {
       actual = desired;
     } else if (canPlayerFitWithinBlocksAndEntitiesWhen(world, Pose::Crouching)) {
@@ -1288,6 +1316,13 @@ bool ServerPlayer::canGlideWithChest() const {
 }
 
 bool ServerPlayer::tryToStartFallFlying(World &world) {
+#ifdef TUFF_CARPET
+  if (carpet::antiCheatDisabled && canGlideWithChest() &&
+      getItemBySlot(EquipmentSlot::Chest).is(Items::ELYTRA)) {
+    setSharedFlag(kFlagFallFlying, true);
+    return true;
+  }
+#endif
   if (onGround || flying || isFallFlying() || isInWater(world) ||
       hasEffect(MobEffectId::Levitation) || !canGlideWithChest()) {
     return false;
@@ -1596,6 +1631,10 @@ void ServerPlayer::processPortalCooldown() {
 }
 
 void ServerPlayer::touchNearbyEntities(World &world) {
+#ifdef TUFF_CARPET
+  if (carpet::phases(*this))
+    return;
+#endif
   if (!isAlive() || isSpectator() || isRemoved())
     return;
   const Aabb pickupBox = [&]() {
@@ -1669,7 +1708,9 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
   oldPosition = prev;
   yaw = newYaw;
   pitch = newPitch;
+#ifndef TUFF_CARPET
   setYHeadRot(newYaw);
+#endif
   onGround = onGroundNow;
   if (isPassenger()) {
     return;
@@ -1749,6 +1790,9 @@ Vec3 ServerPlayer::resolveMoveCollision(World &world, Vec3 delta) {
 }
 
 void ServerPlayer::tick(World &world) {
+#ifdef TUFF_CARPET
+  carpet::syncPhysics(*this);
+#endif
   syncCreativeBlockRangeAttribute(attributes_, creative);
   if (invulnerableTime > 0)
     --invulnerableTime;
@@ -1871,6 +1915,11 @@ void ServerPlayer::tick(World &world) {
   tryAddFrost(world);
   if (tickCount % 40 == 0 && isFullyFrozen() && canFreeze())
     hurtServer(world, DamageSource::fromKind(DamageKind::Freeze), 1.0f);
+#ifdef TUFF_CARPET
+  // Player.aiStep catches up to the body after any same-tick rotation packets.
+  if (clientMovedThisTick_)
+    setYHeadRot(yaw);
+#endif
   if (!isSpectator() && world.runsNormally())
     pushEntities(world);
   touchNearbyEntities(world);

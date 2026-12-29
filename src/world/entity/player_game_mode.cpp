@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/player_rules.hpp"
+#endif
 #include "tuff/world/entity/player_game_mode.hpp"
 #include "tuff/world/entity/player_menu.hpp"
 #include "tuff/world/level/world.hpp"
@@ -320,6 +323,11 @@ bool withinSpawnProtection(const World &world, std::string_view dimension, Pos p
 }
 
 bool inBlockRange(Vec3 eye, Pos p, double range) {
+#ifdef TUFF_CARPET
+  if (carpet::antiCheatDisabled && range * range < 1024 &&
+      (eye - Vec3{p.x + 0.5, p.y + 0.5, p.z + 0.5}).lengthSqr() < 1024)
+    return true;
+#endif
   const double dx = std::max({p.x - eye.x, eye.x - (p.x + 1.0), 0.0});
   const double dy = std::max({p.y - eye.y, eye.y - (p.y + 1.0), 0.0});
   const double dz = std::max({p.z - eye.z, eye.z - (p.z + 1.0), 0.0});

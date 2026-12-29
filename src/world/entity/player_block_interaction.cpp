@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/player_rules.hpp"
+#endif
 #include "tuff/world/entity/player_block_interaction.hpp"
 #include "tuff/world/chunk/storage.hpp"
 #include "tuff/world/entity/mob/monster.hpp"
@@ -572,7 +575,10 @@ PlayerBlockResult PlayerBlockInteraction::useOn(PlayerBlockHit hit, int handSlot
                                                     *placedState));
       if (valid) {
         BlockState state = *placedState;
-        const bool selfSpectator = actor && actor->isSpectator();
+        bool ignoreSelf = actor && actor->isSpectator();
+#ifdef TUFF_CARPET
+        ignoreSelf |= actor && carpet::phases(*actor);
+#endif
         const Aabb player =
             actor
                 ? actor->boundingBox()
@@ -589,11 +595,11 @@ PlayerBlockResult PlayerBlockInteraction::useOn(PlayerBlockHit hit, int handSlot
                             placeTarget.x + box.x1 / 16,
                             placeTarget.y + box.y1 / 16,
                             placeTarget.z + box.z1 / 16};
-          if (!selfSpectator && voxelPartIntersects(placed, player))
+          if (!ignoreSelf && voxelPartIntersects(placed, player))
             valid = false;
           // CollisionGetter.isUnobstructed / EntityGetter.isUnobstructed (EntityGetter.java:33-48)
           for (Entity *entity : world.entitiesIn(placed))
-            if (entity && !entity->isRemoved() &&
+            if (entity && !(ignoreSelf && entity == actor) && !entity->isRemoved() &&
                 (entity->blocksBuilding || entity->isPlayer()) &&
                 !entity->isSpectator() &&
                 voxelPartIntersects(placed, entity->boundingBox()))

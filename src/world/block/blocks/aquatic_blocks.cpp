@@ -1,6 +1,9 @@
 // 水生 / 冰雪 / 流体家族：`Coral*`、`Seagrass*`、`SeaPickle`、`BubbleColumn`、`Frogspawn`、
 // `*Dripleaf*`、`FrostedIce`、`Ice`、`SnowLayer`、`Sponge`、`WetSponge`、`TurtleEgg`、`LiquidBlock` 挂钩。
 
+#ifdef TUFF_CARPET
+#include "mods/carpet/mechanisms.hpp"
+#endif
 #include "world/level/internal.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
 #include "world/block/blocks/fluid_env_world_traits.hpp"
@@ -75,6 +78,71 @@ bool isLiveCoralFan(const Block &block) {
 bool isDeadCoralPlantBlock(const Block &block) {
   return aquatic_sim::isDeadCoralPlantBlock(block);
 }
+
+#ifdef TUFF_CARPET
+bool coralBonemealTarget(const World &world, Pos pos, const BlockState &state) {
+  const bool enabled = carpet::renewableCoral == "expanded" ||
+                       (carpet::renewableCoral == "true" &&
+                        isCoralPlantBlock(state.block()));
+  return enabled && waterloggedOf(state) &&
+         fluidHasTag(fluidStateOf(world.getBlock(pos.relative(Direction::Up)))
+                         .getType(),
+                     FluidTag::Water);
+}
+
+// Blocks.java assigns the same MapColor to each living family. The normal
+// map renderer reports WATER for waterlogged plants, so use the block color.
+std::uint8_t coralColor(const BlockState &s) {
+  if (s.is(Blocks::TUBE_CORAL) || s.is(Blocks::TUBE_CORAL_FAN) ||
+      s.is(Blocks::TUBE_CORAL_BLOCK))
+    return 25; // BLUE
+  if (s.is(Blocks::BRAIN_CORAL) || s.is(Blocks::BRAIN_CORAL_FAN) ||
+      s.is(Blocks::BRAIN_CORAL_BLOCK))
+    return 20; // PINK
+  if (s.is(Blocks::BUBBLE_CORAL) || s.is(Blocks::BUBBLE_CORAL_FAN) ||
+      s.is(Blocks::BUBBLE_CORAL_BLOCK))
+    return 24; // PURPLE
+  if (s.is(Blocks::FIRE_CORAL) || s.is(Blocks::FIRE_CORAL_FAN) ||
+      s.is(Blocks::FIRE_CORAL_BLOCK))
+    return 28; // RED
+  if (s.is(Blocks::HORN_CORAL) || s.is(Blocks::HORN_CORAL_FAN) ||
+      s.is(Blocks::HORN_CORAL_BLOCK))
+    return 18; // YELLOW
+  return blockMapColorId(s);
+}
+
+bool coralBonemeal(World &world, Pos pos, const BlockState &plant) {
+  if (!coralBonemealTarget(world, pos, plant))
+    return false;
+  const int variant = world.random.nextInt(3);
+  const auto color = coralColor(plant);
+  BlockState coral = plant;
+  // FertilizableCoral keeps the last tag member if there is no color match.
+  for (const auto &id : world.tagBundle().blocks.members(
+           static_cast<std::uint16_t>(BlockTag::CoralBlocks))) {
+    if (const Block *block = findBlockByName(id)) {
+      coral = block->defaultState();
+      if (coralColor(coral) == color)
+        break;
+    }
+  }
+  world.setBlock(pos, Blocks::WATER.defaultState(), 260); // 26.1 UPDATE_NONE
+  if (!carpet::growCoral(world, pos, coral, variant)) {
+    world.setBlock(pos, plant, 3);
+    return false;
+  }
+  if (world.random.nextInt(10) == 0) {
+    // Java evaluates the three offset arguments left to right.
+    const int x = world.random.nextInt(16) - 8;
+    const int y = world.random.nextInt(8);
+    const int z = world.random.nextInt(16) - 8;
+    const Pos target = pos.offset(x, y, z);
+    if (world.hasTag(world.getBlock(target), BlockTag::CoralBlocks))
+      world.setBlock(target, Blocks::WET_SPONGE.defaultState(), 3);
+  }
+  return true;
+}
+#endif
 
 struct CoralFanPair {
   const Block *floor;
@@ -735,6 +803,16 @@ void bindAquaticInteractions(Block &block, BlockInteractionBehaviours &i) {
   static const auto kMap =
       buildBinderMap(std::span<const BlockInteractionEntry>(kEntries));
   bindFromMap(kMap, block, i);
+
+#ifdef TUFF_CARPET
+  if (isCoralPlantBlock(block) || isLiveCoralFan(block)) {
+    i.isValidBonemealTarget = &coralBonemealTarget;
+    i.isBonemealSuccess = [](World &, Random &random, Pos, const BlockState &) {
+      return random.nextFloat() < 0.15;
+    };
+    i.performBonemeal = &coralBonemeal;
+  }
+#endif
 
   if (isCoralBlockBlock(block)) {
     i.getStateForPlacement = &coralBlockGetStateForPlacement;

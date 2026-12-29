@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/player_rules.hpp"
+#endif
 #pragma once
 #include "fake_player.hpp"
 #include "common.hpp"
@@ -70,6 +73,7 @@ inline int spawn(const Context &ctx, Source &src, const Args &args) {
         .removeModifier("minecraft:creative_mode_entity_range");
   }
   player->flying = player->isSpectator() || (player->creative && sender && sender->flying);
+  syncPhysics(*player);
   auto [yaw, pitch] = args.has("direction") ? args.getRotation("direction").resolve(src)
                                             : std::pair{src.yaw, src.pitch};
   if (!player->face(yaw, pitch))

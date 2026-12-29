@@ -1,3 +1,4 @@
+#include "world/block/placement_directions.hpp"
 #include "tuff/world/entity/item/falling_block.hpp"
 #include "tuff/world/entity/mob/creaking.hpp"
 #include "tuff/world/entity/mob/golems.hpp"
@@ -2209,7 +2210,7 @@ std::optional<BlockState>
 commandBlockGetStateForPlacement(World &, const Block &block,
                                  const BlockPlaceContext &ctx) {
   const Direction facing =
-      opposite(lookingDirections(ctx.playerYaw, ctx.playerPitch)[0]);
+      opposite(placementDirections(ctx)[0]);
   return block.defaultState().with("facing", directionName(facing));
 }
 

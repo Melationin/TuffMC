@@ -1456,7 +1456,7 @@ std::optional<BlockState>
 multifaceGetStateForPlacementCtx(World &world, const Block &block,
                                  const BlockPlaceContext &ctx) {
   const BlockState oldState = world.getBlock(ctx.targetPos);
-  for (Direction dir : lookingDirections(ctx.playerYaw, ctx.playerPitch)) {
+  for (Direction dir : placementDirections(ctx)) {
     if (auto placed = multifaceGetStateForPlacement(block, oldState, world,
                                                     ctx.targetPos, dir)) {
       return placed;
