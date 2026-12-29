@@ -1903,3 +1903,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 主提交 2bc7aa48922b6bd040cadd0b2d7960b04f217423，基线 2680a86。根 CMakeLists.txt 移除 Carpet 测试定义。mods/carpet/build.cmake 引入排除默认构建的 tests 子目录，六个 C++ 测试和四个 Python 脚本迁入其中。更新 Mod 手册、docs/player-actions.md 和 PLAN.md。无模拟或 Java 行为变更。
 - WSL2 / GCC / Ninja 增量验证，沿用 TUFF_OPT_ITEM_MERGE_INDEX=ON。BUILD_TESTING 与 TUFF_BUILD_TESTS 同时关闭时，carpet_check 通过六组 C++ 和三组临时服检查。另用已有 EULA 跑 test_menu_restart.py 通过，覆盖菜单、重启与交易。无服务端配置仅核对五组核心测试的构建图。
 - 开启 TUFF_BUILD_TESTS 后默认构建不包含 Carpet 测试，ctest -N -R '^carpet_' 为 0 项，剩余全套 CTest 202/202 通过，38.84 秒。未跑 Windows。未推送。
+
+## MOD-Carpet 交互菜单
+
+- 主提交 cd7134b0683d12c02ba6dba897cf2890c45b54e1，基线 c7394b9。对照 Fabric Carpet v26.1 763c0b6273b0cb20018122b549305dfdabbef777 的 SettingsManager、Messenger、CarpetSettings 和 26.1 的 ClickEvent、HoverEvent、ExtraCodecs。mods/carpet 的 settings.cpp、settings_menu.hpp、build.cmake 和 README.md 增加首页、七组分类、搜索、详情及可确认的改值和保存提示。版本取 mod.toml。command.hpp 与 session_gameplay_and_peers.cpp 支持指令反馈携带聊天组件，保留控制台文本。
+- WSL2、GCC 13、Ninja 增量构建，TUFF_OPT_ITEM_MERGE_INDEX=ON。carpet_check 独立通过六组 C++ 和三组临时服检查。mods/carpet/tests/settings_tests.cpp 覆盖设置文件、权限、静默和受限值。test_player_wire.py 在协议 775 上按下发命令依次访问首页、TNT 分类、规则详情、修改与恢复。26.1 原版服务端 JAR 的 ComponentSerialization.CODEC 成功解码这组系统聊天包，识别 35 个含悬停信息的可点击片段。引擎 CTest 202/202 通过，43.10 秒。
+- 原测试服正常保存并重启，运行文件 SHA256 95bdf76f3ad964ce4cb6200cc4c118f0db35aa1f5c9417f88cc813390c4cbc27，Windows 回环状态查询返回协议 775。未在图形客户端视觉验收，未与 Fabric 实服逐项差分，未加入 TIS 等扩展或客户端协议。未推送。
