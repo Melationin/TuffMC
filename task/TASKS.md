@@ -1928,3 +1928,10 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 新增 mods/servux 及 docs/servux.md。CMake、.gitattributes、docs/mod-development.md 接入编译和文档。session、session_gameplay_and_peers、session_progression、session_world_interaction 增加可选通道与配方数据，recipe.cpp 与 recipe_json.hpp 复用 JSON 转换，player_block_interaction 支持放置状态回调。提供五个通道的查询、同步、分片和 Easy Place V3，/servux protocol 与 access 控制当前进程。
 - 隔离 WSL Release 构建 ~/tmp/tuff-sv-b917/build/tuff_server，掉落物合并索引关闭，SHA256 0d282f6a4c12af75fd678c0fac385cd9dc93143d3f6915954f52c2d8930c52cc。--list-mods 检出 tuff.servux 0.1.0。CTest 203/203 通过（25.60 秒），包含 120 万字节分片复组测试。mods/servux/tests/play.py 通过真实协议 775 连接发指令和交互包验证新旧注册、混合协商、暂停恢复、权限、箱子与矿车、批量 NBT、出生点天气、配方、结构包、异常输入、侦测器朝向、原木轴向和双台阶限制。未改动现有存档。
 - Carpet + Servux 联合生成通过 6 个 Mixin 位置，联合 9 个及关闭 Servux 后 6 个相关翻译单元通过语法检查，没有另行完整链接这两种配置。未运行 Fabric 图形客户端或上游 Java 实服差分。HUD 日志、投影上传和服务器端修改任务未实现，结构引用、特殊配方与实体序列化范围见 docs/servux.md。未推送。
+
+### TUFF Servux 服务端投影粘贴（389408d）
+
+- 基线 9097893，分支 feat/plugins-and-mods。对照 Servux ad66b57、af69587、996139a 和 Litematica b676754、738e5ae 的 PacketSplitter、ServuxLitematicaHandler、SchematicPlacement、LitematicsDataProvider、SchematicPlacingUtils、TaskFillArea、MixinChestBlock 与更新抑制逻辑。
+- mods/servux 更新至 0.2.0。session.hpp 保存连接任务，tasks、protocol、commands、settings、codec 和构建清单接入双协议分片、多子区域、变换、镜像大箱子、裁剪、库存、乘客、计划刻、区块票、权限、取消及新版填充和删除。每次写入只对本次调用抑制放置副作用。hanging.hpp、entity_codec、world_entities 统一展示框及画的持久化支持。用法及限制见 docs/servux.md。
+- WSL2 Release 隔离构建 ~/tmp/tuff-sv-b917/build/tuff_server，SHA256 0443c717e05632840211a8dda60d95c6c1c2778b28d95044ec0a5ca8a4944cb8。CTest 204/204 通过（25.63 秒），含 mods/servux/tests/tasks.cpp 和 tests/entity_codec_tests.cpp。mods/servux/tests/play.py 登录临时服验证两代协议的分片和写入，检查双区域、物品、镜像大箱子、乘客、计划刻、权限、错误数据、渲染层、跨区块取消、视距外加载、填充与删除。
+- 额外使用本机 432k 换色刷沙机与世界寄录-边境猪收集fix5 的投影副本，通过新版协议发送原投影数据。测试目录 ~/tmp/tuff-sv-b917/fixture-4，原点分别为 (0,150,0) 和 (-80,80,-40)，with_non_air。分别写入 3931 和 75318 格，后者生成 15 个发光展示框。关服和重载均 complete=1、unsaved=0。重载后网络查询漏斗和箱子，读取 MCA 按坐标及类型核对 23560 个方块实体，3796 个非空 Items 列表的槽号、物品 ID 和数量一致，15 个展示框位置与物品 ID 全部匹配。没有逐字节核对组件、验证整机运行、操作 Fabric 图形客户端或对跑 Java 实服。没有更改用户存档或推送。
