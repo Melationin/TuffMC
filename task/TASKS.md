@@ -1941,3 +1941,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 基线 4c3938c。Litematica LTS/26.2 caf5b77（0.28.10）、本地同版本 JAR、MaLiLib 0.29.8 及 Servux 的 LitematicsDataProvider.register。EntityDataManager 4 秒超时会锁定请求，ServuxLitematicaHandler.reset 只在注册成功后重置。旧服在线连接的订阅及新版掩码均为 0x07，缺少投影通道。未证实该连接的首次丢包原因。
 - mods/servux 0.2.1、session.hpp、session.cpp 及 docs/servux.md。支持配置和游戏阶段的通道声明、固定版本下延迟补发、玩家显式 handshake 与分阶段 status。未从 MiniHUD 猜测版本。WSL Release 的 Servux 构建 CTest 204/204 通过（28.48 秒）。Carpet + Servux 构建 SHA256 a35af369f28a4e84d3aaae39d0a69b756a86b188de08e78a45c3b1f214490e3c，临时服 play.py 通过沉默客户端、权限、补发、主动协商、读库存及新旧粘贴测试。新版使用测试服备份副本启动，未完成图形客户端重连验证。未推送。
 - 旧服关停时主世界 (12,33)、(10,31)、(12,32) 的实体阻止了保存，实际实体类型未记录。检查原存档 MCA 和 chunk_storage.cpp、entity_base.hpp、entity_codec.cpp、world_entities.cpp、server_main.cpp。旧版二进制 91b934ee6cb6e3f6803b1753c2b2b8ce2790f646818b7ea9df5bf1f763c767d9 在独立世界复现，脚本 ~/tmp/tuff-sv-b917/reopen.py。骷髅对照组重启后保留钻石块，加普通箭组同样返回 Saved the game，关服未保存 1 个区块，重启后该位置为空气。仅诊断，未更改存储代码。
+
+### 区块实体持久化与保存失败反馈（606ee8e）
+
+- 参照 Java 26.1 EntityType.java 608–622、1107–1122 和 Entity.java 2122、3896。统一实体工厂与区块保存判定，排除玩家、闪电、浮漂、拴绳结等不随区块保存的对象，补齐箭、船及特殊矿车状态。保存命令等待写入结果，失败保留重试机会并记录维度、区块、实体 ID、UUID 和位置。
+- entity_codec、world_chunk_manager 覆盖注册表 149 个通用实体的默认状态往返、专用路径、卸载重载、写入失败与重试。WSL 全套 CTest 204/204 通过，25.45 秒。
+- Carpet + Servux 测试服 SHA256 c5ab58bb185f72cd03f5ee807a93ce95f73746716567a21ea73b22c1d3092c44。~/tmp/tuff-sv-b917/{fixed,failure}.{py,log} 分别验证重启保留钻石块、箭、矿车、橡木船和盔甲架，以及带 TileEntityData 的特殊下落方块触发两种 save-all 失败并在移除后成功重试。未覆盖任意自定义 NBT，无法追溯旧服三个区块当时的实体。未替换运行中的服务器，未推送。
