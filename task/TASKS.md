@@ -1921,3 +1921,10 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 主提交 03f687d1b2f73c2b92c6a7e21cd9ae47d070ee9d，基线 de68584。对照 Fabric Carpet v26.1 763c0b6273b0cb20018122b549305dfdabbef777 的 CarpetSettings、Player、LivingEntity、Direction、活塞、潜影盒、物品放置、反作弊、屏障与珊瑚 Mixin 以及 Java 26.1 Player.aiStep、ServerGamePacketListenerImpl.handleMovePlayer。修改 mods/carpet 规则、协议、翻译、测试，src/network、src/world、include/tuff/simulation 接入视距与票、穿墙、放置、日志、交互、链条活塞、更新余量与珊瑚生成。共注册非脚本规则 69/77。详见 docs/carpet.md。
 - WSL2 GCC 13 Release、Ninja、jemalloc。6 处 Mixin 验证通过。carpet_check 独立通过 11 组 C++ 及 3 组临时服测试，包括实体占位、姿态条件、传送门、推动、命名死亡日志、链条、屏障、珊瑚及 775 协议的视距包和飞行位置校正。临时受管存档重启验证 viewDistance 4、simulationDistance 4、creativeNoClip true 的写入和恢复，以及假人菜单与交易。二进制 SHA256 62abcc0a84dcb537ddb5ef1d6f67723d00999f3e0c7c455eb49f0d8eb224cfa0。无 Mod 的 19 个改动核心及网络源文件通过语法检查，未另做整套无 Mod 链接。
 - 回归中修正独立 head yaw、外部 noPhysics 被覆盖的问题。tests/protocol_tests.cpp 调整附魔书架排列，保留原坐标和水下挖掘断言，新增 15 个书架及入口净空断言。最终 CTest 202/202 通过，33.10 秒。未启动用户测试服，未使用图形客户端或 Java Carpet 实服差分。未实现其他 P1 或 P2，未推送。
+
+### TUFF Servux 双协议与精准放置（16b226a）
+
+- 基线 b917cd7，分支 feat/plugins-and-mods。对照 Servux 26.1.2-0.10.3 ad66b57、0.10.6 af69587 与 LTS/26.1 996139a 的 network/packet、PacketSplitter、DataByteBufUtils、各 DataProvider 与 PlacementHandler。另检查 MiniHUD a6da334/dfcc985、Litematica b676754/738e5ae、Tweakeroo 4dbe27d/4b6f53d 中的版本字段、包解码和客户端前缀检查。
+- 新增 mods/servux 及 docs/servux.md。CMake、.gitattributes、docs/mod-development.md 接入编译和文档。session、session_gameplay_and_peers、session_progression、session_world_interaction 增加可选通道与配方数据，recipe.cpp 与 recipe_json.hpp 复用 JSON 转换，player_block_interaction 支持放置状态回调。提供五个通道的查询、同步、分片和 Easy Place V3，/servux protocol 与 access 控制当前进程。
+- 隔离 WSL Release 构建 ~/tmp/tuff-sv-b917/build/tuff_server，掉落物合并索引关闭，SHA256 0d282f6a4c12af75fd678c0fac385cd9dc93143d3f6915954f52c2d8930c52cc。--list-mods 检出 tuff.servux 0.1.0。CTest 203/203 通过（25.60 秒），包含 120 万字节分片复组测试。mods/servux/tests/play.py 通过真实协议 775 连接发指令和交互包验证新旧注册、混合协商、暂停恢复、权限、箱子与矿车、批量 NBT、出生点天气、配方、结构包、异常输入、侦测器朝向、原木轴向和双台阶限制。未改动现有存档。
+- Carpet + Servux 联合生成通过 6 个 Mixin 位置，联合 9 个及关闭 Servux 后 6 个相关翻译单元通过语法检查，没有另行完整链接这两种配置。未运行 Fabric 图形客户端或上游 Java 实服差分。HUD 日志、投影上传和服务器端修改任务未实现，结构引用、特殊配方与实体序列化范围见 docs/servux.md。未推送。
