@@ -1935,3 +1935,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - mods/servux 更新至 0.2.0。session.hpp 保存连接任务，tasks、protocol、commands、settings、codec 和构建清单接入双协议分片、多子区域、变换、镜像大箱子、裁剪、库存、乘客、计划刻、区块票、权限、取消及新版填充和删除。每次写入只对本次调用抑制放置副作用。hanging.hpp、entity_codec、world_entities 统一展示框及画的持久化支持。用法及限制见 docs/servux.md。
 - WSL2 Release 隔离构建 ~/tmp/tuff-sv-b917/build/tuff_server，SHA256 0443c717e05632840211a8dda60d95c6c1c2778b28d95044ec0a5ca8a4944cb8。CTest 204/204 通过（25.63 秒），含 mods/servux/tests/tasks.cpp 和 tests/entity_codec_tests.cpp。mods/servux/tests/play.py 登录临时服验证两代协议的分片和写入，检查双区域、物品、镜像大箱子、乘客、计划刻、权限、错误数据、渲染层、跨区块取消、视距外加载、填充与删除。
 - 额外使用本机 432k 换色刷沙机与世界寄录-边境猪收集fix5 的投影副本，通过新版协议发送原投影数据。测试目录 ~/tmp/tuff-sv-b917/fixture-4，原点分别为 (0,150,0) 和 (-80,80,-40)，with_non_air。分别写入 3931 和 75318 格，后者生成 15 个发光展示框。关服和重载均 complete=1、unsaved=0。重载后网络查询漏斗和箱子，读取 MCA 按坐标及类型核对 23560 个方块实体，3796 个非空 Items 列表的槽号、物品 ID 和数量一致，15 个展示框位置与物品 ID 全部匹配。没有逐字节核对组件、验证整机运行、操作 Fabric 图形客户端或对跑 Java 实服。没有更改用户存档或推送。
+
+### Servux 投影握手恢复及关服保存诊断（7158b71）
+
+- 基线 4c3938c。Litematica LTS/26.2 caf5b77（0.28.10）、本地同版本 JAR、MaLiLib 0.29.8 及 Servux 的 LitematicsDataProvider.register。EntityDataManager 4 秒超时会锁定请求，ServuxLitematicaHandler.reset 只在注册成功后重置。旧服在线连接的订阅及新版掩码均为 0x07，缺少投影通道。未证实该连接的首次丢包原因。
+- mods/servux 0.2.1、session.hpp、session.cpp 及 docs/servux.md。支持配置和游戏阶段的通道声明、固定版本下延迟补发、玩家显式 handshake 与分阶段 status。未从 MiniHUD 猜测版本。WSL Release 的 Servux 构建 CTest 204/204 通过（28.48 秒）。Carpet + Servux 构建 SHA256 a35af369f28a4e84d3aaae39d0a69b756a86b188de08e78a45c3b1f214490e3c，临时服 play.py 通过沉默客户端、权限、补发、主动协商、读库存及新旧粘贴测试。新版使用测试服备份副本启动，未完成图形客户端重连验证。未推送。
+- 旧服关停时主世界 (12,33)、(10,31)、(12,32) 的实体阻止了保存，实际实体类型未记录。检查原存档 MCA 和 chunk_storage.cpp、entity_base.hpp、entity_codec.cpp、world_entities.cpp、server_main.cpp。旧版二进制 91b934ee6cb6e3f6803b1753c2b2b8ce2790f646818b7ea9df5bf1f763c767d9 在独立世界复现，脚本 ~/tmp/tuff-sv-b917/reopen.py。骷髅对照组重启后保留钻石块，加普通箭组同样返回 Saved the game，关服未保存 1 个区块，重启后该位置为空气。仅诊断，未更改存储代码。
