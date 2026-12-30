@@ -1,6 +1,6 @@
 [mod]
 id = "tuff.servux"
-version = "0.2.0"
+version = "0.2.1"
 mixin_api = 1
 targets = ["tuff_core"]
 mixins = ["install.hpp"]

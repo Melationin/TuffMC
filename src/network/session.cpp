@@ -1336,6 +1336,10 @@ void Session::handle(Reader &in) {
       handleClientInformation(in);
     } else if (isCfg("keep_alive")) {
       handleKeepAlive(in);
+#ifdef TUFF_SERVUX
+    } else if (isCfg("custom_payload")) {
+      handleServuxPayload(in);
+#endif
     } else if (!isCfg("cookie_response") && !isCfg("resource_pack") &&
                !isCfg("accept_code_of_conduct") &&
                !isCfg("custom_click_action") &&

@@ -11,6 +11,7 @@ struct Job;
 struct TaskNotice {
   std::string text;
   bool finished = false;
+  bool accepted = false;
 };
 using ActiveJob = std::shared_ptr<Job>;
 TaskNotice upload(ActiveJob &, World &, const std::string &player, bool modern,

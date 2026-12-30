@@ -11,13 +11,14 @@
 #include <tuff/world/levelgen/structure.hpp>
 
 #include <cmath>
+#include <utility>
 
 namespace tuff::net {
 using namespace tuff::servux;
 
 // Fabric clients check this prefix before accepting a channel.
 static constexpr std::string_view servuxVersion =
-    "servux-fabric-26.1-tuff.0.2.0";
+    "servux-fabric-26.1-tuff.0.2.1";
 
 class ServuxConnection {
   Session &s;
@@ -214,6 +215,8 @@ private:
     }
     if (!tag.isCompound())
       return;
+    if (c == Litematics)
+      markActivity();
     writeTag(body, tag, modern(c));
     send(channels[c].id, body);
   }
@@ -258,6 +261,7 @@ private:
     result.put("chunkZ", Tag::makeInt(cz));
     result.put("TileEntities", std::move(tiles));
     result.put("Entities", std::move(entities));
+    markActivity();
     large(Litematics, result);
   }
 
@@ -302,7 +306,63 @@ private:
       s.sendSystemComponent(Tag::makeString("Servux | " + notice.text));
   }
 
+  bool projectionOffered() const {
+    const auto &link = *peer.litematica;
+    return link.stage == LitematicaLink::Offered &&
+           (config.mode == Mode::Auto || link.codec == config.mode);
+  }
+
+  void unregisterProjection() {
+    auto &link = *peer.litematica;
+    link.stage = LitematicaLink::Waiting;
+    link.declined = true;
+    link.retry = link.codec = Mode::Auto;
+    link.offerAt = 0;
+    peer.subscriptions &= ~(1u << Litematics);
+  }
+
+  void markActivity() {
+    auto &link = *peer.litematica;
+    link.stage = LitematicaLink::Active;
+    peer.subscriptions |= 1u << Litematics;
+  }
+
+  // A client may lock its metadata request loop after four seconds.
+  // Never infer its codec from MiniHUD. Only offer a pinned version or a
+  // version explicitly requested by the player. No request means no ACK.
+  void offerMetadata() {
+    auto &link = *peer.litematica;
+    if (link.cooldown)
+      --link.cooldown;
+    Mode mode = std::exchange(link.retry, Mode::Auto);
+    if (mode == Mode::Auto) {
+      if (!link.offerAt || s.connectionTicks_ < link.offerAt)
+        return;
+      link.offerAt = 0;
+      if (!link.advertised || link.declined ||
+          link.stage != LitematicaLink::Waiting)
+        return;
+      mode = config.mode;
+    }
+    if (mode == Mode::Auto || link.stage == LitematicaLink::Unsupported ||
+        (link.codec != Mode::Auto && link.codec != mode) ||
+        (config.mode != Mode::Auto && mode != config.mode))
+      return;
+    link.cooldown = 40;
+    link.offerAt = 0;
+    if (link.stage == LitematicaLink::Waiting) {
+      link.stage = LitematicaLink::Offered;
+      link.codec = mode;
+      link.declined = false;
+      peer.modern = (peer.modern & ~(1u << Litematics)) |
+                    (unsigned(mode == Mode::Modern) << Litematics);
+    }
+    metadata(Litematics);
+  }
+
   void updateMode() {
+    if (peer.litematica->advertised)
+      peer.litematica->offerAt = s.connectionTicks_ + 1;
     peer.nextRecipes = 0;
     peer.revision = config.revision;
     for (unsigned i = 0; i < Count; ++i) {
@@ -322,6 +382,13 @@ public:
     peer.budget = 64;
     peer.bulkBudget = 2;
     if (join) {
+      if (!peer.litematica)
+        peer.litematica = std::make_shared<LitematicaLink>();
+      peer.litematica->owner = s.username();
+      std::erase_if(links, [](auto &p) { return p.expired(); });
+      links.push_back(peer.litematica);
+      if (peer.litematica->advertised)
+        peer.litematica->offerAt = s.connectionTicks_ + 20;
       peer.revision = config.revision;
       peer.dimension = s.currentDimensionId_;
       advertise();
@@ -329,14 +396,16 @@ public:
     }
     if (peer.revision != config.revision)
       updateMode();
+    offerMetadata();
     if (peer.job) {
       auto *ctx = s.commandContext_;
       auto *manager = ctx && ctx->chunkManagerForWorld
                           ? ctx->chunkManagerForWorld(&world)
                           : nullptr;
-      report(advance(peer.job, world, manager,
-                     registered(Litematics) && canEdit(), modern(Litematics),
-                     s.connectionTicks_));
+      report(
+          advance(peer.job, world, manager,
+                  (registered(Litematics) || projectionOffered()) && canEdit(),
+                  modern(Litematics), s.connectionTicks_));
     }
     if (!peer.subscriptions)
       return;
@@ -367,21 +436,41 @@ public:
 
   void receive(Reader &in) {
     auto id = in.string(128);
-    if (id == "minecraft:unregister") {
+    if (id == "minecraft:register" || id == "minecraft:unregister") {
+      if (in.remaining() > 32767)
+        return;
+      const bool adding = id == "minecraft:register";
       auto raw = in.raw(in.remaining());
       std::string_view names(reinterpret_cast<const char *>(raw.data()),
                              raw.size());
       while (!names.empty()) {
         auto end = names.find('\0');
-        for (unsigned i = 0; i < Count; ++i)
-          if (channels[i].id == names.substr(0, end))
-            peer.subscriptions &= ~(1u << i);
+        auto channel = names.substr(0, end);
+        if (channel == channels[Litematics].id) {
+          if (!peer.litematica)
+            peer.litematica = std::make_shared<LitematicaLink>();
+          auto &link = *peer.litematica;
+          if (adding && !link.advertised) {
+            link.advertised = true;
+            link.declined = false;
+            link.offerAt = s.connectionTicks_ + 20;
+          } else if (!adding) {
+            link.advertised = false;
+            unregisterProjection();
+          }
+        }
+        if (!adding)
+          for (unsigned i = 0; i < Count; ++i)
+            if (channels[i].id == channel)
+              peer.subscriptions &= ~(1u << i);
         if (end == std::string_view::npos)
           break;
         names.remove_prefix(end + 1);
       }
       return;
     }
+    if (!peer.litematica || s.phase_ != Phase::Play)
+      return;
     auto it = std::find_if(channels.begin(), channels.end(),
                            [&](auto &d) { return d.id == id; });
     if (it == channels.end() || in.remaining() > 32767)
@@ -390,7 +479,9 @@ public:
       updateMode();
     auto c = Channel(it - channels.begin());
     int type = in.varInt();
-    if (c == Litematics && registered(c) &&
+    auto &link = *peer.litematica;
+    const bool offered = c == Litematics && projectionOffered();
+    if (c == Litematics && (registered(c) || offered) &&
         (type == 13 || (modern(c) && (type == 14 || type == 17)))) {
       // PacketSplitter may deliver more than 64 contiguous slices in one tick.
       if (type != 13 || !peer.job) {
@@ -402,8 +493,11 @@ public:
         report({"editing requires creative mode and permission level 2", true});
         return;
       }
-      report(upload(peer.job, world, s.username(), modern(c), type, in,
-                    s.connectionTicks_));
+      auto notice = upload(peer.job, world, s.username(), modern(c), type, in,
+                           s.connectionTicks_);
+      if (notice.accepted)
+        markActivity();
+      report(notice);
       return;
     }
     if (!peer.budget)
@@ -413,6 +507,14 @@ public:
       auto request = readTag(in, false);
       auto codec = negotiate(c, Mode::Auto, request);
       peer.subscriptions &= ~(1u << c);
+      if (c == Litematics) {
+        link.retry = Mode::Auto;
+        link.offerAt = 0;
+        link.declined = false;
+        link.codec = !codec ? Mode::Auto : *codec ? Mode::Modern : Mode::Legacy;
+        link.stage =
+            codec ? LitematicaLink::Requested : LitematicaLink::Unsupported;
+      }
       if (!codec)
         return;
       peer.subscriptions |= 1u << c;
@@ -429,9 +531,11 @@ public:
                                                     : c == Litematics ? 8
                                                                       : 7))) {
       peer.subscriptions &= ~(1u << c);
+      if (c == Litematics)
+        unregisterProjection();
       return;
     }
-    if (!registered(c))
+    if (!registered(c) && !offered)
       return;
     if (c == Hud) {
       if (type == 4) {

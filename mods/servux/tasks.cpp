@@ -761,7 +761,7 @@ TaskNotice upload(ActiveJob &job, World &world, const std::string &owner,
     }
     job->parse(data);
     job->next = now + 1;
-    return {"queued chunks=" + std::to_string(job->chunks.size()), false};
+    return {"queued chunks=" + std::to_string(job->chunks.size()), false, true};
   } catch (const std::exception &e) {
     return finish(job, "rejected: " + std::string(e.what()).substr(0, 160));
   }

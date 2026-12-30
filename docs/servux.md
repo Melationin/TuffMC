@@ -23,7 +23,8 @@ bash mods/carpet/configure.sh build-both '-DTUFF_MIXIN_MODS=mods/carpet;mods/ser
 
 | 指令 | 效果 |
 | --- | --- |
-| `/servux status` | 查看当前协议策略和 NBT 权限。也可用 `/servux` |
+| `/servux status` | 查看当前协议策略和 NBT 权限。玩家执行时还会显示自己的 Litematica 通道状态。也可用 `/servux` |
+| `/servux handshake modern` 或 `/servux handshake legacy` | 仅给当前玩家补发投影元数据。使用与客户端一致的版本，冷却 40 个连接刻，不会修改全服策略或权限 |
 | `/servux protocol auto` | 默认。每个连接的每个通道独立协商，允许同时使用不同代的客户端 Mod |
 | `/servux protocol legacy` | 仅响应旧协议 |
 | `/servux protocol modern` | 仅响应新协议 |
@@ -32,6 +33,20 @@ bash mods/carpet/configure.sh build-both '-DTUFF_MIXIN_MODS=mods/carpet;mods/ser
 | `/servux cancel` | 停止自己正在上传或执行的任务，已经写入世界的内容会保留 |
 
 修改设置需要权限等级 2，影响当前服务端所有连接，重启恢复默认值。强制模式暂停不匹配的订阅，切回兼容模式时向仍保留订阅的连接重发元数据。客户端若已停止监听，需要重新打开对应功能或重连。指令不能改变客户端自身支持的包格式。
+
+### 检查投影连接
+
+MiniHUD 的实体通道和 Litematica 的 `servux:litematics` 分开协商。0.2.1 起，在 `modern` 或 `legacy` 模式下，如果 Fabric 已声明投影通道，但 20 个连接刻内没有收到元数据请求，服务端会主动补发一次。自动模式不会根据其他通道猜测版本。若中间层没有转发通道声明，可以在游戏中使用上面的握手指令。
+
+| `/servux status` 的 litematics 字段 | 含义 |
+| --- | --- |
+| `waiting` / `advertised` | 未收到投影握手请求。后者表示已收到 Fabric 通道声明 |
+| `offered` | 服务端主动发送了元数据，尚未看到投影业务请求 |
+| `requested` | 已收到客户端的元数据请求并回复。协议没有单独的成功确认包 |
+| `active` | 已处理有效的容器、实体、区块查询或成功接收编辑任务 |
+| `suspended` / `unregistered` / `unsupported version` | 版本策略暂停、通道已注销或版本不支持 |
+
+Litematica 0.28.10 可在「粘贴原理图」工具 HUD 查看「数据恢复模式」。开启 `entityDataSync` 和 `pasteUsingServux`、关闭 `pasteUsingCommandsInSp` 时，握手成功会显示 `Servux`。配置界面悬浮说明不会跟随连接状态变化。
 
 ## 对应的协议
 
@@ -51,7 +66,7 @@ bash mods/carpet/configure.sh build-both '-DTUFF_MIXIN_MODS=mods/carpet;mods/ser
 
 ## 服务端粘贴
 
-1. 启动带有 `tuff.servux` 0.2.0 的 TUFF 服务端。默认的 `/servux protocol auto` 支持两代客户端。玩家需要创造模式和至少 2 级指令权限。`access public` 只开放读取。
+1. 启动带有 `tuff.servux` 0.2.1 的 TUFF 服务端。默认的 `/servux protocol auto` 支持两代客户端。玩家需要创造模式和至少 2 级指令权限。`access public` 只开放读取。
 2. 在 Litematica 通用设置中开启 `pasteUsingServux`，关闭 `pasteToMcFunctionFiles` 文件导出。加载投影，选中放置区域，检查原点、镜像、旋转、替换模式及渲染层。
 3. 切到粘贴投影模式并执行 Litematica 的「执行操作」快捷键。投影由客户端上传，无需复制文件到服务器。新版还可通过 Litematica 发送区域填充和删除任务。
 4. 聊天栏出现 `completed` 后检查实际写入的方块数、生成和移除的实体数、新增计划刻数。新版还发送 HUD 进度。若需中止，在游戏内执行 `/servux cancel`。

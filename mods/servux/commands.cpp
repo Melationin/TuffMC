@@ -5,8 +5,10 @@ namespace tuff::servux {
 using namespace command;
 
 static int status(const Context &, Source &src, const CommandContext &) {
+  auto link = playerLink(src.name);
   src.success("Servux | protocol = " + std::string(name(settings.mode)) +
-              " | NBT = " + (settings.publicNbt ? "public" : "ops"));
+              " | NBT = " + (settings.publicNbt ? "public" : "ops") +
+              (link ? link->status() : ""));
   return 1;
 }
 
@@ -28,6 +30,27 @@ void installCommands(Dispatcher &dispatcher) {
                         return status(ctx, src, args);
                       }));
   }
+  auto handshake = literal("handshake");
+  for (Mode mode : {Mode::Modern, Mode::Legacy}) {
+    handshake.then(
+        literal(std::string(name(mode)))
+            .executes(
+                [mode](const Context &, Source &src, const CommandContext &) {
+                  auto link = playerLink(src.name);
+                  if (!link || link->cooldown || link->retry != Mode::Auto ||
+                      (settings.mode != Mode::Auto && settings.mode != mode) ||
+                      (link->codec != Mode::Auto && link->codec != mode) ||
+                      link->stage == LitematicaLink::Unsupported) {
+                    src.failure(
+                        "Servux | handshake unavailable or protocol mismatch");
+                    return 0;
+                  }
+                  link->retry = mode;
+                  src.success("Servux | Litematica metadata retry queued");
+                  return 1;
+                }));
+  }
+  root.then(std::move(handshake));
   root.then(literal("cancel").require(admin).executes(
       [](const Context &, Source &src, const CommandContext &) {
         for (auto &weak : cancellations)

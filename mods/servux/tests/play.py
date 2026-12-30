@@ -61,7 +61,7 @@ def decode(blob, modern):
 
 
 class Client:
-    def __init__(self, port):
+    def __init__(self, port, register_projection=False):
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=8)
         self.file = self.sock.makefile("rb", buffering=0)
         self.replies = []
@@ -72,6 +72,8 @@ class Client:
         self.send(0, string("Tester") + uuid.uuid4().bytes)
         assert self.packet()[0] == 2
         self.send(3)
+        if register_projection:
+            self.send(2, string("minecraft:register") + b"other:test\0servux:litematics")
         while True:
             kind, body = self.packet()
             if kind == 14:
@@ -239,6 +241,13 @@ def task_tests(cmd, cli):
             assert b"InfoHudComplete\x01" in decode(cli.get("litematics", 16)[-1], True)
         print("PASS paste", "modern" if modern else "legacy", "inventory, orientation, ticks, passengers")
 
+    # Recover after PLAY registration, without a client metadata request.
+    cli.replies.clear()
+    cli.send(22, string("minecraft:unregister") + b"servux:litematics")
+    cli.send(22, string("minecraft:register") + b"servux:litematics\0test:dummy")
+    cli.pump(1.5)
+    assert len(cli.get("litematics", 1)) == 1
+    cli.chat.clear()
     # Mirror a north-facing chest across X. The menu keeps its slot order.
     def half(x, item):
         return (text("id", "minecraft:chest") + xyz(x, 0, 0) +
@@ -307,7 +316,7 @@ def task_tests(cmd, cli):
 def exercise(cmd, port):
     cmd("fill 1 63 1 12 63 12 stone")
     cmd("setworldspawn 5 64 3")
-    cli = Client(port)
+    cli = Client(port, register_projection=True)
     cmd("tp Tester 5.5 64 3.5")
     cmd("setblock 6 64 5 chest")
     cmd("summon minecart 7 64 5")
@@ -324,12 +333,50 @@ def exercise(cmd, port):
     cli.pump()
     assert cli.get("entity_data", 1) and not cli.get("entity_data", 5)
     assert not any(b"protocol = legacy" in line for line in cli.chat)
-    cli.payload("litematics", 2, compound(integer("version", 2)))
+    # A client with its metadata loop locked can still decode S2C metadata.
+    # Advertised channel + MiniHUD v2 alone must never select a codec in auto.
+    def link(expected):
+        cli.chat.clear()
+        cli.send(7, string("servux status"))
+        cli.pump()
+        assert any(b"litematics = " + expected in m for m in cli.chat), cli.chat[-2:]
+
+    link(b"advertised")
+    assert not cli.get("litematics", 1)
+    cmd("servux protocol modern")
+    cli.pump()
+    meta, = cli.get("litematics", 1)
+    assert integer("version", 2) in meta and b"servux-fabric-" in meta
+    link(b"modern offered")
+    cli.payload("litematics", 3, pos)
     upload(cli, schematic(9), True)
     cli.pump()
     assert any(b"requires creative mode" in m for m in cli.chat)
+    assert not cli.get("litematics", 5)
+    link(b"modern offered")
     cmd("op Tester")
+    cli.payload("litematics", 3, pos)
     cli.pump()
+    assert b"minecraft:chest" in decode(cli.get("litematics", 5)[-1][8:], True)
+    link(b"modern active")
+    cli.replies.clear()
+    cli.send(22, string("minecraft:unregister") + b"servux:litematics")
+    cli.pump()
+    link(b"unregistered")
+    cli.send(7, string("servux handshake legacy"))
+    cli.pump()
+    assert not cli.get("litematics", 1)
+    cli.send(7, string("servux handshake modern"))
+    cli.pump()
+    assert len(cli.get("litematics", 1)) == 1
+    link(b"modern offered")
+    cli.payload("litematics", 2, compound(integer("version", 99)))
+    cli.pump()
+    link(b"unsupported version")
+    cli.payload("litematics", 2, compound(integer("version", 2)))
+    cli.pump()
+    link(b"modern requested")
+    print("PASS silent Litematica recovery, permissions, status and explicit negotiation")
     for modern in [False, True]:
         mode = "modern" if modern else "legacy"
         cli.switch(mode)
