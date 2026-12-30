@@ -795,6 +795,27 @@ void testGeneralStageE6Codec() {
                 saved->age == 123 && saved->uuid == xp->uuid,
             "experience orb must survive the managed chunk codec");
   }
+  {
+    World loaded;
+    loaded.loadChunk(0, 0);
+    auto frame = std::make_shared<GlowItemFrame>(Pos{4, 65, 4}, Direction::West);
+    loaded.addEntity(frame);
+    frame->setFramedItem(loaded, itemStack("minecraft:diamond", 1));
+    require(frame->canSerialize(), "glow frame blocked managed chunk saves");
+    auto snap = loaded.snapshotChunkItemEntities(0, 0);
+    require(!snap.hasUnsupported && snap.records.size() == 1, snap.detail);
+    auto root = emptyEntityRoot(0, 0);
+    require(patchEntitySequence(root, snap.records, error), error);
+    auto chunk = decodeEntityChunk(encodeEntityChunk(root));
+    require(chunk.status == DecodeStatus::Ok && chunk.records.size() == 1,
+            chunk.detail);
+    auto tree = decodeStoredEntity(
+        loaded, std::get<GeneralEntityData>(chunk.records[0].payload).tag);
+    auto *saved = dynamic_cast<GlowItemFrame *>(tree.entity.get());
+    require(saved && saved->uuid == frame->uuid &&
+                saved->framedItem().id() == "minecraft:diamond",
+            "managed glow frame lost identity or item");
+  }
   DecodedGeneralEntity zResult = decodeEntityNbt(world, zombieTag);
   require(zResult.status == DecodeStatus::Ok && zResult.entity &&
               dynamic_cast<Mob *>(zResult.entity.get()) != nullptr,

@@ -24,6 +24,9 @@ struct MapItemSavedData;
 struct StonecutterRecipe;
 enum class BuiltinWorldClock : std::uint8_t;
 }
+#ifdef TUFF_SERVUX
+namespace tuff::servux { struct Job; }
+#endif
 namespace tuff::net {
 struct MenuClickContext;
 class SessionProgression;
@@ -788,6 +791,7 @@ private:
   bool servuxPlacementEnabled();
   void handleServuxPayload(Reader &in);
   struct ServuxState {
+    std::shared_ptr<servux::Job> job;
     std::uint64_t revision = 0;
     unsigned subscriptions = 0, modern = 0, budget = 0;
     unsigned bulkBudget = 0, structureLimit = 0;

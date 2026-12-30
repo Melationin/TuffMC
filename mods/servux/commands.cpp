@@ -28,6 +28,17 @@ void installCommands(Dispatcher &dispatcher) {
                         return status(ctx, src, args);
                       }));
   }
+  root.then(literal("cancel").require(admin).executes(
+      [](const Context &, Source &src, const CommandContext &) {
+        for (auto &weak : cancellations)
+          if (auto handle = weak.lock(); handle && handle->owner == src.name) {
+            handle->requested = true;
+            src.success("Servux | cancellation requested");
+            return 1;
+          }
+        src.failure("Servux | no active task");
+        return 0;
+      }));
   auto access = literal("access");
   access.require(admin);
   for (bool allow : {false, true}) {

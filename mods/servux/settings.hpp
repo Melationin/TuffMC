@@ -1,7 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace tuff::servux {
 enum class Mode { Auto, Legacy, Modern };
@@ -18,4 +21,12 @@ struct Settings {
   std::uint64_t revision = 1;
 };
 inline Settings settings;
+
+// Commands live in tuff_core. Session-owned tasks live in tuff_protocol.
+// Keep only weak cancellation handles here, never a socket or world pointer.
+struct Cancellation {
+  std::string owner;
+  bool requested = false;
+};
+inline std::vector<std::weak_ptr<Cancellation>> cancellations;
 } // namespace tuff::servux

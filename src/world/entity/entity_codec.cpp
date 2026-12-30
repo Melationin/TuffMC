@@ -46,8 +46,12 @@ bool finiteDoubleList(const nbt::Tag *tag, std::size_t size) {
   return true;
 }
 
+} // namespace
+
 bool isGeneralRoot(std::string_view id) {
   return isSupportedMobType(id) || id == "minecraft:experience_orb" ||
+         id == "minecraft:item_frame" || id == "minecraft:glow_item_frame" ||
+         id == "minecraft:painting" ||
          id == "minecraft:chest_minecart" ||
          id == "minecraft:hopper_minecart" ||
          id == "minecraft:tnt_minecart" ||
@@ -55,6 +59,7 @@ bool isGeneralRoot(std::string_view id) {
          id == "minecraft:command_block_minecart";
 }
 
+namespace {
 bool hasExtendedGeneralBaseFields(const nbt::Tag &entry) {
   if (entry.contains("CustomName") || entry.contains("CustomNameVisible") ||
       entry.contains("NoGravity") || entry.contains("Silent") ||

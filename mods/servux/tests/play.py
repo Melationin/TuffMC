@@ -143,6 +143,167 @@ class Client:
         self.replies.clear()
 
 
+
+def text(key, value):
+    return b"\x08" + utf(key) + utf(value)
+
+
+def obj(key, fields):
+    return b"\x0a" + utf(key) + fields + b"\0"
+
+
+def objects(key, *entries):
+    return b"\x09" + utf(key) + b"\x0a" + struct.pack(">I", len(entries)) + b"".join(
+        v + b"\0" for v in entries)
+
+
+def xyz(x, y, z):
+    return integer("x", x) + integer("y", y) + integer("z", z)
+
+
+def point(key, x, y, z):
+    return b"\x0b" + utf(key) + struct.pack(">iiii", 3, x, y, z)
+
+
+def state(name, **props):
+    return text("Name", "minecraft:" + name) + obj(
+        "Properties", b"".join(text(k, v) for k, v in props.items()))
+
+
+def upload(cli, body, modern, split=32762):
+    raw = (b"" if modern else vi(-1)) + compound(body, modern)
+    for i in range(0, len(raw), split):
+        cli.payload("litematics", 13, (vi(len(raw)) if not i else b"") + raw[i:i+split])
+
+
+def schematic(origin, invalid=False, extra=b""):
+    # Negative X size, mirror X then rotate clockwise. The resulting
+    # observer points east, with a full chest two blocks to its south.
+    tile = (text("id", "minecraft:chest") + xyz(0, 0, 0) +
+            objects("Items", b"\x01" + utf("Slot") + b"\0" +
+                    text("id", "minecraft:diamond") + integer("count", 17)))
+    tick = (text("Block", "minecraft:observer") + xyz(2, 0, 0) +
+            integer("Time", 400) + integer("Priority", -1))
+    cart = (text("id", "minecraft:minecart") + b"\x09" + utf("Pos") +
+            struct.pack(">BIddd", 6, 3, -0.5, 1.0, 0.5))
+    def packed(word):
+        return b"\x0c" + utf("BlockStates") + struct.pack(">IQ", 1, word)
+    a = (obj("Position", xyz(0, 0, 0)) + obj("Size", xyz(-3, 2, 1)) +
+         objects("BlockStatePalette", state("air"), state("chest"), state("stone"),
+                 state("observer", facing="north")) + packed(1 | 2 << 2 | 3 << 4) +
+         objects("TileEntities", tile) + objects("PendingBlockTicks", tick) +
+         objects("Entities", cart + objects("Passengers", cart)))
+    b = (obj("Position", xyz(3, 0, 0)) + obj("Size", xyz(1, 1, 1)) +
+         objects("BlockStatePalette", state("air"), state("gold_block")) +
+         packed(2 if invalid else 1))
+    regions = obj("a", a) + obj("b", b)
+    data = (integer("Version", 7) + integer("SubVersion", 1) +
+            integer("MinecraftDataVersion", 4786) + obj("Regions", regions))
+    return (text("Task", "LitematicaPaste") + obj("Schematics", data) +
+            obj("SubRegions", obj("a", point("Pos", 0, 0, 0)) +
+                obj("b", point("Pos", -3, 0, 0))) +
+            point("Origin", origin, 64, 8) + integer("Rotation", 1) +
+            integer("Mirror", 2) + text("ReplaceMode", "all") + extra)
+
+
+def task_tests(cmd, cli):
+    def expect(msg, wait=0.5):
+        cli.pump(wait)
+        assert any(msg in m for m in cli.chat), (msg, cli.chat[-5:])
+        cli.chat.clear()
+
+    def verify(block):
+        cli.send(7, string("execute if block " + block + " run servux status"))
+        expect(b"protocol =", 0.18)
+
+    cmd("fill 8 63 8 12 63 12 stone")
+    cmd("fill 8 64 8 12 66 12 air")
+    for modern, x in [(False, 9), (True, 11)]:
+        cli.switch("modern" if modern else "legacy")
+        cli.payload("litematics", 2, compound(integer("version", 2) if modern else
+                                             text("version", "litematica-fabric-26.1-test")))
+        cli.pump()
+        cli.chat.clear()
+        upload(cli, schematic(x), modern, split=67)
+        expect(b"completed blocks=4 entities=2 removed=0 ticks=1")
+        verify(f"{x} 64 8 minecraft:observer[facing=east]")
+        verify(f"{x} 64 11 minecraft:gold_block")
+        pos = struct.pack(">Q", (x << 38) | (10 << 12) | 64)
+        cli.payload("litematics", 3, (b"" if modern else vi(-1)) + pos)
+        cli.pump()
+        chest = cli.get("litematics", 5)[-1]
+        assert chest[:8] == pos
+        tag = decode(chest[8:], modern)
+        assert b"minecraft:diamond" in tag and integer("count", 17) in tag
+        if modern:
+            assert b"InfoHudComplete\x01" in decode(cli.get("litematics", 16)[-1], True)
+        print("PASS paste", "modern" if modern else "legacy", "inventory, orientation, ticks, passengers")
+
+    # Mirror a north-facing chest across X. The menu keeps its slot order.
+    def half(x, item):
+        return (text("id", "minecraft:chest") + xyz(x, 0, 0) +
+                objects("Items", b"\x01" + utf("Slot") + b"\0" +
+                        text("id", "minecraft:" + item) + integer("count", 1)))
+    region = (obj("Size", xyz(2, 1, 1)) +
+              objects("BlockStatePalette", state("air"), state("chest", type="left"),
+                      state("chest", type="right")) +
+              b"\x0c" + utf("BlockStates") + struct.pack(">IQ", 1, 9) +
+              objects("TileEntities", half(0, "diamond"), half(1, "stick")))
+    data = integer("Version", 7) + integer("SubVersion", 1) + obj("Regions", obj("c", region))
+    upload(cli, text("Task", "LitematicaPaste") + obj("Schematics", data) +
+           obj("SubRegions", obj("c", point("Pos", 0, 0, 0))) +
+           point("Origin", 12, 64, 12) + integer("Mirror", 2) + text("ReplaceMode", "all"), True)
+    expect(b"completed blocks=2")
+    for x, side, item in [(11, "left", b"diamond"), (12, "right", b"stick")]:
+        verify(f"{x} 64 12 chest[type={side},facing=north]")
+        pos = struct.pack(">Q", (x << 38) | (12 << 12) | 64)
+        cli.payload("litematics", 3, pos)
+        cli.pump()
+        reply = cli.get("litematics", 5)[-1]
+        assert reply[:8] == pos and b"minecraft:" + item in decode(reply[8:], True)
+    print("PASS mirrored double chest sides and contents")
+    upload(cli, schematic(10, invalid=True), True)
+    expect(b"bad palette index")
+    verify("10 64 8 air")
+    cli.payload("litematics", 13, vi(2) + b"too long")
+    expect(b"invalid slice")
+    layers = text("PasteLayerBehavior", "rendered_only") + obj(
+        "RenderLayerRange", text("mode", "single_layer") + text("axis", "z") +
+        integer("layer_single", 11))
+    upload(cli, schematic(10, extra=layers), True)
+    expect(b"completed blocks=1 entities=0")
+    verify("10 64 11 gold_block")
+    verify("10 64 8 air")
+
+    def area(task, x1, x2, fields=b""):
+        box = point("pos1", x1, 64, 11) + point("pos2", x2, 64, 11)
+        cli.payload("litematics", 14, compound(text("Task", task) + objects("Boxes", box) + fields, True))
+
+    area("Fill", 8, 11, obj("FillState", state("iron_block")) + obj("ReplaceState", state("gold_block")))
+    expect(b"completed blocks=3")
+    verify("8 64 11 air")
+    verify("9 64 11 iron_block")
+    area("Delete", 8, 11)
+    expect(b"completed blocks=3")
+    verify("10 64 11 air")
+    # Force a ticket outside the normal view and simulation distances.
+    area("Fill", 496, 496, obj("FillState", state("iron_block")))
+    for _ in range(50):
+        cli.pump(0.1)
+        if any(b"Servux |" in m for m in cli.chat):
+            break
+    expect(b"completed blocks=1", 0.05)
+    verify("496 64 11 iron_block")
+    area("Fill", 15, 16, obj("FillState", state("diamond_block")) + integer("Interval", 80))
+    cli.pump(0.3)
+    cli.send(7, string("servux cancel"))
+    expect(b"cancelled blocks=1")
+    verify("15 64 11 diamond_block")
+    cli.payload("litematics", 13, vi(500) + b"incomplete")
+    cli.payload("litematics", 17, compound(modern=True))
+    expect(b"cancelled")
+    print("PASS malformed uploads, layer filter, fill, delete, cancellation")
+
 def exercise(cmd, port):
     cmd("fill 1 63 1 12 63 12 stone")
     cmd("setworldspawn 5 64 3")
@@ -163,6 +324,10 @@ def exercise(cmd, port):
     cli.pump()
     assert cli.get("entity_data", 1) and not cli.get("entity_data", 5)
     assert not any(b"protocol = legacy" in line for line in cli.chat)
+    cli.payload("litematics", 2, compound(integer("version", 2)))
+    upload(cli, schematic(9), True)
+    cli.pump()
+    assert any(b"requires creative mode" in m for m in cli.chat)
     cmd("op Tester")
     cli.pump()
     for modern in [False, True]:
@@ -245,6 +410,10 @@ def exercise(cmd, port):
     cli.payload("tweaks", 3, pos)
     cli.pump()
     assert not cli.get("entity_data", 5) and cli.get("tweaks", 5)
+    cli.chat.clear()
+    upload(cli, schematic(9), True)
+    cli.pump()
+    assert any(b"requires creative mode" in m for m in cli.chat)
     cmd("gamemode creative Tester")
     cmd("fill 3 64 6 6 65 6 air")
     cmd("fill 3 63 6 6 63 6 stone")
@@ -263,6 +432,7 @@ def exercise(cmd, port):
         actual = cli.blocks.get(clicked + 1)
         assert actual in expected, (item, actual, expected)
     print("PASS Easy Place V3 observer direction, log axis and slab protection")
+    task_tests(cmd, cli)
     cli.file.close()
     cli.sock.close()
     print("PASS mixed auto, legacy, modern, permissions, malformed packets")

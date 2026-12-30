@@ -68,9 +68,9 @@ inline void writeTag(Writer &out, const Tag &tag, bool modern) {
   out.raw(compressed);
 }
 
-inline Tag readTag(Reader &in, bool modern) {
-  constexpr unsigned limit = 65536;
-  if (in.remaining() > 32767)
+inline Tag readTag(Reader &in, bool modern, bool upload = false) {
+  const unsigned limit = upload ? 64 * 1024 * 1024 : 65536;
+  if (in.remaining() > (upload ? 16 * 1024 * 1024 : 32767))
     throw nbt::Error("Oversized Servux request");
   Bytes raw;
   if (modern) {
@@ -91,7 +91,7 @@ inline Tag readTag(Reader &in, bool modern) {
     auto data = in.raw(in.remaining());
     raw.assign(data.begin(), data.end());
   }
-  auto tag = nbt::readNetworkAny(raw, nullptr, limit, 16);
+  auto tag = nbt::readNetworkAny(raw, nullptr, limit, upload ? 64 : 16);
   if (tag.isEnd())
     return Tag::makeCompound();
   if (!tag.isCompound())

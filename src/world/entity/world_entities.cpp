@@ -696,8 +696,7 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
       result.records.emplace_back(std::move(record));
       continue;
     }
-    if (isSupportedMobType(entity->typeName()) ||
-        entity->typeName() == "minecraft:experience_orb") {
+    if (entity_codec::isGeneralRoot(entity->typeName())) {
       if (!encodeGeneral(*entity, "entity"))
         return result;
       continue;

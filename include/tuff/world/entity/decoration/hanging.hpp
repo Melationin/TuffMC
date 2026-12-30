@@ -50,6 +50,7 @@ public:
   static constexpr std::uint8_t kDataRotationId = 10;
 
   ItemFrame(Pos attachPos, Direction direction);
+  bool canSerialize() const override { return true; }
   void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;

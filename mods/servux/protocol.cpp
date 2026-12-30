@@ -1,4 +1,6 @@
 #include "codec.hpp"
+#include "tasks.hpp"
+#include <tuff/commands/command.hpp>
 
 #include <tuff/network/session.hpp>
 #include <tuff/network/session_progression.hpp>
@@ -15,7 +17,7 @@ using namespace tuff::servux;
 
 // Fabric clients check this prefix before accepting a channel.
 static constexpr std::string_view servuxVersion =
-    "servux-fabric-26.1-tuff.0.1.0";
+    "servux-fabric-26.1-tuff.0.2.0";
 
 class ServuxConnection {
   Session &s;
@@ -278,6 +280,28 @@ private:
     large(Hud, tag);
   }
 
+  bool canEdit() const {
+    return s.commandPermissionLevel() >= 2 && s.gameMode() == 1;
+  }
+
+  void report(const TaskNotice &notice) {
+    if (notice.text.empty())
+      return;
+    if (registered(Litematics) && modern(Litematics)) {
+      auto data = Tag::makeCompound();
+      data.put("InfoHudComplete", Tag::makeByte(notice.finished));
+      if (!notice.finished) {
+        auto line = Tag::makeCompound();
+        line.put("Type", Tag::makeString("STRING"));
+        line.put("Data", Tag::makeList(8, {Tag::makeString(notice.text)}));
+        data.put("InfoHudSync", Tag::makeList(10, {std::move(line)}));
+      }
+      compound(Litematics, 16, data);
+    }
+    if (notice.finished || !modern(Litematics))
+      s.sendSystemComponent(Tag::makeString("Servux | " + notice.text));
+  }
+
   void updateMode() {
     peer.nextRecipes = 0;
     peer.revision = config.revision;
@@ -305,6 +329,15 @@ public:
     }
     if (peer.revision != config.revision)
       updateMode();
+    if (peer.job) {
+      auto *ctx = s.commandContext_;
+      auto *manager = ctx && ctx->chunkManagerForWorld
+                          ? ctx->chunkManagerForWorld(&world)
+                          : nullptr;
+      report(advance(peer.job, world, manager,
+                     registered(Litematics) && canEdit(), modern(Litematics),
+                     s.connectionTicks_));
+    }
     if (!peer.subscriptions)
       return;
     bool moved = peer.dimension != s.currentDimensionId_;
@@ -351,13 +384,31 @@ public:
     }
     auto it = std::find_if(channels.begin(), channels.end(),
                            [&](auto &d) { return d.id == id; });
-    if (it == channels.end() || !peer.budget || in.remaining() > 32767)
+    if (it == channels.end() || in.remaining() > 32767)
       return;
-    --peer.budget;
     if (peer.revision != config.revision)
       updateMode();
     auto c = Channel(it - channels.begin());
     int type = in.varInt();
+    if (c == Litematics && registered(c) &&
+        (type == 13 || (modern(c) && (type == 14 || type == 17)))) {
+      // PacketSplitter may deliver more than 64 contiguous slices in one tick.
+      if (type != 13 || !peer.job) {
+        if (!peer.budget)
+          return;
+        --peer.budget;
+      }
+      if (!canEdit()) {
+        report({"editing requires creative mode and permission level 2", true});
+        return;
+      }
+      report(upload(peer.job, world, s.username(), modern(c), type, in,
+                    s.connectionTicks_));
+      return;
+    }
+    if (!peer.budget)
+      return;
+    --peer.budget;
     if (type == (c == Structures ? 3 : 2)) {
       auto request = readTag(in, false);
       auto codec = negotiate(c, Mode::Auto, request);
@@ -404,8 +455,6 @@ public:
         --peer.bulkBudget;
         bulk(in);
       }
-      // TODO: C2S task uploads, paste, fill and delete need a permission-
-      // checked task scheduler. Do not acknowledge or execute them here.
     }
   }
 };
