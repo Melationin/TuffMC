@@ -32,6 +32,8 @@ public:
     return MovementEmission::Events;
   }
   void syncDataFields() override;
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
   bool interact(World &world, ServerPlayer &player) override;
   bool isPickable() const override { return !isRemoved(); }
   bool isPushable() const override { return true; }

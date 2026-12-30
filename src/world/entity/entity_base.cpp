@@ -5,7 +5,9 @@
 #include "mods/carpet/events.hpp"
 #endif
 #include "team_check.hpp"
+#include "tuff/world/entity/mob/ender_dragon.hpp"
 #include "world/entity/internal.hpp"
+#include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/world/level/player_data_storage.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
 #include "tuff/simulation/entity_base_tick.hpp"
@@ -30,6 +32,27 @@
 namespace tuff {
 
 Entity::~Entity() = default;
+
+bool canSerializeEntityById(std::string_view typeId) {
+  const EntityType *type = entityType(std::string(typeId));
+  return type && type->canSerialize && canCreateEntityById(type->name);
+}
+
+bool Entity::excludedFromChunkStorage() const {
+  return isPlayer() || !type().canSerialize ||
+         (typeName() == "minecraft:ender_dragon" &&
+          dynamic_cast<const EnderDragonPart *>(this));
+}
+
+std::string Entity::persistenceDescription() const {
+  return typeName() + " uuid=" + PlayerDataStorage::formatUuid(uuid) +
+         " pos=(" + std::to_string(position.x) + "," +
+         std::to_string(position.y) + "," + std::to_string(position.z) + ")";
+}
+
+bool Entity::canSerialize() const {
+  return type().canSerialize && canCreateEntityById(typeName());
+}
 
 bool Entity::considersEntityAsAlly(const Entity &other) const {
   return lastWorld_ && sameScoreboardTeam(*lastWorld_, *this, other);
@@ -1217,6 +1240,52 @@ Vec3 Entity::getLookAngle() const {
   const double yRot = -static_cast<double>(yaw) * kDegToRad;
   const double cosX = std::cos(xRot);
   return Vec3{std::sin(yRot) * cosX, -std::sin(xRot), std::cos(yRot) * cosX};
+}
+
+void Entity::writeLeashData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  if (const auto &leashData = getLeashData(); leashData.has_value()) {
+    if (auto holder = leashData->leashHolder.lock()) {
+      if (holder->typeName() == "minecraft:leash_knot") {
+        const Pos kp = holder->blockPosition();
+        addTag(compound, "leash", makeIntArray({kp.x, kp.y, kp.z}));
+      } else {
+        nbt::Tag lt = nbt::Tag::makeCompound();
+        lt.put("UUID", makeIntArray({holder->uuid[0], holder->uuid[1],
+                                     holder->uuid[2], holder->uuid[3]}));
+        addTag(compound, "leash", std::move(lt));
+      }
+    } else if (leashData->delayedLeashBlockPos.has_value()) {
+      const Pos &kp = *leashData->delayedLeashBlockPos;
+      addTag(compound, "leash", makeIntArray({kp.x, kp.y, kp.z}));
+    } else if (leashData->delayedLeashUuid.has_value()) {
+      const EntityUuid &u = *leashData->delayedLeashUuid;
+      nbt::Tag lt = nbt::Tag::makeCompound();
+      lt.put("UUID", makeIntArray({u[0], u[1], u[2], u[3]}));
+      addTag(compound, "leash", std::move(lt));
+    }
+  }
+}
+
+void Entity::readLeashData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  setLeashData(std::nullopt);
+  if (const nbt::Tag *leashTag = field(compound, "leash")) {
+    if (leashTag->isIntArray() && leashTag->asInts().size() == 3) {
+      const auto &ints = leashTag->asInts();
+      LeashData data;
+      data.delayedLeashBlockPos = Pos{ints[0], ints[1], ints[2]};
+      setLeashData(std::move(data));
+    } else if (leashTag->isCompound()) {
+      if (const nbt::Tag *uuidTag = leashTag->get("UUID");
+          uuidTag && uuidTag->isIntArray() && uuidTag->asInts().size() == 4) {
+        const auto &ints = uuidTag->asInts();
+        LeashData data;
+        data.delayedLeashUuid = EntityUuid{ints[0], ints[1], ints[2], ints[3]};
+        setLeashData(std::move(data));
+      }
+    }
+  }
 }
 
 double Entity::leashDistanceTo(const Entity &other) const {

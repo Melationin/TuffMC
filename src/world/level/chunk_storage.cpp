@@ -1347,11 +1347,10 @@ bool World::managedChunkPersistenceState(int x, int z,
   const std::uint64_t key = chunkKey(x, z);
   if (entityManager_->hasNonPlayerEntitiesInChunk(key)) {
     for (const Entity *entity : entitiesInSectionRange(x, x, z, z)) {
-      if (!entity || entity->isPlayer())
-        continue;
-      if (!entity->canSerialize()) {
-        reason =
-            "chunk contains an entity type outside supported persistence";
+      if (entity && !entity->canSerialize() &&
+          !entity->excludedFromChunkStorage()) {
+        reason = "chunk contains an entity type outside supported persistence: " +
+                 entity->persistenceDescription();
         return true;
       }
     }

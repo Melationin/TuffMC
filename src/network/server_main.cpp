@@ -2911,20 +2911,22 @@ int runServer(int argc, char **argv) {
                                               bool forDisconnect = false) {
       if (readOnlyMode || !playerDataStorage || !c.session ||
           !c.playerDataLoaded)
-        return;
+        return true;
       if (c.playerUuidStr.empty())
         c.playerUuidStr = PlayerListStore::formatUuid(c.session->uuid());
       if (c.playerUuidStr.empty())
-        return;
+        return true;
       auto player = c.session->playerEntity();
       if (!player)
-        return;
+        return true;
+      bool saved = true;
       syncUnreturnedMenuItemsIntoDoc(c);
 
       std::optional<nbt::Tag> recipeBookNbt;
       try {
         recipeBookNbt = c.progression.saveRecipeBookNbt();
       } catch (const std::exception &err) {
+        saved = false;
         std::cerr << "PLAYER_RECIPEBOOK_ENCODE_ERROR uuid=" << c.playerUuidStr
                   << ": " << err.what() << std::endl;
       }
@@ -2942,6 +2944,7 @@ int runServer(int argc, char **argv) {
           if (forDisconnect)
             c.playerDatSavedOnDisconnect_ = true;
         } catch (const std::exception &err) {
+          saved = false;
           std::cerr << "PLAYERDATA_SAVE_ERROR uuid=" << c.playerUuidStr << ": "
                     << err.what() << std::endl;
         }
@@ -2960,6 +2963,7 @@ int runServer(int argc, char **argv) {
             if (forDisconnect)
               c.advancementsSavedOnDisconnect_ = true;
           } catch (const std::exception &err) {
+            saved = false;
             std::cerr << "PLAYER_ADVANCEMENTS_SAVE_ERROR uuid="
                       << c.playerUuidStr << ": " << err.what() << std::endl;
           }
@@ -2978,6 +2982,7 @@ int runServer(int argc, char **argv) {
             if (forDisconnect)
               c.statsSavedOnDisconnect_ = true;
           } catch (const std::exception &err) {
+            saved = false;
             std::cerr << "PLAYER_STATS_SAVE_ERROR uuid=" << c.playerUuidStr
                       << ": " << err.what() << std::endl;
           }
@@ -3015,6 +3020,7 @@ int runServer(int argc, char **argv) {
           pendingDisconnectSaves.push_back(std::move(snap));
         }
       }
+      return saved;
     };
     const auto saveConnectionPlayerDataOnDisconnect = [&](Connection &c) {
       if (c.playerSavedOnDisconnect_)
@@ -4737,22 +4743,30 @@ int runServer(int argc, char **argv) {
       // force=true (/save-all [flush]) and gated per-dimension by
       // autoSaveEnabled() on periodic autosave (force=false).
       retryPendingDisconnectSaves();
+      bool playersSaved = pendingDisconnectSaves.empty();
       for (auto &c : connections) {
-        if (c && isConnectionActive(*c))
-          saveConnectionPlayerData(*c);
+        if (c && isConnectionActive(*c) && !saveConnectionPlayerData(*c))
+          playersSaved = false;
       }
-      bool playersSaved = true;
 #ifdef TUFF_CARPET
-      playersSaved = fakeInventories.saveAll(commandContext);
+      if (!fakeInventories.saveAll(commandContext))
+        playersSaved = false;
 #endif
+      std::string worldError;
       if (worldSet && !readOnlyMode) {
-        (void)worldSet->saveAllChunks(flush, force);
-        if (gameRulesDirty && !ticketedWorldPath.empty()) {
-          saveWorldGameRules(ticketedWorldPath, worldSet->metadata().gameRules);
-          gameRulesDirty = false;
+        try {
+          (void)worldSet->saveAllChunks(flush, force, &worldError);
+          if (gameRulesDirty && !ticketedWorldPath.empty()) {
+            saveWorldGameRules(ticketedWorldPath, worldSet->metadata().gameRules);
+            gameRulesDirty = false;
+          }
+        } catch (const std::exception &err) {
+          worldError += std::string(" world save exception: ") + err.what();
         }
       }
-      return playersSaved;
+      if (!worldError.empty())
+        std::cerr << "WORLD_SAVE_ERROR " << worldError << std::endl;
+      return playersSaved && worldError.empty();
     };
     const auto enforceWhitelistOnline = [&]() {
       // Aligns with 26.1 MinecraftServer.kickUnlistedPlayers (MinecraftServer.java:1701-1712):
@@ -5368,7 +5382,8 @@ int runServer(int argc, char **argv) {
                             const CommandContext &) -> int {
                 src.success("commands.save.saving");
                 if (!saveAllWorldAndPlayerData(false, true)) {
-                  src.failure("Could not save Carpet fake player inventories");
+                  src.failure("Could not save all world or player data. "
+                              "Check the server log.");
                   return 0;
                 }
                 src.success("commands.save.success", {}, true);
@@ -5378,7 +5393,8 @@ int runServer(int argc, char **argv) {
                   [&](const Context &, Source &src, const CommandContext &) {
                     src.success("commands.save.saving");
                     if (!saveAllWorldAndPlayerData(true, true)) {
-                      src.failure("Could not save Carpet fake player inventories");
+                      src.failure("Could not save all world or player data. "
+                                  "Check the server log.");
                       return 0;
                     }
                     src.success("commands.save.success", {}, true);

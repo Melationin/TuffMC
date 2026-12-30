@@ -191,6 +191,14 @@ AbstractBoat::AbstractBoat(World &world, Vec3 pos, std::string typeName,
   oldPosition = pos;
 }
 
+void AbstractBoat::addAdditionalSaveData(nbt::Tag &compound) const {
+  writeLeashData(compound);
+}
+
+void AbstractBoat::readAdditionalSaveData(const nbt::Tag &compound) {
+  readLeashData(compound);
+}
+
 void AbstractBoat::syncDataFields() {
   VehicleEntity::syncDataFields();
   entityData_.set(kDataPaddleLeftId, paddleLeft);

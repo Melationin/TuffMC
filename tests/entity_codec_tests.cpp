@@ -3,6 +3,7 @@
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/chunk/region.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -378,17 +379,22 @@ void testMinecartRoundTrip() {
   nbt::RootTag offset = root;
   offset.value.asCompound()["Entities"].asList()[0]
       .put("DisplayOffset", number(3, 7));
-  require(decodeEntityChunk(encodeEntityChunk(offset)).status ==
-              DecodeStatus::Unsupported,
-          "nondefault minecart display offset is rejected atomically");
+  auto custom = decodeEntityChunk(encodeEntityChunk(offset));
+  require(custom.status == DecodeStatus::Ok && custom.records.size() == 1,
+          "custom minecart not routed to general storage");
+  World destination;
+  auto tree = decodeStoredEntity(
+      destination, std::get<GeneralEntityData>(custom.records[0].payload).tag);
+  auto *cart = dynamic_cast<Minecart *>(tree.entity.get());
+  require(cart && cart->displayOffset == 7, "unoccupied cart lost offset");
   nbt::RootTag passengers = root;
   add(passengers.value.asCompound()["Entities"].asList()[0], "Passengers",
       list(10, {}));
   require(decodeEntityChunk(encodeEntityChunk(passengers)).status ==
               DecodeStatus::Unsupported,
           "minecart passengers are rejected atomically");
-  std::cout << "entity_codec minecart_roundtrip=1 display=unsupported "
-               "offset=unsupported passengers=unsupported"
+  std::cout << "entity_codec minecart_roundtrip=1 malformed_display=rejected "
+               "offset=7 empty_passengers=rejected"
             << std::endl;
 }
 
@@ -507,9 +513,16 @@ void testRejections() {
   nbt::RootTag nondefault = fixture();
   nondefault.value.asCompound()["Entities"].asList()[0]
       .asCompound()["Air"].numberRef() = 299;
-  require(decodeEntityChunk(encodeEntityChunk(nondefault)).status ==
-              DecodeStatus::Unsupported,
-          "nondefault unsupported Air is rejected");
+  {
+    auto chunk = decodeEntityChunk(encodeEntityChunk(nondefault));
+    require(chunk.status == DecodeStatus::Ok && chunk.records.size() == 1,
+            chunk.detail);
+    World airWorld;
+    auto tree = decodeStoredEntity(
+        airWorld, std::get<GeneralEntityData>(chunk.records[0].payload).tag);
+    require(tree.entity && tree.entity->airSupply() == 299,
+            "nondefault item Air must survive disk decoding");
+  }
   nbt::RootTag components = fixture();
   nbt::Tag values = nbt::Tag::makeCompound();
   add(values, "minecraft:custom", string("x"));
@@ -671,6 +684,67 @@ void testGeneralStageE6Codec() {
       orb.get(),  arrow.get(),     pearl.get(),
   };
   std::string error;
+  // The standalone codec below bypasses both the live chunk snapshot and
+  // the managed store's stricter entity-tree validation. Exercise both here.
+  {
+    auto bolt = std::make_shared<LightningBolt>();
+    auto hook = std::make_shared<FishingHook>();
+    bolt->setPos({3.5, 65.0, 3.5});
+    hook->setPos({5.5, 65.0, 5.5});
+    world.addEntity(bolt);
+    world.addEntity(hook);
+    require(!bolt->canSerialize() && !hook->canSerialize() &&
+                world.entities.size() == roots.size() + 3,
+            "both noSave entities must be present alongside the passenger");
+    const auto snapshot = world.snapshotChunkItemEntities(0, 0);
+    require(!snapshot.hasUnsupported, snapshot.detail);
+    require(snapshot.records.size() == roots.size(),
+            "noSave entities and nested armor stand must not become roots");
+    auto root = emptyEntityRoot(0, 0);
+    require(patchEntitySequence(root, snapshot.records, error), error);
+    const auto chunk = decodeEntityChunk(encodeEntityChunk(root));
+    require(chunk.status == DecodeStatus::Ok &&
+                chunk.records.size() == roots.size(),
+            "managed mixed entity chunk: " + chunk.detail);
+    World target;
+    target.loadChunk(0, 0);
+    auto remaining = roots;
+    for (const auto &record : chunk.records) {
+      const auto *data = std::get_if<GeneralEntityData>(&record.payload);
+      require(data != nullptr, "expected general entity record");
+      const auto tree = decodeStoredEntity(target, data->tag);
+      require(tree.status == DecodeStatus::Ok && tree.entity,
+              "managed entity tree: " + tree.detail);
+      const auto &saved = *tree.entity;
+      const auto it = std::find_if(remaining.begin(), remaining.end(),
+          [&](const Entity *e) { return e->uuid == saved.uuid; });
+      require(it != remaining.end() && (*it)->typeName() == saved.typeName(),
+              "managed entity type or UUID changed");
+      if (saved.uuid == boat->uuid) {
+        require(tree.entities.size() == 2 && saved.getPassengers().size() == 1 &&
+                    saved.getPassengers().front()->uuid == stand->uuid,
+                "managed boat lost armor stand passenger");
+      } else {
+        require(tree.entities.size() == 1, "unexpected managed passenger");
+      }
+      remaining.erase(it);
+    }
+    require(remaining.empty(), "missing managed entity root");
+    // A valid UUID and position must not make an unknown type saveable.
+    auto invalid = chunk.records;
+    std::get<GeneralEntityData>(invalid.back().payload).tag.put(
+        "id", string("minecraft:unknown_entity"));
+    const auto before = encodeEntityChunk(root);
+    std::string rejection;
+    require(!patchEntitySequence(root, invalid, rejection) &&
+                !rejection.empty() && encodeEntityChunk(root) == before,
+            "unknown type must not overwrite the valid entity list");
+    root.value.get("Entities")->asList().back().put(
+        "id", string("minecraft:unknown_entity"));
+    require(decodeEntityChunk(encodeEntityChunk(root)).status ==
+                DecodeStatus::Unsupported,
+            "unknown type must reject the whole mixed chunk");
+  }
   const std::vector<std::uint8_t> encoded =
       encodeGeneralEntityChunk(0, 0, roots, error);
   require(!encoded.empty(), "encodeGeneralEntityChunk failed: " + error);
@@ -832,6 +906,35 @@ void testGeneralStageE6Codec() {
           "player must not encode as chunk entity");
 }
 
+void testRegistryPersistence() {
+  World world;
+  world.loadChunk(0, 0);
+  int count = 0;
+  for (const auto &type : entityRegistry()) {
+    const auto &id = type.name;
+    const bool skip = id == "minecraft:player" || id == "minecraft:leash_knot" ||
+                      id == "minecraft:lightning_bolt" || id == "minecraft:fishing_bobber";
+    require(type.canSerialize == !skip && canSerializeEntityById(id) == !skip,
+            "unexpected persistence policy " + id);
+    if (skip || !isGeneralRoot(id))
+      continue;
+    auto ent = createEntityById(world, id, {5.5, 65, 5.5}, true);
+    require(ent && ent->canSerialize() && ent->typeName() == id,
+            "missing persistence factory " + id);
+    ent->uuid = {1, 2, 3, ++count};
+    ent->setPos({5.5, 65, 5.5});
+    std::string error;
+    auto tag = encodeEntityNbt(*ent, error);
+    require(!tag.isEnd(), "encoding " + id + ": " + error);
+    auto tree = decodeStoredEntity(world, tag);
+    require(tree.status == DecodeStatus::Ok && tree.entity &&
+                tree.entity->uuid == ent->uuid && tree.entity->typeName() == id,
+            "restoring " + id + ": " + tree.detail);
+  }
+  require(count + 8 == int(entityRegistry().size()), "unexpected general root count");
+  std::cout << "entity_codec registered general roots=" << count << '\n';
+}
+
 void testVirtualSaveDataAndEntityFactory() {
   World world;
   world.loadChunk(0, 0);
@@ -851,7 +954,7 @@ void testVirtualSaveDataAndEntityFactory() {
               createEntityById(world, "minecraft:unknown_entity") == nullptr,
           "factory rejects player and unmodeled entities");
 
-  // canSerialize() invariants: managed-chunk allowlist + ServerPlayer == false.
+  // Managed chunk serialization excludes players and transient entities.
   auto player =
       std::make_shared<ServerPlayer>(world, Vec3{4.5, 64.0, 4.5}, "Steve");
   require(!player->canSerialize(), "ServerPlayer::canSerialize must be false");
@@ -867,8 +970,8 @@ void testVirtualSaveDataAndEntityFactory() {
       "Minecart::canSerialize must be true");
   require(createEntityById(world, "minecraft:zombie", {}, true)->canSerialize(),
           "supported Mob::canSerialize must be true");
-  require(!createEntityById(world, "minecraft:armor_stand", {}, true)
-               ->canSerialize(),
+  require(createEntityById(world, "minecraft:armor_stand", {}, true)
+              ->canSerialize(),
           "ArmorStand::canSerialize matches managed-chunk persistence gate");
 
   auto roundTrip = [&](const Entity &src) -> std::shared_ptr<Entity> {
@@ -1222,6 +1325,7 @@ int main(int argc, char **argv) {
       testMinecartRoundTrip();
       testMinecartSequenceOrder();
       testGeneralStageE6Codec();
+      testRegistryPersistence();
       testVirtualSaveDataAndEntityFactory();
     }
     testRejections();

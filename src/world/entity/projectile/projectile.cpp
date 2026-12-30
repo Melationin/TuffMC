@@ -1748,10 +1748,17 @@ void Projectile::addAdditionalSaveData(nbt::Tag &compound) const {
            makeIntArray(
                {ownerUuid_[0], ownerUuid_[1], ownerUuid_[2], ownerUuid_[3]}));
   }
+  if (leftOwner_)
+    addTag(compound, "LeftOwner", intTag(1, 1));
+  addTag(compound, "HasBeenShot", intTag(1, hasBeenShot_ ? 1 : 0));
 }
 
 void Projectile::readAdditionalSaveData(const nbt::Tag &compound) {
   using namespace entity_nbt;
+  leftOwner_ = integerField(compound, "LeftOwner").value_or(0) != 0;
+  leftOwnerChecked_ = false;
+  hasBeenShot_ = integerField(compound, "HasBeenShot").value_or(0) != 0;
+  setOwnerUuid({});
   if (const nbt::Tag *ow = field(compound, "Owner")) {
     if (ow->isIntArray() && ow->asInts().size() == 4) {
       const auto &ints = ow->asInts();
@@ -1770,10 +1777,18 @@ void AbstractArrow::addAdditionalSaveData(nbt::Tag &compound) const {
   addTag(compound, "PierceLevel", intTag(1, pierceLevel_));
   addTag(compound, "inGround", intTag(1, inGround_ ? 1 : 0));
   addTag(compound, "life", intTag(2, life_));
+  const auto *sound = extraNbt ? extraNbt->get("SoundEvent") : nullptr;
+  addTag(compound, "SoundEvent",
+         sound && sound->isString()
+             ? *sound
+             : strTag(typeName() == "minecraft:trident"
+                          ? "minecraft:item.trident.hit_ground"
+                          : "minecraft:entity.arrow.hit"));
   if (inBlockState_.has_value())
     addTag(compound, "inBlockState", encodeBlockStateTag(*inBlockState_));
-  if (!pickupItemStack_.empty())
-    addTag(compound, "item", encodeItemStackTag(pickupItemStack_));
+  addTag(compound, "item", pickupItemStack_.empty()
+                               ? encodeItemStackTag(defaultPickupItem())
+                               : encodeItemStackTag(pickupItemStack_));
   if (firedFromWeapon_.has_value() && !firedFromWeapon_->empty())
     addTag(compound, "weapon", encodeItemStackTag(*firedFromWeapon_));
 }
@@ -1781,10 +1796,17 @@ void AbstractArrow::addAdditionalSaveData(nbt::Tag &compound) const {
 void AbstractArrow::readAdditionalSaveData(const nbt::Tag &compound) {
   using namespace entity_nbt;
   Projectile::readAdditionalSaveData(compound);
+  // Keep custom hit sounds across saves even when no sound is played.
+  if (const auto *sound = field(compound, "SoundEvent");
+      sound && sound->isString()) {
+    if (!extraNbt)
+      extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+    extraNbt->put("SoundEvent", *sound);
+  }
   if (auto pk = integerField(compound, "pickup"))
     pickup = static_cast<Pickup>(std::clamp<std::int64_t>(*pk, 0, 2));
   if (auto sh = integerField(compound, "shake"))
-    shakeTime = static_cast<int>(*sh);
+    shakeTime = static_cast<int>(*sh & 255);
   if (auto dmg = realField(compound, "damage"))
     setBaseDamage(*dmg);
   if (auto cr = integerField(compound, "crit"))

@@ -142,7 +142,7 @@ class LeashFenceKnotEntity final : public Entity {
 public:
   explicit LeashFenceKnotEntity(Pos attachPos = {});
 
-  bool canSerialize() const override { return true; }
+  bool canSerialize() const override { return false; }
   bool isPickable() const override { return true; }
   Pos attachPos() const noexcept { return attachPos_; }
   bool survives(World &world) const;

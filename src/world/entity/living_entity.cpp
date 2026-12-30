@@ -3414,27 +3414,7 @@ void LivingEntity::addAdditionalSaveData(nbt::Tag &compound) const {
   }
   if (hasAnyEq)
     addTag(compound, "equipment", std::move(eq));
-  if (const auto &leashData = getLeashData(); leashData.has_value()) {
-    if (auto holder = leashData->leashHolder.lock()) {
-      if (holder->typeName() == "minecraft:leash_knot") {
-        const Pos kp = holder->blockPosition();
-        addTag(compound, "leash", makeIntArray({kp.x, kp.y, kp.z}));
-      } else {
-        nbt::Tag lt = nbt::Tag::makeCompound();
-        lt.put("UUID", makeIntArray({holder->uuid[0], holder->uuid[1],
-                                     holder->uuid[2], holder->uuid[3]}));
-        addTag(compound, "leash", std::move(lt));
-      }
-    } else if (leashData->delayedLeashBlockPos.has_value()) {
-      const Pos &kp = *leashData->delayedLeashBlockPos;
-      addTag(compound, "leash", makeIntArray({kp.x, kp.y, kp.z}));
-    } else if (leashData->delayedLeashUuid.has_value()) {
-      const EntityUuid &u = *leashData->delayedLeashUuid;
-      nbt::Tag lt = nbt::Tag::makeCompound();
-      lt.put("UUID", makeIntArray({u[0], u[1], u[2], u[3]}));
-      addTag(compound, "leash", std::move(lt));
-    }
-  }
+  writeLeashData(compound);
 }
 
 void LivingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
@@ -3584,23 +3564,7 @@ void LivingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
     }
   }
 
-  setLeashData(std::nullopt);
-  if (const nbt::Tag *leashTag = field(compound, "leash")) {
-    if (leashTag->isIntArray() && leashTag->asInts().size() == 3) {
-      const auto &ints = leashTag->asInts();
-      LeashData data;
-      data.delayedLeashBlockPos = Pos{ints[0], ints[1], ints[2]};
-      setLeashData(std::move(data));
-    } else if (leashTag->isCompound()) {
-      if (const nbt::Tag *uuidTag = leashTag->get("UUID");
-          uuidTag && uuidTag->isIntArray() && uuidTag->asInts().size() == 4) {
-        const auto &ints = uuidTag->asInts();
-        LeashData data;
-        data.delayedLeashUuid = EntityUuid{ints[0], ints[1], ints[2], ints[3]};
-        setLeashData(std::move(data));
-      }
-    }
-  }
+  readLeashData(compound);
 }
 
 } // namespace tuff

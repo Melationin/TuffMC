@@ -847,7 +847,19 @@ bool ServerWorldSet::autoSaveEnabled() const noexcept {
   return false;
 }
 
-std::size_t ServerWorldSet::saveAllChunks(bool flush, bool force) {
+std::size_t ServerWorldSet::saveAllChunks(bool flush, bool force,
+                                          std::string *errorOut) {
+  if (errorOut)
+    errorOut->clear();
+  const auto report = [&](const std::string &reason) {
+    if (errorOut) {
+      if (!errorOut->empty())
+        *errorOut += "; ";
+      *errorOut += reason;
+    } else {
+      std::cerr << "WORLD_SAVE_ERROR " << reason << '\n';
+    }
+  };
   std::size_t saved = 0;
   for (const auto &level : levels_) {
     if (!level)
@@ -858,7 +870,15 @@ std::size_t ServerWorldSet::saveAllChunks(bool flush, bool force) {
         // (including newly generated chunks, even under /tick freeze or
         // saveOnlyOnUnload) while respecting autoSaveEnabled_ for deferred
         // chunk unloads when force=true under /save-off.
-        saved += level->chunkManager->saveAllDirtyChunks(flush);
+        std::string detail;
+        try {
+          saved += level->chunkManager->saveAllDirtyChunks(
+              flush, &detail, /*waitForWrites=*/force);
+        } catch (const std::exception &err) {
+          detail += std::string(" chunk save exception: ") + err.what();
+        }
+        if (!detail.empty())
+          report(level->stem.id + ": " + detail);
       } else if (level->world) {
         // Under /save-off (level.noSave && !force), skip terrain saves but
         // keep POI storage flushing active (matching Java ChunkMap.tick).
@@ -868,7 +888,13 @@ std::size_t ServerWorldSet::saveAllChunks(bool flush, bool force) {
       (void)level->world->pois().flushDirty();
     }
   }
-  saveMetadataAndTickets();
+  try {
+    saveMetadataAndTickets();
+  } catch (const std::exception &err) {
+    if (!errorOut)
+      throw;
+    report(std::string("metadata or ticket save failed: ") + err.what());
+  }
   return saved;
 }
 

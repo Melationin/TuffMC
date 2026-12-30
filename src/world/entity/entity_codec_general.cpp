@@ -434,7 +434,7 @@ nbt::Tag encodeEntityRecursive(const Entity &entity, std::string &error,
     auto &pItems = pList.asList();
     pItems.reserve(passengers.size());
     for (const auto &p : passengers) {
-      if (!p || p->isRemoved())
+      if (!p || p->isRemoved() || p->excludedFromChunkStorage())
         continue;
       nbt::Tag pt = encodeEntityRecursive(*p, error, depth + 1);
       if (pt.isEnd())

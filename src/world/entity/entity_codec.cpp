@@ -1,7 +1,7 @@
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/chunk/data_fixer.hpp"
-#include "tuff/world/entity/mob_base.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include <algorithm>
 
 #include <cmath>
@@ -49,18 +49,18 @@ bool finiteDoubleList(const nbt::Tag *tag, std::size_t size) {
 } // namespace
 
 bool isGeneralRoot(std::string_view id) {
-  return isSupportedMobType(id) || id == "minecraft:experience_orb" ||
-         id == "minecraft:item_frame" || id == "minecraft:glow_item_frame" ||
-         id == "minecraft:painting" ||
-         id == "minecraft:chest_minecart" ||
-         id == "minecraft:hopper_minecart" ||
-         id == "minecraft:tnt_minecart" ||
-         id == "minecraft:furnace_minecart" ||
-         id == "minecraft:command_block_minecart";
+  // These four IDs have compact, independently validated disk formats.
+  // The remaining roots use the same registry and factory as restoration.
+  return id != "minecraft:item" && id != "minecraft:minecart" &&
+         id != "minecraft:tnt" && id != "minecraft:falling_block" &&
+         id.starts_with("minecraft:") && canSerializeEntityById(id);
 }
 
 namespace {
 bool hasExtendedGeneralBaseFields(const nbt::Tag &entry) {
+  if (const auto *air = required(entry, "Air", 2);
+      air && air->asNumber() != 300)
+    return true;
   if (entry.contains("CustomName") || entry.contains("CustomNameVisible") ||
       entry.contains("NoGravity") || entry.contains("Silent") ||
       entry.contains("Glowing") || entry.contains("Invisible") ||
@@ -104,10 +104,13 @@ bool isMinecartGeneralRecord(const nbt::Tag &entry) {
   const nbt::Tag *id = required(entry, "id", 8);
   if (!id || id->asStringView() != "minecraft:minecart")
     return false;
-  // Occupied minecarts (non-empty compound Passengers) — including those with
-  // custom DisplayState/DisplayOffset — and minecarts with extended base fields
-  // route symmetrically through GeneralEntityData, while unoccupied custom
-  // DisplayState/DisplayOffset minecarts still reject in decodeMinecart.
+  // Custom displays use the validated Minecart NBT path even without riders.
+  // Reject malformed custom tags rather than silently resetting them.
+  if (const auto *display = field(entry, "DisplayState"))
+    return display->isCompound() && required(*display, "Name", 8);
+  if (const auto *offset = required(entry, "DisplayOffset", 3);
+      offset && offset->asNumber() != 6)
+    return true;
   return hasExtendedGeneralBaseFields(entry);
 }
 

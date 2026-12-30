@@ -6475,18 +6475,6 @@ void testMobEntityStoreLifecycle() {
           error);
   entities->setPayload(position, entity_codec::encodeEntityChunk(entityRoot));
 
-  // 不受支持的实体必须继续被快照显式拒绝（不静默丢弃）。
-  {
-    World probe(-64, 320);
-    probe.loadChunk(position.x, position.z);
-    auto stand = std::make_shared<ArmorStand>(
-        probe, Vec3{baseX + 8.5, 2.0, baseZ + 8.5});
-    probe.addEntity(stand);
-    const auto rejected = probe.snapshotChunkItemEntities(position.x, position.z);
-    require(rejected.hasUnsupported,
-            "armor stand must still block managed entity persistence");
-  }
-
   World world(-64, 320);
   {
     WorldChunkManager manager(world, terrain, 2, 10, knownEmptyEntityData,
@@ -6593,6 +6581,76 @@ void testMobEntityStoreLifecycle() {
   std::cout << "mob_entity install=1 rng_unchanged=1 unload=1 save=1 "
                "reload=1 passenger=1"
             << std::endl;
+}
+
+void testNonMobEntityStoreLifecycle() {
+  auto terrain = std::make_shared<FakeStore>();
+  auto entities = std::make_shared<FakeEntityStore>();
+  const ChunkTicketPos pos{-121, 83};
+  terrain->setPayload(pos, makeChunkNbt(pos));
+  World world(-64, 320);
+  WorldChunkManager manager(world, terrain, 2, 10, knownEmptyEntityData,
+                            entities);
+  manager.setForced(pos, true);
+  require(waitManager(manager, [&] { return world.isChunkLoaded(pos.x, pos.z); }),
+          "non-mob fixture loads");
+
+  const Vec3 origin{pos.x * 16.0 + 4.5, 2.0, pos.z * 16.0 + 4.5};
+  auto arrow = std::make_shared<Arrow>();
+  arrow->setPos(origin);
+  arrow->deltaMovement = {0.125, -0.25, 0.5};
+  arrow->setCritArrow(true);
+  arrow->setPierceLevel(2);
+  auto boat = std::make_shared<Boat>(world, origin, "minecraft:spruce_boat",
+                                    "minecraft:spruce_boat");
+  auto stand = std::make_shared<ArmorStand>(world, origin);
+  stand->setSmall(true);
+  auto bolt = std::make_shared<LightningBolt>();
+  bolt->setPos(origin);
+  auto hook = std::make_shared<FishingHook>();
+  hook->setPos(origin);
+  world.addEntity(arrow);
+  world.addEntity(boat);
+  world.addEntity(stand);
+  world.addEntity(bolt);
+  world.addEntity(hook);
+  require(world.entities.size() == 5, "all five entities must be resident");
+  const auto arrowId = arrow->uuid;
+  const auto boatId = boat->uuid;
+  const auto standId = stand->uuid;
+
+  manager.setForced(pos, false);
+  require(waitManager(manager, [&] {
+            return !world.isChunkLoaded(pos.x, pos.z) && !manager.isManaged(pos);
+          }),
+          "projectile, boat, armor stand and noSave entities must allow unload");
+  require(world.entities.empty(), "unload must also remove transient entities");
+  const auto payload = entities->payload(pos);
+  require(payload.has_value(), "missing entity store write");
+  const auto saved = entity_codec::decodeEntityChunk(*payload);
+  require(saved.status == entity_codec::DecodeStatus::Ok &&
+              saved.records.size() == 3,
+          "only three persistent roots should be stored: " + saved.detail);
+
+  manager.setForced(pos, true);
+  require(waitManager(manager, [&] { return world.isChunkLoaded(pos.x, pos.z); }),
+          "saved non-mob chunk reloads");
+  require(world.entities.size() == 3, "noSave entities must not reload");
+  bool sawArrow = false, sawBoat = false, sawStand = false;
+  for (const auto &entity : world.entities) {
+    if (auto *a = dynamic_cast<Arrow *>(entity.get()))
+      sawArrow = a->uuid == arrowId && a->isCritArrow() &&
+                 a->pierceLevel() == 2 && (a->position - origin).lengthSqr() == 0 &&
+                 (a->deltaMovement - Vec3{0.125, -0.25, 0.5}).lengthSqr() == 0;
+    if (auto *b = dynamic_cast<Boat *>(entity.get()))
+      sawBoat = b->uuid == boatId && b->typeName() == "minecraft:spruce_boat";
+    if (auto *s = dynamic_cast<ArmorStand *>(entity.get()))
+      sawStand = s->uuid == standId && s->isSmall();
+  }
+  require(sawArrow, "arrow identity, position, motion or flags lost");
+  require(sawBoat, "boat identity or wood type lost");
+  require(sawStand, "standalone armor stand identity or flags lost");
+  require(manager.close().complete, "non-mob manager closes");
 }
 
 void testNoDemandUnloadSkipsHeldCooldownAndTickTimeLoop() {
@@ -7660,6 +7718,21 @@ void testSavedDirtyVersionAndFailureRetryWithoutLifecycleStatus() {
     require(finalStatus && finalStatus->dirtyVersion == 4 &&
                 finalStatus->savedDirtyVersion == 4,
             "controller dirtyVersion and savedDirtyVersion match 4/4");
+    // A forced save must report an actual worker error, including the
+    // non-fsync variant. A later command can retry the unchanged revision.
+    for (bool flush : {false, true}) {
+      require(manager.setBlock(p0, Blocks::GOLD_BLOCK.defaultState()),
+              "prepare failed command save");
+      terrain->failNextWrites(1);
+      std::string error;
+      manager.saveAllDirtyChunks(flush, &error, true);
+      require(error.find("chunk (") != std::string::npos && ps->isDirty(),
+              "forced save hid failure: " + error);
+      manager.saveAllDirtyChunks(flush, &error, true);
+      require(error.empty() && !ps->isDirty(), "forced save retry: " + error);
+      require(manager.setBlock(p0, Blocks::EMERALD_BLOCK.defaultState()),
+              "restore final block");
+    }
     require(manager.close().complete,
             "savedDirtyVersion test closes cleanly");
 
@@ -7753,6 +7826,7 @@ int main(int argc, char **argv) {
     testLifecycleHistoryReclaimed();
     testTntAndItemShareEntityStoreLifecycle();
     testMobEntityStoreLifecycle();
+    testNonMobEntityStoreLifecycle();
     testFallingBlockEntityStoreLifecycle();
     testUnsupportedFallingBlockDoesNotOverwrite();
     testMinecartEntityStoreLifecycle();
