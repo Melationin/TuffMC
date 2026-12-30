@@ -1643,6 +1643,9 @@ void Session::join() {
   out.u8(13);
   out.f32(0);
   packet(data_.playClientbound.gameEvent, std::move(out));
+#ifdef TUFF_SERVUX
+  syncServux(true);
+#endif
 #ifdef TUFF_CARPET
   // Keep the initial entity bundles at the end of the join sequence.
   commandRevision_ = carpet::commandsRevision;
@@ -2806,9 +2809,15 @@ void Session::play(int id, Reader &in) {
     }
   } else if (is("client_information")) {
     handleClientInformation(in);
-#ifdef TUFF_CARPET
+#if defined(TUFF_CARPET) || defined(TUFF_SERVUX)
   } else if (is("custom_payload")) {
+#ifdef TUFF_SERVUX
+    auto payload = in;
+    handleServuxPayload(payload);
+#endif
+#ifdef TUFF_CARPET
     handleCarpetPayload(in);
+#endif
 #endif
   } else if (is("client_tick_end") || is("player_loaded") ||
              is("custom_payload") || is("chat_session_update") ||

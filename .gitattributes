@@ -1,3 +1,4 @@
 # Preserve exact byte sequences for exported data verified by SHA-256 manifests.
 assets/light26_1/* -text
 mods/carpet/configure.sh text eol=lf
+mods/servux/configure.sh text eol=lf

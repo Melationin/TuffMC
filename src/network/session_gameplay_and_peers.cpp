@@ -1922,6 +1922,9 @@ void Session::tick() {
       return;
     if (phase_ == Phase::Configuration)
       return;
+#ifdef TUFF_SERVUX
+    syncServux();
+#endif
     resetMovePosition();
     ++playTickCount_;
     knownMovePackets_ = receivedMovePackets_;

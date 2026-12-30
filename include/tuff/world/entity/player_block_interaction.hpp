@@ -45,6 +45,10 @@ struct PlayerBlockInteraction {
   std::function<void(Pos)> editNewSign;
   std::function<void(const ItemUseResult &, const ItemStack &, int)> onItemUsed;
   std::function<std::vector<Aabb>()> extraPlayerBoxes;
+  // Optional placement-state transform. The result still goes through
+  // survival, entity collision and world placement checks.
+  std::function<std::optional<BlockState>(World &, const BlockPlaceContext &,
+                                          BlockState)> adjustPlacement;
   std::function<void(const BlockState &)> onPlaced;
   std::function<void(std::string_view)> message;
   std::function<void(std::string_view)> diagnostic;

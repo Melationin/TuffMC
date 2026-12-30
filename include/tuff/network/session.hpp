@@ -782,6 +782,23 @@ private:
   void handleCarpetPayload(Reader &in);
   std::uint64_t carpetRevision_ = 0, commandRevision_ = 0;
 #endif
+#ifdef TUFF_SERVUX
+  friend class ServuxConnection;
+  void syncServux(bool join = false);
+  bool servuxPlacementEnabled();
+  void handleServuxPayload(Reader &in);
+  struct ServuxState {
+    std::uint64_t revision = 0;
+    unsigned subscriptions = 0, modern = 0, budget = 0;
+    unsigned bulkBudget = 0, structureLimit = 0;
+    std::uint64_t nextRecipes = 0, nextStructures = 0;
+    std::string dimension;
+    int rain = -1, thunder = -1, clear = -1;
+    Pos spawn{};
+    std::string spawnDimension;
+    int chunkX = 0, chunkZ = 0;
+  } servux_;
+#endif
   void sendSuggestions(int requestId, std::string_view line);
   World *homeWorld_;
   const ProtocolData &data_;

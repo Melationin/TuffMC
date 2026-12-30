@@ -569,6 +569,9 @@ PlayerBlockResult PlayerBlockInteraction::useOn(PlayerBlockHit hit, int handSlot
           placementContextValid
               ? placeBlock.getStateForPlacement(world, placeCtx)
               : std::nullopt;
+      if (placedState && adjustPlacement &&
+          placedState->block().canSurvive(world, placeTarget, *placedState))
+        placedState = adjustPlacement(world, placeCtx, *placedState);
       bool valid = placedState.has_value() &&
                    (!mustSurvive ||
                     placedState->block().canSurvive(world, placeTarget,

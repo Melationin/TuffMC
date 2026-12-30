@@ -4,6 +4,8 @@ TUFF 的 Mod 是编译期 C++20 Mixin。你在头文件里声明要修改的方�
 
 需要假人和生电工具时参见 [TUFF Carpet](../mods/carpet/README.md)。它选用 tuff_core 目标。除声明式 Mixin 外，它还依赖仓库内的编译开关和配套源文件，构建时请使用该目录的 configure.sh。
 
+需要 MiniHUD、Litematica 或 Tweakeroo 的服务端数据时参见 [TUFF Servux](servux.md)。它使用 Mixin 注册游戏内指令，协议处理仅编入启用该 Mod 的服务端。
+
 ## 1. 先编译两个可玩的示例
 
 以下命令在仓库根目录的 Bash 中执行。验证环境为 WSL2、Ubuntu 24.04 x86-64、GCC 13.3、Ninja、Python 3.12 和 Clang/LLVM 18.1.3。Python 需要 3.11 或更高版本。准备 TUFF 的 [常规构建依赖](../README.md)和 [LLVM 开发库](mixin-plan.md#快速开始)。Mod 生成暂时只支持 Linux GCC、单配置 Ninja、关闭 Unity。请只编译可信的 Mod，处理器拥有与服务端相同的进程权限。

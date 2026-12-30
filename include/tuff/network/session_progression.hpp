@@ -58,6 +58,9 @@ struct RecipeDisplayCatalogEntry {
   std::vector<std::optional<RecipeIngredient>> shapedSlots;
   std::vector<RecipeIngredient> shapelessIngredients;
   ItemStack resultStack;
+#ifdef TUFF_SERVUX
+  nbt::Tag servuxRecipe;
+#endif
 };
 
 /// 服务端配方展示目录（对应 `RecipeManager` 的 `allDisplays` + `recipeToDisplay`）。
@@ -81,6 +84,9 @@ public:
   bool empty() const noexcept { return entries_.empty(); }
 
   static const RecipeDisplayCatalog &defaultCatalog();
+#ifdef TUFF_SERVUX
+  std::span<const RecipeDisplayCatalogEntry> servuxRecipes() const { return entries_; }
+#endif
 
 private:
   std::vector<RecipeDisplayCatalogEntry> entries_;

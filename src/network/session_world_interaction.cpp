@@ -10,6 +10,10 @@
 #include "tuff/world/level/world_observers.hpp"
 #include <limits>
 
+#ifdef TUFF_SERVUX
+#include "mods/servux/placement.hpp"
+#endif
+
 namespace tuff {
 void trackSignEditor(World &world, const std::shared_ptr<SignBlockEntity> &sign);
 }
@@ -188,10 +192,18 @@ void Session::useItemOn(Reader &in) {
   const int hand = in.varInt();
   const Pos clicked = in.position();
   const int faceId = in.varInt();
-  const float hitX = in.f32(), hitY = in.f32(), hitZ = in.f32();
+  float hitX = in.f32();
+  const float hitY = in.f32(), hitZ = in.f32();
   const bool inside = in.bool_();
   (void)in.bool_();
   const int sequence = in.varInt();
+#ifdef TUFF_SERVUX
+  // Only a negotiated placement client can encode extra bits. Keep the
+  // ordinary hit vector bounded for item-use and non-placement callbacks.
+  const float encodedX = hitX;
+  if (hitX >= 2 && hitX < 65538)
+    hitX -= std::floor(hitX);
+#endif
   if (hand < 0 || hand > 1 || faceId < 0 || faceId > 5 || !in.empty() ||
       sequence < 0 || !std::isfinite(hitX) || !std::isfinite(hitY) ||
       !std::isfinite(hitZ) || std::abs(hitX - .5) > 1.0000001 ||
@@ -200,6 +212,18 @@ void Session::useItemOn(Reader &in) {
   const Direction face = static_cast<Direction>(faceId);
   const int handSlot = hand ? 40 : selectedSlot_;
   PlayerBlockInteraction use(actions());
+#ifdef TUFF_SERVUX
+  if (encodedX >= 2) {
+    if (!servuxPlacementEnabled()) {
+      acknowledge(sequence);
+      return;
+    }
+    use.adjustPlacement = [encodedX](World &level, const BlockPlaceContext &ctx,
+                                     BlockState state) {
+      return servux::applyPlacement(level, ctx, state, encodedX);
+    };
+  }
+#endif
   use.fallbackPosition = position_;
   use.fallbackGameMode = gameMode_;
   use.fallbackTextFiltering = textFilteringEnabled_;

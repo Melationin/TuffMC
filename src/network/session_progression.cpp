@@ -21,6 +21,10 @@
 #include <set>
 #include <sstream>
 
+#ifdef TUFF_SERVUX
+#include <tuff/world/item/recipe_json.hpp>
+#endif
+
 namespace tuff::net {
 namespace {
 
@@ -706,6 +710,10 @@ bool RecipeDisplayCatalog::loadSingleJson(std::string_view recipeId,
     disp.craftingStation = SlotDisplay::item("minecraft:crafting_table");
   }
 
+#ifdef TUFF_SERVUX
+  if (auto tag = recipeJsonToNbt(obj))
+    entry.servuxRecipe = std::move(*tag);
+#endif
   addCustomEntry(std::move(entry));
   return true;
 }

@@ -1,0 +1,12 @@
+target_sources(tuff_core PRIVATE mods/servux/commands.cpp)
+if(TARGET tuff_protocol)
+  target_sources(tuff_protocol PRIVATE mods/servux/protocol.cpp mods/servux/placement.cpp)
+  target_include_directories(tuff_protocol PRIVATE "${CMAKE_SOURCE_DIR}")
+  target_compile_definitions(tuff_protocol PUBLIC TUFF_SERVUX)
+endif()
+
+if(TARGET tuff_protocol AND BUILD_TESTING)
+  add_executable(servux_codec_test mods/servux/tests/codec.cpp)
+  target_link_libraries(servux_codec_test PRIVATE tuff_protocol tuff_allocator)
+  add_test(NAME servux_codec COMMAND servux_codec_test)
+endif()
