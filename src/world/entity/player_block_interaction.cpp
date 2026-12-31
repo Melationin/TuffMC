@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #ifdef TUFF_CARPET
 #include "mods/carpet/player_rules.hpp"
 #endif
@@ -90,7 +91,9 @@ bool PlayerBlockInteraction::trySleepInBed(Pos bedPos) {
 
   if (propertyValue(state, PropertyKind::Occupied, 0) != 0) {
     bool kickedVillager = false;
-    for (const auto &e : world.entities) {
+    const auto &index = world.entitySectionManager();
+    for (int id : index.villagerIds()) {
+      auto e = index.findById(id);
       if (e && e->typeName() == "minecraft:villager") {
         if (auto *living = dynamic_cast<LivingEntity *>(e.get());
             living && living->isSleeping() && living->sleepingPos() == bedPos) {

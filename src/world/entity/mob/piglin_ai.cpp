@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/mob/nether_mobs.hpp"
 #include "tuff/world/entity/mob/piglin.hpp"
 #include "tuff/world/entity/ai/util/random_pos.hpp"
@@ -38,13 +39,8 @@ constexpr double kDespawnOrZombifiedAvoidDist = 6.0;
 
 std::shared_ptr<LivingEntity>
 findLivingByUuid(World &world, const std::array<std::int32_t, 4> &uuid) {
-  for (const auto &e : world.entities) {
-    if (!e || e->isRemoved() || !e->isLiving())
-      continue;
-    if (e->uuid == uuid)
-      return std::dynamic_pointer_cast<LivingEntity>(e);
-  }
-  return nullptr;
+  return std::dynamic_pointer_cast<LivingEntity>(
+      world.entitySectionManager().findByUuid(uuid));
 }
 
 std::shared_ptr<LivingEntity> getLivingFromMemory(const Brain &brain,

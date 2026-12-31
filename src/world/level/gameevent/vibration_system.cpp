@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/level/gameevent/vibration_system.hpp"
 
 #include "tuff/world/entity/entity_base.hpp"
@@ -129,11 +130,7 @@ bool isOccludingBlockInLine(const World &world, Vec3 from, Vec3 to) {
 
 std::shared_ptr<Entity> findEntityByUuid(World &world,
                                          const EntityUuid &uuid) {
-  for (const auto &ptr : world.entities) {
-    if (ptr && ptr->uuid == uuid)
-      return ptr;
-  }
-  return nullptr;
+  return world.entitySectionManager().findByUuid(uuid);
 }
 
 bool areAdjacentChunksTicking(const World &world, Pos listenerPos) {

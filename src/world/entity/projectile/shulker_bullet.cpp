@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/projectile/shulker_bullet.hpp"
 #include "tuff/core/shapes.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
@@ -101,15 +102,9 @@ Entity *ShulkerBullet::resolveFinalTarget(World &world) {
   if (!targetUuid_.has_value()) {
     return nullptr;
   }
-  for (const auto &entity : world.entities) {
-    if (!entity || entity->isRemoved())
-      continue;
-    if (entity->uuid == *targetUuid_) {
-      finalTarget_ = entity;
-      return entity.get();
-    }
-  }
-  return nullptr;
+  auto target = world.entitySectionManager().findByUuid(*targetUuid_);
+  finalTarget_ = target;
+  return target.get();
 }
 
 void ShulkerBullet::selectNextMoveDirection(World &world,

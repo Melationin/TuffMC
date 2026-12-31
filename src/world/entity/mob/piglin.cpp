@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/mob/piglin.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
@@ -47,12 +48,10 @@ std::shared_ptr<LivingEntity> resolveLivingAttacker(World &world,
           causingEntity->weak_from_this().lock())) {
     return locked;
   }
-  for (const auto &e : world.entities) {
-    if (e && e.get() == causingEntity && !e->isRemoved() && e->isLiving()) {
-      return std::dynamic_pointer_cast<LivingEntity>(e);
-    }
-  }
-  return nullptr;
+  auto entity = world.entitySectionManager().findById(causingEntity->id);
+  return entity.get() == causingEntity
+             ? std::dynamic_pointer_cast<LivingEntity>(entity)
+             : nullptr;
 }
 
 void dropItemWithComponents(World &world, const Vec3 &pos,

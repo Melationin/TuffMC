@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "commands/command_arguments_internal.hpp"
 #include "tuff/commands/command_arguments.hpp"
 #include "tuff/commands/command.hpp"
@@ -1081,10 +1082,8 @@ World *resolveEntityOwnWorld(const Context &ctx, const Source &src,
       for (const auto &lvl : ctx.worlds->levels()) {
         if (!lvl || !lvl->world)
           continue;
-        for (const auto &ent : lvl->world->entities) {
-          if (ent.get() == entity)
-            return lvl->world.get();
-        }
+        if (lvl->world->entitySectionManager().findById(entity->id).get() == entity)
+          return lvl->world.get();
       }
     }
     if (World *lastW = entity->lastWorldPtr())
@@ -2472,10 +2471,8 @@ std::vector<Entity *> EntitySelector::findEntities(const Context &ctx,
   }
   if (entityUuid) {
     for (World *w : collectTargetWorlds(ctx, src, false)) {
-      for (const auto &ent : w->entities) {
-        if (ent && !ent->isRemoved() && ent->uuid == *entityUuid)
-          return {ent.get()};
-      }
+      if (auto ent = w->entitySectionManager().findByUuid(*entityUuid))
+        return {ent.get()};
     }
     return result;
   }
@@ -2504,6 +2501,22 @@ std::vector<Entity *> EntitySelector::findEntities(const Context &ctx,
   }
 
   for (World *w : collectTargetWorlds(ctx, src, worldLimited)) {
+    if (playersOnlyType) {
+      // PlayerGrid uses swap removal. Preserve world order for selector limits
+      // and equal-distance ties before applying the selector's own sort.
+      std::vector<std::shared_ptr<Entity>> players;
+      w->playerGrid().forEachPlayer([&](Entity &p) {
+        if (auto player = w->entitySectionManager().findById(p.id);
+            player.get() == &p)
+          players.push_back(std::move(player));
+      });
+      w->entitySectionManager().sortByRegistration(players);
+      for (const auto &p : players) {
+        if (entityMatchesSelector(*this, ctx, src, w, *p, origin, absAabb))
+          result.push_back(p.get());
+      }
+      continue;
+    }
     for (const auto &ent : w->entities) {
       if (!ent || ent->isRemoved())
         continue;

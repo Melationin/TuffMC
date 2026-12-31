@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/level/end_dragon_fight.hpp"
 
 #include "tuff/world/block/block.hpp"
@@ -522,9 +523,9 @@ void EndDragonFight::scanState(World &world) {
   }
 
   std::shared_ptr<EnderDragon> foundDragon;
-  for (const auto &ent : world.entities) {
-    if (!ent || ent->isRemoved())
-      continue;
+  const auto &index = world.entitySectionManager();
+  for (int id : index.dragonIds()) {
+    auto ent = index.findById(id);
     if (auto d = std::dynamic_pointer_cast<EnderDragon>(ent)) {
       foundDragon = d;
       break;
@@ -550,9 +551,9 @@ void EndDragonFight::scanState(World &world) {
 }
 
 void EndDragonFight::findOrCreateDragon(World &world) {
-  for (const auto &ent : world.entities) {
-    if (!ent || ent->isRemoved())
-      continue;
+  const auto &index = world.entitySectionManager();
+  for (int id : index.dragonIds()) {
+    auto ent = index.findById(id);
     if (auto d = std::dynamic_pointer_cast<EnderDragon>(ent)) {
       dragonUuid_ = d->uuid;
       d->setDragonFight(this);
@@ -598,13 +599,9 @@ void EndDragonFight::tick(World &world) {
     if (respawnStage_.has_value()) {
       std::vector<std::shared_ptr<EndCrystal>> crystals;
       for (const EntityUuid &cid : respawnCrystals_) {
-        for (const auto &ent : world.entities) {
-          if (ent && !ent->isRemoved() && ent->uuid == cid) {
-            if (auto c = std::dynamic_pointer_cast<EndCrystal>(ent))
-              crystals.push_back(c);
-            break;
-          }
-        }
+        auto ent = world.entitySectionManager().findByUuid(cid);
+        if (auto c = std::dynamic_pointer_cast<EndCrystal>(ent))
+          crystals.push_back(std::move(c));
       }
       if (crystals.empty()) {
         abortRespawnSequence(world);
@@ -759,14 +756,10 @@ void EndDragonFight::onCrystalDestroyed(World &world, EndCrystal &crystal,
 
   updateCrystalCount(world);
   if (dragonUuid_.has_value()) {
-    for (const auto &ent : world.entities) {
-      if (!ent || ent->isRemoved() || ent->uuid != *dragonUuid_)
-        continue;
-      if (auto *dragon = dynamic_cast<EnderDragon *>(ent.get())) {
-        dragon->onCrystalDestroyed(world, crystal, crystal.blockPosition(),
-                                   source);
-      }
-      break;
+    auto ent = world.entitySectionManager().findByUuid(*dragonUuid_);
+    if (auto *dragon = dynamic_cast<EnderDragon *>(ent.get())) {
+      dragon->onCrystalDestroyed(world, crystal, crystal.blockPosition(),
+                                 source);
     }
   }
 }

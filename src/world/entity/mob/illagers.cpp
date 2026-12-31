@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/ai/util/random_pos.hpp"
 #include "tuff/world/entity/mob/illagers.hpp"
 
@@ -111,11 +112,11 @@ public:
       return;
     std::vector<std::shared_ptr<PatrollingMonster>> companions;
     const Aabb area = mob_.boundingBox().inflate(16.0);
-    for (const auto &ent : world.entities) {
+    for (const auto &ent : world.entitySectionManager().livingInBox(area)) {
       if (!ent || ent.get() == &mob_ || ent->isRemoved())
         continue;
       if (auto p = std::dynamic_pointer_cast<PatrollingMonster>(ent);
-          p && p->canJoinPatrol() && area.intersects(p->boundingBox())) {
+          p && p->canJoinPatrol()) {
         companions.push_back(std::move(p));
       }
     }
@@ -288,12 +289,11 @@ public:
     if (mob_.tickCount > recruitmentTick_) {
       recruitmentTick_ = mob_.tickCount + 20;
       const Aabb box = mob_.boundingBox().inflate(16.0);
-      for (const auto &ent : world.entities) {
+      for (const auto &ent : world.entitySectionManager().livingInBox(box)) {
         if (!ent || ent.get() == &mob_ || ent->isRemoved())
           continue;
         if (auto r = std::dynamic_pointer_cast<Raider>(ent)) {
-          if (!r->hasActiveRaid() && Raids::canJoinRaid(*r) &&
-              box.intersects(r->boundingBox())) {
+          if (!r->hasActiveRaid() && Raids::canJoinRaid(*r)) {
             mob_.currentRaid()->joinRaid(world, mob_.currentRaid()->groupsSpawned(),
                                          r, std::nullopt, true);
           }
@@ -434,11 +434,10 @@ public:
   void start(World &world) override {
     mob_.navigation().stop();
     const Aabb area = mob_.boundingBox().inflate(8.0);
-    for (const auto &ent : world.entities) {
+    for (const auto &ent : world.entitySectionManager().livingInBox(area)) {
       if (!ent || ent->isRemoved() || ent.get() == &mob_)
         continue;
-      if (auto *r = dynamic_cast<Raider *>(ent.get());
-          r && area.intersects(r->boundingBox())) {
+      if (auto *r = dynamic_cast<Raider *>(ent.get())) {
         r->setTarget(mob_.getTarget());
       }
     }
@@ -448,11 +447,10 @@ public:
     const auto target = mob_.getTarget();
     if (target) {
       const Aabb area = mob_.boundingBox().inflate(8.0);
-      for (const auto &ent : world.entities) {
+      for (const auto &ent : world.entitySectionManager().livingInBox(area)) {
         if (!ent || ent->isRemoved() || ent.get() == &mob_)
           continue;
-        if (auto *r = dynamic_cast<Raider *>(ent.get());
-            r && area.intersects(r->boundingBox())) {
+        if (auto *r = dynamic_cast<Raider *>(ent.get())) {
           r->setTarget(target);
           r->setAggressive(true);
         }
@@ -796,11 +794,10 @@ public:
       return false;
     int vexes = 0;
     const Aabb area = evoker_.boundingBox().inflate(16.0);
-    for (const auto &ent : world.entities) {
+    for (const auto &ent : world.entitySectionManager().livingInBox(area)) {
       if (!ent || ent->isRemoved())
         continue;
-      if (ent->typeName() == "minecraft:vex" &&
-          area.intersects(ent->boundingBox())) {
+      if (ent->typeName() == "minecraft:vex") {
         ++vexes;
       }
     }
@@ -937,11 +934,11 @@ public:
     }
     const Aabb area = evoker_.boundingBox().inflate(16.0, 4.0, 16.0);
     std::vector<std::shared_ptr<Sheep>> blues;
-    for (const auto &ent : world.entities) {
+    for (const auto &ent : world.entitySectionManager().livingInBox(area)) {
       if (!ent || ent->isRemoved())
         continue;
       if (auto s = std::dynamic_pointer_cast<Sheep>(ent)) {
-        if (s->color() == 11 && area.intersects(s->boundingBox()) &&
+        if (s->color() == 11 &&
             wololoTargeting_.test(world, &evoker_, *s)) {
           blues.push_back(std::move(s));
         }
@@ -1230,19 +1227,11 @@ void EvokerFangs::setOwner(const LivingEntity *owner) {
 }
 
 LivingEntity *EvokerFangs::getOwner(World &world) const {
-  if (ownerId_ != 0) {
-    for (const auto &ent : world.entities) {
-      if (ent && ent->id == ownerId_ && !ent->isRemoved())
-        return dynamic_cast<LivingEntity *>(ent.get());
-    }
-  }
-  if (ownerUuid_ != std::array<std::int32_t, 4>{}) {
-    for (const auto &ent : world.entities) {
-      if (ent && ent->uuid == ownerUuid_ && !ent->isRemoved())
-        return dynamic_cast<LivingEntity *>(ent.get());
-    }
-  }
-  return nullptr;
+  const auto &index = world.entitySectionManager();
+  auto owner = index.findById(ownerId_);
+  if (!owner && ownerUuid_ != std::array<std::int32_t, 4>{})
+    owner = index.findByUuid(ownerUuid_);
+  return dynamic_cast<LivingEntity *>(owner.get());
 }
 
 void EvokerFangs::dealDamageTo(World &world, LivingEntity &target) {
@@ -1265,17 +1254,11 @@ void EvokerFangs::tick(World &world) {
   if (--warmupDelayTicks_ < 0) {
     if (warmupDelayTicks_ == -8) {
       const Aabb hitBox = boundingBox().inflate(0.2, 0.0, 0.2);
-      std::vector<std::shared_ptr<LivingEntity>> victims;
-      for (const auto &ent : world.entities) {
-        if (!ent || ent->isRemoved())
-          continue;
-        if (auto le = std::dynamic_pointer_cast<LivingEntity>(ent);
-            le && hitBox.intersects(le->boundingBox())) {
-          victims.push_back(std::move(le));
-        }
+      // The query already returns an owning snapshot, safe across damage callbacks.
+      for (const auto &victim : world.entitySectionManager().livingInBox(hitBox)) {
+        if (auto *living = dynamic_cast<LivingEntity *>(victim.get()))
+          dealDamageTo(world, *living);
       }
-      for (const auto &v : victims)
-        dealDamageTo(world, *v);
     }
     if (!sentSpikeEvent_) {
       world.broadcastEntityEvent(*this, EntityEvent::StartAttacking);
@@ -2045,19 +2028,11 @@ void Vex::setOwner(const Mob *owner) {
 }
 
 Mob *Vex::getOwner(World &world) const {
-  if (ownerId_ != 0) {
-    for (const auto &ent : world.entities) {
-      if (ent && ent->id == ownerId_ && !ent->isRemoved())
-        return dynamic_cast<Mob *>(ent.get());
-    }
-  }
-  if (ownerUuid_ != std::array<std::int32_t, 4>{}) {
-    for (const auto &ent : world.entities) {
-      if (ent && ent->uuid == ownerUuid_ && !ent->isRemoved())
-        return dynamic_cast<Mob *>(ent.get());
-    }
-  }
-  return nullptr;
+  const auto &index = world.entitySectionManager();
+  auto owner = index.findById(ownerId_);
+  if (!owner && ownerUuid_ != std::array<std::int32_t, 4>{})
+    owner = index.findByUuid(ownerUuid_);
+  return dynamic_cast<Mob *>(owner.get());
 }
 
 void Vex::tick(World &world) {
@@ -2316,15 +2291,14 @@ void Ravager::roar(World &world) {
   const Aabb area = boundingBox().inflate(4.0);
   const bool griefing = world.rules.mobGriefing;
   std::vector<std::shared_ptr<LivingEntity>> nearby;
-  for (const auto &ent : world.entities) {
+  for (const auto &ent : world.entitySectionManager().livingInBox(area)) {
     if (!ent || ent->isRemoved() || !ent->isAlive())
       continue;
     if (dynamic_cast<const Ravager *>(ent.get()) != nullptr)
       continue;
     if (!griefing && ent->typeName() == "minecraft:armor_stand")
       continue;
-    if (auto le = std::dynamic_pointer_cast<LivingEntity>(ent);
-        le && area.intersects(le->boundingBox())) {
+    if (auto le = std::dynamic_pointer_cast<LivingEntity>(ent)) {
       nearby.push_back(std::move(le));
     }
   }

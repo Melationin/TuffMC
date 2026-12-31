@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/area_effect_cloud.hpp"
@@ -170,7 +171,7 @@ void testSmallAndLargeFireballs() {
     world.addEntity(ghast);
 
     auto player = spawnPlayer(world, {0.5, 68.0, 0.5});
-    player->uuid = {1, 2, 3, 4};
+    N1_CHECK(EntitySectionManager::setUuid(*player, {1, 2, 3, 4}));
     // Player looking along +X (yaw = -90, pitch = 0 -> look = (+1, 0, 0)).
     player->yaw = -90.0f;
     player->pitch = 0.0f;
@@ -256,7 +257,7 @@ void testBlazeBehavior() {
     world.addEntity(blazeMob);
 
     auto player = spawnPlayer(world, {10.5, 64.0, 0.5});
-    player->uuid = {10, 11, 12, 13};
+    N1_CHECK(EntitySectionManager::setUuid(*player, {10, 11, 12, 13}));
 
     bool sawCharged = false;
     int smallFireballsSeen = 0;
@@ -342,7 +343,7 @@ void testGhastBehavior() {
   world.addEntity(ghastMob);
 
   auto player = spawnPlayer(world, {20.5, 72.0, 0.5});
-  player->uuid = {21, 22, 23, 24};
+  N1_CHECK(EntitySectionManager::setUuid(*player, {21, 22, 23, 24}));
 
   ghast->setTarget(player);
   const auto &goals = ghast->goalSelector().availableGoals();
@@ -481,7 +482,7 @@ void testZombifiedPiglinBehavior() {
   world.addEntity(zp2Mob);
 
   auto player = spawnPlayer(world, {2.5, 64.0, 0.5});
-  player->uuid = {31, 32, 33, 34};
+  N1_CHECK(EntitySectionManager::setUuid(*player, {31, 32, 33, 34}));
 
   // Neutral by default: tick 20 times without attacking player.
   const float hp0 = player->health();
@@ -514,7 +515,7 @@ void testZombifiedPiglinBehavior() {
   N1_CHECK(zp2->getTarget().get() == player.get());
 
   // NBT roundtrip preserves AngerTime & AngryAt.
-  zp1->uuid = generateEntityUuid();
+  N1_CHECK(EntitySectionManager::setUuid(*zp1, generateEntityUuid()));
   std::string err;
   const nbt::Tag tag = entity_codec::encodeEntityNbt(*zp1, err);
   N1_CHECK(err.empty() && tag.type() == 10);
@@ -747,7 +748,7 @@ void testHoglinBehavior() {
     N1_CHECK(hog->timeInOverworld() == 15);
 
     // Save/load roundtrip with IsImmuneToZombification, TimeInOverworld, CannotBeHunted.
-    hog->uuid = generateEntityUuid();
+    N1_CHECK(EntitySectionManager::setUuid(*hog, generateEntityUuid()));
     hog->setCannotBeHunted(true);
     std::string err;
     const nbt::Tag tag = entity_codec::encodeEntityNbt(*hog, err);

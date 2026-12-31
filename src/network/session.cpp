@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #ifdef TUFF_CARPET
 #include "mods/carpet/player_rules.hpp"
 #endif
@@ -254,13 +255,13 @@ int mountChestSlotCount(const AbstractChestedHorse *horse) {
 
 // Keep the parent alive if an attack mutates the world's entity list.
 static std::shared_ptr<Entity> entityOrPart(World &world, int id) {
-  for (const auto &entity : world.entities) {
-    if (!entity || entity->isRemoved())
-      continue;
-    if (entity->id == id)
-      return entity;
-    if (entity->typeName() != "minecraft:ender_dragon")
-      continue;
+  const auto &index = world.entitySectionManager();
+  if (auto entity = index.findById(id))
+    return entity;
+  if (!index.hasId(id))
+    return {};
+  for (int dragonId : index.dragonIds()) {
+    auto entity = index.findById(dragonId);
     if (auto *dragon = dynamic_cast<EnderDragon *>(entity.get())) {
       for (auto *part : dragon->subEntities())
         if (part->id == id && !part->isRemoved())
@@ -2061,24 +2062,21 @@ void Session::playerInteract(Reader &in) {
     return;
   sneaking_ = secondary;
   playerEntity_->setShiftKeyDown(secondary);
-  for (const auto &ptr : world_->entities) {
-    if (ptr && ptr->id == targetId && !ptr->isRemoved()) {
-      // Interactions can spawn entities and reallocate the world's vector.
-      const std::shared_ptr<Entity> target = ptr;
-      if (!playerEntity_->isWithinEntityInteractionRange(*target, 3.0))
-        return;
-      syncHeldEquipment();
-      auto action = actions();
-      action.syncingEquipment = &syncingPlayerEquipment_;
-      action.openVehicle = [&](Entity &) { return openVehicleInventory(target); };
-      action.openTrade = [&](AbstractVillager &merchant) {
-        if (openContainer_ && openContainer_->isVehicleInventoryMenu)
-          closeVehicleInventoryContainer(true);
-        openMerchantScreen(merchant);
-      };
-      action.interact(*target, location, hand == 1);
+  // Keep the target alive through callbacks that can remove it.
+  if (auto target = world_->entitySectionManager().findById(targetId)) {
+    if (!playerEntity_->isWithinEntityInteractionRange(*target, 3.0))
       return;
-    }
+    syncHeldEquipment();
+    auto action = actions();
+    action.syncingEquipment = &syncingPlayerEquipment_;
+    action.openVehicle = [&](Entity &) { return openVehicleInventory(target); };
+    action.openTrade = [&](AbstractVillager &merchant) {
+      if (openContainer_ && openContainer_->isVehicleInventoryMenu)
+        closeVehicleInventoryContainer(true);
+      openMerchantScreen(merchant);
+    };
+    action.interact(*target, location, hand == 1);
+    return;
   }
 }
 
@@ -2400,9 +2398,7 @@ void Session::play(int id, Reader &in) {
     if (!playerEntity_ || playerEntity_->isRemoved() || teleportPending_)
       return;
     const double maxDistSq = playerEntity_->creative ? 64.0 : 36.0;
-    for (const auto &ptr : world_->entities) {
-      if (!ptr || ptr->id != targetId || ptr->isRemoved())
-        continue;
+    if (auto ptr = world_->entitySectionManager().findById(targetId)) {
       if ((ptr->position - playerEntity_->position).lengthSqr() > maxDistSq)
         return;
       std::optional<ItemStack> picked;

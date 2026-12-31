@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/commands/builtin_commands.hpp"
 #include "tuff/commands/command.hpp"
 #include "tuff/core/tag_registry.hpp"
@@ -101,11 +102,7 @@ World *resolveWorld(const Context &ctx, const Source &src) noexcept {
 }
 
 bool worldContainsEntity(const World &world, const Entity *entity) noexcept {
-  for (const auto &ent : world.entities) {
-    if (ent && ent.get() == entity)
-      return true;
-  }
-  return false;
+  return entity && world.entitySectionManager().findById(entity->id).get() == entity;
 }
 
 World *findEntityWorld(const Context &ctx, const Source &src,
@@ -205,14 +202,8 @@ bool performSingleTeleport(const Context &ctx, Source &src, Entity &target,
     ctx.teleportEntity(target, *effectiveWorld, destPos, finalYaw, finalPitch);
   } else {
     if (oldWorld && effectiveWorld && oldWorld != effectiveWorld) {
-      std::shared_ptr<Entity> owned;
-      for (const auto &ent : oldWorld->entities) {
-        if (ent && ent.get() == &target) {
-          owned = ent;
-          break;
-        }
-      }
-      if (owned) {
+      auto owned = oldWorld->entitySectionManager().findById(target.id);
+      if (owned.get() == &target) {
         prepareEntityDimensionTransfer(*oldWorld, *owned);
         if (oldWorld->detachEntityForDimensionTransfer(owned))
           effectiveWorld->addEntity(std::move(owned));
@@ -847,11 +838,7 @@ Entity *findEntityByUuidInContext(const Context &ctx, const Source &src,
   auto scanWorld = [&](World *w) -> Entity * {
     if (!w)
       return nullptr;
-    for (const auto &ent : w->entities) {
-      if (ent && !ent->isRemoved() && ent->uuid == uuid)
-        return ent.get();
-    }
-    return nullptr;
+    return w->entitySectionManager().findByUuid(uuid).get();
   };
   if (Entity *e = scanWorld(src.world))
     return e;

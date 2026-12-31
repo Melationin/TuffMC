@@ -7,11 +7,14 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/slime.hpp"
+#include "tuff/world/entity/mob/illagers.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/entity/vehicles.hpp"
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/end_dragon_fight.hpp"
+#include "tuff/world/level/player_data_storage.hpp"
 #include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
@@ -575,6 +578,84 @@ void testNonPushableFilteringAndSameTickDiscard() {
   assert(cart->deltaMovement.lengthSqr() == 0.0);
   cartStand->pushEntities(world);
   assert(cart->deltaMovement.lengthSqr() > 0.0);
+}
+
+void testIndexedEntityLookups() {
+  World world;
+  auto &index = world.entitySectionManager();
+  auto first = std::make_shared<LivingEntity>("minecraft:villager");
+  auto second = std::make_shared<LivingEntity>("minecraft:zombie");
+  first->setPos(16.1, 64, 0);
+  second->setPos(15.9, 64, 0);
+  assert(world.addEntityWithId(first, 90));
+  assert(world.addEntityWithId(second, 12));
+  assert(index.villagerIds() == std::vector<int>{90});
+  index.updateChunkVisibility(1, 0, EntitySectionVisibility::Hidden);
+  assert(!index.tickList().contains(90));
+  assert(index.findById(90) == first && index.findByUuid(first->uuid) == first);
+  const auto oldUuid = first->uuid;
+  assert(!EntitySectionManager::setUuid(*first, second->uuid));
+  assert(index.findByUuid(second->uuid) == second);
+  assert(first->uuid == oldUuid && index.findByUuid(oldUuid) == first);
+  assert(EntitySectionManager::setUuid(*first, {4, 3, 2, 1}));
+  assert(!index.findByUuid(oldUuid) && index.findByUuid(first->uuid) == first);
+  auto duplicate = std::make_shared<StepProbeEntity>();
+  assert(!world.addEntityWithId(duplicate, 90));
+  assert(index.findById(90) == first);
+  const Aabb box{15.8, 63, -1, 16.2, 66, 1};
+  const auto checkOrder = [&] {
+    const auto hits = index.livingInBox(box);
+    assert(hits.size() == 2 && hits[0] == first && hits[1] == second);
+  };
+  checkOrder();
+  first->setPos(-40, 64, 0);
+  assert(index.livingInBox(box).size() == 1);
+  first->setPos(16.1, 64, 0);
+  checkOrder();
+  assert(index.findFirstByIdOrUuid(12, first->uuid) == first);
+  assert(index.findFirstByIdOrUuid(90, second->uuid) == first);
+
+  // Stale numeric ID and reattached UUID must retain each caller's priority.
+  PrimedTnt tnt(world, {}, {});
+  tnt.setOwner(first.get());
+  EvokerFangs fangs;
+  fangs.setOwner(first.get());
+  assert(world.detachEntityForDimensionTransfer(first));
+  assert(!index.findById(90) && !index.findByUuid(first->uuid));
+  assert(index.villagerIds().empty());
+  assert(world.addEntityWithId(first, 55));
+  auto reused = std::make_shared<LivingEntity>("minecraft:zombie");
+  assert(world.addEntityWithId(reused, 90));
+  assert(tnt.getOwner(world) == first.get());
+  assert(fangs.getOwner(world) == reused.get());
+  reused->discard();
+  assert(fangs.getOwner(world) == first.get());
+  assert(!index.findById(90));
+  first->discard();
+  assert(!tnt.getOwner(world) && !fangs.getOwner(world));
+
+  auto slime = std::make_shared<Slime>();
+  slime->setPos(36.0, 64, 0);
+  assert(world.addEntity(slime));
+  assert(index.livingInBox(box).size() == 1);
+  slime->setSize(100, true);
+  assert(slime->boundingBox().intersects(box));
+  auto hits = index.livingInBox(box);
+  assert(hits.size() == 2 && hits.front() == second && hits.back() == slime);
+
+  // Session registers the player before loading its saved playerdata.
+  auto player = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64, 0.5});
+  assert(world.addEntity(player));
+  const auto loginUuid = player->uuid;
+  ServerPlayer saved(world, Vec3{1.5, 64, 0.5});
+  saved.uuid = {10, 20, 30, 40};
+  PlayerDataStorage::decodePlayer(*player, PlayerDataStorage::encodePlayer(saved));
+  assert(index.findByUuid(saved.uuid) == player && !index.hasUuid(loginUuid));
+  const auto restored = saved.uuid;
+  saved.uuid = second->uuid;
+  PlayerDataStorage::decodePlayer(*player, PlayerDataStorage::encodePlayer(saved));
+  assert(player->uuid == restored && index.findByUuid(restored) == player);
+  assert(index.findByUuid(second->uuid) == second);
 }
 
 void testImmediateOnMoveAndOnRemoveLifecycle() {
@@ -4003,6 +4084,7 @@ int main() {
   testEntitiesInPreservesSectionInsertionOrder();
   testEntitySectionBucketBoxOrderAndBitmaps();
   testNonPushableFilteringAndSameTickDiscard();
+  testIndexedEntityLookups();
   testImmediateOnMoveAndOnRemoveLifecycle();
   testEntityTickListCopyOnWriteAndOrder();
   testWorldMovePreservesEntityLifecycleCallbacks();

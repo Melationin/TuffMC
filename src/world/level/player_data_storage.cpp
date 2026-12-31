@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/level/player_data_storage.hpp"
 
 #include "tuff/world/chunk/data_fixer.hpp"
@@ -472,7 +473,9 @@ LoadedPlayerData PlayerDataStorage::decodePlayer(ServerPlayer &player,
   if (const nbt::Tag *uuidTag = field(c, "UUID");
       uuidTag && uuidTag->isIntArray() && uuidTag->asInts().size() == 4) {
     const auto &ints = uuidTag->asInts();
-    player.uuid = {ints[0], ints[1], ints[2], ints[3]};
+    // A player joining an active session can already be indexed. A conflicting
+    // saved UUID must not replace another entity or invalidate the login key.
+    EntitySectionManager::setUuid(player, {ints[0], ints[1], ints[2], ints[3]});
   }
 
   // Dimension

@@ -673,17 +673,6 @@ void World::tick(bool runsNormally) {
     worldBorder_->setObservers(observers_.get());
   if (scoreboard_ && observers_)
     scoreboard_->setObservers(observers_.get());
-  if (observers_ && observers_->entityLeashObserver) {
-    WorldObservers *obs = observers_.get();
-    for (const auto &e : entities) {
-      if (e && !e->isRemoved() && !e->onLeashChanged) {
-        e->onLeashChanged = [obs](Entity &leashee, Entity *newHolder) {
-          if (obs->entityLeashObserver)
-            obs->entityLeashObserver(leashee.id, newHolder ? newHolder->id : 0);
-        };
-      }
-    }
-  }
   struct HandlingTickGuard {
     bool &flag;
     bool active = false;

@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "universal_anger_goal.hpp"
 #include "tuff/world/entity/mob/overworld_monsters.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
@@ -424,15 +425,8 @@ std::shared_ptr<LivingEntity> TamableAnimal::getOwner(World &world) const {
   if (!ownerUuid_.has_value()) {
     return nullptr;
   }
-  for (const auto &entity : world.entities) {
-    if (!entity || entity->isRemoved() || !entity->isLiving()) {
-      continue;
-    }
-    if (entity->uuid == *ownerUuid_) {
-      return std::dynamic_pointer_cast<LivingEntity>(entity);
-    }
-  }
-  return nullptr;
+  return std::dynamic_pointer_cast<LivingEntity>(
+      world.entitySectionManager().findByUuid(*ownerUuid_));
 }
 
 bool TamableAnimal::isOwnedBy(const LivingEntity &entity) const {

@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #ifdef TUFF_CARPET
 #include "mods/carpet/events.hpp"
 #endif
@@ -57,15 +58,11 @@ void PrimedTnt::setOwner(const LivingEntity *owner) {
 LivingEntity *PrimedTnt::getOwner(World &world) const {
   if (ownerId_ == 0 && !ownerUuid_.has_value())
     return nullptr;
-  for (const auto &entity : world.entities) {
-    if (!entity || entity->isRemoved())
-      continue;
-    if ((ownerId_ != 0 && entity->id == ownerId_) ||
-        (ownerUuid_.has_value() && entity->uuid == *ownerUuid_)) {
-      return dynamic_cast<LivingEntity *>(entity.get());
-    }
-  }
-  return nullptr;
+  const auto &index = world.entitySectionManager();
+  // This lookup historically matched either key in world insertion order.
+  auto owner = ownerUuid_ ? index.findFirstByIdOrUuid(ownerId_, *ownerUuid_)
+                          : index.findById(ownerId_);
+  return dynamic_cast<LivingEntity *>(owner.get());
 }
 
 void PrimedTnt::tick(World &world) {

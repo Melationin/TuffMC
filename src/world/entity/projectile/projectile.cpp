@@ -2068,11 +2068,7 @@ void LightningBolt::tick(World &world) {
 
 namespace {
 Entity *findWorldEntityById(World &world, int entityId) {
-  for (const auto &e : world.entities) {
-    if (e && !e->isRemoved() && e->id == entityId)
-      return e.get();
-  }
-  return nullptr;
+  return world.entitySectionManager().findById(entityId).get();
 }
 } // namespace
 

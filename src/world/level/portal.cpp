@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/mob/warden.hpp"
 #include "tuff/world/entity/mob/breeze.hpp"
 #include "tuff/world/entity/mob/creaking.hpp"
@@ -868,8 +869,7 @@ Vec3 rotateDeltaMovementForPortal(const Vec3 &delta, float yawDelta,
 
 bool isEntityRegisteredInWorld(const World &world,
                                const std::shared_ptr<Entity> &entity) {
-  return std::find(world.entities.begin(), world.entities.end(), entity) !=
-         world.entities.end();
+  return entity && world.entitySectionManager().findById(entity->id) == entity;
 }
 
 bool isCollisionShapeFullBlock(const BlockState &state) {

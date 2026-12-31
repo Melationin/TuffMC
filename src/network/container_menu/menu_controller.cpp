@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "network/container_menu/menu_internal.hpp"
 #include "tuff/world/entity/local_player_menu.hpp"
 #include "tuff/world/entity/mob/equine.hpp"
@@ -89,10 +90,8 @@ public:
   }
   bool openVehicle(Entity &vehicle) override {
     pull();
-    for (const auto &e : world_->entities)
-      if (e.get() == &vehicle)
-        return openVehicleInventory(e);
-    return false;
+    auto e = world_->entitySectionManager().findById(vehicle.id);
+    return e.get() == &vehicle && openVehicleInventory(e);
   }
 
   // Snapshot only real player-owned inputs. Outputs are previews and storage

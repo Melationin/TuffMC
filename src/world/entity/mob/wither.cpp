@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #ifdef TUFF_CARPET
 #include "mods/carpet/gameplay.hpp"
 #endif
@@ -31,11 +32,7 @@ constexpr float kRadToDegF = 180.0f / std::numbers::pi_v<float>;
 Entity *findWorldEntityById(World &world, int entityId) {
   if (entityId <= 0)
     return nullptr;
-  for (const auto &e : world.entities) {
-    if (e && !e->isRemoved() && e->id == entityId)
-      return e.get();
-  }
-  return nullptr;
+  return world.entitySectionManager().findById(entityId).get();
 }
 
 class WitherFlyNodeEvaluator final : public WalkNodeEvaluator {

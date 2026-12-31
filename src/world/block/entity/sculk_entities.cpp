@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #ifdef TUFF_CARPET
 #include "mods/carpet/extra_rules.hpp"
 #endif
@@ -1271,10 +1272,8 @@ ServerPlayer *SculkShriekerBlockEntity::tryGetPlayer(World &world,
   }
   if (const auto *item = dynamic_cast<const ItemEntity *>(sourceEntity)) {
     if (item->thrower) {
-      for (const auto &e : world.entities) {
-        if (e && e->uuid == *item->thrower)
-          return dynamic_cast<ServerPlayer *>(e.get());
-      }
+      auto entity = world.entitySectionManager().findByUuid(*item->thrower);
+      return dynamic_cast<ServerPlayer *>(entity.get());
     }
   }
   return nullptr;

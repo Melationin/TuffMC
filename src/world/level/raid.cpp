@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "raid_spawn.hpp"
 #include "tuff/world/level/raid.hpp"
 
@@ -757,16 +758,12 @@ void Raid::tick(World &world) {
         status_ = RaidStatus::Victory;
         const int hotvAmp = std::max(0, raidOmenLevel_ - 1);
         for (const auto &heroUuid : heroesOfTheVillage_) {
-          for (const auto &ent : world.entities) {
-            if (!ent || ent->isRemoved() || ent->uuid != heroUuid)
-              continue;
-            if (auto *living = dynamic_cast<LivingEntity *>(ent.get())) {
-              if (!living->isSpectator()) {
-                living->addEffect(MobEffectInstance{
-                    MobEffectId::HeroOfTheVillage, kHeroOfTheVillageDuration,
-                    hotvAmp, false, false, true});
-              }
-            }
+          auto hero = world.entitySectionManager().findByUuid(heroUuid);
+          if (auto *living = dynamic_cast<LivingEntity *>(hero.get());
+              living && !living->isSpectator()) {
+            living->addEffect(MobEffectInstance{
+                MobEffectId::HeroOfTheVillage, kHeroOfTheVillageDuration,
+                hotvAmp, false, false, true});
           }
         }
       }

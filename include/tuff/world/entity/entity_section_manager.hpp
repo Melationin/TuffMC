@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace tuff {
 
@@ -84,6 +85,11 @@ public:
   EntityTickList &tickList() noexcept { return tickList_; }
   const EntityTickList &tickList() const noexcept { return tickList_; }
 
+  // Direct uuid writes are only valid before registration. Live NBT restores
+  // must update the key and the entity together, including after a World move.
+  static bool setUuid(Entity &entity, const std::array<std::int32_t, 4> &uuid);
+  void notifyLeashChanged(const Entity &entity, const Entity *holder) const;
+
   bool hasUuid(const std::array<std::int32_t, 4> &uuid) const noexcept {
     return entitiesByUuid_.contains(uuid);
   }
@@ -91,6 +97,23 @@ public:
     auto it = entitiesByUuid_.find(uuid);
     return it == entitiesByUuid_.end() ? nullptr : it->second.lock();
   }
+  // Unlike tickList(), this covers tracked and hidden entities as well.
+  bool hasId(int id) const noexcept { return byId_.contains(id); }
+  std::shared_ptr<Entity> findById(int id) const;
+  std::shared_ptr<Entity> findFirstByIdOrUuid(
+      int id, const std::array<std::int32_t, 4> &uuid) const;
+  // Preserve World::entities insertion order, including fixed IDs and transfers.
+  void sortByRegistration(std::vector<std::shared_ptr<Entity>> &entities) const;
+  std::vector<std::shared_ptr<Entity>> livingInBox(const Aabb &box) const;
+  void noteLivingWidth(double width) noexcept {
+    if (width > maxLivingRadius_ * 2.0)
+      maxLivingRadius_ = width * 0.5;
+  }
+  // These queries are dimension-wide even if the entity has moved from its bed
+  // or crystal. Only maintain lists for the two types that need them.
+  const std::vector<int> &dragonIds() const noexcept { return dragonIds_; }
+  const std::vector<int> &villagerIds() const noexcept { return villagerIds_; }
+
   bool hasNonPlayerEntitiesInChunk(std::uint64_t chunkKey) const noexcept {
     return entityCountsByChunk_.contains(chunkKey);
   }
@@ -136,6 +159,16 @@ private:
   void decrementChunkEntityCount(std::uint64_t chunkKey) noexcept;
   void syncChunkEntitiesTicking(int chunkX, int chunkZ, bool shouldTick,
                                 bool accessibilityChanged);
+
+  struct IdEntry {
+    std::weak_ptr<Entity> entity;
+    std::uint64_t order;
+  };
+  void unindex(Entity &entity);
+  phmap::flat_hash_map<int, IdEntry> byId_;
+  std::uint64_t nextOrder_ = 0;
+  double maxLivingRadius_ = 2.0;
+  std::vector<int> dragonIds_, villagerIds_;
 
   World *world_ = nullptr;
   EntitySectionStorage storage_;

@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #ifdef TUFF_CARPET
 #include "mods/carpet/player_rules.hpp"
 #endif
@@ -3910,12 +3911,11 @@ int runServer(int argc, char **argv) {
       World *sourceWorld = nullptr;
       std::shared_ptr<Entity> owned;
       auto findOwnedIn = [&](World &candidate) -> bool {
-        for (const auto &ent : candidate.entities) {
-          if (ent && ent.get() == &entity) {
-            sourceWorld = &candidate;
-            owned = ent;
-            return true;
-          }
+        auto ent = candidate.entitySectionManager().findById(entity.id);
+        if (ent.get() == &entity) {
+          sourceWorld = &candidate;
+          owned = std::move(ent);
+          return true;
         }
         return false;
       };

@@ -277,11 +277,102 @@ void EntitySectionManager::clearChunkVisibility(int chunkX, int chunkZ) {
     syncChunkEntitiesTicking(chunkX, chunkZ, true, !wasAccessible);
 }
 
+bool EntitySectionManager::setUuid(
+    Entity &entity, const std::array<std::int32_t, 4> &uuid) {
+  if (entity.uuid == uuid)
+    return true;
+  if (auto *index = entity.levelCallback_) {
+    if (uuid == std::array<std::int32_t, 4>{} ||
+        !index->entitiesByUuid_.emplace(uuid, entity.weak_from_this()).second)
+      return false;
+    index->entitiesByUuid_.erase(entity.uuid);
+  }
+  entity.uuid = uuid;
+  return true;
+}
+
+void EntitySectionManager::notifyLeashChanged(const Entity &entity,
+                                              const Entity *holder) const {
+  if (world_ && world_->observers().entityLeashObserver)
+    world_->observers().entityLeashObserver(entity.id, holder ? holder->id : 0);
+}
+
+std::shared_ptr<Entity> EntitySectionManager::findById(int id) const {
+  const auto it = byId_.find(id);
+  if (it == byId_.end())
+    return {};
+  auto entity = it->second.entity.lock();
+  return entity && !entity->isRemoved() ? entity : nullptr;
+}
+
+std::shared_ptr<Entity> EntitySectionManager::findFirstByIdOrUuid(
+    int id, const std::array<std::int32_t, 4> &uuid) const {
+  auto first = id ? findById(id) : nullptr;
+  if (first && first->uuid == uuid)
+    return first;
+  auto other = findByUuid(uuid);
+  if (!other || other->isRemoved())
+    return first;
+  if (!first || byId_.at(other->id).order < byId_.at(first->id).order)
+    return other;
+  return first;
+}
+
+void EntitySectionManager::sortByRegistration(
+    std::vector<std::shared_ptr<Entity>> &entities) const {
+  const auto earlier = [this](const auto &a, const auto &b) {
+    return byId_.at(a->id).order < byId_.at(b->id).order;
+  };
+  // A single dense section is usually already in insertion order.
+  if (!std::is_sorted(entities.begin(), entities.end(), earlier))
+    std::sort(entities.begin(), entities.end(), earlier);
+}
+
+std::vector<std::shared_ptr<Entity>>
+EntitySectionManager::livingInBox(const Aabb &box) const {
+  std::vector<std::shared_ptr<Entity>> hits;
+  // The old AI scans included hidden sections. Use the column index without
+  // the accessibility filter, and account for large mobs (e.g. resized slimes).
+  const double r = maxLivingRadius_;
+  storage_.forEachSectionInChunkRange(
+      blockToSection(box.minX - r), blockToSection(box.maxX + r),
+      blockToSection(box.minZ - r), blockToSection(box.maxZ + r),
+      [&](const EntitySectionBucket &bucket) {
+        for (std::size_t i = 0; i < bucket.entities.size(); ++i) {
+          Entity *entity = bucket.entities[i];
+          if (!entity || !bucket.boxes[i].intersects(box) ||
+              !entity->isLiving() || entity->isRemoved())
+            continue;
+          if (auto owned = entity->weak_from_this().lock())
+            hits.push_back(std::move(owned));
+        }
+      });
+  sortByRegistration(hits);
+  return hits;
+}
+
+void EntitySectionManager::unindex(Entity &entity) {
+  byId_.erase(entity.id);
+  entitiesByUuid_.erase(entity.uuid);
+  if (entity.typeName() == "minecraft:ender_dragon")
+    std::erase(dragonIds_, entity.id);
+  else if (entity.typeName() == "minecraft:villager")
+    std::erase(villagerIds_, entity.id);
+}
+
 bool EntitySectionManager::registerEntity(Entity &entity) {
   if (entity.isRemoved())
     return false;
-  if (!entitiesByUuid_.emplace(entity.uuid, entity.weak_from_this()).second)
+  if (byId_.contains(entity.id) ||
+      !entitiesByUuid_.emplace(entity.uuid, entity.weak_from_this()).second)
     return false;
+  byId_.emplace(entity.id, IdEntry{entity.weak_from_this(), nextOrder_++});
+  if (entity.isLiving())
+    noteLivingWidth(entity.dimensions().width);
+  if (entity.typeName() == "minecraft:ender_dragon")
+    dragonIds_.push_back(entity.id);
+  else if (entity.typeName() == "minecraft:villager")
+    villagerIds_.push_back(entity.id);
   if (entity.sectionBucket_ != nullptr) {
     const std::uint64_t oldKey = entity.entitySection;
     storage_.removeFromBucket(entity, oldKey, entity.sectionBucket_);
@@ -398,7 +489,7 @@ void EntitySectionManager::onEntityRemove(Entity &entity) {
     }
   }
   tickList_.remove(entity.id);
-  entitiesByUuid_.erase(entity.uuid);
+  unindex(entity);
   pendingEntitySweep_ = true;
   if (world_ != nullptr) {
     if (world_->observers().managedEntityMutationObserver && !entity.isPlayer()) {
@@ -424,7 +515,7 @@ void EntitySectionManager::detachEntity(Entity &entity) {
     }
   }
   tickList_.remove(entity.id);
-  entitiesByUuid_.erase(entity.uuid);
+  unindex(entity);
 }
 
 void EntitySectionManager::updateEntity(Entity &entity) {

@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/mob/illagers.hpp"
 #include "tuff/world/entity/vehicles.hpp"
 #include "tuff/world/entity/projectiles.hpp"
@@ -776,8 +777,7 @@ void addEntityTreeToWorld(World &world, const std::shared_ptr<Entity> &root) {
   constexpr std::array<std::int32_t, 4> kZeroUuid{};
   std::set<std::array<std::int32_t, 4>> seenUuids;
   for (const auto &node : tree) {
-    if (std::find(world.entities.begin(), world.entities.end(), node) !=
-        world.entities.end()) {
+    if (world.entitySectionManager().findById(node->id) == node) {
       return;
     }
     if (node->uuid != kZeroUuid) {

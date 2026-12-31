@@ -84,15 +84,14 @@ std::shared_ptr<Entity> World::addEntityWithId(std::shared_ptr<Entity> entity,
   // entries can never become desynchronized (preventing UAF on removal).
   if (!entity || entity->isRemoved())
     return nullptr;
-  if (entity->levelCallback_ != nullptr || entity->sectionBucket_ != nullptr ||
-      std::find(entities.begin(), entities.end(), entity) != entities.end()) {
+  if (entity->levelCallback_ != nullptr || entity->sectionBucket_ != nullptr) {
     return nullptr;
   }
   if (entity->uuid != std::array<std::int32_t, 4>{} &&
       hasEntityUuid(entity->uuid)) {
     return nullptr;
   }
-  if (fixedId > 0 && entityManager_->tickList().contains(fixedId)) {
+  if (fixedId > 0 && entityManager_->hasId(fixedId)) {
     return nullptr;
   }
   const int prevId = entity->id;
@@ -227,12 +226,8 @@ std::vector<World::PendingPortalTransfer> World::takePendingPortalTransfers() {
   pendingPortalTransferIds_.clear();
   out.reserve(queued.size());
   for (const auto &entry : queued) {
-    for (const auto &entity : entities) {
-      if (entity && entity->id == entry.entityId && !entity->isRemoved()) {
-        out.push_back({entity, entry.entryPos, entry.kind});
-        break;
-      }
-    }
+    if (auto entity = entityManager_->findById(entry.entityId))
+      out.push_back({std::move(entity), entry.entryPos, entry.kind});
   }
   return out;
 }

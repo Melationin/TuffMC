@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/projectiles.hpp"
 #include "tuff/world/item/item_combat_use.hpp"
 
@@ -191,13 +192,8 @@ ItemUseResult fishingRodUse(World &world, const Item &, ItemStack &stack,
     return result;
 
   if (params.player->fishingHookId.has_value()) {
-    FishingHook *existing = nullptr;
-    for (const auto &e : world.entities) {
-      if (e && !e->isRemoved() && e->id == *params.player->fishingHookId) {
-        existing = dynamic_cast<FishingHook *>(e.get());
-        break;
-      }
-    }
+    auto hook = world.entitySectionManager().findById(*params.player->fishingHookId);
+    auto *existing = dynamic_cast<FishingHook *>(hook.get());
     if (existing) {
       const int dmg = existing->retrieve(world, stack);
       if (dmg > 0) {

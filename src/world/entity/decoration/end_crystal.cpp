@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/world/block/random_tick.hpp"
@@ -81,7 +82,10 @@ void EndCrystal::onDestroyedBy(World &world, const DamageSource &source) {
     fight->onCrystalDestroyed(world, *this, source);
     return;
   }
-  for (const auto &ent : world.entities) {
+  const auto &index = world.entitySectionManager();
+  const auto dragons = index.dragonIds();
+  for (int id : dragons) {
+    auto ent = index.findById(id);
     if (auto *dragon = dynamic_cast<EnderDragon *>(ent.get());
         dragon && !dragon->isRemoved() && dragon->nearestCrystal() == this) {
       dragon->onCrystalDestroyed(world, *this, blockPosition(), source);

@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/mob/warden.hpp"
 #include "tuff/world/entity/ai/util/random_pos.hpp"
 #include "tuff/world/entity/player.hpp"
@@ -937,13 +938,9 @@ void AngerManagement::convertFromUuids(World &world) {
   if (angerByUuid_.empty())
     return;
   for (auto it = angerByUuid_.begin(); it != angerByUuid_.end();) {
-    std::shared_ptr<Entity> found;
-    for (const auto &e : world.entities) {
-      if (e && e->uuid == it->first && isWardenTargetInWorld(world, *e)) {
-        found = e;
-        break;
-      }
-    }
+    auto found = world.entitySectionManager().findByUuid(it->first);
+    if (found && !isWardenTargetInWorld(world, *found))
+      found.reset();
     if (!found) {
       for (Entity *p : world.players()) {
         if (p && p->uuid == it->first && isWardenTargetInWorld(world, *p)) {

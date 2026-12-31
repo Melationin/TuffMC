@@ -1403,12 +1403,8 @@ bool World::removeManagedChunk(int x, int z, std::string &error,
       return;
     if (!seenUnload.insert(&ent).second)
       return;
-    for (const auto &owned : entities) {
-      if (owned && owned.get() == &ent) {
-        toUnload.push_back(owned);
-        break;
-      }
-    }
+    if (auto owned = entityManager_->findById(ent.id); owned.get() == &ent)
+      toUnload.push_back(std::move(owned));
     for (const auto &passenger : ent.getPassengers()) {
       if (passenger)
         self(self, *passenger);
@@ -1440,8 +1436,11 @@ bool World::removeManagedChunk(int x, int z, std::string &error,
     }
     entityManager_->detachEntity(*entity);
     entity->lastWorld_ = nullptr;
-    std::erase_if(entities, [entity](const std::shared_ptr<Entity> &cand) {
-      return cand.get() == entity;
+  }
+  // Compact once per column, keeping the order of all survivors.
+  if (!toUnload.empty()) {
+    std::erase_if(entities, [&](const std::shared_ptr<Entity> &cand) {
+      return seenUnload.contains(cand.get());
     });
   }
   removeRandomTickingChunk(*resident);

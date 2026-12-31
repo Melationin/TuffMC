@@ -297,6 +297,8 @@ void Entity::refreshDimensions() {
   const Pose p = pose();
   const EntityDimensions newDim = getDimensions(p);
   dimensions_ = newDim;
+  if (levelCallback_ && isLiving())
+    levelCallback_->noteLivingWidth(newDim.width);
   eyeHeight_ = newDim.eyeHeight;
   reapplyPosition();
 }
@@ -305,6 +307,8 @@ void Entity::refreshDimensions(World &world) {
   const Pose p = pose();
   const EntityDimensions newDim = getDimensions(p);
   dimensions_ = newDim;
+  if (levelCallback_ && isLiving())
+    levelCallback_->noteLivingWidth(newDim.width);
   eyeHeight_ = newDim.eyeHeight;
   reapplyPosition();
   const bool isSmall = newDim.width <= 4.0f && newDim.height <= 4.0f;
@@ -1337,8 +1341,12 @@ void Entity::setLeashedTo(Entity &holder, bool sendPacket) {
   if (isPassenger())
     stopRiding();
 
-  if (onLeashChanged && oldHolder.get() != &holder)
-    onLeashChanged(*this, &holder);
+  if (oldHolder.get() != &holder) {
+    if (onLeashChanged)
+      onLeashChanged(*this, &holder);
+    else if (levelCallback_)
+      levelCallback_->notifyLeashChanged(*this, &holder);
+  }
 }
 
 void Entity::dropLeash(World &world, bool sendPacket, bool dropLead) {
@@ -1362,8 +1370,12 @@ void Entity::dropLeash(World &world, bool sendPacket, bool dropLead) {
   if (oldHolder)
     oldHolder->notifyLeasheeRemoved(*this);
 
-  if (onLeashChanged && hadLink)
-    onLeashChanged(*this, nullptr);
+  if (hadLink) {
+    if (onLeashChanged)
+      onLeashChanged(*this, nullptr);
+    else if (levelCallback_)
+      levelCallback_->notifyLeashChanged(*this, nullptr);
+  }
 }
 
 void Entity::tickLeash(World &world) {
@@ -1384,12 +1396,7 @@ void Entity::tickLeash(World &world) {
     Entity *resolved = nullptr;
     if (leashData_->delayedLeashUuid.has_value()) {
       const EntityUuid targetUuid = *leashData_->delayedLeashUuid;
-      for (const auto &ent : world.entities) {
-        if (ent && !ent->isRemoved() && ent->uuid == targetUuid) {
-          resolved = ent.get();
-          break;
-        }
-      }
+      resolved = world.entitySectionManager().findByUuid(targetUuid).get();
       if (!resolved) {
         world.playerGrid().forEachPlayer([&](Entity &p) {
           if (!p.isRemoved() && p.uuid == targetUuid) {

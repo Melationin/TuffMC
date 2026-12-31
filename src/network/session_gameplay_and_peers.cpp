@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #ifdef TUFF_CARPET
 #include "mods/carpet/player_rules.hpp"
 #endif
@@ -623,9 +624,7 @@ Entity *MenuController::findOpenVehicle() const {
     return nullptr;
   }
   const int eid = openContainer_->vehicleEntityId;
-  for (const auto &e : world_->entities) {
-    if (!e || e->id != eid || e->isRemoved() || !e->isAlive())
-      continue;
+  if (auto e = world_->entitySectionManager().findById(eid); e && e->isAlive()) {
     if (!playerEntity_->isWithinEntityInteractionRange(*e, 4.0))
       return nullptr;
     if (openContainer_->isMountMenu) {
@@ -790,12 +789,8 @@ void MenuController::closeVehicleInventoryContainer(bool notifyClient) {
   // Do not reapply the menu's reach check here: walking away closes it too.
   if (world_ && playerEntity_ && !openContainer_->isMountMenu &&
       openContainer_->type == BlockEntityType::Chest) {
-    for (const auto &e : world_->entities) {
-      if (e && e->id == openContainer_->vehicleEntityId) {
-        actions().vehicleMenuEvent(*e, false);
-        break;
-      }
-    }
+    if (auto e = world_->entitySectionManager().findById(openContainer_->vehicleEntityId))
+      actions().vehicleMenuEvent(*e, false);
   }
   const int cid = openContainer_->containerId;
   openContainer_.reset();
@@ -2171,23 +2166,21 @@ bool Session::noBlocksAroundPlayer() const {
 }
 
 void Session::handleTeleportToEntityPacket(Reader &in) {
-  const auto rawUuid = in.raw(16);
+  EntityUuid words{};
+  for (auto &word : words)
+    word = in.i32();
   if (!in.empty())
     throw ProtocolError("invalid teleport_to_entity");
   if (!world_ || !playerEntity_ || playerEntity_->isRemoved() ||
       !playerEntity_->isSpectator() || teleportPending_) {
     return;
   }
-  Uuid targetUuid{};
-  std::copy(rawUuid.begin(), rawUuid.end(), targetUuid.begin());
-  for (const auto &ptr : world_->entities) {
-    if (!ptr || ptr->isRemoved() || ptr.get() == playerEntity_.get())
-      continue;
-    if (uuidFromWords(ptr->uuid) == targetUuid) {
-      teleportPlayer(ptr->position, ptr->yaw, ptr->pitch);
-      return;
-    }
+  if (auto ptr = world_->entitySectionManager().findByUuid(words);
+      ptr && ptr != playerEntity_) {
+    teleportPlayer(ptr->position, ptr->yaw, ptr->pitch);
+    return;
   }
+  const Uuid targetUuid = uuidFromWords(words);
   for (Session *peer : collectPeerSessions()) {
     if (peer && peer != this && peer->uuid() == targetUuid &&
         peer->playerEntity() && !peer->playerEntity()->isRemoved()) {
@@ -2210,9 +2203,7 @@ void Session::handleSetCommandMinecartPacket(Reader &in) {
   }
   if (!world_)
     return;
-  for (const auto &ptr : world_->entities) {
-    if (!ptr || ptr->id != entityId || ptr->isRemoved())
-      continue;
+  if (auto ptr = world_->entitySectionManager().findById(entityId)) {
     if (auto *cart = dynamic_cast<MinecartCommandBlock *>(ptr.get())) {
       cart->command = command;
       cart->successCount = 0;

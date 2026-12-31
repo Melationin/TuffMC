@@ -650,12 +650,12 @@ void createStateInto(SpawnState &state, World &world, int spawnableChunkCount,
     Entity *entity = entityPtr.get();
     if (!entity || entity->isRemoved())
       continue;
+    const MobCategory category = entity->type().category;
+    if (category == MobCategory::Misc)
+      continue;
     Mob *mob = dynamic_cast<Mob *>(entity);
     if (mob != nullptr &&
         (mob->isPersistenceRequired() || mob->requiresCustomPersistence()))
-      continue;
-    const MobCategory category = entity->type().category;
-    if (category == MobCategory::Misc)
       continue;
     const Pos pos = blockPositionOf(*entity);
     const int chunkX = pos.x >> 4;

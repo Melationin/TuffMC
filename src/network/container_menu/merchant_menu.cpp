@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "network/container_menu/menu_internal.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/npc/merchant_offers.hpp"
@@ -10,12 +11,8 @@ namespace tuff::net {
 AbstractVillager *MenuController::findOpenMerchant() const {
   if (!openContainer_ || !openContainer_->isMerchantMenu || !world_)
     return nullptr;
-  for (const auto &e : world_->entities) {
-    if (e && e->id == openContainer_->merchantEntityId && !e->isRemoved()) {
-      return dynamic_cast<AbstractVillager *>(e.get());
-    }
-  }
-  return nullptr;
+  auto entity = world_->entitySectionManager().findById(openContainer_->merchantEntityId);
+  return dynamic_cast<AbstractVillager *>(entity.get());
 }
 
 void MenuController::openMerchantScreen(AbstractVillager &merchant) {
