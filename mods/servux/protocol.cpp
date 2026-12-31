@@ -434,8 +434,8 @@ public:
     }
   }
 
-  void receive(Reader &in) {
-    auto id = in.string(128);
+  void receive(std::string_view id, Reader &in) {
+    if (id.size() > 128) return;
     if (id == "minecraft:register" || id == "minecraft:unregister") {
       if (in.remaining() > 32767)
         return;
@@ -570,9 +570,9 @@ bool Session::servuxPlacementEnabled() {
 
 void Session::syncServux(bool join) { ServuxConnection(*this).tick(join); }
 
-void Session::handleServuxPayload(Reader &in) {
+void Session::handleServuxPayload(std::string_view channel, Reader &in) {
   try {
-    ServuxConnection(*this).receive(in);
+    ServuxConnection(*this).receive(channel, in);
   } catch (const ProtocolError &) {
     // Invalid custom payloads must not disconnect a healthy play session.
   } catch (const nbt::Error &) {

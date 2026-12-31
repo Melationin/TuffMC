@@ -1,3 +1,4 @@
+#include "network/inbound.hpp"
 #include "network/container_menu/menu_internal.hpp"
 #include "tuff/network/session_progression.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
@@ -685,11 +686,8 @@ void MenuController::updateEnchantmentMenuSlots() {
   sendEnchantmentMenuData();
 }
 
-void Session::containerButtonClick(Reader &in) {
-  const int cid = in.varInt();
-  const int buttonId = in.varInt();
-  if (!in.empty())
-    throw ProtocolError("invalid container_button_click");
+void Session::containerButtonClick(const InboundPacket &in) {
+  const auto &[cid, buttonId] = in.get<inbound::Button>();
   pressButton(cid, buttonId);
 }
 
@@ -852,12 +850,8 @@ void MenuController::pressButton(int cid, int buttonId) {
     sendExperience();
 }
 
-void Session::containerSlotStateChanged(Reader &in) {
-  const int slotId = in.varInt();
-  const int cid = in.varInt();
-  const bool newState = in.bool_();
-  if (!in.empty())
-    throw ProtocolError("invalid container_slot_state_changed");
+void Session::containerSlotStateChanged(const InboundPacket &in) {
+  const auto &[slotId, cid, newState] = in.get<inbound::SlotState>();
   setCrafterSlot(slotId, cid, newState);
 }
 
@@ -1270,10 +1264,8 @@ void MenuController::sendCrafterMenuData(bool force) {
   }
 }
 
-void Session::renameItem(Reader &in) {
-  const std::string rawName = in.string();
-  if (!in.empty())
-    throw ProtocolError("invalid rename_item");
+void Session::renameItem(const InboundPacket &in) {
+  const auto &rawName = in.get<std::string>();
   renameAnvil(rawName);
 }
 

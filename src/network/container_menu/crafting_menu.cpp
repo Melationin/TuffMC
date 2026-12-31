@@ -1,3 +1,4 @@
+#include "network/inbound.hpp"
 #include "network/container_menu/menu_internal.hpp"
 #include "tuff/network/progression_sync.hpp"
 #include "tuff/network/session_progression.hpp"
@@ -124,10 +125,8 @@ void MenuController::closePlayerInventoryMenu() {
   sendPlayerInventoryContent();
 }
 
-void Session::handlePlaceRecipe(Reader &in) {
-  const PlaceRecipePacket pkt = decodePlaceRecipe(in);
-  if (!in.empty())
-    throw ProtocolError("trailing bytes in place_recipe");
+void Session::handlePlaceRecipe(const InboundPacket &in) {
+  const auto &pkt = in.get<PlaceRecipePacket>();
   if (!progression_ || !playerEntity_ || !world_ || phase_ != Phase::Play)
     return;
   if (playerEntity_->isSpectator() || gameMode_ == 3)

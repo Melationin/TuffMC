@@ -916,6 +916,7 @@ if(TUFF_BUILD_VANILLA_SERVER)
     src/network/crypto.cpp
     src/network/wire.cpp
     src/network/session.cpp
+    src/network/inbound.cpp
     src/network/session_gameplay_and_peers.cpp
     src/network/session_world_interaction.cpp
     src/network/container_menu/menu_controller.cpp

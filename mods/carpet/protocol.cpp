@@ -48,8 +48,8 @@ void Session::syncCarpetSettings(int view, int simulation) {
   }
 }
 
-void Session::handleCarpetPayload(Reader &in) {
-  if (in.string() != "carpet:hello" || in.remaining() > 32767)
+void Session::handleCarpetPayload(std::string_view channel, Reader &in) {
+  if (channel != "carpet:hello" || in.remaining() > 32767)
     return;
   Tag data;
   try {

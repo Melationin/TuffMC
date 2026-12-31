@@ -1,3 +1,4 @@
+#include "network/inbound.hpp"
 #include "network/container_menu/menu_internal.hpp"
 #include "tuff/world/item/bundle.hpp"
 #include "tuff/world/item/item_wire_codec.hpp"
@@ -367,10 +368,8 @@ void MenuController::handleLecternButtonClick(int buttonId) {
   }
 }
 
-void Session::handleEnderOrLecternContainerClose(Reader &in) {
-  const int cid = in.varInt();
-  if (!in.empty())
-    throw ProtocolError("invalid container close");
+void Session::handleEnderOrLecternContainerClose(const InboundPacket &in) {
+  const int cid = in.get<int>();
   if (openContainer_ && cid == openContainer_->containerId)
     closeEnderOrLecternContainer(false);
 }
@@ -809,17 +808,11 @@ void Session::tryOpenSignEditorAfterUse(Pos pos, const BlockState &state) {
   sendSignEditorPacket(pos, isFront);
 }
 
-void Session::handleSignUpdatePacket(Reader &in) {
-  const Pos pos = in.position();
-  const bool isFrontText = in.bool_();
-  std::array<std::string, SignTextData::kLines> rawLines;
-  for (std::size_t i = 0; i < SignTextData::kLines; ++i) {
-    rawLines[i] = in.string(kMaxSignLineCodeUnits);
-    if (countUtf16CodeUnits(rawLines[i]) > kMaxSignLineCodeUnits)
+void Session::handleSignUpdatePacket(const InboundPacket &in) {
+  const auto &[pos, isFrontText, rawLines] = in.get<inbound::Sign>();
+  for (const auto &line : rawLines)
+    if (countUtf16CodeUnits(line) > kMaxSignLineCodeUnits)
       throw ProtocolError("sign line too long");
-  }
-  if (!in.empty())
-    throw ProtocolError("invalid sign_update payload");
 
   if (phase_ != Phase::Play || !world_)
     return;

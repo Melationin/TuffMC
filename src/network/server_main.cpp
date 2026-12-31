@@ -3,6 +3,7 @@
 #include "mods/carpet/player_rules.hpp"
 #endif
 #include "tuff/world/item/item.hpp"
+#include "inbound.hpp"
 #include "tuff/world/entity/decoration/armor_stand.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
@@ -1033,12 +1034,27 @@ public:
 private:
   SocketHandle handle_;
 };
-// Transport/IO half of a connection shared between the world/main thread (socket
-// reads, OutboundQueue producer) and NetworkWriter (OutboundQueue consumer,
-// packet framing/deferred encoding, socket writes). Holds NO Session or World
-// references, so it is structurally impossible for ~Session() to run off-thread.
+// The reader never owns a Session. Only the main thread consumes the mailbox
+// and acknowledges changes to the receive codec. EOF/errors follow good packets.
+struct ReceiveBatch {
+  std::vector<InboundPacket> packets;
+  std::size_t bytes = 0;
+  enum End { Open, PeerClosed, Invalid } end = Open;
+};
+
+struct ReceiveMailbox {
+  std::mutex mutex;
+  std::deque<ReceiveBatch> queue;
+  std::size_t bytes = 0;
+  std::optional<Session::ReceiveSettings> reply;
+  bool replyPending = false; // main thread only
+  std::atomic<bool> ready{false};
+};
+
+// Transport only. Reader and writer hold no Session or World references.
 struct ConnectionTransport {
   Socket socket;
+  ReceiveMailbox inbox;
   // One main-thread producer, one network-thread consumer. Session hands owned
   // payloads/snapshots over through NetworkWriter::submit; only the writer
   // touches encoding/pending buffers or compacts already-sent bytes.
@@ -1131,6 +1147,219 @@ struct Connection {
       t->diagnosticMessage[length] = '\0';
       t->diagnosticReady.store(true, std::memory_order_release);
     };
+  }
+};
+
+class NetworkReader {
+  using Transport = std::shared_ptr<ConnectionTransport>;
+  struct Peer {
+    Transport transport;
+    InboundStream stream;
+    bool waiting = false;
+    bool resume = false;
+    bool ended = false;
+  };
+  const ProtocolData &data_;
+  std::mutex mutex_;
+  std::condition_variable wake_, received_;
+  std::vector<Transport> added_;
+  bool signalled_ = false;
+  std::atomic<bool> stopping_{false};
+  std::thread thread_;
+
+  void notifyMain() {
+    {
+      std::lock_guard lock(mutex_);
+      signalled_ = true;
+    }
+    received_.notify_one();
+  }
+
+  // Bound memory and per-pass work independently. At the high water mark
+  // stop polling this socket and let TCP apply backpressure to this peer.
+  bool readable(Peer &peer) {
+    auto &box = peer.transport->inbox;
+    std::optional<Session::ReceiveSettings> reply;
+    {
+      std::lock_guard lock(box.mutex);
+      if (box.queue.size() >= 16 || box.bytes >= 4 * 1024 * 1024)
+        return false;
+      if (!peer.waiting)
+        return true;
+      if (!box.reply)
+        return false;
+      reply = std::exchange(box.reply, std::nullopt);
+    }
+    peer.stream.configure(std::move(*reply));
+    peer.waiting = false;
+    peer.resume = peer.stream.buffered();
+    return true;
+  }
+
+  void pump(Peer &peer, short events) {
+    auto &stream = peer.stream;
+    ReceiveBatch batch;
+    try {
+      if (events & POLLNVAL) {
+        batch.end = ReceiveBatch::PeerClosed;
+      } else if (!peer.resume) {
+        std::uint8_t buffer[65536];
+        int count = recv(peer.transport->socket.get(),
+                         reinterpret_cast<char *>(buffer), sizeof(buffer), 0);
+        if (count < 0 && wouldBlock())
+          return;
+        if (count <= 0)
+          batch.end = ReceiveBatch::PeerClosed;
+        else
+          stream.append({buffer, static_cast<std::size_t>(count)});
+      }
+      peer.resume = false;
+      while (batch.end == ReceiveBatch::Open && stream.buffered()) {
+        auto packet = stream.next(data_);
+        if (!packet)
+          break;
+        batch.bytes += packet->decodedBytes;
+        peer.waiting = packet->needsReply();
+        batch.packets.push_back(std::move(*packet));
+        if (peer.waiting)
+          break;
+        if (batch.packets.size() >= 256 || batch.bytes >= 1024 * 1024) {
+          peer.resume = stream.buffered();
+          break;
+        }
+      }
+    } catch (const std::exception &) {
+      batch.end = ReceiveBatch::Invalid;
+    }
+    peer.ended = batch.end != ReceiveBatch::Open;
+    if (batch.packets.empty() && !peer.ended)
+      return;
+    auto &box = peer.transport->inbox;
+    {
+      std::lock_guard lock(box.mutex);
+      box.bytes += batch.bytes;
+      box.queue.push_back(std::move(batch));
+      box.ready.store(true, std::memory_order_release);
+    }
+    notifyMain();
+  }
+
+  void run() {
+    std::vector<Peer> peers;
+    std::vector<pollfd> fds;
+    std::vector<Peer *> owners;
+    while (!stopping_.load(std::memory_order_acquire)) {
+      std::erase_if(peers, [](const Peer &peer) {
+        return peer.ended || peer.transport->dead.load(std::memory_order_acquire) ||
+               peer.transport->closing.load(std::memory_order_acquire);
+      });
+      {
+        std::unique_lock lock(mutex_);
+        if (peers.empty())
+          wake_.wait(lock, [&] { return stopping_.load() || !added_.empty(); });
+        for (auto &transport : added_)
+          peers.push_back({std::move(transport), {}});
+        added_.clear();
+      }
+      fds.clear();
+      owners.clear();
+      bool progressed = false;
+      for (auto &peer : peers) {
+        if (!readable(peer))
+          continue;
+        if (peer.resume) {
+          pump(peer, 0);
+          progressed = true;
+        } else {
+          fds.push_back({peer.transport->socket.get(), POLLIN, 0});
+          owners.push_back(&peer);
+        }
+      }
+      if (fds.empty()) {
+        if (!progressed) {
+          std::unique_lock lock(mutex_);
+          wake_.wait_for(lock, std::chrono::milliseconds(2));
+        }
+        continue;
+      }
+      const int timeout = progressed ? 0 : 2;
+#ifdef _WIN32
+      const int n = WSAPoll(fds.data(), static_cast<ULONG>(fds.size()), timeout);
+#else
+      const int n = ::poll(fds.data(), fds.size(), timeout);
+#endif
+      if (n < 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        continue;
+      }
+      if (n > 0)
+        for (std::size_t i = 0; i < fds.size(); ++i)
+          if (fds[i].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))
+            pump(*owners[i], fds[i].revents);
+    }
+  }
+
+public:
+  explicit NetworkReader(const ProtocolData &data) : data_(data), thread_([this]{ run(); }) {}
+  ~NetworkReader() { stop(); }
+  void stop() {
+    {
+      std::lock_guard lock(mutex_);
+      stopping_.store(true, std::memory_order_release);
+    }
+    wake_.notify_one();
+    if (thread_.joinable()) thread_.join();
+  }
+  void add(const Transport &transport) {
+    {
+      std::lock_guard lock(mutex_);
+      added_.push_back(transport);
+    }
+    wake_.notify_one();
+  }
+  void wait(int timeoutMs) {
+    if (timeoutMs <= 0) return;
+    std::unique_lock lock(mutex_);
+    received_.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&]{return signalled_;});
+    signalled_ = false;
+  }
+
+  // One bounded batch per peer per main loop. Never hold a lock while running
+  // game code, synchronizing chunks or waiting for online authentication.
+  void drain(Connection &c) {
+    auto &box = c.transport->inbox;
+    if (box.ready.load(std::memory_order_acquire)) {
+      ReceiveBatch batch;
+      bool more;
+      {
+        std::lock_guard lock(box.mutex);
+        batch = std::move(box.queue.front());
+        box.queue.pop_front();
+        box.bytes -= batch.bytes;
+        more = !box.queue.empty();
+        box.ready.store(more, std::memory_order_release);
+      }
+      if (more) notifyMain();
+      for (auto &packet : batch.packets) {
+        c.session->dispatch(packet);
+        if (c.session->closed()) return;
+        box.replyPending = packet.needsReply();
+      }
+      if (batch.end == ReceiveBatch::Invalid)
+        c.session->disconnect("Invalid or unsupported protocol packet");
+      else if (batch.end == ReceiveBatch::PeerClosed)
+        c.transport->dead.store(true, std::memory_order_release);
+    }
+    if (box.replyPending && !c.session->closed()) {
+      if (auto settings = c.session->takeReceiveSettings()) {
+        {
+          std::lock_guard lock(box.mutex);
+          box.reply = std::move(settings);
+        }
+        box.replyPending = false;
+        wake_.notify_one();
+      }
+    }
   }
 };
 
@@ -2815,6 +3044,7 @@ int runServer(int argc, char **argv) {
     // encoding and socket writes happen on the writer thread.
     NetworkWriter writer(options.unlimitedNetwork);
     writer.start();
+    NetworkReader networkReader(data);
     const auto isConnectionActive = [](const Connection &c) noexcept {
       return !c.detached && c.session &&
              !c.transport->dead.load(std::memory_order_acquire);
@@ -3212,11 +3442,15 @@ int runServer(int argc, char **argv) {
       };
       targetWorld.observers().entityTrackingBroadcastObserver = [&, wp] {
         assertMainThread("entityTrackingBroadcastObserver");
+        std::vector<Session *> viewers;
         for (auto &c : connections)
-          if (isConnectionActive(*c) && &c->session->world() == wp) {
-            c->session->broadcastEntities();
+          if (isConnectionActive(*c) && &c->session->world() == wp &&
+              c->session->phase() == Phase::Play)
+            viewers.push_back(c->session.get());
+        Session::broadcastEntities(viewers);
+        for (auto &c : connections)
+          if (isConnectionActive(*c) && &c->session->world() == wp)
             flushConnection(c);
-          }
       };
       targetWorld.observers().findConnectedPlayer =
           [&](const auto &uuid) -> std::shared_ptr<Entity> {
@@ -5624,28 +5858,17 @@ int runServer(int argc, char **argv) {
         }
       if (stopRequested)
         break;
-      // The main thread only waits for readable sockets; the write side lives
-      // on NetworkWriter.
-      std::vector<pollfd> pollFds;
-      std::vector<std::shared_ptr<Connection>> pollConns;
-      pollFds.reserve(1 + connections.size());
-      pollConns.reserve(connections.size());
-      pollFds.push_back(pollfd{listener.get(), POLLIN, 0});
-      for (auto &c : connections) {
-        if (isConnectionActive(*c) && !c->session->closed()) {
-          pollFds.push_back(pollfd{c->transport->socket.get(), POLLIN, 0});
-          pollConns.push_back(c);
-        }
-      }
+      // Client socket readiness and decoding belong to NetworkReader. Only
+      // acceptance stays here so constructing a Session is world-thread-only.
+      pollfd listenerFd{listener.get(), POLLIN, 0};
       const int timeoutMs = tickClock.pollTimeoutMs(
           std::chrono::steady_clock::now(), tickRate.isSprinting());
       watchdog.beginSocketWait();
+      networkReader.wait(timeoutMs);
 #ifdef _WIN32
-      int pollResult = WSAPoll(pollFds.data(),
-                               static_cast<ULONG>(pollFds.size()), timeoutMs);
+      int pollResult = WSAPoll(&listenerFd, 1, 0);
 #else
-      int pollResult = ::poll(pollFds.data(),
-                              static_cast<nfds_t>(pollFds.size()), timeoutMs);
+      int pollResult = ::poll(&listenerFd, 1, 0);
 #endif
       watchdog.endSocketWait(tickClock.nextTick(), ticks,
                              static_cast<int>(connections.size()),
@@ -5663,7 +5886,7 @@ int runServer(int argc, char **argv) {
         throw ProtocolError("WSAPoll failed");
 #endif
       }
-      if (pollResult > 0 && (pollFds[0].revents & POLLIN) != 0) {
+      if (pollResult > 0 && (listenerFd.revents & POLLIN) != 0) {
         Socket socket(accept(listener.get(), nullptr, nullptr));
         const std::size_t acceptLimit =
             static_cast<std::size_t>(std::max(maxPlayers + 8, 64));
@@ -5823,6 +6046,7 @@ int runServer(int argc, char **argv) {
               &connections.back()->progression);
           connections.back()->session->setGameMode(defaultGameMode);
           writer.add(connections.back()->transport);
+          networkReader.add(connections.back()->transport);
           connections.back()->session->attachCommands(&commands, &commandContext);
           if (worldSet) {
             connections.back()->session->setWorldClockSource(
@@ -5887,25 +6111,9 @@ int runServer(int argc, char **argv) {
           }
         }
       }
-      if (pollResult > 0) {
-        for (std::size_t i = 0; i < pollConns.size(); ++i) {
-          const short revents = pollFds[1 + i].revents;
-          auto &c = pollConns[i];
-          if ((revents & POLLNVAL) != 0) {
-            c->transport->dead.store(true, std::memory_order_release);
-          } else if ((revents & (POLLIN | POLLERR | POLLHUP)) != 0 &&
-                     isConnectionActive(*c) && !c->session->closed()) {
-            std::uint8_t buffer[65536];
-            int count = recv(c->transport->socket.get(),
-                             reinterpret_cast<char *>(buffer),
-                             sizeof(buffer), 0);
-            if (count > 0)
-              c->session->receive({buffer, static_cast<std::size_t>(count)});
-            else if (!count || !wouldBlock())
-              c->transport->dead.store(true, std::memory_order_release);
-          }
-        }
-      }
+      for (auto &c : connections)
+        if (c && isConnectionActive(*c) && !c->session->closed())
+          networkReader.drain(*c);
       for (auto &c : connections) {
         if (c && isConnectionActive(*c)) {
           if (checkConnectionLogin(*c))
@@ -6474,6 +6682,7 @@ int runServer(int argc, char **argv) {
     }
     commandBlockBinding.clear();
     teardown.detach();
+    networkReader.stop();
     writer.stop();
     std::cout << "STOPPED ticks=" << ticks
               << " mean_ms=" << (ticks ? totalTickMilliseconds / ticks : 0)

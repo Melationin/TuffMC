@@ -1,3 +1,4 @@
+#include "network/inbound.hpp"
 #include "tuff/network/structure_block_packet.hpp"
 #ifdef TUFF_CARPET
 #include "mods/carpet/building.hpp"
@@ -79,13 +80,7 @@ std::optional<std::string> tryParseStructureIdentifier(std::string_view raw) {
 
 } // namespace
 
-ServerboundSetStructureBlockPacket
-readServerboundSetStructureBlockPacket(Reader &in) {
-#ifdef TUFF_CARPET
-  const int axisLimit = carpet::structureBlockLimit;
-#else
-  constexpr int axisLimit = 48;
-#endif
+ServerboundSetStructureBlockPacket readStructureBlockFields(Reader &in) {
   ServerboundSetStructureBlockPacket packet;
   packet.pos = in.position();
   const int updateType = in.varInt();
@@ -97,16 +92,8 @@ readServerboundSetStructureBlockPacket(Reader &in) {
     throw ProtocolError("invalid structure block mode");
   packet.mode = static_cast<StructureMode>(mode);
   packet.name = in.string();
-  const int offsetX = readI8(in);
-  const int offsetY = readI8(in);
-  const int offsetZ = readI8(in);
-  packet.offset = {std::clamp(offsetX, -axisLimit, axisLimit), std::clamp(offsetY, -axisLimit, axisLimit),
-                   std::clamp(offsetZ, -axisLimit, axisLimit)};
-  const int sizeX = readI8(in);
-  const int sizeY = readI8(in);
-  const int sizeZ = readI8(in);
-  packet.size = {std::clamp(sizeX, 0, axisLimit), std::clamp(sizeY, 0, axisLimit),
-                 std::clamp(sizeZ, 0, axisLimit)};
+  packet.offset = {readI8(in), readI8(in), readI8(in)};
+  packet.size = {readI8(in), readI8(in), readI8(in)};
   const int mirror = in.varInt();
   if (mirror < 0 || mirror > 2)
     throw ProtocolError("invalid structure block mirror");
@@ -128,6 +115,27 @@ readServerboundSetStructureBlockPacket(Reader &in) {
   packet.strict = (flags & 0x08) != 0;
   if (!in.empty())
     throw ProtocolError("invalid set_structure_block");
+  return packet;
+}
+
+static void applyStructureBounds(ServerboundSetStructureBlockPacket &packet) {
+#ifdef TUFF_CARPET
+  const int limit = carpet::structureBlockLimit;
+#else
+  constexpr int limit = 48;
+#endif
+  const auto &p = packet.offset;
+  const auto &s = packet.size;
+  packet.offset = {std::clamp(p.x, -limit, limit), std::clamp(p.y, -limit, limit),
+                   std::clamp(p.z, -limit, limit)};
+  packet.size = {std::clamp(s.x, 0, limit), std::clamp(s.y, 0, limit),
+                 std::clamp(s.z, 0, limit)};
+}
+
+ServerboundSetStructureBlockPacket
+readServerboundSetStructureBlockPacket(Reader &in) {
+  auto packet = readStructureBlockFields(in);
+  applyStructureBounds(packet);
   return packet;
 }
 
@@ -171,12 +179,12 @@ void writeServerboundSetStructureBlockPacket(
   out.u8(flags);
 }
 
-void Session::handleSetStructureBlockPacket(Reader &in) {
+void Session::handleSetStructureBlockPacket(const InboundPacket &in) {
   // ServerGamePacketListenerImpl.handleSetStructureBlock: canUseGameMasterBlocks().
   if (!canUseGameMasterBlocks())
     return;
-  const ServerboundSetStructureBlockPacket packet =
-      readServerboundSetStructureBlockPacket(in);
+  auto packet = in.get<ServerboundSetStructureBlockPacket>();
+  applyStructureBounds(packet);
   if (!world_ || !world_->isLoaded(packet.pos))
     return;
   auto be = structureBlockEntityAt(*world_, packet.pos);

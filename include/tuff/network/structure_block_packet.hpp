@@ -47,6 +47,9 @@ struct ServerboundSetStructureBlockPacket {
   std::int64_t seed = 0;
 };
 
+// 只解码线上字段。动态规则在主线程应用。
+ServerboundSetStructureBlockPacket readStructureBlockFields(Reader &in);
+
 // 读取并校验整包体（消费完整 payload；尾部多余字节抛 ProtocolError）。
 ServerboundSetStructureBlockPacket
 readServerboundSetStructureBlockPacket(Reader &in);

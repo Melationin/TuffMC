@@ -214,6 +214,125 @@ void viewDistanceTen(const ProtocolData &data) {
   assert(radiusSeen);
   assert((chunks == std::set<std::pair<int, int>>{{0, 0}, {9, 0}, {10, 0}}));
 }
+// The same wire stream can be fragmented anywhere, including between the
+// compressed login acknowledgement and the configuration/play transition.
+void pipelinedReceive(const ProtocolData &data) {
+  World world;
+  world.loadChunk(0, 0);
+  ServerOptions options;
+  options.chunks = {{0, 0}};
+  options.compressionThreshold = 16;
+  Session session(world, data, options);
+  Bytes bytes;
+  auto push = [&](Bytes packet) {
+    bytes.insert(bytes.end(), packet.begin(), packet.end());
+  };
+  Writer handshake;
+  handshake.varInt(775);
+  handshake.string("localhost");
+  handshake.i16(25565);
+  handshake.varInt(2);
+  push(frame(0, handshake.data));
+  Writer login;
+  login.string("Pipeline");
+  login.raw(Uuid{});
+  push(frame(0, login.data));
+  auto compressed = [&](int id, const Writer &out) {
+    Bytes body;
+    frameCompressedInto(body, id, out.data, 16);
+    push(std::move(body));
+  };
+  compressed(3, {});
+  Writer known;
+  known.varInt(0);
+  compressed(7, known);
+  compressed(3, {});
+  Writer tp;
+  tp.varInt(1);
+  compressed(0, tp);
+  // A complete unsolicited keep-alive must close the session, but only
+  // once the final fragment arrives.
+  Writer reply;
+  reply.i64(1234567);
+  compressed(data.packet("play", "serverbound", "keep_alive"), reply);
+  session.receive(std::span(bytes).first(1));
+  assert(session.phase() == Phase::Handshake);
+  session.receive(std::span(bytes).subspan(1, bytes.size() - 2));
+  assert(session.phase() == Phase::Play);
+  (void)session.takeOutput();
+  session.receive(std::span(bytes).last(1));
+  assert(session.closed());
+
+}
+
+void sharedTracking(const ProtocolData &data) {
+  struct CountingItem final : ItemEntity {
+    using ItemEntity::ItemEntity;
+    int syncs = 0;
+    void syncDataFields() override {
+      ++syncs;
+      ItemEntity::syncDataFields();
+    }
+  };
+  const auto run = [&](bool batch) {
+    World world;
+    ServerOptions options;
+    for (int x : {-2, 0, 1, 12}) {
+      world.loadChunk(x, 0);
+      options.chunks.emplace_back(x, 0);
+    }
+    std::vector<std::unique_ptr<Session>> sessions;
+    std::vector<Session *> viewers;
+    for (int center : {0, 0, 1, 12}) {
+      options.spawn.x = center * 16 + 8.5;
+      options.viewDistance = center == 1 ? 2 : 3;
+      ++options.playerId;
+      auto &session = sessions.emplace_back(std::make_unique<Session>(world, data, options));
+      join(*session, data);
+      drain(*session);
+      viewers.push_back(session.get());
+    }
+    std::vector<std::shared_ptr<CountingItem>> items;
+    for (int x : {12, -24, 17, 200}) {
+      auto item = std::make_shared<CountingItem>(world, Vec3{double(x), 66, 8},
+                                               itemStack("stone", 3), Vec3{});
+      item->uuid = {1, 2, 3, x};
+      item->yaw = 0; // ItemEntity randomizes spawn yaw, fix the input for byte comparison.
+      world.addEntity(item);
+      items.push_back(item);
+    }
+    std::vector<std::vector<Bytes>> sent;
+    auto broadcast = [&] {
+      for (auto &item : items)
+        item->syncs = 0;
+      if (batch)
+        Session::broadcastEntities(viewers);
+      else
+        for (auto *viewer : viewers)
+          viewer->broadcastEntities();
+      for (auto *viewer : viewers) {
+        assert(!viewer->closed());
+        sent.push_back(viewer->takeOutput());
+      }
+    };
+    broadcast();
+    assert(items[0]->syncs == (batch ? 1 : 3));
+    assert(items[1]->syncs == (batch ? 1 : 2));
+    assert(items[2]->syncs == (batch ? 1 : 3));
+    assert(items[3]->syncs == 1);
+    for (auto &packets : sent)
+      assert(!packets.empty());
+    items.front()->item = itemStack("stone", 2);
+    items.front()->setPos(12.25, 66, 8);
+    broadcast();
+    items.front()->discard();
+    broadcast();
+    assert(items.front()->syncs == 0);
+    return sent;
+  };
+  assert(run(false) == run(true));
+}
+
 void chunkViewAndTiming(const ProtocolData &data) {
   World world;
   ServerOptions options;
@@ -1984,6 +2103,8 @@ void batch1PlayerInteractionFixes(const ProtocolData &data) {
 int main(int argc, char **argv) {
   assert(argc == 2);
   ProtocolData data(argv[1]);
+  pipelinedReceive(data);
+  sharedTracking(data);
   customBlockTags(data);
   viewDistanceTen(data);
   chunkViewAndTiming(data);

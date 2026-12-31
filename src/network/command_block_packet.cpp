@@ -1,3 +1,4 @@
+#include "network/inbound.hpp"
 #include "tuff/network/command_block_packet.hpp"
 
 #include "tuff/network/session.hpp"
@@ -38,10 +39,9 @@ void writeServerboundSetCommandBlockPacket(
   out.u8(flags);
 }
 
-void Session::handleSetCommandBlockPacket(Reader &in) {
+void Session::handleSetCommandBlockPacket(const InboundPacket &in) {
   // ServerGamePacketListenerImpl.handleSetCommandBlock (607-663).
-  const ServerboundSetCommandBlockPacket packet =
-      readServerboundSetCommandBlockPacket(in);
+  const auto &packet = in.get<ServerboundSetCommandBlockPacket>();
   if (!canUseGameMasterBlocks()) {
     sendCommandMessage(command::Message{"advMode.notAllowed", {}});
     return;

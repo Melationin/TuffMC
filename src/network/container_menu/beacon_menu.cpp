@@ -1,3 +1,4 @@
+#include "network/inbound.hpp"
 #include "network/container_menu/menu_internal.hpp"
 #include "tuff/network/beacon_menu.hpp"
 #include "tuff/world/item/item_tags.hpp"
@@ -62,18 +63,9 @@ void MenuController::sendBeaconMenuData(bool force) {
   }
 }
 
-void Session::handleSetBeaconPacket(Reader &in) {
+void Session::handleSetBeaconPacket(const InboundPacket &in) {
   // ServerboundSetBeaconPacket：Optional<VarInt> primary + Optional<VarInt> secondary。
-  const bool hasPrimary = in.bool_();
-  std::optional<int> primaryId;
-  if (hasPrimary)
-    primaryId = in.varInt();
-  const bool hasSecondary = in.bool_();
-  std::optional<int> secondaryId;
-  if (hasSecondary)
-    secondaryId = in.varInt();
-  if (!in.empty())
-    throw ProtocolError("invalid set_beacon");
+  const auto &[primaryId, secondaryId] = in.get<inbound::Beacon>();
   configureBeacon(primaryId, secondaryId);
 }
 

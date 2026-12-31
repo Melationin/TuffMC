@@ -1140,10 +1140,16 @@ Bytes SessionProgression::buildStatsResponseFrame(
 std::vector<Bytes>
 SessionProgression::handleRecipeBookChangeSettings(const ProtocolData &protocol,
                                                    Reader &in) {
-  (void)protocol;
   const RecipeBookChangeSettingsPacket pkt = decodeRecipeBookChangeSettings(in);
   if (!in.empty())
     throw ProtocolError("trailing bytes in recipe_book_change_settings");
+  return handleRecipeBookChangeSettings(protocol, pkt);
+}
+
+std::vector<Bytes>
+SessionProgression::handleRecipeBookChangeSettings(const ProtocolData &protocol,
+                                                   const RecipeBookChangeSettingsPacket &pkt) {
+  (void)protocol;
   recipeBook_.setBookSetting(pkt.bookType, pkt.open, pkt.filtering);
   return {};
 }
@@ -1152,6 +1158,10 @@ void SessionProgression::handleRecipeBookSeenRecipe(Reader &in) {
   const RecipeBookSeenRecipePacket pkt = decodeRecipeBookSeenRecipe(in);
   if (!in.empty())
     throw ProtocolError("trailing bytes in recipe_book_seen_recipe");
+  handleRecipeBookSeenRecipe(pkt);
+}
+
+void SessionProgression::handleRecipeBookSeenRecipe(const RecipeBookSeenRecipePacket &pkt) {
   if (const auto *catEntry = recipeCatalog().findByDisplayId(pkt.displayId)) {
     (void)recipeBook_.removeHighlight(catEntry->recipeId);
   }
@@ -1161,6 +1171,10 @@ void SessionProgression::handleSeenAdvancements(Reader &in) {
   const SeenAdvancementsPacket pkt = decodeSeenAdvancements(in);
   if (!in.empty())
     throw ProtocolError("trailing bytes in seen_advancements");
+  handleSeenAdvancements(pkt);
+}
+
+void SessionProgression::handleSeenAdvancements(const SeenAdvancementsPacket &pkt) {
   if (pkt.action == SeenAdvancementsAction::OpenedTab && pkt.tab) {
     const std::string tabId = normalizeId(*pkt.tab);
     const tuff::adv::AdvancementDefinition *def =

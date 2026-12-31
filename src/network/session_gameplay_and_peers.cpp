@@ -1,3 +1,4 @@
+#include "network/inbound.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #ifdef TUFF_CARPET
 #include "mods/carpet/player_rules.hpp"
@@ -280,18 +281,12 @@ void Session::broadcastPeerPlayerInfoUpdate(std::uint8_t actions) {
       peer->sendPlayerInfoUpdateFor(*this, actions);
   }
 }
-void Session::handleClientInformation(Reader &in) {
-  const std::string language = in.string(16);
-  const int rawViewDist = static_cast<int>(static_cast<std::int8_t>(in.u8()));
-  const int chatVis = in.varInt();
-  const bool chatColors = in.bool_();
-  const std::uint8_t modelCustom = in.u8();
-  const int mainHand = in.varInt();
-  const bool textFilteringEnabled = in.bool_();
-  const bool allowsListing = in.bool_();
-  const int particleStatus = in.varInt();
+void Session::handleClientInformation(const InboundPacket &in) {
+  const auto &[language, rawViewDist, chatVis, chatColors, modelCustom, mainHand,
+               textFilteringEnabled, allowsListing, particleStatus] =
+      in.get<inbound::ClientInfo>();
   if (chatVis < 0 || chatVis > 2 || mainHand < 0 || mainHand > 1 ||
-      particleStatus < 0 || particleStatus > 2 || !in.empty()) {
+      particleStatus < 0 || particleStatus > 2) {
     throw ProtocolError("invalid client_information");
   }
   clientLanguage_ = language;
@@ -329,17 +324,8 @@ void Session::handleClientInformation(Reader &in) {
     }
   }
 }
-void Session::handleChatPacket(Reader &in) {
-  const std::string message = in.string(256);
-  (void)in.i64(); // timeStamp
-  (void)in.i64(); // salt
-  if (in.bool_())
-    (void)in.raw(256); // MessageSignature
-  const int offset = in.varInt();
-  (void)in.raw(3); // acknowledged FixedBitSet(20)
-  (void)in.u8();   // checksum
-  if (offset < 0 || !in.empty())
-    throw ProtocolError("invalid chat");
+void Session::handleChatPacket(const InboundPacket &in) {
+  const auto &message = in.get<std::string>();
   for (unsigned char c : message) {
     if (c < 0x20 || c == 0x7F) {
       disconnect("Illegal characters in chat");
@@ -366,27 +352,13 @@ void Session::handleChatPacket(Reader &in) {
     sendDisguisedChat(username_, message);
   }
 }
-void Session::handleSignedChatCommandPacket(Reader &in) {
-  const std::string command = in.string(32767);
-  (void)in.i64(); // timeStamp
-  (void)in.i64(); // salt
-  const int argSigCount = in.varInt();
-  if (argSigCount < 0 || argSigCount > 8)
-    throw ProtocolError("invalid chat_command_signed argument signatures");
-  for (int i = 0; i < argSigCount; ++i) {
-    (void)in.string(16);
-    (void)in.raw(256);
-  }
-  const int offset = in.varInt();
-  (void)in.raw(3); // acknowledged FixedBitSet(20)
-  (void)in.u8();   // checksum
-  if (offset < 0 || !in.empty())
-    throw ProtocolError("invalid chat_command_signed");
+void Session::handleSignedChatCommandPacket(const InboundPacket &in) {
+  const auto &command = in.get<std::string>();
   runCommand(command);
 }
-void Session::handleChatAckPacket(Reader &in) {
-  const int offset = in.varInt();
-  if (offset < 0 || !in.empty())
+void Session::handleChatAckPacket(const InboundPacket &in) {
+  const int offset = in.get<int>();
+  if (offset < 0)
     throw ProtocolError("invalid chat_ack");
 }
 void Session::sendSystemComponent(const nbt::Tag &component, bool overlay) {
@@ -824,10 +796,8 @@ void MenuController::closeVehicleInventoryContainer(bool notifyClient) {
   }
 }
 
-void Session::handleVehicleInventoryContainerClose(Reader &in) {
-  const int cid = in.varInt();
-  if (!in.empty())
-    throw ProtocolError("invalid container close");
+void Session::handleVehicleInventoryContainerClose(const InboundPacket &in) {
+  const int cid = in.get<int>();
   if (openContainer_ && openContainer_->isVehicleInventoryMenu &&
       cid == openContainer_->containerId) {
     closeVehicleInventoryContainer(false);
@@ -2165,12 +2135,8 @@ bool Session::noBlocksAroundPlayer() const {
   return true;
 }
 
-void Session::handleTeleportToEntityPacket(Reader &in) {
-  EntityUuid words{};
-  for (auto &word : words)
-    word = in.i32();
-  if (!in.empty())
-    throw ProtocolError("invalid teleport_to_entity");
+void Session::handleTeleportToEntityPacket(const InboundPacket &in) {
+  const auto &words = in.get<EntityUuid>();
   if (!world_ || !playerEntity_ || playerEntity_->isRemoved() ||
       !playerEntity_->isSpectator() || teleportPending_) {
     return;
@@ -2191,12 +2157,8 @@ void Session::handleTeleportToEntityPacket(Reader &in) {
   }
 }
 
-void Session::handleSetCommandMinecartPacket(Reader &in) {
-  const int entityId = in.varInt();
-  const std::string command = in.string(32767);
-  const bool trackOutput = in.bool_();
-  if (!in.empty())
-    throw ProtocolError("invalid set_command_minecart");
+void Session::handleSetCommandMinecartPacket(const InboundPacket &in) {
+  const auto &[entityId, command, trackOutput] = in.get<inbound::MinecartCommand>();
   if (!canUseGameMasterBlocks()) {
     sendCommandMessage(command::Message{"advMode.notAllowed", {}});
     return;

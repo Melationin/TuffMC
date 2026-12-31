@@ -1,3 +1,4 @@
+#include "network/inbound.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/player_block_interaction.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
@@ -27,21 +28,17 @@ void Session::acknowledge(int sequence) {
   send("block_changed_ack", out);
 }
 
-void Session::creativeSlot(Reader &in) {
+void Session::creativeSlot(const InboundPacket &in) {
   const bool creativeMode =
       playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
   if (!creativeMode)
     return;
-  const int slot = in.i16(), count = in.varInt();
+  const auto &[slot, count, name, components, hasUnsupportedComponent] =
+      in.get<inbound::CreativeSlot>();
   ItemStack item;
-  if (count < 0 || count > 99)
-    throw ProtocolError("invalid stack count");
   if (count > 0) {
-    item = itemStack(data_.registry.itemName(in.varInt()), count);
-    ItemComponentData compData;
-    bool hasUnsupportedComponent = false;
-    decodeComponentPatch(in, data_.registry, true, compData,
-                         hasUnsupportedComponent);
+    item = itemStack(name, count);
+    ItemComponentData compData = components;
     const bool removedEggData =
         item.item() && item.item()->behavior() == ItemBehaviorKind::SpawnEgg &&
         compData.isComponentRemoved("minecraft:entity_data");
@@ -64,8 +61,6 @@ void Session::creativeSlot(Reader &in) {
       throw ProtocolError("stack exceeds item maximum");
     }
   }
-  if (!in.empty())
-    throw ProtocolError("trailing creative slot data");
   if (slot >= 5 && slot <= 8)
     setSlot(39 - (slot - 5), item);
   else if (slot >= 36 && slot <= 44)
@@ -126,11 +121,9 @@ void Session::clearBlockDestructionProgress() {
     actions().clear(breaking_);
 }
 
-void Session::playerAction(Reader &in) {
-  const int action = in.varInt();
-  const Pos p = in.position();
-  const int face = in.u8(), sequence = in.varInt();
-  if (face > 5 || action < 0 || sequence < 0 || !in.empty())
+void Session::playerAction(const InboundPacket &in) {
+  const auto &[action, p, face, sequence] = in.get<inbound::Action>();
+  if (face > 5 || action < 0 || sequence < 0)
     throw ProtocolError("invalid action");
   if (action <= 2) {
     actions().handleBlockBreak(breaking_, static_cast<DigAction>(action),
@@ -188,15 +181,10 @@ void Session::playerAction(Reader &in) {
   }
 }
 
-void Session::useItemOn(Reader &in) {
-  const int hand = in.varInt();
-  const Pos clicked = in.position();
-  const int faceId = in.varInt();
-  float hitX = in.f32();
-  const float hitY = in.f32(), hitZ = in.f32();
-  const bool inside = in.bool_();
-  (void)in.bool_();
-  const int sequence = in.varInt();
+void Session::useItemOn(const InboundPacket &in) {
+  const auto &[hand, clicked, faceId, x, hitY, hitZ, inside, border, sequence] =
+      in.get<inbound::UseOn>();
+  float hitX = x;
 #ifdef TUFF_SERVUX
   // Only a negotiated placement client can encode extra bits. Keep the
   // ordinary hit vector bounded for item-use and non-placement callbacks.
@@ -204,7 +192,7 @@ void Session::useItemOn(Reader &in) {
   if (hitX >= 2 && hitX < 65538)
     hitX -= std::floor(hitX);
 #endif
-  if (hand < 0 || hand > 1 || faceId < 0 || faceId > 5 || !in.empty() ||
+  if (hand < 0 || hand > 1 || faceId < 0 || faceId > 5 ||
       sequence < 0 || !std::isfinite(hitX) || !std::isfinite(hitY) ||
       !std::isfinite(hitZ) || std::abs(hitX - .5) > 1.0000001 ||
       std::abs(hitY - .5) > 1.0000001 || std::abs(hitZ - .5) > 1.0000001)
@@ -319,12 +307,9 @@ void Session::useItemOn(Reader &in) {
   acknowledge(sequence);
 }
 
-void Session::useItem(Reader &in) {
-  const int hand = in.varInt();
-  const int sequence = in.varInt();
-  const float yaw = in.f32();
-  const float pitch = in.f32();
-  if (hand < 0 || hand > 1 || sequence < 0 || !in.empty() ||
+void Session::useItem(const InboundPacket &in) {
+  const auto &[hand, sequence, yaw, pitch] = in.get<inbound::Use>();
+  if (hand < 0 || hand > 1 || sequence < 0 ||
       !std::isfinite(yaw) || !std::isfinite(pitch))
     throw ProtocolError("invalid item use");
   yaw_ = yaw;

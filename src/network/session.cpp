@@ -1,3 +1,4 @@
+#include "network/inbound.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #ifdef TUFF_CARPET
 #include "mods/carpet/player_rules.hpp"
@@ -282,8 +283,18 @@ ProtocolData::ProtocolData(const std::filesystem::path &directory)
     if (!line.empty() && line.back() == '\r')
       line.pop_back();
     auto f = fields(line);
-    if (f.size() == 4)
-      packetIds.emplace(f[0] + "/" + f[1] + "/" + f[2], std::stoi(f[3]));
+    if (f.size() == 4) {
+      const int id = std::stoi(f[3]);
+      packetIds.emplace(f[0] + "/" + f[1] + "/" + f[2], id);
+      if (f[1] == "serverbound" && (f[0] == "play" || f[0] == "configuration")) {
+        if (id < 0 || id > 65535)
+          throw ProtocolError("invalid serverbound packet id");
+        auto &names = f[0] == "play" ? playServerbound : configServerbound;
+        if (names.size() <= static_cast<std::size_t>(id))
+          names.resize(id + 1);
+        names[id] = f[2].starts_with("minecraft:") ? f[2].substr(10) : f[2];
+      }
+    }
   }
   std::ifstream blocks(directory / "blocks.tsv");
   if (!blocks)
@@ -1107,70 +1118,61 @@ void Session::disconnect(const std::string &reason) {
   if (diagnostic)
     diagnostic(reason);
 }
+std::optional<Session::ReceiveSettings> Session::takeReceiveSettings() {
+  assertWorldThread("Session::takeReceiveSettings");
+  if (phase_ == Phase::Login && loginState_ == LoginState::Verifying)
+    return {};
+  return ReceiveSettings{phase_, rxCompressionActive_ ? options_.compressionThreshold : -1,
+                         std::exchange(pendingRxKey_, std::nullopt)};
+}
+
 void Session::receive(std::span<const std::uint8_t> bytes) {
   assertWorldThread("Session::receive");
   if (closed())
     return;
   try {
-    if (input_.size() + bytes.size() > 2 * maxFrameSize)
-      throw ProtocolError("input backlog exceeded");
-    const std::size_t appendOffset = input_.size();
-    input_.insert(input_.end(), bytes.begin(), bytes.end());
-    if (rxCipher_) {
-      rxCipher_->decryptInPlace(
-          std::span<std::uint8_t>(input_).subspan(appendOffset));
-    }
-    std::size_t offset = 0;
-    int count = 0;
-    while (true) {
-      std::optional<Bytes> compressedOwned;
-      std::optional<std::span<const std::uint8_t>> body;
-      if (rxCompressionActive_) {
-        compressedOwned = popCompressedFrameView(input_, offset,
-                                                 options_.compressionThreshold);
-        if (compressedOwned)
-          body = *compressedOwned;
-      } else {
-        body = popFrameView(input_, offset);
-      }
-      if (!body)
+    if (!embeddedInput_)
+      embeddedInput_ = std::make_unique<InboundStream>();
+    auto &stream = *embeddedInput_;
+    stream.append(bytes);
+    while (!closed()) {
+      auto settings = takeReceiveSettings();
+      if (!settings)
         break;
-      if (++count > 4096)
-        throw ProtocolError("too many packets in one read");
-      const bool hadRxCipher = rxCipher_.has_value();
-      Reader reader(*body);
-#ifdef TUFF_CARPET
-      carpet::monitor::packetIn();
-#endif
-      handle(reader);
-      if (!hadRxCipher && rxCipher_ && offset < input_.size()) {
-        rxCipher_->decryptInPlace(
-            std::span<std::uint8_t>(input_).subspan(offset));
-      }
-      if (closed())
+      stream.configure(std::move(*settings));
+      auto packet = stream.next(data_);
+      if (!packet)
         break;
-    }
-    if (offset == input_.size()) {
-      input_.clear();
-    } else if (offset > 0) {
-      input_.erase(input_.begin(),
-                   input_.begin() + static_cast<std::ptrdiff_t>(offset));
+      dispatch(*packet);
     }
   } catch (const std::exception &) {
-    // Avoid copying attacker-controlled parser strings into JSON/NBT errors.
     disconnect("Invalid or unsupported protocol packet");
   }
 }
-void Session::handle(Reader &in) {
-  const int id = in.varInt();
+
+void Session::dispatch(const InboundPacket &in) {
+  assertWorldThread("Session::dispatch");
+  if (closed())
+    return;
+  try {
+    if (in.phase != phase_)
+      throw ProtocolError("unexpected packet phase");
+#ifdef TUFF_CARPET
+    carpet::monitor::packetIn();
+#endif
+    handle(in);
+  } catch (const std::exception &) {
+    disconnect("Invalid or unsupported protocol packet");
+  }
+}
+
+void Session::handle(const InboundPacket &in) {
+  const int id = in.id;
   if (phase_ == Phase::Handshake) {
     if (id != 0)
       throw ProtocolError("expected handshake");
-    const int version = in.varInt();
-    (void)in.string(255);
-    (void)in.i16();
-    const int next = in.varInt();
-    if (!in.empty() || (next != 1 && next != 2 && next != 3))
+    const auto &[version, next] = in.get<inbound::Handshake>();
+    if (next != 1 && next != 2 && next != 3)
       throw ProtocolError("invalid handshake");
     if (next == 1) {
       phase_ = Phase::Status;
@@ -1201,7 +1203,7 @@ void Session::handle(Reader &in) {
         disconnect("Requires Minecraft 26.1 protocol 775");
     }
   } else if (phase_ == Phase::Status) {
-    if (id == 0 && in.empty()) {
+    if (id == 0) {
       int online = 0;
       if (options_.onlineCount) {
         online = std::max(0, options_.onlineCount());
@@ -1255,25 +1257,20 @@ void Session::handle(Reader &in) {
       send("status_response", out);
     } else if (id == 1) {
       Writer out;
-      out.i64(in.i64());
-      if (!in.empty())
-        throw ProtocolError("bad ping");
+      out.i64(in.get<std::int64_t>());
       send("pong_response", out);
       phase_ = Phase::Closed;
     } else
       throw ProtocolError("bad status packet");
   } else if (phase_ == Phase::Login) {
     if (id == 0 && loginState_ == LoginState::Hello && username_.empty()) {
-      username_ = in.string(16);
+      username_ = in.get<std::string>();
       if (username_.empty() ||
           !std::all_of(username_.begin(), username_.end(), [](unsigned char c) {
             return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                    (c >= '0' && c <= '9') || c == '_';
           }))
         throw ProtocolError("invalid username");
-      (void)in.raw(16);
-      if (!in.empty())
-        throw ProtocolError("bad hello");
       if (options_.onlineMode) {
         if (!rsaKeyPair_)
           throw ProtocolError("missing rsa key pair");
@@ -1296,7 +1293,7 @@ void Session::handle(Reader &in) {
     } else if (id == 1 && loginState_ == LoginState::Key) {
       handleLoginKey(in);
     } else if (id == 3 && loginState_ == LoginState::Finished &&
-               !username_.empty() && in.empty()) {
+               !username_.empty()) {
       phase_ = Phase::Configuration;
       keepAlive_.reset();
       keepAliveSent_ = connectionTicks_;
@@ -1312,10 +1309,10 @@ void Session::handle(Reader &in) {
       throw ProtocolError("unexpected login packet");
   } else if (phase_ == Phase::Configuration) {
     const auto isCfg = [&](std::string_view name) {
-      return id == data_.packet("configuration", "serverbound", name);
+      return in.name == name;
     };
     if (isCfg("select_known_packs")) {
-      if (!awaitingKnownPacks_ || in.varInt() != 0 || !in.empty())
+      if (!awaitingKnownPacks_ || in.get<int>() != 0)
         throw ProtocolError("bad known packs reply");
       awaitingKnownPacks_ = false;
       for (const auto &bytes : data_.configuration) {
@@ -1333,7 +1330,7 @@ void Session::handle(Reader &in) {
       send("finish_configuration");
       finishSent_ = true;
     } else if (isCfg("finish_configuration")) {
-      if (!finishSent_ || !in.empty())
+      if (!finishSent_)
         throw ProtocolError("early configuration finish");
       phase_ = Phase::Play;
       keepAlive_.reset();
@@ -1350,7 +1347,9 @@ void Session::handle(Reader &in) {
       handleKeepAlive(in);
 #ifdef TUFF_SERVUX
     } else if (isCfg("custom_payload")) {
-      handleServuxPayload(in);
+      const auto &payload = in.get<inbound::Payload>();
+      Reader body(payload.data);
+      handleServuxPayload(payload.channel, body);
 #endif
     } else if (!isCfg("cookie_response") && !isCfg("resource_pack") &&
                !isCfg("accept_code_of_conduct") &&
@@ -1360,20 +1359,12 @@ void Session::handle(Reader &in) {
     }
     // Client information and optional configuration ack/keepalive/payload packets need no world state.
   } else if (phase_ == Phase::Play)
-    play(id, in);
+    play(in);
 }
 
-void Session::handleLoginKey(Reader &in) {
-  auto readByteArray =
-      [&](std::size_t maxBytes) -> std::span<const std::uint8_t> {
-    const int len = in.varInt();
-    if (len < 0 || static_cast<std::size_t>(len) > maxBytes)
-      throw ProtocolError("invalid byte array length");
-    return in.raw(static_cast<std::size_t>(len));
-  };
-  const auto encryptedSecret = readByteArray(512);
-  const auto encryptedChallenge = readByteArray(512);
-  if (!in.empty() || !rsaKeyPair_)
+void Session::handleLoginKey(const InboundPacket &in) {
+  const auto &[encryptedSecret, encryptedChallenge] = in.get<inbound::LoginKey>();
+  if (!rsaKeyPair_)
     throw ProtocolError("bad key packet");
   const auto secret = crypto::rsaDecryptPkcs1v15(*rsaKeyPair_, encryptedSecret);
   const auto decryptedChallenge =
@@ -1386,7 +1377,7 @@ void Session::handleLoginKey(Reader &in) {
   }
   std::array<std::uint8_t, 16> sharedSecret{};
   std::copy_n(secret->begin(), 16, sharedSecret.begin());
-  rxCipher_.emplace(sharedSecret);
+  pendingRxKey_ = sharedSecret;
   encryptionEnabled_ = true;
   OutPacket enableTx{};
   enableTx.enableTxEncryptionKey = sharedSecret;
@@ -2064,12 +2055,9 @@ bool Session::isWithinBlockInteractionRange(Pos pos, double buffer) const {
   return inBlockRange(eye, pos, blockReach + buffer);
 }
 
-void Session::playerInteract(Reader &in) {
-  const int targetId = in.varInt();
-  const int hand = in.varInt();
-  const Vec3 location = readLpVector(in);
-  const bool secondary = in.bool_();
-  if (!in.empty() || !playerEntity_ || playerEntity_->isRemoved() ||
+void Session::playerInteract(const InboundPacket &in) {
+  const auto &[targetId, hand, location, secondary] = in.get<inbound::Interact>();
+  if (!playerEntity_ || playerEntity_->isRemoved() ||
       teleportPending_)
     return;
   if (hand < 0 || hand > 1)
@@ -2149,8 +2137,8 @@ bool Session::keepConnectionAlive() {
   return true;
 }
 
-void Session::handleKeepAlive(Reader &in) {
-  if (!keepAlive_ || in.i64() != *keepAlive_ || !in.empty())
+void Session::handleKeepAlive(const InboundPacket &in) {
+  if (!keepAlive_ || in.get<std::int64_t>() != *keepAlive_)
     throw ProtocolError("bad keepalive");
   const auto now = std::chrono::steady_clock::now();
   const int rttMs = std::max(
@@ -2169,14 +2157,10 @@ void Session::handleKeepAlive(Reader &in) {
   }
 }
 
-void Session::play(int id, Reader &in) {
-  const auto is = [&](std::string_view name) {
-    return id == data_.packet("play", "serverbound", name);
-  };
+void Session::play(const InboundPacket &in) {
+  const auto is = [&](std::string_view name) { return in.name == name; };
   if (is("accept_teleportation")) {
-    const int tpId = in.varInt();
-    if (!in.empty())
-      throw ProtocolError("bad teleport ack");
+    const int tpId = in.get<int>();
     if (tpId == pendingTeleportId_) {
       if (awaitingTeleportPos_) {
         position_ = *awaitingTeleportPos_;
@@ -2199,7 +2183,7 @@ void Session::play(int id, Reader &in) {
     handleKeepAlive(in);
   } else if (is("ping_request")) {
     Writer out;
-    out.i64(in.i64());
+    out.i64(in.get<std::int64_t>());
     send("pong_response", out);
   } else if (is("move_player_pos") || is("move_player_pos_rot") ||
              is("move_player_rot") || is("move_player_status_only")) {
@@ -2209,19 +2193,17 @@ void Session::play(int id, Reader &in) {
                    ? playerEntity_->position
                    : position_;
     float yaw = yaw_, pitch = pitch_;
-    if (hasPos) {
-      pos.x = in.f64();
-      pos.y = in.f64();
-      pos.z = in.f64();
-    }
+    const auto &move = in.get<inbound::Move>();
+    if (hasPos)
+      pos = move.pos;
     if (hasRot) {
-      yaw = in.f32();
-      pitch = in.f32();
+      yaw = move.yaw;
+      pitch = move.pitch;
     }
-    const std::uint8_t moveFlags = in.u8();
+    const std::uint8_t moveFlags = move.flags;
     const bool onGroundNow = (moveFlags & 1) != 0;
     const bool horizontalCollisionNow = (moveFlags & 2) != 0;
-    if (!in.empty() || !std::isfinite(pos.x) || !std::isfinite(pos.y) ||
+    if (!std::isfinite(pos.x) || !std::isfinite(pos.y) ||
         !std::isfinite(pos.z) || !std::isfinite(yaw) || !std::isfinite(pitch))
       throw ProtocolError("invalid movement");
 
@@ -2380,8 +2362,8 @@ void Session::play(int id, Reader &in) {
         !playerEntity_->isInLava(*world_) &&
         !playerEntity_->onClimbable(*world_) && noBlocksAroundPlayer();
   } else if (is("set_carried_item")) {
-    int slot = in.i16();
-    if (slot < 0 || slot > 8 || !in.empty())
+    int slot = in.get<int>();
+    if (slot < 0 || slot > 8)
       throw ProtocolError("invalid held slot");
     if (playerEntity_)
       playerEntity_->resetAttackStrengthTicker();
@@ -2396,19 +2378,13 @@ void Session::play(int id, Reader &in) {
   else if (is("use_item_on"))
     useItemOn(in);
   else if (is("pick_item_from_block")) {
-    Pos p = in.position();
-    (void)in.bool_();
-    if (!in.empty())
-      throw ProtocolError("invalid pick");
+    const Pos p = in.get<Pos>();
     const std::string itemName = blockItem(world_->getBlock(p));
     if (canInteract(p) && !itemName.empty())
       tryPickItem(itemStack(itemName));
   } else if (is("pick_item_from_entity")) {
-    const int targetId = in.varInt();
-    const bool includeData = in.bool_();
+    const auto &[targetId, includeData] = in.get<inbound::PickEntity>();
     (void)includeData;
-    if (!in.empty())
-      throw ProtocolError("invalid pick entity");
     if (!playerEntity_ || playerEntity_->isRemoved() || teleportPending_)
       return;
     const double maxDistSq = playerEntity_->creative ? 64.0 : 36.0;
@@ -2451,9 +2427,7 @@ void Session::play(int id, Reader &in) {
   } else if (is("interact")) {
     playerInteract(in);
   } else if (is("attack")) {
-    const int targetId = in.varInt();
-    if (!in.empty())
-      throw ProtocolError("bad attack");
+    const int targetId = in.get<int>();
     if (!playerEntity_ || playerEntity_->isRemoved() || teleportPending_)
       return;
     const auto target = entityOrPart(*world_, targetId);
@@ -2466,24 +2440,17 @@ void Session::play(int id, Reader &in) {
   } else if (is("chat")) {
     handleChatPacket(in);
   } else if (is("chat_command")) {
-    const std::string line = in.string();
-    if (!in.empty())
-      throw ProtocolError("invalid chat command");
+    const std::string line = in.get<std::string>();
     runCommand(line);
   } else if (is("chat_command_signed")) {
     handleSignedChatCommandPacket(in);
   } else if (is("chat_ack")) {
     handleChatAckPacket(in);
   } else if (is("command_suggestion")) {
-    const int requestId = in.varInt();
-    const std::string line = in.string(32500);
-    if (!in.empty())
-      throw ProtocolError("invalid command suggestion request");
+    const auto &[requestId, line] = in.get<inbound::Suggestion>();
     sendSuggestions(requestId, line);
   } else if (is("player_input")) {
-    const auto flags = in.u8();
-    if (!in.empty())
-      throw ProtocolError("bad player input");
+    const auto flags = in.get<std::uint8_t>();
     const bool forward = (flags & 1) != 0;
     const bool backward = (flags & 2) != 0;
     const bool left = (flags & 4) != 0;
@@ -2504,9 +2471,7 @@ void Session::play(int id, Reader &in) {
     }
   } else if (is("chunk_batch_received")) {
     // Matches 26.1 PlayerChunkSender.onChunkBatchReceivedByClient (112-120).
-    const float desired = in.f32();
-    if (!in.empty())
-      throw ProtocolError("invalid chunk batch acknowledgement");
+    const float desired = in.get<float>();
     if (unacknowledgedBatches_ > 0)
       --unacknowledgedBatches_;
     desiredChunksPerTick_ =
@@ -2551,9 +2516,7 @@ void Session::play(int id, Reader &in) {
       containerClose(in);
     }
   } else if (is("client_command")) {
-    const int action = in.varInt();
-    if (!in.empty())
-      throw ProtocolError("invalid client command");
+    const int action = in.get<int>();
     if (action == 0)
       performRespawn();
     else if (action == 1 && progression_)
@@ -2561,31 +2524,25 @@ void Session::play(int id, Reader &in) {
   } else if (is("recipe_book_change_settings")) {
     if (progression_) {
       for (const Bytes &frameBytes :
-           progression_->handleRecipeBookChangeSettings(data_, in)) {
+           progression_->handleRecipeBookChangeSettings(data_, in.get<RecipeBookChangeSettingsPacket>())) {
         sendSyncedPacket(frameBytes);
       }
     }
   } else if (is("recipe_book_seen_recipe")) {
     if (progression_)
-      progression_->handleRecipeBookSeenRecipe(in);
+      progression_->handleRecipeBookSeenRecipe(in.get<RecipeBookSeenRecipePacket>());
   } else if (is("seen_advancements")) {
     if (progression_)
-      progression_->handleSeenAdvancements(in);
+      progression_->handleSeenAdvancements(in.get<SeenAdvancementsPacket>());
   } else if (is("place_recipe")) {
     handlePlaceRecipe(in);
   } else if (is("change_game_mode")) {
-    const int mode = in.varInt();
-    if (!in.empty())
-      throw ProtocolError("invalid game mode change");
+    const int mode = in.get<int>();
     if (options_.commandPermissionLevel >= 2 && mode >= 0 && mode <= 3)
       setGameMode(mode);
   } else if (is("player_command")) {
-    const int eid = in.varInt();
-    const int action = in.varInt();
-    const int dataVal = in.varInt();
+    const auto &[eid, action, dataVal] = in.get<inbound::Command>();
     (void)eid;
-    if (!in.empty())
-      throw ProtocolError("invalid player command");
     if (playerEntity_) {
       if (action == 0) {
         if (playerEntity_->isSleeping()) {
@@ -2669,9 +2626,7 @@ void Session::play(int id, Reader &in) {
       }
     }
   } else if (is("player_abilities")) {
-    const std::uint8_t flags = in.u8();
-    if (!in.empty())
-      throw ProtocolError("invalid player abilities");
+    const std::uint8_t flags = in.get<std::uint8_t>();
     if (playerEntity_) {
       const bool canFly = playerEntity_->creative || playerEntity_->spectator;
       playerEntity_->flying = ((flags & 0x02) != 0) && canFly;
@@ -2682,16 +2637,13 @@ void Session::play(int id, Reader &in) {
         playerEntity_->resetFallDistance();
     }
   } else if (is("select_trade")) {
-    const int tradeIdx = in.varInt();
-    if (!in.empty())
-      throw ProtocolError("invalid select_trade");
+    const int tradeIdx = in.get<int>();
     selectTrade(tradeIdx);
   } else if (is("rename_item")) {
     renameItem(in);
   } else if (is("bundle_item_selected")) {
-    const int slotId = in.varInt();
-    const int selectedItemIndex = in.varInt();
-    if (!in.empty() || (selectedItemIndex < 0 && selectedItemIndex != -1))
+    const auto &[slotId, selectedItemIndex] = in.get<inbound::Bundle>();
+    if ((selectedItemIndex < 0 && selectedItemIndex != -1))
       throw ProtocolError("invalid bundle_item_selected");
     if (slotId < 0 || slotId >= activeMenuSlotCount())
       return;
@@ -2709,37 +2661,14 @@ void Session::play(int id, Reader &in) {
       bundleSelectedItems_[slotId] = selectedItemIndex;
     }
   } else if (is("edit_book")) {
-    const int slot = in.varInt();
-    const int pageCount = in.varInt();
-    if (pageCount < 0 || pageCount > static_cast<int>(kBookEditMaxPages))
-      throw ProtocolError("invalid edit_book page count");
-    std::vector<std::string> pages;
-    pages.reserve(static_cast<std::size_t>(pageCount));
-    const auto readBookText = [&](std::size_t maxCodeUnits) {
-      std::string value = in.string(maxCodeUnits);
-      if (!bookEditTextFits(value, maxCodeUnits))
-        throw ProtocolError("edit_book text too long");
-      return value;
-    };
-    for (int i = 0; i < pageCount; ++i)
-      pages.push_back(readBookText(kBookEditMaxPageLength));
-    std::optional<std::string> title;
-    if (in.bool_())
-      title = readBookText(kBookEditMaxTitleLength);
-    if (!in.empty())
-      throw ProtocolError("invalid edit_book");
+    const auto &[slot, pages, title] = in.get<inbound::Book>();
     if ((slot >= 0 && slot <= 8) || slot == 40) {
       ItemStack slotStack = inventory_[slot];
       if (editBookItem(slotStack, pages, title, username_))
         setSlot(slot, std::move(slotStack));
     }
   } else if (is("move_vehicle")) {
-    Vec3 pos{in.f64(), in.f64(), in.f64()};
-    const float yaw = in.f32();
-    const float pitch = in.f32();
-    const bool onGroundNow = in.bool_();
-    if (!in.empty())
-      throw ProtocolError("invalid move_vehicle");
+    auto [pos, yaw, pitch, onGroundNow] = in.get<inbound::Vehicle>();
     if (!std::isfinite(pos.x) || !std::isfinite(pos.y) ||
         !std::isfinite(pos.z) || !std::isfinite(yaw) ||
         !std::isfinite(pitch) || std::abs(pos.x) > 29999984 ||
@@ -2800,10 +2729,7 @@ void Session::play(int id, Reader &in) {
       send("move_vehicle", std::move(mv));
     }
   } else if (is("paddle_boat")) {
-    const bool left = in.bool_();
-    const bool right = in.bool_();
-    if (!in.empty())
-      throw ProtocolError("invalid paddle_boat");
+    const auto &[left, right] = in.get<inbound::Paddle>();
     if (playerEntity_ && !playerEntity_->isRemoved()) {
       if (const auto veh = playerEntity_->getVehicle()) {
         if (auto *boat = dynamic_cast<AbstractBoat *>(veh.get());
@@ -2813,8 +2739,8 @@ void Session::play(int id, Reader &in) {
       }
     }
   } else if (is("swing")) {
-    const int hand = in.varInt();
-    if (hand < 0 || hand > 1 || !in.empty())
+    const int hand = in.get<int>();
+    if (hand < 0 || hand > 1)
       throw ProtocolError("invalid swing");
     if (playerEntity_ && !playerEntity_->isRemoved()) {
       const std::uint8_t action = (hand == 0) ? 0 : 3;
@@ -2826,11 +2752,14 @@ void Session::play(int id, Reader &in) {
 #if defined(TUFF_CARPET) || defined(TUFF_SERVUX)
   } else if (is("custom_payload")) {
 #ifdef TUFF_SERVUX
-    auto payload = in;
-    handleServuxPayload(payload);
+    const auto &servux = in.get<inbound::Payload>();
+    Reader servuxBody(servux.data);
+    handleServuxPayload(servux.channel, servuxBody);
 #endif
 #ifdef TUFF_CARPET
-    handleCarpetPayload(in);
+    const auto &carpetData = in.get<inbound::Payload>();
+    Reader carpetBody(carpetData.data);
+    handleCarpetPayload(carpetData.channel, carpetBody);
 #endif
 #endif
   } else if (is("client_tick_end") || is("player_loaded") ||

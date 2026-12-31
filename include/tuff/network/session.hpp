@@ -29,6 +29,8 @@ namespace tuff::servux { struct Job; struct LitematicaLink; }
 #endif
 namespace tuff::net {
 struct MenuClickContext;
+struct InboundPacket;
+class InboundStream;
 class SessionProgression;
 enum class StationMenuKind : std::uint8_t {
   None = 0,
@@ -110,6 +112,7 @@ struct ProtocolData {
   phmap::flat_hash_map<std::string, int> explosionEffectIds;
   phmap::flat_hash_map<std::string, int> dimensionTypeIds;
   PlayPacketIds playClientbound;
+  std::vector<std::string> playServerbound, configServerbound;
   int dimensionId = 0;
   int chatTypeChatId = 0;
   // 来自 registry_ids.tsv 的官方 26.1 world_clock 注册表 ID，顺序固定为 overworld、the_end；
@@ -447,7 +450,16 @@ class Session : private MenuController {
 public:
   Session(World &, const ProtocolData &, ServerOptions);
   ~Session();
+  // Embedded callers use the same codec synchronously. The dedicated server
+  // supplies already decoded packets and only handles game state here.
   void receive(std::span<const std::uint8_t> bytes);
+  void dispatch(const InboundPacket &);
+  struct ReceiveSettings {
+    Phase phase;
+    int compressionThreshold;
+    std::optional<std::array<std::uint8_t, 16>> enableEncryption;
+  };
+  std::optional<ReceiveSettings> takeReceiveSettings();
   void tick();
   // 若当前世界尚无活跃的玩家实体，则按 options_.playerId 为本会话挂载一个权威 ServerPlayer 实体。
   void attachPlayerEntity();
@@ -496,6 +508,8 @@ public:
   void sendBlockTagUpdate();
   // 在 World::tick 的区块与实体广播阶段调用，统一推送实体增量同步包。
   void broadcastEntities();
+  // All viewers must belong to one world. The batch lives for one broadcast.
+  static void broadcastEntities(std::span<Session *const> viewers);
   void entityAdded(const Entity &);
   void entityRemoved(int entityId);
   // 在单刻计时完成后调用；发包耗时本身不计入该刻的挂钟持续时间统计。
@@ -652,19 +666,19 @@ private:
     std::uint64_t lastSeenGeneration = 0;
     bool wasOnGround = false;
   };
-  void handle(Reader &);
-  void handleLoginKey(Reader &);
+  void handle(const InboundPacket &);
+  void handleLoginKey(const InboundPacket &);
   void finishOnlineLogin(const std::optional<crypto::AuthProfile> &profile);
   void completeLogin();
-  void handleClientInformation(Reader &);
+  void handleClientInformation(const InboundPacket &);
   bool keepConnectionAlive();
-  void handleKeepAlive(Reader &);
+  void handleKeepAlive(const InboundPacket &);
   void resetMovePosition();
   bool updateAwaitingTeleport();
   bool isEntityVisibleToViewer(const Entity &e) const;
-  void handleChatPacket(Reader &);
-  void handleSignedChatCommandPacket(Reader &);
-  void handleChatAckPacket(Reader &);
+  void handleChatPacket(const InboundPacket &);
+  void handleSignedChatCommandPacket(const InboundPacket &);
+  void handleChatAckPacket(const InboundPacket &);
   bool shouldTrackPeers() const noexcept;
   std::vector<Session *> collectPeerSessions() const;
   Session *findPeerByEntityId(int entityId) const;
@@ -676,7 +690,7 @@ private:
   int activeCompressionThreshold() const noexcept {
     return txCompressionActive_ ? options_.compressionThreshold : -1;
   }
-  void play(int, Reader &);
+  void play(const InboundPacket &);
   void join();
   void finishJoin();
   void finishRespawn();
@@ -707,8 +721,12 @@ private:
   void writeComponentPatch(Writer &, const ItemStack &) const;
   void stack(Writer &, const ItemStack &) const;
   void syncEntities();
+  struct TrackingDelta;
+  void trackCandidate(const Entity &, std::uint64_t chunk, int trackingChunks,
+                      TrackingDelta *shared);
+  void finishTracking();
   void sendEntitySpawn(const Entity &, TrackedEntity &);
-  void sendEntityChanges(const Entity &, TrackedEntity &);
+  void sendEntityChanges(const Entity &, TrackedEntity &, TrackingDelta *);
   void sendEntityDataValues(int entityId,
                             std::span<const EntityDataEntry> entries);
   void sendEntityEquipment(const LivingEntity &, TrackedEntity &,
@@ -732,13 +750,13 @@ private:
   void sendSpawnProtectionMessage(Pos pos);
   bool isWithinBlockInteractionRange(Pos pos, double buffer) const;
   void clearBlockDestructionProgress();
-  void useItemOn(Reader &);
-  void useItem(Reader &);
-  void playerInteract(Reader &);
-  void playerAction(Reader &);
-  void creativeSlot(Reader &);
-  void handleEnderOrLecternContainerClose(Reader &in);
-  void handleSignUpdatePacket(Reader &in);
+  void useItemOn(const InboundPacket &);
+  void useItem(const InboundPacket &);
+  void playerInteract(const InboundPacket &);
+  void playerAction(const InboundPacket &);
+  void creativeSlot(const InboundPacket &);
+  void handleEnderOrLecternContainerClose(const InboundPacket &in);
+  void handleSignUpdatePacket(const InboundPacket &in);
   void tryOpenSignEditorAfterUse(Pos pos, const BlockState &state);
   void sendSignEditorPacket(Pos pos, bool isFrontText);
   void sendExperience();
@@ -757,40 +775,40 @@ private:
                                 Vec3 spawnPos, float yaw, float pitch,
                                 Vec3 deltaMovement, std::uint8_t dataToKeep,
                                 int deltaFlags = 0);
-  void handleSetBeaconPacket(Reader &in);
-  void handleSetCommandBlockPacket(Reader &in);
-  void handleSetStructureBlockPacket(Reader &in);
-  void handleSetJigsawBlockPacket(Reader &in);
-  void handleJigsawGeneratePacket(Reader &in);
-  void handleSetTestBlockPacket(Reader &in);
-  void handleTestInstanceBlockActionPacket(Reader &in);
-  void handleTeleportToEntityPacket(Reader &in);
-  void handleSetCommandMinecartPacket(Reader &in);
+  void handleSetBeaconPacket(const InboundPacket &in);
+  void handleSetCommandBlockPacket(const InboundPacket &in);
+  void handleSetStructureBlockPacket(const InboundPacket &in);
+  void handleSetJigsawBlockPacket(const InboundPacket &in);
+  void handleJigsawGeneratePacket(const InboundPacket &in);
+  void handleSetTestBlockPacket(const InboundPacket &in);
+  void handleTestInstanceBlockActionPacket(const InboundPacket &in);
+  void handleTeleportToEntityPacket(const InboundPacket &in);
+  void handleSetCommandMinecartPacket(const InboundPacket &in);
   bool noBlocksAroundPlayer() const;
   void sendUpdateRecipes();
-  void renameItem(Reader &);
-  void containerClick(Reader &);
-  void containerButtonClick(Reader &);
-  void containerSlotStateChanged(Reader &);
-  void containerClose(Reader &);
-  void handlePlaceRecipe(Reader &);
+  void renameItem(const InboundPacket &);
+  void containerClick(const InboundPacket &);
+  void containerButtonClick(const InboundPacket &);
+  void containerSlotStateChanged(const InboundPacket &);
+  void containerClose(const InboundPacket &);
+  void handlePlaceRecipe(const InboundPacket &);
   void registerAdminBroadcast();
   void unregisterAdminBroadcast();
-  void handleVehicleInventoryContainerClose(Reader &in);
+  void handleVehicleInventoryContainerClose(const InboundPacket &in);
   void assertWorldThread(const char *context) const noexcept;
   void detachPlayerEntity();
   int executePlayerCommand(std::string_view line, command::Source &source);
   void runCommand(std::string_view line);
 #ifdef TUFF_CARPET
   void sendCarpetPayload(const nbt::Tag &data);
-  void handleCarpetPayload(Reader &in);
+  void handleCarpetPayload(std::string_view channel, Reader &in);
   std::uint64_t carpetRevision_ = 0, commandRevision_ = 0;
 #endif
 #ifdef TUFF_SERVUX
   friend class ServuxConnection;
   void syncServux(bool join = false);
   bool servuxPlacementEnabled();
-  void handleServuxPayload(Reader &in);
+  void handleServuxPayload(std::string_view channel, Reader &in);
   struct ServuxState {
     std::shared_ptr<servux::Job> job;
     std::shared_ptr<servux::LitematicaLink> litematica;
@@ -860,7 +878,8 @@ private:
   std::array<std::uint8_t, 4> challenge_{};
   std::shared_ptr<const crypto::RsaKeyPair> rsaKeyPair_;
   std::vector<crypto::AuthProfileProperty> loginProperties_;
-  std::optional<crypto::Aes128Cfb8> rxCipher_, txCipher_;
+  std::optional<crypto::Aes128Cfb8> txCipher_;
+  std::optional<std::array<std::uint8_t, 16>> pendingRxKey_;
   bool sneaking_ = false;
   int effectiveViewDistance_ = 3;
   std::string clientLanguage_ = "en_us";
@@ -875,7 +894,7 @@ private:
   int latencyMs_ = 0;
   bool hasLatencySample_ = false;
   std::uint64_t configuredBlockTagRevision_ = 0;
-  Bytes input_;
+  std::unique_ptr<InboundStream> embeddedInput_;
   std::vector<OutPacket> output_;
   std::size_t outputBytes_ = 0;
   std::string username_, error_;

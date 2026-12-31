@@ -1982,3 +1982,11 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 依据 TeleportCommand、LocalCoordinates、PositionMoveRotation、Relative、ExecuteCommand 与 EntityReference，更新 command.hpp、entity_and_execute_commands.cpp、scoreboard_and_data_commands.cpp、server_main.cpp、session.hpp/.cpp、session_gameplay_and_peers.cpp。按轴应用 /tp 速度，向玩家发送相应速度掩码，命令传送回调增加 SwizzleMask 参数。execute on origin 支持物品的 Thrower，区分 Owner 和跨维目标。
 - command_tests.cpp、entity_core_tests.cpp、entity_tests.cpp 补充回归。首次全套发现 untested_gaps_tests.cpp 的旧断言混淆流体采样与灭火，拆为两个阶段验证。WSL2 GCC 13.3 Release、jemalloc、mods/servux，最终全套 CTest 205/205 通过。
 - Java 26.1 和 TUFF 分别用临时服、协议 775 客户端跑六组。船、边界触发挤出，水中 Fire 100/99 结算一致，绝对传送归零和相对水平分量一致，物品来源能跨维查找。实际收竿两端 GT 9 入包，交叉回放分别同为 GT 9/10。未锁定随机序列，挤出距离与浮标高度不同。玩家包的速度位与朝向通过，位置编码仍可能不同。未测性能或其它 P1。复核包 F:/source/TUFF-items-fix-17b6c6f，未推送。
+
+## 2026-12-31 异步网络接收与多人实体追踪（17b6c6f 上未提交）
+
+- 对照 Java 26.1 的 Connection.channelRead0、ServerGamePacketListenerImpl 与 ChunkMap.tick 的职责划分。CMakeLists.txt、src/network/inbound.{hpp,cpp}、server_main.cpp、session.hpp 和协议处理文件将接收、解密、分帧、解压和协议字段解码放入 NetworkReader。主线程负责玩家权限、世界状态、模组回调及阶段确认。每连接独立有界队列，按顺序传递协议对象及错误。Carpet 和 Servux 在 mods 下接收已分离的频道与载荷，结构方块动态上限在主线程读取。
+- session_tracking.cpp 按同维度视野边界划分矩形，合并候选扫描和排序，复用实体字段、追踪半径及相同版本的元数据差分。每人保留独立已发区块、距离、可见性、位置基准和移除判定。docs/protocol775.md 记录线程和队列边界。
+- tests/protocol_tests.cpp 覆盖跨阶段拼包和分片，四视野对比生成、移动、数据改变与移除的完整输出及字段同步次数。测试固定了物品初始随机朝向。首次回归发现无创造权限时畸形包会错误断开，已改为按权限消费解码结果。WSL2 GCC Release + Servux 最终 CTest 205/205。Carpet 相关文件另过语法检查，未运行带 Carpet 的完整服务器。
+- 临时副本经 tuff_server --nogui 实测，GDB 显示接收/解码、逻辑、编码分属三个线程，4 人各 109 区块，8 连接跨阶段分片及压缩流水共 7200 次 ping 回复全部有序。backpressure_test.py 320 GT，1 个积压断连，健康端交互与流体更新通过。
+- 2048 个静止掉落物、8 人同中心，独立广播与批处理各 6 轮交替，每轮 120 次，单次广播中位数 2.018 / 1.162 ms，字段同步 16384 / 2048 次。该测量使用同一构建的两条路径，未测整服 MSPT 收益。复核文件在 F:/source/TUFF-net-17b6c6f。未做原版差分、Windows 实机及公网认证测试，保留原有工作区改动，未提交推送。

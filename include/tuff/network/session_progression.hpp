@@ -150,8 +150,12 @@ public:
 
   std::vector<Bytes> handleRecipeBookChangeSettings(const ProtocolData &protocol,
                                                     Reader &in);
+  std::vector<Bytes> handleRecipeBookChangeSettings(const ProtocolData &protocol,
+                                                    const RecipeBookChangeSettingsPacket &pkt);
   void handleRecipeBookSeenRecipe(Reader &in);
+  void handleRecipeBookSeenRecipe(const RecipeBookSeenRecipePacket &pkt);
   void handleSeenAdvancements(Reader &in);
+  void handleSeenAdvancements(const SeenAdvancementsPacket &pkt);
 
   struct PlaceRecipeOutcome {
     bool mutated = false;

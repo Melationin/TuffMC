@@ -22,8 +22,8 @@ bool isChunkWithinTrackingView(int centerX, int centerZ, int viewDistance,
 /// 对应原版 `ChunkMap.TrackedEntity.getEffectiveRange()`：返回实体的有效追踪半径（区块数），0 表示不向客户端同步（如 `minecraft:marker`）。
 int effectiveEntityTrackingRangeChunks(const Entity &e) {
   int range = e.type().clientTrackingRange;
-  if (range <= 0)
-    return 0;
+  if (range <= 0 || !e.isVehicle())
+    return range;
   auto passengers = e.getPassengers();
   std::size_t idx = 0;
   while (idx < passengers.size()) {
@@ -1295,19 +1295,31 @@ void Session::sendEntitySpawn(const Entity &e, TrackedEntity &tracked) {
   tracked.wasOnGround = e.onGround;
 }
 
-void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
+// Reuse a dirty list only for viewers with the same baseline. A late join,
+// a fresh spawn or a changed revision must never reuse another viewer's delta.
+struct Session::TrackingDelta {
+  std::uint64_t from = 0, to = 0;
+  std::vector<EntityDataEntry> values;
+};
+
+void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked,
+                                TrackingDelta *shared) {
   // ServerEntity.sendChanges: movement is encoded as a 1/4096 delta against the
   // last sent position (VecDeltaCodec), rotation as 1/256 turns, and a
   // full entity_position_sync only when the delta overflows a short or the
   // ground state changes.
   sendPassengers(e, tracked);
   const int interval = e.type().updateInterval > 0 ? e.type().updateInterval : 3;
-  const bool hasDataChange =
-      (e.entityData().revision() != tracked.lastDataRevision);
-  std::vector<EntityDataEntry> dirtyData;
-  if (hasDataChange)
-    dirtyData = e.entityData().dirtySince(tracked.lastDataRevision);
-  const bool dirty = !dirtyData.empty();
+  const auto revision = e.entityData().revision();
+  TrackingDelta local;
+  auto &delta = shared ? *shared : local;
+  const bool changed = revision != tracked.lastDataRevision;
+  if (changed && (delta.from != tracked.lastDataRevision || delta.to != revision)) {
+    delta.from = tracked.lastDataRevision;
+    delta.to = revision;
+    delta.values = e.entityData().dirtySince(delta.from);
+  }
+  const bool dirty = changed && !delta.values.empty();
   if (tracked.tickCount % interval == 0 || dirty || e.hurtMarked ||
       e.motionRevision != tracked.lastMotionRevision) {
     tracked.lastMotionRevision = e.motionRevision;
@@ -1406,7 +1418,7 @@ void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
       tracked.yHeadRot = headRot;
     }
     if (dirty) {
-      sendEntityDataValues(e.id, dirtyData);
+      sendEntityDataValues(e.id, delta.values);
       tracked.lastDataRevision = e.entityData().revision();
     }
     if (const auto *living = dynamic_cast<const LivingEntity *>(&e))
@@ -1463,28 +1475,36 @@ void Session::syncEntities() {
     const auto &e = *candidate;
     const int ecx = chunkCoord(e.position.x);
     const int ecz = chunkCoord(e.position.z);
-    if (e.id == options_.playerId || e.isRemoved() ||
-        !isEntityVisibleToViewer(e) || !world_->isChunkLoaded(ecx, ecz) ||
-        !sentChunks_.contains(packChunkPosKey(ecx, ecz)))
+    if (e.isRemoved() || !world_->isChunkLoaded(ecx, ecz))
       continue;
-    const int trackingChunks = effectiveEntityTrackingRangeChunks(e);
-    if (trackingChunks <= 0)
-      continue;
-    const double visibleRange =
-        static_cast<double>(std::min(trackingChunks, effectiveViewDistance_) * 16);
-    const double dx = position_.x - e.position.x;
-    const double dz = position_.z - e.position.z;
-    if (dx * dx + dz * dz > visibleRange * visibleRange)
-      continue;
-    const auto [tracked, inserted] = trackedEntities_.try_emplace(e.id);
-    if (inserted) {
-      sendEntitySpawn(e, tracked->second);
-      tracked->second.lastSeenGeneration = syncGeneration_;
-    } else {
-      tracked->second.lastSeenGeneration = syncGeneration_;
-      sendEntityChanges(e, tracked->second);
-    }
+    trackCandidate(e, packChunkPosKey(ecx, ecz),
+                   effectiveEntityTrackingRangeChunks(e), nullptr);
   }
+  finishTracking();
+}
+
+void Session::trackCandidate(const Entity &e, std::uint64_t chunk,
+                             int trackingChunks, TrackingDelta *shared) {
+  if (e.id == options_.playerId || trackingChunks <= 0 ||
+      !sentChunks_.contains(chunk) || !isEntityVisibleToViewer(e))
+    return;
+  const double visibleRange =
+      static_cast<double>(std::min(trackingChunks, effectiveViewDistance_) * 16);
+  const double dx = position_.x - e.position.x;
+  const double dz = position_.z - e.position.z;
+  if (dx * dx + dz * dz > visibleRange * visibleRange)
+    return;
+  const auto [tracked, inserted] = trackedEntities_.try_emplace(e.id);
+  if (inserted) {
+    sendEntitySpawn(e, tracked->second);
+    tracked->second.lastSeenGeneration = syncGeneration_;
+  } else {
+    tracked->second.lastSeenGeneration = syncGeneration_;
+    sendEntityChanges(e, tracked->second, shared);
+  }
+}
+
+void Session::finishTracking() {
   removedEntityIdsScratch_.clear();
   for (const auto &[id, tracked] : trackedEntities_)
     if (tracked.lastSeenGeneration != syncGeneration_)
@@ -1509,6 +1529,114 @@ void Session::broadcastEntities() {
     disconnect("Unsupported entity state for protocol 775");
   }
 }
+// Partition the union of views at their chunk boundaries. Each resulting
+// rectangle has a fixed audience, even for different centers and distances.
+// This is local to a single broadcast: no cached world pointers survive a tick.
+void Session::broadcastEntities(std::span<Session *const> viewers) {
+  if (viewers.empty())
+    return;
+  auto *world = viewers.front()->world_;
+  for (auto *viewer : viewers) {
+    viewer->assertWorldThread("Session::broadcastEntities");
+    if (viewer->world_ != world || !viewer->chunkCenter_ ||
+        viewer->phase_ != Phase::Play || viewers.size() == 1) {
+      for (auto *individual : viewers)
+        individual->broadcastEntities();
+      return;
+    }
+  }
+
+  using Audience = std::vector<Session *>;
+  struct Candidate {
+    std::shared_ptr<Entity> entity;
+    std::size_t audience;
+  };
+  std::vector<Audience> groups;
+  std::vector<Candidate> candidates;
+  // Half-open integer intervals. Split on X first and then only consider
+  // the viewers in that strip when splitting on Z.
+  const auto split = [](std::span<Session *const> sessions, bool x, auto visit) {
+    struct Edge { int at; Session *viewer; bool enter; };
+    std::vector<Edge> edges;
+    edges.reserve(2 * sessions.size());
+    for (auto *viewer : sessions) {
+      const auto [cx, cz] = *viewer->chunkCenter_;
+      const int center = x ? cx : cz;
+      const int distance = viewer->effectiveViewDistance_;
+      edges.push_back({center - distance, viewer, true});
+      edges.push_back({center + distance + 1, viewer, false});
+    }
+    std::sort(edges.begin(), edges.end(), [](const Edge &a, const Edge &b) {
+      return a.at < b.at;
+    });
+    Audience active;
+    int start = edges.front().at;
+    for (const auto &edge : edges) {
+      if (start < edge.at && !active.empty())
+        visit(start, edge.at - 1, active);
+      if (edge.enter)
+        active.push_back(edge.viewer);
+      else
+        std::erase(active, edge.viewer);
+      start = edge.at;
+    }
+  };
+  split(viewers, true, [&](int x0, int x1, const Audience &strip) {
+    split(strip, false, [&](int z0, int z1, const Audience &audience) {
+      const auto index = groups.size();
+      world->entitySectionStorage().forEachSectionInChunkRange(
+          x0, x1, z0, z1, [&](const EntitySectionBucket &bucket) {
+            for (auto *entity : bucket.entities) {
+              if (!entity || entity->isRemoved())
+                continue;
+              // Sending may detach a backpressured player mid-broadcast.
+              candidates.push_back({entity->shared_from_this(), index});
+            }
+          });
+      if (!candidates.empty() && candidates.back().audience == index)
+        groups.push_back(audience);
+    });
+  });
+  std::sort(candidates.begin(), candidates.end(), [](const auto &a, const auto &b) {
+    return a.entity->id < b.entity->id;
+  });
+  for (auto *viewer : viewers)
+    ++viewer->syncGeneration_;
+  for (const auto &candidate : candidates) {
+    auto &entity = *candidate.entity;
+    if (entity.isRemoved())
+      continue;
+    entity.syncDataFields();
+    const int x = chunkCoord(entity.position.x);
+    const int z = chunkCoord(entity.position.z);
+    if (!world->isChunkLoaded(x, z))
+      continue;
+    const int range = effectiveEntityTrackingRangeChunks(entity);
+    if (range <= 0)
+      continue;
+    const auto chunk = packChunkPosKey(x, z);
+    TrackingDelta delta;
+    for (auto *viewer : groups[candidate.audience]) {
+      if (viewer->closed() || entity.isRemoved())
+        continue;
+      try {
+        viewer->trackCandidate(entity, chunk, range, &delta);
+      } catch (const ProtocolError &) {
+        viewer->disconnect("Unsupported entity state for protocol 775");
+      }
+    }
+  }
+  for (auto *viewer : viewers) {
+    if (viewer->closed())
+      continue;
+    try {
+      viewer->finishTracking();
+    } catch (const ProtocolError &) {
+      viewer->disconnect("Unsupported entity state for protocol 775");
+    }
+  }
+}
+
 void Session::entityAdded(const Entity &entity) {
   assertWorldThread("Session::entityAdded");
   const int ecx = chunkCoord(entity.position.x);

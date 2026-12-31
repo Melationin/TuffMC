@@ -1,3 +1,4 @@
+#include "network/inbound.hpp"
 #include "tuff/network/test_block_packets.hpp"
 
 #include "tuff/network/session.hpp"
@@ -161,12 +162,11 @@ readClientboundTestInstanceBlockStatus(Reader &in) {
 // ---------------------------------------------------------------------------
 // Session handlers
 // ---------------------------------------------------------------------------
-void Session::handleSetTestBlockPacket(Reader &in) {
+void Session::handleSetTestBlockPacket(const InboundPacket &in) {
   // ServerGamePacketListenerImpl.handleSetTestBlock: canUseGameMasterBlocks().
   if (!canUseGameMasterBlocks())
     return;
-  const ServerboundSetTestBlockPacket packet =
-      readServerboundSetTestBlockPacket(in);
+  const auto &packet = in.get<ServerboundSetTestBlockPacket>();
   if (!world_ || !world_->isLoaded(packet.pos))
     return;
   if (!testBlockEntityAt(*world_, packet.pos))
@@ -185,12 +185,11 @@ void Session::handleSetTestBlockPacket(Reader &in) {
   world_->notifyBlockEntityUpdate(packet.pos);
 }
 
-void Session::handleTestInstanceBlockActionPacket(Reader &in) {
-  // 先校验权限，避免无权玩家触发 NBT 解码与结构缓冲分配。
+void Session::handleTestInstanceBlockActionPacket(const InboundPacket &in) {
+  // 在主线程按当前权限决定是否使用已解码的数据。
   if (!canUseGameMasterBlocks())
     return;
-  const ServerboundTestInstanceBlockActionPacket packet =
-      readServerboundTestInstanceBlockActionPacket(in);
+  const auto &packet = in.get<ServerboundTestInstanceBlockActionPacket>();
   if (!world_ || !world_->isLoaded(packet.pos))
     return;
   auto be = testInstanceBlockEntityAt(*world_, packet.pos);

@@ -1,3 +1,4 @@
+#include "network/inbound.hpp"
 #include "tuff/world/entity/mob/piglin.hpp"
 #include "tuff/world/entity/player_menu.hpp"
 #include "network/container_menu/menu_internal.hpp"
@@ -589,10 +590,8 @@ void MenuController::syncOpenContainer() {
     sendCrafterMenuData(false);
 }
 
-void Session::containerClose(Reader &in) {
-  const int cid = in.varInt();
-  if (!in.empty())
-    throw ProtocolError("invalid container_close");
+void Session::containerClose(const InboundPacket &in) {
+  const int cid = in.get<int>();
   if (openContainer_ && cid == openContainer_->containerId) {
     closeOpenContainer(false);
   } else if (cid == 0 && !openContainer_) {
@@ -1379,26 +1378,8 @@ void MenuController::handleMenuPickupAllClick(MenuClickContext &ctx, int slotNum
   }
 }
 
-void Session::containerClick(Reader &in) {
-  const int cid = in.varInt();
-  const int clientStateId = in.varInt();
-  const int slotNum = in.i16();
-  const int buttonNum = static_cast<int>(static_cast<std::int8_t>(in.u8()));
-  const int input = in.varInt();
-  const int changedCount = in.varInt();
-  if (changedCount < 0 || changedCount > 128)
-    throw ProtocolError("invalid container_click slot count");
-  std::vector<std::pair<int, HashedStack>> changedSlots;
-  changedSlots.reserve(static_cast<std::size_t>(changedCount));
-  for (int i = 0; i < changedCount; ++i) {
-    const int changedSlot = in.i16();
-    changedSlots.emplace_back(changedSlot, readHashedStack(in));
-  }
-  const HashedStack clientCarried = readHashedStack(in);
-  if (!in.empty())
-    throw ProtocolError("trailing container_click data");
-  applyClick({cid, clientStateId, slotNum, buttonNum, input,
-              std::move(changedSlots), clientCarried});
+void Session::containerClick(const InboundPacket &in) {
+  applyClick(in.get<MenuClick>());
 }
 
 void MenuController::applyClick(const MenuClick &click) {
