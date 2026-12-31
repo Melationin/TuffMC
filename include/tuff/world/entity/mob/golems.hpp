@@ -68,8 +68,7 @@ public:
 };
 
 /// 铁傀儡实体（`minecraft:iron_golem`），对应原版 26.1 `IronGolem.java`。
-// TODO: Village defense goals (DefendVillageTargetGoal, MoveBackToVillageGoal,
-// GolemRandomStrollInVillageGoal, OfferFlowerGoal) once Village/Gossip systems exist.
+// TODO: MoveBackToVillageGoal, GolemRandomStrollInVillageGoal, OfferFlowerGoal.
 class IronGolem final : public PathfinderMob {
 public:
   static constexpr std::uint8_t kDataFlagsId = 16;

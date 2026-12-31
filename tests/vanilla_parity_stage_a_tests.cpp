@@ -749,10 +749,11 @@ void testHurtHelmetDurabilityAndReduction() {
   require(anvilVictim->hurtServer(
               world, DamageSource::fromKind(DamageKind::Anvil), 12.0f),
           "anvil must hurt helmeted player");
-  // Control hit by Generic 9.0f (same armor, only hurtArmor(9.0f) = 2 durability)
+  // Mob attack goes through armor without the extra DAMAGES_HELMET step.
+  // 26.1 generic bypasses armor entirely and cannot serve as this control.
   require(controlVictim->hurtServer(
-              world, DamageSource::fromKind(DamageKind::Generic), 9.0f),
-          "generic 9.0 control damage");
+              world, DamageSource::fromKind(DamageKind::MobAttack), 9.0f),
+          "mob attack 9.0 control damage");
 
   require(std::abs(anvilVictim->health() - controlVictim->health()) < 1e-5f,
           "DAMAGES_HELMET must reduce incoming damage to 75% (12.0 -> 9.0)");
@@ -760,9 +761,18 @@ void testHurtHelmetDurabilityAndReduction() {
   const ItemStack controlHelmet =
       controlVictim->getItemBySlot(EquipmentSlot::Head);
   require(!controlHelmet.empty() && controlHelmet.damageValue() == 2,
-          "control Generic 9.0f loses 2 durability from hurtArmor");
+          "control mob attack 9.0f loses 2 durability from hurtArmor");
   require(!wornHelmet.empty() && wornHelmet.damageValue() == 5,
           "Anvil 12.0f must lose 3 (hurtHelmet) + 2 (hurtArmor) = 5 durability");
+
+  controlVictim->invulnerableTime = 0;
+  controlVictim->setHealth(20.0f);
+  require(controlVictim->hurtServer(
+              world, DamageSource::fromKind(DamageKind::Generic), 9.0f),
+          "generic 9.0 bypass damage");
+  require(controlVictim->health() == 11.0f &&
+              controlVictim->getItemBySlot(EquipmentSlot::Head).damageValue() == 2,
+          "generic must ignore armor without consuming durability");
 
   // Isolate hurtHelmet directly via bypassesArmor=true Anvil 12.0f -> exact 3 durability
   controlVictim->invulnerableTime = 0;

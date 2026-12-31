@@ -1378,7 +1378,7 @@ void testBrainTargetableRange() {
 }
 
 void testFarmerWork() {
-  for (int level : {6, 8, 0, 1, 2}) {
+  for (int level : {6, 8, 0, 1, 2, 3}) {
     World world;
     world.setSeed(355);
     world.rules.randomTickSpeed = 0;
@@ -1437,6 +1437,20 @@ void testFarmerWork() {
     }
     world.setBlock({8, 63, 10},
                    Blocks::FARMLAND.defaultState().with("moisture", "7"), 3);
+    if (level == 3) {
+      // One empty farmland candidate, no seeds. Observe the work behavior
+      // before the movement sink consumes the target on the following tick.
+      bool targeted = false;
+      for (int n = 0; n < 500 && !targeted; ++n) {
+        world.tick();
+        const auto &brain = farmer->brain();
+        targeted = brain.getMemoryAs<Pos>(MemoryModuleType::WalkTarget) == crop &&
+                   brain.getMemoryAs<Pos>(MemoryModuleType::LookTarget) == crop;
+      }
+      require(targeted && !farmer->hasFarmSeeds() && world.getBlock(crop).isAir(),
+              "seedless farmer must target empty farmland without planting");
+      continue;
+    }
     if (level == 2) {
       world.setBlock(crop, Blocks::WHEAT.defaultState(), 3);
       farmer->addToInventory(itemStack("minecraft:bone_meal", 1));

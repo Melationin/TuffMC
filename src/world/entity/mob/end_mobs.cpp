@@ -383,9 +383,7 @@ void Shulker::setRawPeekAmount(int amount) {
 
 void Shulker::setPeekAmount(World &world, int amount) {
   const int clamped = std::clamp(amount, 0, 100);
-  if (clamped == getRawPeekAmount())
-    return;
-
+  // A teleport can leave peek at zero without the covered armor modifier.
   setRawPeekAmount(clamped);
   const bool closed = clamped == 0;
   if (!isSilent()) {
@@ -462,7 +460,7 @@ void Shulker::setPos(double x, double y, double z) {
   }
   const Pos newPos = blockPosition();
   if (tickCount != 0 && newPos != oldPos) {
-    setRawPeekAmount(0);
+    entityData_.set(kDataPeekId, std::int8_t{0});
   }
   lastAttachBlockPos_ = newPos;
   hasLastAttachBlockPos_ = true;
@@ -554,15 +552,13 @@ bool Shulker::teleportSomewhere(World &world) {
             world.playSound("minecraft:entity.shulker.teleport",
                             SoundSource::Hostile, prevPos);
           }
-          Entity::setPos(static_cast<double>(target.x) + 0.5,
-                         static_cast<double>(target.y),
-                         static_cast<double>(target.z) + 0.5);
-          lastAttachBlockPos_ = blockPosition();
-          hasLastAttachBlockPos_ = true;
+          setPos(static_cast<double>(target.x) + 0.5,
+                 static_cast<double>(target.y),
+                 static_cast<double>(target.z) + 0.5);
           world.synchronizeEntityAfterMove(*this, prevPos);
           world.gameEvent(GameEventId::Teleport, current,
                           GameEventContext::of(this));
-          setRawPeekAmount(0);
+          entityData_.set(kDataPeekId, std::int8_t{0});
           setTarget(nullptr);
           return true;
         }
@@ -630,7 +626,7 @@ void Shulker::tick(World &world) {
   const Pos currentBlockPos = blockPosition();
   if (hasLastAttachBlockPos_ && tickCount != 0 &&
       currentBlockPos != lastAttachBlockPos_) {
-    setRawPeekAmount(0);
+    entityData_.set(kDataPeekId, std::int8_t{0});
   }
   lastAttachBlockPos_ = currentBlockPos;
   hasLastAttachBlockPos_ = true;

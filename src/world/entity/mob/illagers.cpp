@@ -2222,18 +2222,14 @@ void Ravager::aiStep(World &world) {
     const int maxX = static_cast<int>(std::floor(bb.maxX));
     const int maxY = static_cast<int>(std::floor(bb.maxY));
     const int maxZ = static_cast<int>(std::floor(bb.maxZ));
-    for (int x = minX; x <= maxX; ++x) {
+    // Ravager.aiStep checks LeavesBlock in BlockPos.betweenClosed order.
+    for (int z = minZ; z <= maxZ; ++z) {
       for (int y = minY; y <= maxY; ++y) {
-        for (int z = minZ; z <= maxZ; ++z) {
+        for (int x = minX; x <= maxX; ++x) {
           const Pos p{x, y, z};
           const BlockState state = world.getBlock(p);
-          if (world.hasBlockTag(state, "minecraft:leaves").value_or(false)) {
-            BlockLootOptions opts;
-            opts.breaker = this;
-            world.dropBlockLoot(p, state, opts);
-            if (world.removeBlock(p, false))
-              destroyed = true;
-          }
+          if (state.block().isLeaves() && world.destroyBlock(p, true, this))
+            destroyed = true;
         }
       }
     }

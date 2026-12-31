@@ -673,6 +673,11 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
                         entity->persistenceDescription();
         return result;
       }
+      if (hasCustomGeneralBase(*falling)) {
+        if (!encodeGeneral(*falling, "falling block"))
+          return result;
+        continue;
+      }
       entity_codec::FallingBlockEntityData record;
       record.uuid = falling->uuid;
       record.pos = {falling->position.x, falling->position.y,

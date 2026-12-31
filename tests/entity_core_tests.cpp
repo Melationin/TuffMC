@@ -53,6 +53,62 @@ public:
   void tick(World &world) override { (void)world; }
 };
 
+void testOrbFireDamageAndSpawn() {
+  World world;
+  world.loadChunk(0, 0);
+  world.setBlock({4, 64, 4}, defaultState("stone"), 0);
+  const Vec3 embedded{5.125, 64.25, 4.5};
+  const auto before = world.random.rawState();
+  ExperienceOrb orb(world, embedded, 7);
+  // The nearest free center is on the expanded face, not the search limit.
+  assert(orb.position.x == 5.25 && orb.position.y == embedded.y &&
+         orb.position.z == embedded.z && orb.xpValue == 7);
+  assert(world.noCollision(nullptr, orb.boundingBox()));
+
+  ExperienceOrb directed(world, {5.375, 64.25, 4.5}, {-1, 0, 0}, 3);
+  assert(directed.position.x == 5.25 && directed.deltaMovement.x <= 0);
+  ExperienceOrb tiny(world, {7.5, 64.25, 4.5}, {0.000005, 0, 0}, 1);
+  assert(tiny.position.x == 7.5 && tiny.deltaMovement.x >= 0);
+  ExperienceOrb trapped(world, {4.5, 64.25, 4.5}, 1);
+  assert(trapped.position.x == 4.5 && trapped.position.y == 64.25 &&
+         trapped.position.z == 4.5);
+  auto summoned = std::dynamic_pointer_cast<ExperienceOrb>(
+      createEntityById(world, "minecraft:experience_orb", embedded));
+  assert(summoned && summoned->position.x == embedded.x &&
+         summoned->xpValue == 0 && summoned->deltaMovement.lengthSqr() == 0);
+  assert(world.random.rawState() == before);
+
+  world.setBlock({8, 64, 4}, defaultState("stone_slab").with("type", "bottom"), 0);
+  ExperienceOrb slab(world, {8.5, 64.375, 4.5}, 1);
+  assert(slab.position.y == 64.5);
+  // Equal X/Z escapes. The first merged Z strip extends along X.
+  ExperienceOrb corner(world, {5.125, 64.25, 5.125}, 1);
+  assert(corner.position.x == 5.125 && corner.position.z == 5.25);
+
+  ExperienceOrb::award(world, embedded, 7);
+  const auto spawned = world.entitiesIn({4, 64, 4, 6, 65, 5});
+  assert(spawned.size() == 1);
+  auto *awarded = dynamic_cast<ExperienceOrb *>(spawned.at(0));
+  assert(awarded && awarded->position.x == 5.25 && awarded->xpValue == 7);
+
+  Entity &base = orb;
+  const bool burned = base.hurtServer(
+      world, DamageSource::fromKind(DamageKind::Lava), 4.0f);
+  assert(burned && orb.health == 1 && orb.hurtMarked && !orb.isRemoved());
+  const bool killed = base.hurt(world, DamageKind::OnFire, 1.0f);
+  assert(killed && orb.isRemoved() && orb.health == 0);
+  assert(!base.hurt(world, DamageKind::Fire, 1.0f));
+  trapped.setInvulnerable(true);
+  assert(!trapped.hurt(world, DamageKind::Fire, 1.0f));
+  assert(!trapped.hurtMarked && trapped.health == 5);
+  auto source = DamageSource::fromKind(DamageKind::Fire);
+  source.bypassesInvulnerability = true;
+  const bool bypassed = trapped.hurtServer(world, source, 0.25f);
+  assert(bypassed && trapped.health == 4 && trapped.hurtMarked);
+  const bool fire = slab.hurt(world, DamageKind::Fire, 0.5f);
+  assert(fire && slab.health == 4);
+}
+
 void testEntityTypeRegistry() {
   const auto &all = entityRegistry();
   assert(all.size() == 157);
@@ -4144,6 +4200,7 @@ void testDisplayMatrixTextAndAttackInteraction() {
 } // namespace
 
 int main() {
+  testOrbFireDamageAndSpawn();
   testEntityTypeRegistry();
   testSynchedEntityDataAndPose();
   testStepUpSupportAndEntityCollisions();

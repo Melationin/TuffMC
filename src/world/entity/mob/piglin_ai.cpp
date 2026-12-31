@@ -265,7 +265,13 @@ void holdInOffhand(World &world, Piglin &body, const ItemStack &stack) {
     drop->pickupDelay = 10;
     world.addEntity(std::move(drop));
   }
-  body.setItemSlot(EquipmentSlot::OffHand, stack);
+  // Piglin.holdInOffHand guarantees currency without making the mob persistent.
+  if (isPiglinBarterCurrency(stack)) {
+    body.setItemSlot(EquipmentSlot::OffHand, stack);
+    body.setGuaranteedDrop(EquipmentSlot::OffHand);
+  } else {
+    body.setItemSlotAndDropWhenKilled(EquipmentSlot::OffHand, stack);
+  }
 }
 
 std::shared_ptr<LivingEntity> findValidPiglinAttackTarget(World &world,

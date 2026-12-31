@@ -67,6 +67,42 @@ std::vector<std::shared_ptr<Entity>> findByType(World &world,
 // ===========================================================================
 // 1. ElderGuardian
 // ===========================================================================
+void testGuardianThorns() {
+  World world;
+  loadArea(world, -2, 2, -2, 2);
+  for (const char *type : {"minecraft:guardian", "minecraft:elder_guardian"}) {
+    for (auto kind : {DamageKind::MobAttack, DamageKind::Thorns,
+                      DamageKind::Magic, DamageKind::Explosion}) {
+      for (bool moving : {false, true}) {
+        auto guardian = std::dynamic_pointer_cast<Guardian>(createMob(world, type));
+        auto attacker = createMob(world, "minecraft:pig");
+        BW_CHECK(guardian && attacker);
+        guardian->setPos(0.5, 64.0, 0.5);
+        attacker->setPos(1.5, 64.0, 0.5);
+        world.addEntity(guardian);
+        world.addEntity(attacker);
+        guardian->setMoving(moving);
+        const float hp = attacker->health();
+        const float targetHp = guardian->health();
+        BW_CHECK(guardian->hurtServer(
+            world, DamageSource::fromKind(kind, attacker.get()), 1.0f));
+        BW_CHECK(guardian->health() < targetHp);
+        const auto *hit = attacker->getLastDamageSource(world);
+        if (!moving && kind == DamageKind::MobAttack) {
+          BW_CHECK(attacker->health() == hp - 2.0f);
+          BW_CHECK(hit && hit->kind == DamageKind::Thorns);
+          BW_CHECK(hit->directEntity == guardian.get());
+          BW_CHECK(hit->causingEntity == guardian.get());
+        } else {
+          BW_CHECK(attacker->health() == hp && !hit);
+        }
+        guardian->discard();
+        attacker->discard();
+      }
+    }
+  }
+}
+
 void testElderGuardian() {
   World world;
   world.difficulty = Difficulty::Normal;
@@ -248,9 +284,25 @@ void testWitherBossAndSkull() {
   BW_CHECK(wither->isPowered());
   BW_CHECK(wither->destroyBlocksTick() == 20);
 
+  std::vector<Pos> breaks;
+  world.observers().gameEventObserver =
+      [&](GameEventId event, Vec3 pos, const GameEventContext &ctx) {
+        if (event != GameEventId::BlockDestroy || ctx.sourceEntity != wither.get())
+          return;
+        BW_CHECK(ctx.affectedState && ctx.affectedState->is(Blocks::STONE));
+        const Pos p{static_cast<int>(std::floor(pos.x)),
+                    static_cast<int>(std::floor(pos.y)),
+                    static_cast<int>(std::floor(pos.z))};
+        BW_CHECK(world.getBlock(p).isAir());
+        breaks.push_back(p);
+      };
   for (int i = 0; i < 20; ++i)
     world.tick();
+  world.observers().gameEventObserver = {};
   BW_CHECK(wither->destroyBlocksTick() == 0);
+  BW_CHECK(breaks.size() == 9);
+  for (int i = 0; i < 9; ++i)
+    BW_CHECK((breaks[i] == Pos{i % 3 - 1, 65, i / 3 - 1}));
   const Pos breakPos = wither->blockPosition();
   BW_CHECK(world.getBlock(Pos{breakPos.x, 65, breakPos.z}).isAir());
   BW_CHECK(world.getBlock(Pos{0, 64, 1}).is(Blocks::BEDROCK));
@@ -593,7 +645,9 @@ void testShulkerPeekAndTeleportEvents() {
   shulker->setPeekAmount(world, 30);
   shulker->setPeekAmount(world, 30);
   shulker->setPeekAmount(world, 0);
+  // Shulker.setRawPeekAmount runs the open/close effects on every AI write.
   BW_CHECK((events == std::vector{GameEventId::ContainerOpen,
+                                  GameEventId::ContainerOpen,
                                   GameEventId::ContainerClose}));
 
   shulker->setPeekAmount(world, 100);
@@ -605,6 +659,11 @@ void testShulkerPeekAndTeleportEvents() {
     teleported = shulker->teleportSomewhere(world);
   BW_CHECK(teleported && shulker->isClosed());
   BW_CHECK(events == std::vector{GameEventId::Teleport});
+  BW_CHECK(shulker->attributeValue(AttributeId::Armor) == 0.0);
+  shulker->setPeekAmount(world, 0);
+  BW_CHECK(shulker->attributeValue(AttributeId::Armor) == 20.0);
+  BW_CHECK((events == std::vector{GameEventId::Teleport,
+                                  GameEventId::ContainerClose}));
   const Vec3 previousCenter{previousBlock.x + 0.5, previousBlock.y + 0.5,
                             previousBlock.z + 0.5};
   BW_CHECK(teleportEventPos &&
@@ -648,6 +707,7 @@ void testWardenBorderAndAlliedDarkness() {
 } // namespace
 
 int main() {
+  testGuardianThorns();
   testElderGuardian();
   testWitherBossAndSkull();
   testWardenAndShrieker();

@@ -1278,8 +1278,8 @@ bool Mob::doHurtTarget(World &world, Entity &target) {
   const DamageKind attackKind =
       mobWeaponDamageKind(weapon, type).value_or(
           isMaceSmash ? DamageKind::MaceSmash : DamageKind::MobAttack);
-  DamageSource damageSource = DamageSource::fromKind(attackKind, this, this);
-  damageSource.explicitType = std::move(type);
+  DamageSource damageSource = DamageSource::fromKind(
+      attackKind, this, this, std::nullopt, std::move(type));
 
   const float baseDmg =
       static_cast<float>(attributeValue(AttributeId::AttackDamage)) +
@@ -1325,6 +1325,8 @@ bool Mob::doHurtTarget(World &world, Entity &target) {
       }
     }
   }
+  if (wasHurt)
+    setLastHurtMob(target);
   postPiercingAttack(world, EquipmentSlot::MainHand);
   return wasHurt;
 }

@@ -717,58 +717,14 @@ bool OwnerHurtTargetGoal::canUse(World &world) {
   if (!owner) {
     return false;
   }
-  const double range = getFollowDistance();
-  const Aabb searchBox = owner->boundingBox().inflate(range, 8.0, range);
-  const TargetingConditions cond = TargetingConditions::forCombat()
-                                       .ignoreLineOfSight()
-                                       .ignoreInvisibilityTesting();
-
-  std::shared_ptr<LivingEntity> bestTarget;
-  int bestTimestamp = -1;
-  for (Entity *e : world.entitiesIn(searchBox)) {
-    if (!e || e == &tameAnimal_ || e == owner.get() || e->isRemoved() ||
-        !e->isLiving() || !e->isAlive()) {
-      continue;
-    }
-    auto *living = static_cast<LivingEntity *>(e);
-    const auto hurtBy = living->lastHurtByMob();
-    if (!hurtBy || hurtBy.get() != owner.get()) {
-      continue;
-    }
-    const int ts = living->lastHurtByMobTimestamp();
-    if (living->id == lastTargetId_ && ts == timestamp_) {
-      continue;
-    }
-    if (!canAttack(world, living, cond) ||
-        !tameAnimal_.wantsToAttack(*living, *owner)) {
-      continue;
-    }
-    if (!bestTarget || ts > bestTimestamp) {
-      if (auto shared = std::dynamic_pointer_cast<LivingEntity>(
-              living->weak_from_this().lock())) {
-        bestTarget = std::move(shared);
-        bestTimestamp = ts;
-      }
-    }
-  }
-
-  if (!bestTarget) {
-    if (const auto *ownerMob = dynamic_cast<const Mob *>(owner.get())) {
-      if (auto ownerTarget = ownerMob->getTarget()) {
-        if (canAttack(world, ownerTarget.get(), cond) &&
-            tameAnimal_.wantsToAttack(*ownerTarget, *owner)) {
-          bestTarget = std::move(ownerTarget);
-          bestTimestamp = owner->tickCount;
-        }
-      }
-    }
-  }
-
-  if (!bestTarget) {
+  // OwnerHurtTargetGoal follows the owner's last attack, even if the target
+  // rejected the damage. Victim-side aggression memory has different rules.
+  const auto target = owner->lastHurtMob();
+  if (owner->lastHurtMobTimestamp() == timestamp_ ||
+      !canAttack(world, target.get(), TargetingConditions::forCombat()) ||
+      !tameAnimal_.wantsToAttack(*target, *owner))
     return false;
-  }
-  ownerLastHurt_ = bestTarget;
-  pendingTimestamp_ = bestTimestamp;
+  ownerLastHurt_ = target;
   return true;
 }
 
@@ -776,8 +732,8 @@ void OwnerHurtTargetGoal::start(World &world) {
   const auto target = ownerLastHurt_.lock();
   mob_.setTarget(target);
   targetMob_ = target;
-  timestamp_ = pendingTimestamp_;
-  lastTargetId_ = target ? target->id : 0;
+  if (const auto owner = tameAnimal_.getOwner(world))
+    timestamp_ = owner->lastHurtMobTimestamp();
   TargetGoal::start(world);
 }
 

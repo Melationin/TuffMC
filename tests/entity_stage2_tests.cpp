@@ -1768,7 +1768,7 @@ nbt::Tag::makeFloat(2000000.0f));
   }
 
   // 3. B-P1-8: ExperienceOrb follow cache, half-eye aim, mod-40 pre-move merge,
-  // saved-Y bounce, and OnFire immunity.
+  // saved-Y bounce, and lethal OnFire damage.
   {
     World world;
     world.loadChunk(0, 0);
@@ -1790,7 +1790,8 @@ nbt::Tag::makeFloat(2000000.0f));
     assert(!orbNonMatch->isRemoved());
     assert(orbA->isRemoved() || orbMatch->isRemoved());
     assert((orbA->isRemoved() ? orbMatch->count : orbA->count) == 2);
-    assert(!orbNonMatch->hurt(world, DamageKind::OnFire, 5.0f));
+    assert(orbNonMatch->hurt(world, DamageKind::OnFire, 5.0f));
+    assert(orbNonMatch->isRemoved());
     orbA->discard();
     orbNonMatch->discard();
     orbMatch->discard();

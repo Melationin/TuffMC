@@ -4,6 +4,7 @@
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
+#include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/level/world.hpp"
@@ -276,6 +277,9 @@ bool Piglin::canReplaceCurrentItem(const ItemStack &newItem,
     return false;
   if (currentItem.empty())
     return true;
+  // Piglin.canReplaceCurrentItem checks PREVENT_ARMOR_CHANGE before preferences.
+  if (EnchantmentHelper::hasBindingCurse(currentItem))
+    return false;
   const bool newPreferred =
       PiglinAi::isLovedItem(newItem) ||
       itemHasTag(newItem.id(), "minecraft:piglin_preferred_weapons")
@@ -437,15 +441,6 @@ bool Piglin::hurtServer(World &world, const DamageSource &source,
     }
   }
   return wasHurt;
-}
-
-void Piglin::die(World &world, const DamageSource &source) {
-  const ItemStack offHand = getItemBySlot(EquipmentSlot::OffHand);
-  if (!offHand.empty()) {
-    dropItemWithComponents(world, position, offHand);
-    setItemSlot(EquipmentSlot::OffHand, ItemStack{});
-  }
-  AbstractPiglin::die(world, source);
 }
 
 void Piglin::dropCustomDeathLoot(World &world, const DamageSource &source,

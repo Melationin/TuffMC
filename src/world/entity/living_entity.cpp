@@ -655,8 +655,10 @@ std::string_view DamageSource::typePath() const noexcept {
 }
 
 DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
-                                    Entity *direct, std::optional<Vec3> pos) {
+                                    Entity *direct, std::optional<Vec3> pos,
+                                    std::string type) {
   DamageSource src;
+  src.explicitType = std::move(type);
   src.kind = kind;
   src.causingEntity = causing;
   src.directEntity = direct ? direct : causing;
@@ -717,7 +719,7 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
     src.bypassesArmor = true;
     break;
   case DamageKind::DryOut:
-    src.bypassesArmor = true;
+    // Drying out bypasses shields but not armor.
     src.noKnockback = true;
     src.foodExhaustion = 0.1f;
     break;
@@ -804,6 +806,12 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
     src.foodExhaustion = 0.1f;
     break;
   case DamageKind::Generic:
+    // Unmapped damage holders also use Generic. Only the vanilla holder
+    // belongs to BYPASSES_ARMOR and NO_KNOCKBACK (26.1 DamageTypeTagsProvider).
+    if (src.typePath() == "generic") {
+      src.bypassesArmor = true;
+      src.noKnockback = true;
+    }
     break;
   }
   return src;
@@ -1858,6 +1866,20 @@ void LivingEntity::tryAddFrost(World &world) {
   }
 }
 
+void LivingEntity::rideTick(World &world) {
+  Entity::rideTick(world);
+  resetFallDistance();
+}
+
+int LivingEntity::increaseAirSupply(int current) const {
+  return std::min(current + 4, maxAirSupply());
+}
+
+void LivingEntity::setLastHurtMob(Entity &target) {
+  lastHurtMob_ = std::dynamic_pointer_cast<LivingEntity>(target.weak_from_this().lock());
+  lastHurtMobTimestamp_ = tickCount;
+}
+
 void LivingEntity::baseTick(World &world) {
   lastWorld_ = &world;
   if (firstTick_) {
@@ -1922,7 +1944,7 @@ void LivingEntity::baseTick(World &world) {
                   hasEffect(MobEffectId::WaterBreathing) ||
                   hasEffect(MobEffectId::ConduitPower))) {
         // Matches LivingEntity.java:447-449 + MobEffectUtil.java:47-49.
-        setAirSupply(std::min(airSupply() + 4, maxAirSupply()));
+        setAirSupply(increaseAirSupply(airSupply()));
       }
       // Matches LivingEntity.java:451-453.
       if (isPassenger()) {
@@ -1932,7 +1954,7 @@ void LivingEntity::baseTick(World &world) {
         }
       }
     } else if (airSupply() < maxAirSupply()) {
-      setAirSupply(std::min(airSupply() + 4, maxAirSupply()));
+      setAirSupply(increaseAirSupply(airSupply()));
     }
   }
 
@@ -1949,6 +1971,8 @@ void LivingEntity::baseTick(World &world) {
     lastHurtByPlayerUuid_.reset();
     lastHurtByPlayer_.reset();
   }
+  if (auto target = lastHurtMob(); target && !target->isAlive())
+    lastHurtMob_.reset();
   if (auto hurtByMob = lastHurtByMob()) {
     const bool wrongWorld =
         (hurtByMob->lastWorldPtr() != nullptr &&
@@ -2192,14 +2216,18 @@ ItemEntity *LivingEntity::drop(World &world, const ItemStack &stack,
 }
 
 void LivingEntity::dropAllDeathLoot(World &world, const DamageSource &source) {
-  for (auto &piece : equipment_) {
-    if (EnchantmentHelper::shouldVanishOnDeath(piece))
-      piece = {};
-  }
   const bool playerKilled = lastHurtByPlayerMemoryTime_ > 0;
   if (shouldDropLoot(world)) {
     dropFromLootTable(world, source, playerKilled);
     dropCustomDeathLoot(world, source, playerKilled);
+  }
+  // Only Player.dropEquipment destroys cursed items. Mob.dropCustomDeathLoot
+  // skips their drops but leaves the items equipped through the death animation.
+  if (isPlayer() && !world.rules.keepInventory) {
+    for (auto &piece : equipment_) {
+      if (EnchantmentHelper::shouldVanishOnDeath(piece))
+        piece = {};
+    }
   }
   dropEquipment(world);
   dropExperience(world, source.causingEntity);
@@ -2988,6 +3016,8 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
   if (isSleeping())
     stopSleeping(world);
 
+  // LivingEntity.hurtServer resets this before shield and cooldown checks.
+  noActionTime = 0;
   if (damage < 0.0f)
     damage = 0.0f;
   if ((source.isFreezing || source.kind == DamageKind::Freeze) &&
@@ -3146,7 +3176,11 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
       lastHurtByPlayer_.reset();
       lastHurtByPlayerMemoryTime_ = lastHurtByPlayerUuid_ ? 100 : 0;
     }
-    if (source.causingEntity->isLiving()) {
+    // NO_ANGER and NO_ANGER_FROM_WIND_CHARGE affect retaliation only.
+    const auto type = source.typePath();
+    if (source.causingEntity->isLiving() && type != "mob_attack_no_aggro" &&
+        !(type == "wind_charge" && tagBundle().hasTag(
+            typeName(), EntityTypeTag::NoAngerFromWindCharge))) {
       if (auto attacker = std::dynamic_pointer_cast<LivingEntity>(
               source.causingEntity->weak_from_this().lock())) {
         setLastHurtByMob(attacker);
@@ -3200,7 +3234,8 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
   }
 
   if (!wasBlocked) {
-    EnchantmentHelper::doPostAttackEffects(world, *this, source);
+    if (!source.handlesPostAttackEffects)
+      EnchantmentHelper::doPostAttackEffects(world, *this, source);
     if (hasEffect(MobEffectId::Infested) && world.random.nextFloat() <= 0.1f) {
       const int spawnCount = 1 + world.random.nextInt(2);
       const double rad = kPi / 180.0;

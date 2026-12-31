@@ -1953,3 +1953,25 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 按 MinecartHopper.suckInItems、HopperBlockEntity、ComposterBlock、AbstractMinecartContainer.remove 对齐漏斗矿车上方容器实体、特殊输出、局部掉落物回退和容器矿车 /kill 货物。涉及 hopper_core.hpp、containers.cpp、vehicle/minecart.*。
 - 对照 EnderMan.dropCustomDeathLoot、WitherBoss、Mob.equipItemIfPossible、HarvestFarmland、Villager.readAdditionalSaveData、Mob.readAdditionalSaveData、Allay、Fox、Panda，修正 mob.cpp 和 mob/ 对应实现及声明。实服追加验证发现并修正默认职业 AI 在读档后未重建和缺省 CanPickUpLoot 处理。按 LivingEntity.kill/remove、ArmorStand.kill、Entity.restoreFrom、EntityType.ridingOffset 修正 living_entity.*、decoration/armor_stand.*、entity_base.cpp、level/portal.cpp 的死亡、玩家记忆和乘客挂点。
 - 13 个定向 CTest 和全套 204/204 通过（WSL2 Release，GCC 13.3，jemalloc，mods/servux，32.33 秒）。TUFF SHA256 51547e81ad4d054e04a571d11998217c6894a9d2f8f326db67a22253f0ca3b7b。26.1 原版与 TUFF 临时服对照包括矿车 20 场景第 1、2 GT 接收状态、驯狼归属跨维度 5 经验、死亡第 20 GT 渗浆与织网、农民、悦灵、狐狸及熊猫等。原版与 TUFF 织网 2/3 格，封闭 45 只幼年熊猫 1600 GT 自定义礼物表 148/144 件。未逐种验证乘客，未等待下界之星自然消失，未验证随机序列或概率一致，未测 MSPT。复核包 TUFF-P0-28ad2a8 含各项依据、场景脚本、MCA 快照与测试日志。
+
+## 2026-12-31 实体 P1（基线 bd18b17，工作树未提交）
+
+- 依据 28ad2a8 清单的 26 个 P1 与 26.1 的 Piglin、Mob、Guardian、WitherBoss、Ravager、Shulker、HarvestFarmland、DefendVillageTargetGoal、Dolphin、ExperienceOrb、FallingBlockEntity、Projectile 及派生类、LivingEntity、Player、ServerPlayer、Parrot 和对应目标类。修改 include/tuff/world/entity 与 src/world/entity 下的实体基类、生物、投射物、玩家和编解码，以及 world.hpp、level/block_updates.cpp 和 chunk/storage.cpp。补充 tests 下相关回归及新增 entity_projectile_tests.cpp。
+- WSL2 复用 GCC 13.3、O3、jemalloc、mods/servux 增量构建，14 个定向目标及全套 205/205 通过。独立 Java 26.1 和 TUFF 临时服直接或局部核对 13 项，包括交易掉落、荆棘、海豚、铁傀儡、经验球、铁砧、水瓶、投射物、骑乘和协议客户端装备、鹦鹉及滑翔。实服 TUFF SHA256 为 5bd3c510b0ee4cd7d61b83be497418aa2d87ec7b7fe1bb99614152ac3c2fbe68。
+- F:/source/TUFF-P1-bd18b17 含逐项路径、测试、实服快照和复核脚本。受伤离肩时 generic 绕甲、铁傀儡首击剩余血量、下落方块 Tags 和后续海豚轨迹等仍有差异。未验证全部随机分支及渲染客户端，未测 MSPT，未处理 P2，未推送。
+
+## 2026-12-31 实体 P1 差异复修（bd18b17 上的未提交工作树）
+
+- 对照 Java 26.1 Entity、FallingBlockEntity、Dolphin.tick、DamageTypeTagsProvider 及 DamageTypes。world_entities.cpp、entity_codec.cpp 和 storage.cpp 对带额外基础字段的下落方块保留完整 NBT，并校验精简字段。wave2_animals.* 改用完整 tick 处理陆地冲量、湿度和干燥伤害。living_entity.*、player.cpp、mob.cpp、entity_and_execute_commands.cpp 区分真实 generic 与未映射的显式伤害标识。更新 entity_codec、batch5_entities_mobs、living_entity 和 vanilla_parity_stage_a 回归。
+- WSL2 Release 增量构建，5 项定向和 205 项全量 CTest 通过。26.1 原版和 TUFF 实服交叉加载、保存重启、悬空铁砧及标签、海豚陆地前 3 GT 和干燥伤害、generic 三种装备及固定攻击铁傀儡实测通过。TUFF SHA256 eae4a750a7b99b6eb364984d332e07cf893d8770daedc518156b0f6e0c736603。F:/source/TUFF-fix-bd18b17 含复核脚本、原始快照与报告。未验证随机游泳轨迹、所有扩展字段或客户端画面。未改铁傀儡公式，未测 MSPT，未推送。
+
+## 实体 P2 · D08 区域效果云半径（基线 bd18b17，未提交）
+
+- 对照 Java 26.1 AreaEffectCloud.java:203、228，在 src/world/entity/area_effect_cloud.cpp 的每次目标判断中先以 float 计算半径平方，再与 double 距离平方比较，保留 radiusOnUse 改变后对后续目标的影响。
+- 按要求未编译、未新增测试，仅核对源码和 git diff --check。D07 仅对照 FishingHook.java、FishingRodHookedTrigger.java 与现有收竿、统计、进度路径，未修改。
+
+## 2026-12-31 实体 P2 D07 收竿（基线 bd18b17，未提交）
+
+- 对照 26.1 FishingHook.java:434–478、FishingRodHookedTrigger.java:26–75、FishingHookPredicate.matches、VanillaHusbandryAdvancements.addFish 和 ServerPlayer.awardStat。修改 projectile/projectile.cpp、player.hpp、session.cpp、session_progression.hpp/.cpp 和 advancement_system.hpp/.cpp。在拉拽目标后或取得完整战利品后触发 fishing_rod_hooked，支持钩到的物品、鱼竿、实体及开阔水域条件。内置 fishy_business 以四种鱼取或，fish_caught 和计分板则按 #minecraft:fishes 每堆加一。
+- tests/batch1_gameplay_fixes_test.cpp 增加收竿协议回归，含空竿、钩回物品、空战利品、混合堆和条件过滤。WSL2 GCC 13.3 Release、jemalloc、mods/servux 增量构建，定向 4/4 和全套 CTest 205/205 通过。
+- 26.1 与 TUFF 临时服实测，钩回 4 件鳕鱼均完成进度且不计数。自然咬钩、固定战利品为木棍 1、鲑鱼 3、鳕鱼 1 时，双方统计和计分板均为 2。用数据包将鱼类标签替换为仅含木棍后均为 1，进度仍记录鳕鱼和鲑鱼，额外推进 30 GT 后背包一致。未逐刻比对飞行和拾取时序，未覆盖全部自定义谓词、图形客户端或随机序列。复核包 F:/source/TUFF-D07-bd18b17，未推送。

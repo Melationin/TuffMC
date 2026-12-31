@@ -5,6 +5,7 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/entity/mob/piglin_bartering.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
@@ -1681,6 +1682,28 @@ void SessionProgression::onDimensionChanged(std::string_view from,
   ctx.dimension = ctx.toDimension;
   CriteriaTriggerEngine::onChangedDimension(*advancementRegistry_,
                                             advancements_, ctx, tags);
+}
+
+void SessionProgression::onFishingRodHooked(const ItemStack &rod,
+                                            const Entity &target,
+                                            std::span<const ItemStack> loot,
+                                            const WorldTagBundle *tags) {
+  if (!advancementRegistry_)
+    return;
+  TriggerContext ctx;
+  applyTrackedContext(this, ctx);
+  ctx.item = rod;
+  ctx.entityType = normalizeId(target.typeName());
+  if (const auto *living = dynamic_cast<const LivingEntity *>(&target))
+    ctx.pickupEntityBaby = living->isBaby();
+  if (const auto *hook = dynamic_cast<const FishingHook *>(&target))
+    ctx.fishingOpenWater = hook->isOpenWaterFishing();
+  if (const auto *drop = dynamic_cast<const ItemEntity *>(&target))
+    ctx.fishingItems = std::span<const ItemStack>(&drop->item, 1);
+  else
+    ctx.fishingItems = loot;
+  CriteriaTriggerEngine::dispatch(CriteriaTriggerId::FishingRodHooked,
+                                  *advancementRegistry_, advancements_, ctx, tags);
 }
 
 void SessionProgression::onThrownItemPickup(CriteriaTriggerId trigger,

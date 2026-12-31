@@ -3,7 +3,7 @@
 #include "tuff/world/entity/mob/overworld_monsters.hpp"
 #include "tuff/world/entity/mob/slime.hpp"
 #include "tuff/world/entity/mob/golems.hpp"
-#include "tuff/world/entity/mob/golems.hpp"
+#include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/core/shapes.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/block/copper_family.hpp"
@@ -34,6 +34,56 @@
 
 namespace tuff {
 namespace {
+
+class DefendVillageTargetGoal final : public TargetGoal {
+public:
+  explicit DefendVillageTargetGoal(IronGolem &golem)
+      : TargetGoal(golem, false, true), golem_(golem) {
+    setFlags(Flag::Target);
+    conditions_.setRange(64.0);
+  }
+
+  bool canUse(World &world) override {
+    const auto box = golem_.boundingBox().inflate(10.0, 8.0, 10.0);
+    std::vector<Villager *> villagers;
+    for (auto *entity : world.entitiesIn(box)) {
+      if (auto *villager = dynamic_cast<Villager *>(entity);
+          villager && conditions_.test(world, &golem_, *villager))
+        villagers.push_back(villager);
+    }
+    std::vector<ServerPlayer *> players;
+    if (!villagers.empty()) {
+      // Player order breaks ties. Avoid the unordered spatial cell walk.
+      world.playerGrid().forEachNonSpectatorPlayer([&](Entity &entity) {
+        if (!box.contains(entity.position))
+          return;
+        if (auto *player = dynamic_cast<ServerPlayer *>(&entity);
+            player && conditions_.test(world, &golem_, *player))
+          players.push_back(player);
+      });
+    }
+    // 26.1 keeps the previous candidate and overwrites it on every match.
+    for (auto *villager : villagers) {
+      for (auto *player : players) {
+        if (villager->getPlayerReputation(player->uuid) <= -100)
+          potentialTarget_ = std::static_pointer_cast<ServerPlayer>(
+              player->weak_from_this().lock());
+      }
+    }
+    const auto player = potentialTarget_.lock();
+    return player && !player->isSpectator() && !player->creative;
+  }
+
+  void start(World &world) override {
+    golem_.setTarget(potentialTarget_.lock());
+    TargetGoal::start(world);
+  }
+
+private:
+  IronGolem &golem_;
+  TargetingConditions conditions_ = TargetingConditions::forCombat();
+  std::weak_ptr<ServerPlayer> potentialTarget_;
+};
 
 bool shouldSnowGolemMelt(const World &world, Pos pos) {
   return EnvironmentAttributes::snowGolemMelts(world.dimension(),
@@ -110,6 +160,7 @@ void IronGolem::registerGoals() {
   goalSelector().addGoal(7, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
   goalSelector().addGoal(8, std::make_unique<RandomLookAroundGoal>(*this));
 
+  targetSelector().addGoal(1, std::make_unique<DefendVillageTargetGoal>(*this));
   targetSelector().addGoal(2, std::make_unique<HurtByTargetGoal>(*this));
   targetSelector().addGoal(
       3, std::make_unique<NearestAttackableTargetGoal>(

@@ -1,5 +1,7 @@
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/mob/wave2_animals.hpp"
+#include "tuff/world/level/player_data_storage.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/level/portal.hpp"
 #include "tuff/world/block/redstone.hpp"
@@ -26,6 +28,143 @@ void loadFlatArea(World &world, int minCx = -1, int maxCx = 2, int minCz = -1,
       }
     }
   }
+}
+
+void testShoulderParrots() {
+  World world;
+  loadFlatArea(world, 0, 0, 0, 0);
+  const Vec3 pos{4.5, 64.0, 4.5};
+  auto player = std::make_shared<ServerPlayer>(world, pos, "Owner");
+  player->creative = false;
+  world.addEntity(player);
+  player->onGround = true;
+  auto spawnBird = [&](int variant) {
+    auto bird = std::make_shared<Parrot>();
+    bird->setPos(pos);
+    bird->setVariantId(variant);
+    world.addEntity(bird);
+    bird->tame(*player);
+    return bird;
+  };
+
+  using Variant = std::optional<std::uint32_t>;
+  constexpr auto left = ServerPlayer::kDataShoulderParrotLeftId;
+  constexpr auto right = ServerPlayer::kDataShoulderParrotRightId;
+  auto first = spawnBird(0);
+  // Keep movement/AI out of the cooldown measurement, then run the real selector.
+  first->setNoAi(true);
+  first->setNoGravity(true);
+  for (int i = 0; i < 100; ++i)
+    first->tick(world);
+  assert(!first->canSitOnShoulder());
+  first->tick(world);
+  assert(first->canSitOnShoulder());
+  first->setNoAi(false);
+  first->setNoGravity(false);
+  first->setPos(pos);
+  first->setInSittingPose(false);
+  player->flying = true;
+  first->goalSelector().tick(world);
+  assert(!first->isRemoved());
+  player->flying = false;
+  player->onGround = false;
+  first->goalSelector().tick(world);
+  assert(!first->isRemoved());
+  player->onGround = true;
+  world.setGameTime(100);
+  first->goalSelector().tick(world);
+  assert(first->isRemoved() && !world.hasEntityUuid(first->uuid));
+  assert(player->entityData().get<Variant>(left) == 0u);
+  assert(!player->entityData().get<Variant>(right));
+
+  world.setGameTime(110);
+  auto second = spawnBird(4);
+  const bool landed = second->setEntityOnShoulder(world, *player);
+  assert(landed && second->isRemoved() && !world.hasEntityUuid(second->uuid));
+  assert(player->entityData().get<Variant>(right) == 4u);
+  auto third = spawnBird(2);
+  const bool full = third->setEntityOnShoulder(world, *player);
+  assert(!full && !third->isRemoved());
+  const auto saved = PlayerDataStorage::encodePlayer(*player);
+  assert(saved.value.contains("ShoulderEntityLeft"));
+  assert(saved.value.contains("ShoulderEntityRight"));
+
+  world.setGameTime(130);
+  const auto damage = DamageSource::fromKind(DamageKind::Generic);
+  player->hurtServer(world, damage, 1.0f);
+  assert(!world.hasEntityUuid(first->uuid) && !world.hasEntityUuid(second->uuid));
+  world.setGameTime(131);
+  player->setInvulnerable(true);
+  player->hurtServer(world, damage, 1.0f);
+  assert(!world.hasEntityUuid(first->uuid) && !world.hasEntityUuid(second->uuid));
+  player->setInvulnerable(false);
+  const auto beforeRelease = player->entityData().revision();
+  // Even if the previous hit still blocks health loss, the parrots dismount.
+  player->hurtServer(world, damage, 1.0f);
+  assert(!player->entityData().get<Variant>(left));
+  assert(!player->entityData().get<Variant>(right));
+  int clearedSlots = 0;
+  for (const auto &entry : player->entityData().dirtySince(beforeRelease)) {
+    if (entry.id == left || entry.id == right) {
+      assert(entry.serializer == EntityDataSerializer::OptionalUnsignedInt);
+      assert(!std::get<Variant>(entry.value));
+      ++clearedSlots;
+    }
+  }
+  assert(clearedSlots == 2);
+  int restored = 0;
+  for (Entity *entity : world.entitiesIn(player->boundingBox().inflate(2.0))) {
+    auto *bird = dynamic_cast<Parrot *>(entity);
+    if (!bird || bird == third.get())
+      continue;
+    assert(bird->uuid == first->uuid || bird->uuid == second->uuid);
+    assert(bird->variantId() == (bird->uuid == first->uuid ? 0 : 4));
+    assert(bird->isTame() && bird->isOwnedBy(*player));
+    assert(!bird->canSitOnShoulder());
+    assert(bird->position.y == player->position.y + 0.7f);
+    ++restored;
+  }
+  assert(restored == 2);
+  const auto cleared = PlayerDataStorage::encodePlayer(
+      *player, "minecraft:overworld", false, &saved);
+  assert(!cleared.value.contains("ShoulderEntityLeft"));
+  assert(!cleared.value.contains("ShoulderEntityRight"));
+
+  World reload;
+  loadFlatArea(reload, 0, 0, 0, 0);
+  auto owner = std::make_shared<ServerPlayer>(reload, pos, "Owner");
+  PlayerDataStorage::decodePlayer(*owner, saved);
+  reload.addEntity(owner);
+  assert(owner->entityData().get<Variant>(left) == 0u);
+  assert(owner->entityData().get<Variant>(right) == 4u);
+  // The seating timestamp is transient. Water on the first tick after login
+  // releases both birds when the world clock is already beyond tick 20.
+  reload.setGameTime(111);
+  reload.setBlock({4, 64, 4}, defaultState("water"), 2);
+  owner->tick(reload);
+  assert(owner->isInWater());
+  assert(reload.hasEntityUuid(first->uuid) && reload.hasEntityUuid(second->uuid));
+  assert(owner->getShoulderEntityLeft().asCompound().empty());
+  assert(owner->getShoulderEntityRight().asCompound().empty());
+  assert(!owner->entityData().get<Variant>(left));
+  assert(!owner->entityData().get<Variant>(right));
+
+  // Player.startAutoSpinAttack must release immediately, before the next tick.
+  auto partial = nbt::Tag::makeCompound();
+  partial.put("id", nbt::Tag::makeString("minecraft:parrot"));
+  partial.put("Variant", nbt::Tag::makeInt(7));
+  player->onGround = true;
+  const bool seated = player->setEntityOnShoulder(world, std::move(partial));
+  assert(seated && player->entityData().get<Variant>(left) == 4u);
+  world.setGameTime(152);
+  player->startAutoSpinAttack(20, 8.0f, itemStack("minecraft:trident", 1));
+  assert(player->isAutoSpinAttack());
+  assert(!player->entityData().get<Variant>(left));
+  int birds = 0;
+  for (Entity *entity : world.entitiesIn(player->boundingBox().inflate(2.0)))
+    if (dynamic_cast<Parrot *>(entity))
+      ++birds;
+  assert(birds == 4);
 }
 
 void testPressurePlatesAndRedstoneOre() {
@@ -334,6 +473,7 @@ void testFallDamageSprintAndElytra() {
 } // namespace
 
 int main() {
+  testShoulderParrots();
   testPressurePlatesAndRedstoneOre();
   testTripwireHooksActivation();
   testItemAndXpPickup();

@@ -1,4 +1,5 @@
 #include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/core/tag_registry.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/chunk/data_fixer.hpp"
 #include "tuff/world/entity/entity_base.hpp"
@@ -450,9 +451,25 @@ bool decodeTnt(const nbt::Tag &entity, std::int32_t chunkX,
   return true;
 }
 
+// Extended records retain all Entity fields, but still need the same
+// validation of the falling block's state, position, time and damage.
+bool isFallingBlockBaseField(std::string_view name, const nbt::Tag &value) {
+  if (name == "Tags" || name == "Passengers")
+    return value.isList() && (value.asList().empty() ||
+        value.listElementType() == (name == "Tags" ? 8 : 10));
+  if (name == "CustomName")
+    return value.isString() || value.isCompound() || value.isList();
+  if (name == "TicksFrozen")
+    return value.isInt();
+  if (name == "NoGravity" || name == "Silent" || name == "Invisible" ||
+      name == "Glowing" || name == "HasVisualFire" || name == "CustomNameVisible")
+    return value.isByte() && (value.asNumber() == 0 || value.asNumber() == 1);
+  return false;
+}
+
 bool decodeFallingBlock(const nbt::Tag &entity, std::int32_t chunkX,
                          std::int32_t chunkZ, FallingBlockEntityData &out,
-                         std::string &error) {
+                         std::string &error, bool extended = false) {
   if (!entity.isCompound()) {
     error = "entity entry is not a compound";
     return false;
@@ -468,8 +485,8 @@ bool decodeFallingBlock(const nbt::Tag &entity, std::int32_t chunkX,
       "Time", "DropItem", "HurtEntities", "FallHurtAmount", "FallHurtMax",
       "CancelDrop", "TileEntityData"};
   for (const auto &[name, value] : entity.asCompound()) {
-    (void)value;
-    if (!allowed.contains(name)) {
+    if (!allowed.contains(name) &&
+        !(extended && isFallingBlockBaseField(name, value))) {
       error = "unsupported falling block field: " + name;
       return false;
     }
@@ -515,8 +532,9 @@ bool decodeFallingBlock(const nbt::Tag &entity, std::int32_t chunkX,
     return false;
   }
   if ((onGround->asNumber() != 0 && onGround->asNumber() != 1) ||
-      air->asNumber() != 300 || portal->asNumber() != 0 ||
-      invulnerable->asNumber() != 0 || !std::isfinite(fall->asReal())) {
+      (!extended && (air->asNumber() != 300 || portal->asNumber() != 0)) ||
+      (invulnerable->asNumber() != 0 && (!extended || invulnerable->asNumber() != 1)) ||
+      !std::isfinite(fall->asReal())) {
     error = "unsupported nondefault falling block base state";
     return false;
   }
@@ -584,7 +602,10 @@ bool decodeFallingBlock(const nbt::Tag &entity, std::int32_t chunkX,
   };
   if (!boolField("DropItem", true, out.dropItem) ||
       !boolField("CancelDrop", false, out.cancelDrop) ||
-      !boolField("HurtEntities", false, out.hurtEntities)) {
+      !boolField("HurtEntities",
+                 vanillaTagBundle()->hasTag(findBlockByName(out.blockId)->defaultState(),
+                                             BlockTag::Anvil),
+                 out.hurtEntities)) {
     error = "falling block boolean field is invalid";
     return false;
   }
@@ -841,8 +862,9 @@ DecodedEntityChunk decodeEntityChunk(std::span<const std::uint8_t> bytes) {
     }
     if (id && id->asStringView() == "minecraft:falling_block") {
       FallingBlockEntityData entity;
+      const bool extended = hasExtendedGeneralBaseFields(entry);
       if (!decodeFallingBlock(entry, result.chunkX, result.chunkZ, entity,
-                              error)) {
+                              error, extended)) {
         result.status = DecodeStatus::Unsupported;
         result.detail = std::move(error);
         return result;
@@ -852,7 +874,15 @@ DecodedEntityChunk decodeEntityChunk(std::span<const std::uint8_t> bytes) {
         result.detail = "duplicate entity UUID";
         return result;
       }
-      result.records.emplace_back(std::move(entity));
+      if (extended) {
+        GeneralEntityData full;
+        full.uuid = entity.uuid;
+        full.pos = entity.pos;
+        full.tag = entry;
+        result.records.emplace_back(std::move(full));
+      } else {
+        result.records.emplace_back(std::move(entity));
+      }
       continue;
     }
     if (id && (isGeneralRoot(id->asStringView()) ||
@@ -1196,7 +1226,8 @@ bool patchEntitySequence(nbt::RootTag &root,
                 (!isGeneralRoot(tagId->asStringView()) &&
                  tagId->asStringView() != "minecraft:item" &&
                  tagId->asStringView() != "minecraft:minecart" &&
-                 tagId->asStringView() != "minecraft:tnt")) {
+                 tagId->asStringView() != "minecraft:tnt" &&
+                 tagId->asStringView() != "minecraft:falling_block")) {
               error = "general entity record has unsupported id";
             } else if (!tagUuid || tagUuid->asInts().size() != 4 ||
                        tagUuid->asInts()[0] != value.uuid[0] ||
@@ -1204,6 +1235,10 @@ bool patchEntitySequence(nbt::RootTag &root,
                        tagUuid->asInts()[2] != value.uuid[2] ||
                        tagUuid->asInts()[3] != value.uuid[3]) {
               error = "general entity record UUID disagrees with its tag";
+            } else if (tagId->asStringView() == "minecraft:falling_block") {
+              FallingBlockEntityData checked;
+              if (!decodeFallingBlock(tag, chunkX, chunkZ, checked, error, true))
+                tag = nbt::Tag{};
             }
             if (!error.empty())
               tag = nbt::Tag{};

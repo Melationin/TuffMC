@@ -767,6 +767,15 @@ void Session::attachPlayerEntity() {
   player->onItemCollected = [award](const ItemStack &item, int count) {
     award(StatCategory::PickedUp, item.id(), count);
   };
+  player->onFishingRodHooked =
+      [this](const ItemStack &rod, const Entity &target,
+             std::span<const ItemStack> loot) {
+        if (progression_)
+          progression_->onFishingRodHooked(rod, target, loot, &world_->tagBundle());
+      };
+  player->onFishCaught = [award] {
+    award(StatCategory::Custom, "minecraft:fish_caught", 1);
+  };
   auto pickupTrigger = [this](CriteriaTriggerId trigger) {
     return [this, trigger](const ItemStack &item, const Entity &other) {
       if (progression_ && playerEntity_)
@@ -857,6 +866,8 @@ void Session::detachPlayerEntity() {
   player->onItemPickup = {};
   player->onItemCollected = {};
   player->onHandDrop = {};
+  player->onFishingRodHooked = {};
+  player->onFishCaught = {};
   player->onThrownItemPickedUpByEntity = {};
   player->onThrownItemPickedUpByPlayer = {};
   player->onInventorySlotChanged = {};

@@ -12,6 +12,7 @@
 #include "tuff/world/entity/mob/slime.hpp"
 #include "tuff/world/entity/mob/sniffer.hpp"
 #include "tuff/world/entity/mob/tadpole_and_nautilus.hpp"
+#include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/mob/wave2_animals.hpp"
 #include "tuff/world/entity/mob_effects.hpp"
 #include "tuff/world/entity/player.hpp"
@@ -74,6 +75,146 @@ void buildFlatFloor(World &world, int y, int minX, int maxX, int minZ, int maxZ,
       world.setBlock(Pos{x, y, z}, state);
     }
   }
+}
+
+void testVillageDefense() {
+  for (bool built : {false, true}) {
+    World world;
+    world.difficulty = Difficulty::Normal;
+    buildFlatFloor(world, 63, 0, 15, 0, 15, Blocks::STONE.defaultState());
+    auto golem = std::make_shared<IronGolem>();
+    auto villager = std::make_shared<Villager>();
+    auto player = std::make_shared<ServerPlayer>(world);
+    golem->setPos({5.5, 64, 5.5});
+    golem->setPlayerCreated(built);
+    villager->setPos({5.5, 64, 8.5});
+    player->setPos({8.5, 64, 5.5});
+    player->creative = false;
+    world.addEntity(golem);
+    world.addEntity(villager);
+    world.addEntity(player);
+    golem->ensureAiInitialized();
+    villager->gossips().add(player->uuid, GossipType::MinorNegative, 99);
+    B5_CHECK(villager->getPlayerReputation(player->uuid) == -99);
+    golem->targetSelector().tick(world);
+    B5_CHECK(!golem->getTarget());
+    villager->gossips().add(player->uuid, GossipType::MinorNegative, 1);
+    B5_CHECK(villager->getPlayerReputation(player->uuid) == -100);
+    player->creative = true;
+    golem->targetSelector().tick(world);
+    B5_CHECK(!golem->getTarget());
+    player->creative = false;
+    golem->targetSelector().tick(world);
+    B5_CHECK(golem->getTarget().get() == (built ? nullptr : player.get()));
+  }
+}
+
+void testStrandedDolphin() {
+  World world;
+  buildFlatFloor(world, 63, 0, 15, 0, 15, Blocks::STONE.defaultState());
+  auto dolphin = std::make_shared<Dolphin>();
+  dolphin->setPos({5.5, 64, 5.5});
+  world.addEntity(dolphin);
+  dolphin->setMoistnessLevel(2);
+  dolphin->tick(world);
+  B5_CHECK(dolphin->moistnessLevel() == 1);
+  const auto revision = dolphin->motionRevision;
+  dolphin->tick(world);
+  B5_CHECK(dolphin->moistnessLevel() == 0);
+  const auto *source = dolphin->getLastDamageSource(world);
+  B5_CHECK(source && source->kind == DamageKind::DryOut);
+  B5_CHECK(!dolphin->onGround && !dolphin->mainSupportingBlockPos);
+  B5_CHECK(dolphin->motionRevision > revision);
+  B5_CHECK(std::abs(dolphin->deltaMovement.y - (0.5 - 0.08 * 0.98f)) < 1e-8);
+  B5_CHECK(std::abs(dolphin->deltaMovement.x) <= 0.2f &&
+           std::abs(dolphin->deltaMovement.z) <= 0.2f);
+  dolphin->tick(world);
+  B5_CHECK(std::abs(dolphin->position.y - 64.4216) < 1e-7);
+  dolphin->setNoAi(true);
+  dolphin->setMoistnessLevel(3);
+  dolphin->onGround = true;
+  dolphin->setDeltaMovement({});
+  dolphin->tick(world);
+  B5_CHECK(dolphin->moistnessLevel() == 3 && dolphin->deltaMovement.y == 0);
+}
+
+void testDolphinAirAndPlay() {
+  World world;
+  buildFlatFloor(world, 63, 0, 15, 0, 15, Blocks::STONE.defaultState());
+  auto dolphin = std::make_shared<Dolphin>();
+  dolphin->setPos({5.5, 64, 5.5});
+  world.addEntity(dolphin);
+  dolphin->ensureAiInitialized();
+  dolphin->setAirSupply(100);
+  dolphin->baseTick(world);
+  B5_CHECK(dolphin->airSupply() == 4800);
+  for (int y : {64, 65})
+    buildFlatFloor(world, y, 2, 12, 2, 12, Blocks::WATER.defaultState());
+  dolphin->setAirSupply(100);
+  dolphin->baseTick(world);
+  B5_CHECK(dolphin->isEyeInWater() && dolphin->airSupply() == 99);
+  dolphin->setNoAi(true);
+  dolphin->tick(world);
+  B5_CHECK(dolphin->airSupply() == 4800);
+  dolphin->setNoAi(false);
+
+  auto &goals = dolphin->goalSelector();
+  auto item = std::make_shared<ItemEntity>(
+      world, Vec3{9.5, 64.2, 5.5}, ItemStack(Items::STONE, 7), Vec3{});
+  world.addEntity(item);
+  int plays = 0;
+  world.observers().soundObserver = [&](const SoundBroadcast &sound) {
+    if (sound.soundId == "minecraft:entity.dolphin.play")
+      ++plays;
+  };
+  item->updateFluidInteraction(world);
+  B5_CHECK(item->isInWater());
+  item->pickupDelay = 1;
+  goals.tick(world);
+  B5_CHECK(plays == 0);
+  item->pickupDelay = 0;
+  goals.tick(world);
+  B5_CHECK(plays == 1 && goals.hasRunningGoalWithFlag(Goal::Flag::Move));
+  item->setPos(dolphin->position);
+  dolphin->aiStep(world);
+  constexpr auto hand = EquipmentSlot::MainHand;
+  B5_CHECK(item->isRemoved() && dolphin->getItemBySlot(hand).count == 7);
+  B5_CHECK(dolphin->dropChance(hand) == 2.0f);
+  dolphin->yaw = 0;
+  dolphin->pitch = 90;
+  const double y = dolphin->eyePosition().y - 0.3f;
+  goals.tick(world);
+  B5_CHECK(dolphin->getItemBySlot(hand).empty());
+  int thrown = 0;
+  for (const auto &entity : world.entities) {
+    auto *drop = dynamic_cast<ItemEntity *>(entity.get());
+    if (!drop || drop->isRemoved())
+      continue;
+    ++thrown;
+    B5_CHECK(drop->item.is(Items::STONE) && drop->item.count == 7);
+    B5_CHECK(drop->thrower == dolphin->uuid && drop->pickupDelay == 40);
+    B5_CHECK(drop->position.y == y && drop->deltaMovement.y == 0.3f * 1.5f);
+  }
+  B5_CHECK(thrown == 1);
+
+  // Stopping with a stack in hand throws it and applies a random cooldown.
+  dolphin->setItemSlot(hand, ItemStack(Items::STONE, 2));
+  dolphin->getRandom().setSeed(42);
+  Random reference(42);
+  (void)reference.nextFloat();
+  (void)reference.nextFloat();
+  const int delay = reference.nextInt(100);
+  goals.disableControlFlag(Goal::Flag::Move);
+  goals.tick(world);
+  B5_CHECK(dolphin->getItemBySlot(hand).empty());
+  goals.enableControlFlag(Goal::Flag::Move);
+  dolphin->setItemSlot(hand, ItemStack(Items::STONE, 3));
+  dolphin->tickCount += delay - 1;
+  goals.tick(world);
+  B5_CHECK(dolphin->getItemBySlot(hand).count == 3);
+  ++dolphin->tickCount;
+  goals.tick(world);
+  B5_CHECK(dolphin->getItemBySlot(hand).empty());
 }
 
 void testMissing12EntityTypes() {
@@ -660,7 +801,7 @@ void testUpgraded6MobAis() {
     B5_CHECK(sp->getItemBySlot(EquipmentSlot::MainHand).count == 1);
     dolphin->setMoistnessLevel(1);
     const float hpBefore = dolphin->health();
-    dolphin->aiStep(world);
+    dolphin->tick(world);
     B5_CHECK(dolphin->health() < hpBefore);
   }
 
@@ -1121,6 +1262,9 @@ void testGolemEventsAndSounds() {
 } // namespace
 
 int main() {
+  testVillageDefense();
+  testStrandedDolphin();
+  testDolphinAirAndPlay();
   testMissing12EntityTypes();
   testWired11Mobs();
   testUpgraded6MobAis();

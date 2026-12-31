@@ -256,7 +256,6 @@ void SmallFireball::onHitEntity(World &world, const EntityHitResult &hit) {
       }
     }
   }
-  discard();
 }
 
 void SmallFireball::onHitBlock(World &world, const BlockHitResult &hit) {
@@ -270,8 +269,9 @@ void SmallFireball::onHitBlock(World &world, const BlockHitResult &hit) {
       world.setBlock(firePos, state, 3);
     }
   }
-  discard();
 }
+
+void SmallFireball::afterHit(World &, const Impact &) { discard(); }
 
 // ===========================================================================
 // LargeFireball
@@ -304,11 +304,9 @@ void LargeFireball::onHitEntity(World &world, const EntityHitResult &hit) {
     const DamageSource src = makeFireballDamageSource(this, owner);
     hit.entity->hurtServer(world, src, 6.0f);
   }
-  explodeAndDiscard(world);
 }
 
-void LargeFireball::onHitBlock(World &world, const BlockHitResult &hit) {
-  AbstractHurtingProjectile::onHitBlock(world, hit);
+void LargeFireball::afterHit(World &world, const Impact &) {
   explodeAndDiscard(world);
 }
 
@@ -414,11 +412,9 @@ void WitherSkull::onHitEntity(World &world, const EntityHitResult &hit) {
       }
     }
   }
-  explodeAndDiscard(world);
 }
 
-void WitherSkull::onHitBlock(World &world, const BlockHitResult &hit) {
-  AbstractHurtingProjectile::onHitBlock(world, hit);
+void WitherSkull::afterHit(World &world, const Impact &) {
   explodeAndDiscard(world);
 }
 
@@ -485,19 +481,13 @@ void DragonFireball::spawnCloudAndDiscard(World &world) {
   discard();
 }
 
-void DragonFireball::onHitEntity(World &world, const EntityHitResult &hit) {
-  Projectile::onHitEntity(world, hit);
+void DragonFireball::afterHit(World &world, const Impact &hit) {
   if (hit.entity) {
     if (Entity *owner = getOwner(world);
         owner && (hit.entity == owner || hit.entity->is(*owner))) {
       return;
     }
   }
-  spawnCloudAndDiscard(world);
-}
-
-void DragonFireball::onHitBlock(World &world, const BlockHitResult &hit) {
-  AbstractHurtingProjectile::onHitBlock(world, hit);
   spawnCloudAndDiscard(world);
 }
 

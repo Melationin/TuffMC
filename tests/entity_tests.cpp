@@ -1799,6 +1799,33 @@ void fallingConcretePowderSturdyFace() {
           "concrete powder hardens when touching an open waterlogged face");
 }
 
+void experienceOrbPickupOrder() {
+  auto world = floorWorld();
+  const Vec3 pos{0.5, 64, 0.5};
+  auto player = std::make_shared<ServerPlayer>(world, pos, "Repair");
+  world.addEntity(player);
+  auto first = std::make_shared<ExperienceOrb>(world, pos, 1);
+  auto second = std::make_shared<ExperienceOrb>(world, pos, 5);
+  world.addEntity(first);
+  world.addEntity(second);
+  auto tool = withItemDamage(withItemEnchantment(
+      itemStack("minecraft:diamond_pickaxe", 1), "minecraft:mending", 1), 10);
+  auto item = std::make_shared<ItemEntity>(world, pos, tool, Vec3{});
+  item->pickupDelay = 0;
+  world.addEntity(item);
+  player->onItemPickup = [&](const ItemStack &stack) {
+    player->setItemSlot(EquipmentSlot::MainHand, stack);
+    return stack.count;
+  };
+  player->getRandom().setSeed(42); // java.util.Random.nextInt(2) == 1
+  player->touchNearbyEntities(world);
+  require(item->isRemoved() && !first->isRemoved() && second->isRemoved(),
+          "touch all items before choosing a single random experience orb");
+  require(player->totalExperience == 0 &&
+              player->getItemBySlot(EquipmentSlot::MainHand).damageValue() == 0,
+          "the newly collected pickaxe receives Mending on the same tick");
+}
+
 void experienceOrbMendingOddDurability() {
   auto world = floorWorld();
   auto player = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64.0, 0.5}, "P");
@@ -2433,7 +2460,8 @@ int main() {
     itemMergeOwnerBoundaryAndResistance();
     primedTntFluidInteractionAndOwnerRoundTrip();
     fallingConcretePowderSturdyFace();
-    experienceOrbMendingOddDurability();
+    experienceOrbPickupOrder();
+  experienceOrbMendingOddDurability();
     mobCanPickUpLootEquip();
     generalEntityCodecMotionNormalization();
     flushAgainstSlabStepUp();

@@ -69,6 +69,7 @@ public:
   SmallFireball();
 
 protected:
+  void afterHit(World &world, const Impact &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;
   void onHitBlock(World &world, const BlockHitResult &hit) override;
 };
@@ -89,8 +90,8 @@ public:
   void readAdditionalSaveData(const nbt::Tag &compound) override;
 
 protected:
+  void afterHit(World &world, const Impact &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;
-  void onHitBlock(World &world, const BlockHitResult &hit) override;
 
 private:
   void explodeAndDiscard(World &world);
@@ -122,11 +123,11 @@ public:
   void readAdditionalSaveData(const nbt::Tag &compound) override;
 
 protected:
+  void afterHit(World &world, const Impact &hit) override;
   double getInertia() const override {
     return isDangerous() ? 0.73 : AbstractHurtingProjectile::getInertia();
   }
   void onHitEntity(World &world, const EntityHitResult &hit) override;
-  void onHitBlock(World &world, const BlockHitResult &hit) override;
 
 private:
   void explodeAndDiscard(World &world);
@@ -144,8 +145,7 @@ public:
   bool shouldBurn() const override { return false; }
 
 protected:
-  void onHitEntity(World &world, const EntityHitResult &hit) override;
-  void onHitBlock(World &world, const BlockHitResult &hit) override;
+  void afterHit(World &world, const Impact &hit) override;
 
 private:
   void spawnCloudAndDiscard(World &world);

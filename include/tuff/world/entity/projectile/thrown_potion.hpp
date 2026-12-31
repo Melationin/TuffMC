@@ -44,10 +44,10 @@ public:
   void setItem(ItemStack stack);
 
 protected:
+  void afterHit(World &world, const Impact &hit) override;
   ThrownPotion(std::string_view typeId, ItemStack stack);
   double getDefaultGravity() const override { return 0.05; }
   void onHitBlock(World &world, const BlockHitResult &hit) override;
-  void onHitEntity(World &world, const EntityHitResult &hit) override;
   virtual void onHitPotion(World &world, Entity *directHit, Vec3 hitLocation);
 
   std::vector<MobEffectInstance> effects_;

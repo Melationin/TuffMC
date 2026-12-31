@@ -53,6 +53,8 @@ struct DamageSource {
   bool alwaysKillsArmorStands = false;
   bool canBreakArmorStand = false;
   bool alwaysHurtsEnderDragons = false;
+  // The attack handler invokes post-attack enchantments on successful hits.
+  bool handlesPostAttackEffects = false;
   float foodExhaustion = 0.0f;
 
   /// 对应 26.1 `DamageSource.scalesWithDifficulty()`。
@@ -69,7 +71,8 @@ struct DamageSource {
 /// 按 `DamageKind` 构造默认标志完备的 `DamageSource`，避免调用方遗漏原版穿透规则（如窒息/虚空无视护甲）。
   static DamageSource fromKind(DamageKind kind, Entity *causing = nullptr,
                                Entity *direct = nullptr,
-                               std::optional<Vec3> pos = std::nullopt);
+                               std::optional<Vec3> pos = std::nullopt,
+                               std::string type = {});
 };
 
 /// 原版战斗伤害折算规则，分别计算护甲/韧性减伤与附魔保护点减伤。
@@ -274,6 +277,8 @@ public:
 
   void tick(World &world) override;
   void baseTick(World &world);
+  void rideTick(World &world) override;
+  int noActionTime = 0;
   void onBelowWorld(World &world) override;
   virtual void aiStep(World &world);
   virtual void serverAiStep(World &world) { (void)world; }
@@ -287,9 +292,9 @@ public:
   virtual void stopFallFlying(World &world);
   void updateLocationEnchantments(World &world);
 
+  void kill(World &world) override;
   bool hurt(World &world, DamageKind kind, float amount) override;
   /// 服务端伤害入口，使用完整的 `DamageSource` 语义（与 `Entity::hurt` 区分以兼容原版 26.1）。
-  void kill(World &world) override;
   bool hurtServer(World &world, const DamageSource &source,
                   float amount) override;
   virtual void knockback(World &world, double power, double xd, double zd);
@@ -317,6 +322,11 @@ public:
   float yBodyRot = 0.0f;
   float yBodyRotO = 0.0f;
 
+  void setLastHurtMob(Entity &target);
+  std::shared_ptr<LivingEntity> lastHurtMob() const noexcept {
+    return lastHurtMob_.lock();
+  }
+  int lastHurtMobTimestamp() const noexcept { return lastHurtMobTimestamp_; }
   std::shared_ptr<LivingEntity> lastHurtByMob() const noexcept {
     auto locked = lastHurtByMob_.lock();
     if (locked && locked->isRemoved())
@@ -367,6 +377,7 @@ public:
 
 protected:
   void onSyncedDataUpdated(std::uint8_t id) override;
+  virtual int increaseAirSupply(int current) const;
   virtual void tickDeath(World &world);
   void finishDeath(World &world);
   virtual void dropAllDeathLoot(World &world, const DamageSource &source);
@@ -511,6 +522,8 @@ protected:
   // EntityReference<Player> retains the UUID even when its player is offline.
   std::optional<EntityUuid> lastHurtByPlayerUuid_;
   mutable std::weak_ptr<Entity> lastHurtByPlayer_;
+  std::weak_ptr<LivingEntity> lastHurtMob_;
+  int lastHurtMobTimestamp_ = 0;
   std::weak_ptr<LivingEntity> lastHurtByMob_;
   int lastHurtByMobTimestamp_ = 0;
   std::optional<DamageSource> lastDamageSource_;

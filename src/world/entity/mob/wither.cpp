@@ -418,21 +418,17 @@ void WitherBoss::customServerAiStep(World &world) {
           static_cast<int>(std::floor(dimensions().width / 2.0f + 1.0f));
       const int height = static_cast<int>(std::floor(dimensions().height));
       const Pos bp = blockPosition();
-      for (int bx = bp.x - width; bx <= bp.x + width; ++bx) {
+      // BlockPos.betweenClosed advances X first, then Y, then Z.
+      for (int bz = bp.z - width; bz <= bp.z + width; ++bz) {
         for (int by = bp.y; by <= bp.y + height; ++by) {
-          for (int bz = bp.z - width; bz <= bp.z + width; ++bz) {
+          for (int bx = bp.x - width; bx <= bp.x + width; ++bx) {
             const Pos blockPos{bx, by, bz};
             if (!world.isLoaded(blockPos))
               continue;
             const BlockState state = world.getBlock(blockPos);
-            if (canDestroy(world, state)) {
-              BlockLootOptions opts;
-              opts.breaker = this;
-              world.dropBlockLoot(blockPos, state, opts);
-              if (world.removeBlock(blockPos, false)) {
-                destroyed = true;
-              }
-            }
+            if (canDestroy(world, state) &&
+                world.destroyBlock(blockPos, true, this))
+              destroyed = true;
           }
         }
       }

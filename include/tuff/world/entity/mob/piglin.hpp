@@ -120,7 +120,6 @@ public:
   bool interact(World &world, ServerPlayer &player, bool offhand);
   bool hurtServer(World &world, const DamageSource &source,
                   float damage) override;
-  void die(World &world, const DamageSource &source) override;
   void performRangedAttack(World &world, LivingEntity &target,
                            float distanceFactor) override;
 

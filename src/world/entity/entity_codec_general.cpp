@@ -186,9 +186,9 @@ constexpr auto kNonMobFactories = std::to_array<EntityFactoryEntry>({
        return std::make_shared<EndCrystal>(world, pos);
      }},
     {"minecraft:experience_orb",
-     [](World &world, std::string_view, Vec3 pos,
+     [](World &, std::string_view, Vec3 pos,
         bool) -> std::shared_ptr<Entity> {
-       return std::make_shared<ExperienceOrb>(world, pos, 1);
+       return std::make_shared<ExperienceOrb>(pos);
      }},
     {"minecraft:armor_stand",
      [](World &world, std::string_view, Vec3 pos,

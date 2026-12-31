@@ -36,13 +36,15 @@ public:
   void triggerTreasureSearch(World &world);
 
   bool interact(World &world, ServerPlayer &player) override;
-  void aiStep(World &world) override;
+  void tick(World &world) override;
   std::shared_ptr<AgeableMob>
   getBreedOffspring(World &world, const AgeableMob &partner);
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
 
 protected:
+  int increaseAirSupply(int) const override { return maxAirSupply(); }
+  void pickUpItem(World &world, ItemEntity &itemEntity) override;
   void handleAirSupply(World &, int) override {}
   void registerGoals() override;
   std::unique_ptr<PathNavigation> createNavigation() override;
@@ -115,6 +117,10 @@ public:
   int variantId() const;
   void setVariantId(int variantId);
 
+  void tick(World &world) override;
+  bool canSitOnShoulder() const noexcept { return rideCooldownCounter_ > 100; }
+  bool setEntityOnShoulder(World &world, ServerPlayer &player);
+
   bool isFlying() const noexcept { return !onGround; }
   bool isBaby() const noexcept override { return false; }
   bool isFood(const ItemStack &stack) const override {
@@ -135,7 +141,11 @@ public:
 
   float flapSpeed = 0.0f;
 
+private:
+  int rideCooldownCounter_ = 0;
+
 protected:
+  bool canFlyToOwner() const override { return true; }
   void registerGoals() override;
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 };

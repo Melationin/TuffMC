@@ -146,9 +146,7 @@ public:
 private:
   TamableAnimal &tameAnimal_;
   std::weak_ptr<LivingEntity> ownerLastHurt_;
-  int timestamp_ = -1;
-  int pendingTimestamp_ = -1;
-  int lastTargetId_ = 0;
+  int timestamp_ = 0;
 };
 
 class Wolf;

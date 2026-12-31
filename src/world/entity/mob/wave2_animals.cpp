@@ -12,6 +12,7 @@
 #include "tuff/world/entity/ai/util/random_pos.hpp"
 #include "tuff/world/entity/ai/navigation/water_bound_path_navigation.hpp"
 #include "tuff/world/entity/ai/control/smooth_swimming_move_control.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/entity_event.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/mob_effects.hpp"
@@ -19,7 +20,9 @@
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/levelgen/structure.hpp"
+#include "tuff/world/levelgen/value_providers.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -153,6 +156,80 @@ private:
   }
 
   Dolphin &dolphin_;
+};
+
+class DolphinPlayWithItemsGoal final : public Goal {
+public:
+  explicit DolphinPlayWithItemsGoal(Dolphin &dolphin) : dolphin_(dolphin) {
+    setFlags(Flag::Move);
+  }
+
+  bool canUse(World &world) override {
+    return cooldown_ <= dolphin_.tickCount &&
+           (firstItem(world) ||
+            !dolphin_.getItemBySlot(EquipmentSlot::MainHand).empty());
+  }
+
+  void start(World &world) override {
+    if (auto *item = firstItem(world)) {
+      dolphin_.navigation().moveTo(world, *item, 1.2f);
+      if (!dolphin_.isSilent())
+        world.playSound("minecraft:entity.dolphin.play", SoundSource::Neutral,
+                        dolphin_.position);
+    }
+    cooldown_ = 0;
+  }
+
+  void stop(World &world) override {
+    if (dropHeldItem(world))
+      cooldown_ = dolphin_.tickCount + dolphin_.getRandom().nextInt(100);
+  }
+
+  void tick(World &world) override {
+    auto *item = firstItem(world);
+    if (!dropHeldItem(world) && item)
+      dolphin_.navigation().moveTo(world, *item, 1.2f);
+  }
+
+private:
+  ItemEntity *firstItem(World &world) const {
+    for (auto *entity :
+         world.entitiesIn(dolphin_.boundingBox().inflate(8.0, 8.0, 8.0))) {
+      if (auto *item = dynamic_cast<ItemEntity *>(entity);
+          item && item->pickupDelay <= 0 && item->isAlive() && item->isInWater())
+        return item;
+    }
+    return nullptr;
+  }
+
+  bool dropHeldItem(World &world) {
+    const auto &stack = dolphin_.getItemBySlot(EquipmentSlot::MainHand);
+    if (stack.empty())
+      return false;
+    Vec3 pos = dolphin_.position;
+    pos.y = dolphin_.eyePosition().y - 0.3f;
+    auto thrown = std::make_shared<ItemEntity>(world, pos, stack);
+    thrown->pickupDelay = 40;
+    thrown->setThrower(&dolphin_);
+    using worldgen::worldgen_math::minecraftCos;
+    using worldgen::worldgen_math::minecraftSin;
+    constexpr float radians = static_cast<float>(std::numbers::pi / 180.0);
+    const float yaw = dolphin_.yaw * radians;
+    const float pitch = dolphin_.pitch * radians;
+    auto &random = dolphin_.getRandom();
+    const float dir = random.nextFloat() * static_cast<float>(2 * std::numbers::pi);
+    const float spread = 0.02f * random.nextFloat();
+    thrown->setDeltaMovement({
+        0.3f * -minecraftSin(yaw) * minecraftCos(pitch) + minecraftCos(dir) * spread,
+        0.3f * minecraftSin(pitch) * 1.5f,
+        0.3f * minecraftCos(yaw) * minecraftCos(pitch) + minecraftSin(dir) * spread});
+    world.addEntity(std::move(thrown));
+    dolphin_.setItemSlot(EquipmentSlot::MainHand, {});
+    return true;
+  }
+
+  Dolphin &dolphin_;
+  int cooldown_ = 0;
 };
 
 class DolphinSwimWithPlayerGoal final : public Goal {
@@ -699,6 +776,7 @@ void Dolphin::registerGoals() {
   goalSelector().addGoal(2, std::make_unique<DolphinSwimWithPlayerGoal>(*this));
   goalSelector().addGoal(4, std::make_unique<RandomLookAroundGoal>(*this));
   goalSelector().addGoal(5, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
+  goalSelector().addGoal(8, std::make_unique<DolphinPlayWithItemsGoal>(*this));
 }
 
 bool Dolphin::interact(World &world, ServerPlayer &player) {
@@ -722,18 +800,42 @@ bool Dolphin::interact(World &world, ServerPlayer &player) {
   return AgeableWaterCreature::interact(world, player);
 }
 
-void Dolphin::aiStep(World &world) {
-  AgeableWaterCreature::aiStep(world);
-  if (isNoAi())
+void Dolphin::pickUpItem(World &world, ItemEntity &entity) {
+  if (!getItemBySlot(EquipmentSlot::MainHand).empty() || !canHoldItem(entity.item))
     return;
-  if (isInWater() || world.isRainingAt(blockPosition())) {
+  entity.notifyPickup(world, *this);
+  setItemSlot(EquipmentSlot::MainHand, entity.item);
+  setGuaranteedDrop(EquipmentSlot::MainHand);
+  if (world.observers().entityTakenObserver)
+    world.observers().entityTakenObserver(id, entity.id, entity.item.count);
+  entity.discard();
+}
+
+void Dolphin::tick(World &world) {
+  AgeableWaterCreature::tick(world);
+  if (isNoAi()) {
+    setAirSupply(maxAirSupply());
+    return;
+  }
+  if (isInWaterOrRain(world)) {
     setMoistnessLevel(kTotalMoistnessLevel);
-  } else {
-    const int nextMoistness = moistnessLevel() - 1;
-    setMoistnessLevel(nextMoistness);
-    if (nextMoistness <= 0) {
-      hurt(world, DamageKind::Drown, 1.0f);
-    }
+    return;
+  }
+
+  setMoistnessLevel(moistnessLevel() - 1);
+  if (moistnessLevel() <= 0)
+    hurtServer(world, DamageSource::fromKind(DamageKind::DryOut), 1.0f);
+
+  // Dolphin.tick applies the impulse after travel. The two horizontal draws
+  // are rounded as floats before being added to the current velocity.
+  if (onGround) {
+    auto &rng = getRandom();
+    const float dx = (rng.nextFloat() * 2.0f - 1.0f) * 0.2f;
+    const float dz = (rng.nextFloat() * 2.0f - 1.0f) * 0.2f;
+    addDeltaMovement(Vec3{dx, 0.5, dz});
+    yaw = rng.nextFloat() * 360.0f;
+    setOnGroundWithMovement(world, false, Vec3{});
+    ++motionRevision;
   }
 }
 
@@ -1007,6 +1109,50 @@ void Parrot::setVariantId(int variantId) {
   entityData_.set(kDataVariantId, std::clamp(variantId, 0, 4));
 }
 
+namespace {
+// LandOnOwnersShoulderGoal has no control flags: it may run alongside FollowOwner.
+class LandOnOwnersShoulderGoal final : public Goal {
+public:
+  explicit LandOnOwnersShoulderGoal(Parrot &bird) : bird_(bird) {}
+
+  bool canUse(World &world) override {
+    const auto owner = std::dynamic_pointer_cast<ServerPlayer>(bird_.getOwner(world));
+    return owner && !owner->isSpectator() && !owner->flying &&
+           !owner->isInWater() && !owner->isInPowderSnow &&
+           !bird_.isOrderedToSit() && bird_.canSitOnShoulder();
+  }
+
+  bool isInterruptable() const override { return !landed_; }
+  void start(World &) override { landed_ = false; }
+  void tick(World &world) override {
+    if (landed_ || bird_.isInSittingPose() || bird_.isLeashed())
+      return;
+    const auto owner = std::dynamic_pointer_cast<ServerPlayer>(bird_.getOwner(world));
+    if (owner && bird_.boundingBox().intersects(owner->boundingBox()))
+      landed_ = bird_.setEntityOnShoulder(world, *owner);
+  }
+
+private:
+  Parrot &bird_;
+  bool landed_ = false;
+};
+} // namespace
+
+void Parrot::tick(World &world) {
+  // ShoulderRidingEntity.tick: independent of tickCount and not serialized.
+  ++rideCooldownCounter_;
+  TamableAnimal::tick(world);
+}
+
+bool Parrot::setEntityOnShoulder(World &world, ServerPlayer &player) {
+  std::string error;
+  auto tag = entity_codec::encodeEntityNbt(*this, error);
+  if (!error.empty() || !player.setEntityOnShoulder(world, std::move(tag)))
+    return false;
+  discard();
+  return true;
+}
+
 void Parrot::aiStep(World &world) {
   TamableAnimal::aiStep(world);
   flapSpeed = std::clamp(
@@ -1023,6 +1169,7 @@ void Parrot::registerGoals() {
   goalSelector().addGoal(2, std::make_unique<SitWhenOrderedToGoal>(*this));
   goalSelector().addGoal(
       2, std::make_unique<FollowOwnerGoal>(*this, 1.0, 5.0f, 1.0f));
+  goalSelector().addGoal(3, std::make_unique<LandOnOwnersShoulderGoal>(*this));
 }
 
 bool Parrot::hurtServer(World &world, const DamageSource &source,

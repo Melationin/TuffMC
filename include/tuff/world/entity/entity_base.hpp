@@ -674,7 +674,7 @@ public:
   void spawnAtLocation(World &world, const ItemStack &stack);
 
   // 骑乘与载具树接口（对应原版 `Entity.java:2322-2472`）。
-  void rideTick(World &world);
+  virtual void rideTick(World &world);
   virtual void positionRider(Entity &passenger);
   virtual void onPassengerTurned(Entity &passenger) { (void)passenger; }
   virtual Vec3 getVehicleAttachmentPoint(const Entity &vehicle) const;

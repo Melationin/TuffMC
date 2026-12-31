@@ -207,6 +207,9 @@ public:
                           const WorldTagBundle *tags = nullptr);
   void onDimensionChanged(std::string_view from, std::string_view to,
                           const WorldTagBundle *tags = nullptr);
+  void onFishingRodHooked(const ItemStack &rod, const Entity &target,
+                          std::span<const ItemStack> loot,
+                          const WorldTagBundle *tags = nullptr);
   void onThrownItemPickup(CriteriaTriggerId trigger, const ItemStack &stack,
                           const ServerPlayer &player, const Entity &other,
                           const WorldTagBundle *tags = nullptr);

@@ -12,6 +12,7 @@
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_use.hpp"
+#include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/poi.hpp"
 #include "tuff/world/level/raid.hpp"
@@ -690,6 +691,38 @@ void testRaidBannerPickupAndUnbuffedCrossbow() {
   }));
 }
 
+void testRavagerLeafBreaks() {
+  for (bool griefing : {false, true}) {
+    World world;
+    world.loadChunk(0, 0);
+    world.rules.mobGriefing = griefing;
+    const std::vector<Pos> leaves{{8, 64, 7}, {8, 65, 7}, {8, 64, 8}};
+    for (Pos p : leaves)
+      world.setBlock(p, Blocks::OAK_LEAVES.defaultState(), 3);
+    auto ravager = std::make_shared<Ravager>();
+    ravager->setPos({6.9, 64.0, 8.0});
+    ravager->setDeltaMovement(0.4, 0, 0);
+    world.addEntity(ravager);
+    std::vector<Pos> broken;
+    world.observers().gameEventObserver =
+        [&](GameEventId event, Vec3 pos, const GameEventContext &ctx) {
+          if (event != GameEventId::BlockDestroy)
+            return;
+          IAR_CHECK(ctx.sourceEntity == ravager.get());
+          IAR_CHECK(ctx.affectedState && ctx.affectedState->is(Blocks::OAK_LEAVES));
+          Pos p{int(pos.x), int(pos.y), int(pos.z)};
+          IAR_CHECK(world.getBlock(p).isAir());
+          broken.push_back(p);
+        };
+    ravager->aiStep(world);
+    world.observers().gameEventObserver = {};
+    IAR_CHECK(ravager->horizontalCollision);
+    IAR_CHECK(griefing ? broken == leaves : broken.empty());
+    for (Pos p : leaves)
+      IAR_CHECK(world.getBlock(p).isAir() == griefing);
+  }
+}
+
 void testRavagerShieldRecoil() {
   World world;
   world.setSeed(9481);
@@ -922,6 +955,7 @@ int main() {
   testOminousBottleAndRaiderHierarchy();
   testRaidBannerPickupAndUnbuffedCrossbow();
   testRaidBannerPathAndCache();
+  testRavagerLeafBreaks();
   testRavagerShieldRecoil();
   testWololoTargetingConditions();
   testWitchHeldPotionAndHealCooldown();

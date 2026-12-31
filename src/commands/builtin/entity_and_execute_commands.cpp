@@ -481,9 +481,8 @@ int executeDamage(const Context &ctx, Source &src, const CommandContext &cc,
     }
   }
 
-  DamageSource ds = DamageSource::fromKind(kind, causing, direct, atPos);
-  if (withType)
-    ds.explicitType = cc.getString("damageType");
+  DamageSource ds = DamageSource::fromKind(
+      kind, causing, direct, atPos, withType ? cc.getString("damageType") : "");
   if (const auto *sp = dynamic_cast<const ServerPlayer *>(causing);
       sp && sp->creative) {
     ds.isCreativePlayer = true;

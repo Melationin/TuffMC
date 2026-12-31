@@ -8,18 +8,29 @@
 #include "tuff/simulation/falling_block_core.hpp"
 #include "tuff/simulation/simple_entity_kernels.hpp"
 #include "tuff/world/block/entity/block_entity.hpp"
+#include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
 
 namespace tuff {
 namespace {
+
+// Mth.floor clamps to the Java int range after rounding down.
+int javaFloorInt(double value) {
+  if (std::isnan(value))
+    return 0;
+  return static_cast<int>(std::clamp<double>(
+      std::floor(value), std::numeric_limits<int>::min(),
+      std::numeric_limits<int>::max()));
+}
 
 void restoreFallingBlockData(World &world, Pos pos, const BlockState &state,
                              const nbt::Tag &blockData) {
@@ -127,7 +138,7 @@ bool FallingBlockEntity::causeFallDamage(World &world, double fallDist,
   if (fallDistInt < 0)
     return false;
   const float damage = static_cast<float>(std::min(
-      static_cast<int>(std::floor(fallDistInt * fallDamagePerDistance)),
+      javaFloorInt(fallDistInt * fallDamagePerDistance),
       fallDamageMax));
   const DamageKind dmgKind =
       isAnvilBlock(blockState)
@@ -135,16 +146,17 @@ bool FallingBlockEntity::causeFallDamage(World &world, double fallDist,
           : (blockState.is(Blocks::POINTED_DRIPSTONE)
                  ? DamageKind::FallingStalactite
                  : DamageKind::FallingBlock);
-  if (damage > 0.0f) {
-    for (Entity *target : world.entitiesIn(boundingBox())) {
-      if (!target || target == this || target->isRemoved() ||
-          !target->isLiving())
-        continue;
-      target->hurtServer(world, DamageSource::fromKind(dmgKind, this), damage);
-    }
+  // Even zero damage is dispatched when HurtEntities is set.
+  for (Entity *target : world.entitiesIn(boundingBox())) {
+    if (!target || target == this || !target->isLiving() || !target->isAlive())
+      continue;
+    if (auto *player = dynamic_cast<ServerPlayer *>(target);
+        player && (player->isSpectator() || player->creative))
+      continue;
+    target->hurtServer(world, DamageSource::fromKind(dmgKind, this), damage);
   }
-  if (isAnvilBlock(blockState) && damage > 0.0f &&
-      world.random.nextFloat() < 0.05f + fallDistInt * 0.05f) {
+  if (world.hasTag(blockState, BlockTag::Anvil) && damage > 0.0f &&
+      getRandom().nextFloat() < 0.05f + fallDistInt * 0.05f) {
     if (auto damaged = damageAnvilState(blockState))
       blockState = *damaged;
     else
@@ -314,12 +326,21 @@ void FallingBlockEntity::readAdditionalSaveData(const nbt::Tag &compound) {
     dropItem = *d != 0;
   if (auto c = integerField(compound, "CancelDrop"))
     cancelDrop = *c != 0;
-  if (auto h = integerField(compound, "HurtEntities"))
-    hurtEntities = *h != 0;
-  if (auto fha = realField(compound, "FallHurtAmount"))
-    fallDamagePerDistance = static_cast<float>(*fha);
-  if (auto fhm = integerField(compound, "FallHurtMax"))
-    fallDamageMax = static_cast<int>(*fhm);
+  // TagValueInput.getBooleanOr uses NumericTag.byteValue(), including
+  // floor followed by narrowing for float/double tags.
+  if (auto h = integerField(compound, "HurtEntities")) {
+    hurtEntities = static_cast<std::uint8_t>(*h) != 0;
+  } else if (auto value = realField(compound, "HurtEntities")) {
+    hurtEntities = static_cast<std::uint8_t>(javaFloorInt(*value)) != 0;
+  } else {
+    hurtEntities = tagBundle().hasTag(blockState, BlockTag::Anvil);
+  }
+  fallDamagePerDistance =
+      static_cast<float>(realField(compound, "FallHurtAmount").value_or(0.0));
+  if (auto max = integerField(compound, "FallHurtMax"))
+    fallDamageMax = static_cast<int>(*max);
+  else
+    fallDamageMax = javaFloorInt(realField(compound, "FallHurtMax").value_or(40));
   if (const nbt::Tag *td = field(compound, "TileEntityData"))
     blockData = *td;
 }
@@ -328,7 +349,6 @@ bool FallingBlockEntity::readAdditionalSaveDataChecked(World &world,
                                                        const nbt::Tag &compound,
                                                        bool &unsupported,
                                                        std::string &error) {
-  (void)world;
   using namespace entity_nbt;
   if (const nbt::Tag *bs = field(compound, "BlockState")) {
     BlockState parsed;
@@ -339,6 +359,10 @@ bool FallingBlockEntity::readAdditionalSaveDataChecked(World &world,
     }
   }
   readAdditionalSaveData(compound);
+  // During decode the entity may not have been added to its world yet.
+  const auto *hurt = field(compound, "HurtEntities");
+  if (!hurt || !hurt->isNumeric())
+    hurtEntities = world.hasTag(blockState, BlockTag::Anvil);
   return true;
 }
 

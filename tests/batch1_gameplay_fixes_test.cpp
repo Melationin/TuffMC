@@ -20,6 +20,7 @@
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 
 #include <algorithm>
 #include <array>
@@ -636,6 +637,93 @@ void testPlayerDropDelay(const ProtocolData &data) {
           "ordinary world drops retain default delay");
 }
 
+void testFishingProgression(const ProtocolData &data) {
+  World world;
+  buildFloor(world, 0, 0, 0, 0, Blocks::STONE.defaultState());
+  ServerOptions opts;
+  opts.spawn = {5.5, 64.0, 2.5};
+  opts.chunks = {{0, 0}};
+  opts.spawnPlayerEntity = true;
+  auto registry = AdvancementRegistry::createBuiltinVanilla();
+  std::string error;
+  auto criterion = [&](const char *id, const char *conditions) {
+    std::string json = R"({"criteria":{"catch":{"trigger":"minecraft:fishing_rod_hooked","conditions":)";
+    json += conditions;
+    json += "}}}";
+    require(registry.loadSingleJson(id, json, &error), error);
+  };
+  criterion("test:hooked", R"({"entity":{"type":"minecraft:item"},
+      "rod":{"items":"minecraft:fishing_rod"},"item":{"items":"minecraft:cod","count":4}})");
+  criterion("test:bobber", R"({"entity":{"type":"minecraft:fishing_bobber"}})");
+  criterion("test:loot", R"({"entity":{"type_specific":{"type":"minecraft:fishing_hook","in_open_water":true}},
+      "item":{"items":"minecraft:salmon","count":3}})");
+  criterion("test:closed", R"({"entity":{"type_specific":{"type":"minecraft:fishing_hook","in_open_water":false}}})");
+  criterion("test:wrong_rod", R"({"rod":{"items":"minecraft:stick"}})");
+  SessionProgression prog(registry);
+  auto &board = world.scoreboard();
+  require(board.addObjective("fish", "minecraft.custom:minecraft.fish_caught", "fish"),
+          "register fishing objective");
+  Session session(world, data, opts);
+  session.setProgression(&prog);
+  joinPlayer(session, data, "Angler");
+  auto player = session.playerEntity();
+  require(player && player->onFishingRodHooked, "angler joined");
+  setCreativeSlot(session, data, 36, itemStack(Items::FISHING_ROD, 1));
+  session.setGameMode(0);
+  int seq = 0;
+  auto use = [&] {
+    Writer u;
+    u.varInt(0);
+    u.varInt(++seq);
+    u.f32(0.0f);
+    u.f32(0.0f);
+    session.receive(frame(data.packet("play", "serverbound", "use_item"), u.data));
+  };
+  auto cast = [&] {
+    use();
+    auto *hook = dynamic_cast<FishingHook *>(world.entities.back().get());
+    require(hook && player->fishingHookId == hook->id, "cast fishing rod");
+    return hook;
+  };
+  auto done = [&](const char *id) { return prog.advancements().isDone(id); };
+  auto fish = [&] { return prog.stats().getValue(StatCategory::Custom, "minecraft:fish_caught"); };
+  cast();
+  use();
+  require(!done("test:bobber") && !player->fishingHookId, "empty reel has no trigger");
+
+  auto drop = std::make_shared<ItemEntity>(
+      world, opts.spawn, itemStack(Items::COD, 4), Vec3{});
+  world.addEntity(drop);
+  auto *hook = cast();
+  hook->hookedInEntityId = drop->id;
+  hook->currentState = FishingHook::State::HookedInEntity;
+  use();
+  require(done("test:hooked") && done("minecraft:husbandry/fishy_business") &&
+              !done("test:bobber") && fish() == 0,
+          "hooked item matches the criterion without counting as fishing loot");
+
+  auto loot = std::make_shared<LootTableRegistry>();
+  world.setLootTables(loot);
+  cast()->nibble = 5;
+  use();
+  require(done("test:bobber") && !done("test:loot") && fish() == 0,
+          "a bite with empty loot still triggers the bobber criterion");
+  require(loot->loadSingleJson("minecraft:gameplay/fishing", R"({
+    "type":"minecraft:fishing","pools":[
+      {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stick"}]},
+      {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:salmon",
+        "functions":[{"function":"minecraft:set_count","count":3}]}]},
+      {"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:cod"}]}
+    ]})", error), error);
+  cast()->nibble = 5;
+  use();
+  auto *score = board.getPlayerScoreInfo("Angler", "fish");
+  require(done("test:loot") && !done("test:closed") && !done("test:wrong_rod"),
+          "rod, fishing hook and any rolled stack must match");
+  require(fish() == 2 && score && score->value == 2,
+          "fish_caught counts fish stacks, not units or non-fish loot");
+}
+
 void testThrownItemAdvancements(const ProtocolData &data) {
   World world;
   buildFloor(world, 0, 0, 0, 0, Blocks::STONE.defaultState());
@@ -1018,6 +1106,7 @@ int main(int argc, char **argv) {
   testRaidOmen30SecondCountdown();
   testBlockTickingVsEntityTickingBoundary();
   testPlayerDropDelay(data);
+  testFishingProgression(data);
   testThrownItemAdvancements(data);
   testMiningSpeedAndDelayedDestroy(data);
   testRespawnAnchorAndWorldSpawnFallback(data);

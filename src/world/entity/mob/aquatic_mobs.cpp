@@ -1501,15 +1501,12 @@ bool Guardian::hurtServer(World &world, const DamageSource &source,
     return true;
   }
 #endif
-  static thread_local int thornsDepth = 0;
-  if (thornsDepth == 0 && !isMoving() && source.kind != DamageKind::Magic &&
-      !source.isExplosion) {
-    if (auto *cause = dynamic_cast<LivingEntity *>(source.directEntity);
-        cause != nullptr && cause != this) {
-      ++thornsDepth;
+  // 26.1 AVOIDS_GUARDIAN_THORNS contains magic, thorns and #is_explosion.
+  if (!isMoving() && source.kind != DamageKind::Magic &&
+      source.kind != DamageKind::Thorns && !source.isExplosion) {
+    if (auto *cause = dynamic_cast<LivingEntity *>(source.directEntity)) {
       cause->hurtServer(
-          world, DamageSource::fromKind(DamageKind::Generic, this, this), 2.0f);
-      --thornsDepth;
+          world, DamageSource::fromKind(DamageKind::Thorns, this, this), 2.0f);
     }
   }
 

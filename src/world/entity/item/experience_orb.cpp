@@ -1,44 +1,163 @@
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/world/entity/decorative_entities.hpp"
+#include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
+#include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <vector>
 
 namespace tuff {
+namespace {
+
+// CollisionGetter.findFreePosition for the orb's box of allowed centers.
+// World::findFreePosition samples 27 positions, missing intermediate faces.
+std::optional<Vec3> freeOrbCenter(World &world, const ExperienceOrb &orb,
+                                  Vec3 center, double size) {
+  const double w = orb.dimensions().width;
+  const double h = orb.dimensions().height;
+  const Aabb allowed = Aabb::ofSize(center, size, size, size);
+  std::vector<ShapeBox> collisions;
+  world.collectCollisionBoxes(allowed.inflate(w, h, w), collisions, &orb);
+
+  // Subdivide only at expanded block faces. The volume left after subtraction
+  // is Shapes.join(allowed, expandedCollisions, BooleanOp.ONLY_FIRST).
+  std::vector<double> xs{allowed.minX, allowed.maxX};
+  std::vector<double> ys{allowed.minY, allowed.maxY};
+  std::vector<double> zs{allowed.minZ, allowed.maxZ};
+  std::vector<Aabb> cuts;
+  for (const auto &b : collisions) {
+    const Aabb block{b.x0, b.y0, b.z0, b.x1, b.y1, b.z1};
+    if (!world.worldBorder().isWithinBounds(block))
+      continue;
+    const Aabb cut = block.inflate(w * 0.5, h * 0.5, w * 0.5);
+    if (!cut.intersects(allowed))
+      continue;
+    // Test overlap with the same tolerance used to merge adjacent faces.
+    cuts.push_back(cut.deflate(1.0e-7));
+    xs.insert(xs.end(), {std::max(cut.minX, allowed.minX),
+                         std::min(cut.maxX, allowed.maxX)});
+    ys.insert(ys.end(), {std::max(cut.minY, allowed.minY),
+                         std::min(cut.maxY, allowed.maxY)});
+    zs.insert(zs.end(), {std::max(cut.minZ, allowed.minZ),
+                         std::min(cut.maxZ, allowed.maxZ)});
+  }
+  for (auto *axis : {&xs, &ys, &zs}) {
+    std::sort(axis->begin(), axis->end());
+    std::size_t count = 0;
+    for (double face : *axis)
+      if (!count || face - (*axis)[count - 1] > 1.0e-7)
+        (*axis)[count++] = face;
+    axis->resize(count);
+  }
+  const auto nx = xs.size() - 1, ny = ys.size() - 1, nz = zs.size() - 1;
+  std::vector<std::uint8_t> free(nx * ny * nz, 1);
+  auto cell = [&](std::size_t x, std::size_t y, std::size_t z) -> auto & {
+    return free[(y * nx + x) * nz + z];
+  };
+  for (std::size_t y = 0; y < ny; ++y)
+    for (std::size_t x = 0; x < nx; ++x)
+      for (std::size_t z = 0; z < nz; ++z) {
+        const Aabb voxel{xs[x], ys[y], zs[z], xs[x + 1], ys[y + 1], zs[z + 1]};
+        for (const auto &cut : cuts)
+          if (voxel.intersects(cut)) {
+            cell(x, y, z) = 0;
+            break;
+          }
+      }
+
+  // BitSetDiscreteVoxelShape.forAllBoxes merges Z, then X, then Y.
+  // closestPointTo keeps the first box on ties.
+  std::optional<Vec3> closest;
+  double best = std::numeric_limits<double>::infinity();
+  for (std::size_t y = 0; y < ny; ++y)
+    for (std::size_t x = 0; x < nx; ++x)
+      for (std::size_t z = 0; z < nz; ++z) {
+        if (!cell(x, y, z))
+          continue;
+        auto ez = z + 1;
+        while (ez < nz && cell(x, y, ez))
+          ++ez;
+        auto full = [&](std::size_t x0, std::size_t x1, std::size_t row) {
+          for (auto i = x0; i < x1; ++i)
+            for (auto k = z; k < ez; ++k)
+              if (!cell(i, row, k))
+                return false;
+          return true;
+        };
+        auto ex = x + 1, ey = y + 1;
+        while (ex < nx && full(ex, ex + 1, y))
+          ++ex;
+        while (ey < ny && full(x, ex, ey))
+          ++ey;
+        for (auto j = y; j < ey; ++j)
+          for (auto i = x; i < ex; ++i)
+            for (auto k = z; k < ez; ++k)
+              cell(i, j, k) = 0;
+        const Vec3 candidate{std::clamp(center.x, xs[x], xs[ex]),
+                             std::clamp(center.y, ys[y], ys[ey]),
+                             std::clamp(center.z, zs[z], zs[ez])};
+        const double distance = (candidate - center).lengthSqr();
+        if (distance < best) {
+          closest = candidate;
+          best = distance;
+        }
+      }
+  return closest;
+}
+
+} // namespace
+
+ExperienceOrb::ExperienceOrb(Vec3 pos) : Entity("minecraft:experience_orb") {
+  entityData_.define(kDataValueId, EntityDataSerializer::Int, 0);
+  setPos(pos);
+  oldPosition = position;
+}
 
 ExperienceOrb::ExperienceOrb(World &world, Vec3 pos, int xp)
     : ExperienceOrb(world, pos, Vec3{}, xp) {}
 
 ExperienceOrb::ExperienceOrb(World &world, Vec3 pos, Vec3 roughDirection,
                              int xp)
-    : Entity("minecraft:experience_orb"), xpValue(xp) {
-  entityData_.define(kDataValueId, EntityDataSerializer::Int, 0);
-  entityData_.set(kDataValueId, xpValue);
-  setPos(pos);
-  yaw = world.random.nextFloat() * 360.0f;
-  Vec3 randomMovement{(world.random.nextDouble() * 0.2 - 0.1) * 2.0,
-                      world.random.nextDouble() * 0.2 * 2.0,
-                      (world.random.nextDouble() * 0.2 - 0.1) * 2.0};
-  if (roughDirection.lengthSqr() > 1.0e-12) {
-    const double dot = roughDirection.x * randomMovement.x +
-                       roughDirection.y * randomMovement.y +
-                       roughDirection.z * randomMovement.z;
-    if (dot < 0.0)
-      randomMovement = randomMovement * -1.0;
-    const Aabb box = boundingBox();
-    const double size =
-        (box.getXsize() + box.getYsize() + box.getZsize()) / 3.0;
-    setPos(pos + roughDirection.normalize() * (size * 0.5));
+    : ExperienceOrb(pos) {
+  auto &rng = getRandom();
+  yaw = rng.nextFloat() * 360.0f;
+  Vec3 randomMovement{(rng.nextDouble() * 0.2 - 0.1) * 2.0,
+                      rng.nextDouble() * 0.2 * 2.0,
+                      (rng.nextDouble() * 0.2 - 0.1) * 2.0};
+  const double lengthSqr = roughDirection.lengthSqr();
+  const double dot = roughDirection.x * randomMovement.x +
+                     roughDirection.y * randomMovement.y +
+                     roughDirection.z * randomMovement.z;
+  if (lengthSqr > 0.0 && dot < 0.0)
+    randomMovement = randomMovement * -1.0;
+
+  const Aabb box = boundingBox();
+  const double size = (box.getXsize() + box.getYsize() + box.getZsize()) / 3.0;
+  // Vec3.normalize in 26.1 uses 1e-5F and component-wise division.
+  const double length = std::sqrt(lengthSqr);
+  if (length >= 1.0e-5f) {
+    const Vec3 unit{roughDirection.x / length, roughDirection.y / length,
+                    roughDirection.z / length};
+    setPos(pos + unit * (size * 0.5));
+  }
+  deltaMovement = randomMovement;
+  if (!world.noCollision(nullptr, boundingBox())) {
+    const Vec3 offset{0.0, dimensions().height * 0.5, 0.0};
+    if (auto free = freeOrbCenter(world, *this, position + offset, size))
+      setPos(*free - offset);
   }
   oldPosition = position;
-  deltaMovement = randomMovement;
+  xpValue = xp;
+  entityData_.set(kDataValueId, xpValue);
 }
 
 int ExperienceOrb::getExperienceValue(int maxValue) noexcept {
@@ -104,11 +223,25 @@ void ExperienceOrb::syncDataFields() {
   entityData_.set(kDataValueId, xpValue);
 }
 
-bool ExperienceOrb::hurt(World &, DamageKind kind, float amount) {
-  if (kind == DamageKind::Fire || kind == DamageKind::OnFire ||
-      kind == DamageKind::Lava)
+bool ExperienceOrb::hurt(World &world, DamageKind kind, float amount) {
+  return hurtServer(world, DamageSource::fromKind(kind), amount);
+}
+
+bool ExperienceOrb::hurtServer(World &world, const DamageSource &source,
+                               float amount) {
+  if (isRemoved() || (isInvulnerable() && !source.bypassesInvulnerability &&
+                      !source.isCreativePlayer) ||
+      (source.isFire && fireImmune()) ||
+      (source.isFall && world.hasTag(typeName(), EntityTypeTag::FallDamageImmune)))
     return false;
-  health -= static_cast<int>(amount);
+  hurtMarked = true;
+  // Java narrows the float difference, including NaN and saturation.
+  const float remaining = static_cast<float>(health) - amount;
+  health = std::isnan(remaining)
+               ? 0
+               : static_cast<int>(std::clamp<double>(
+                     remaining, std::numeric_limits<int>::min(),
+                     std::numeric_limits<int>::max()));
   if (health <= 0)
     discard();
   return true;

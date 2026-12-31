@@ -1015,16 +1015,38 @@ void testPiglinAngerAndLootRules() {
 
   world.rules.mobDrops = false;
   N1_CHECK(piglin->addToInventory(ItemStack(Items::GOLD_NUGGET, 3)).empty());
+  piglin->setItemSlot(EquipmentSlot::OffHand, ItemStack(Items::GOLD_INGOT, 1));
+  piglin->setGuaranteedDrop(EquipmentSlot::OffHand);
   piglin->die(world, DamageSource::fromKind(DamageKind::Generic));
   N1_CHECK(countItems(world, "minecraft:gold_nugget") == 0);
+  N1_CHECK(countItems(world, "minecraft:gold_ingot") == 0);
 
   auto droppingPiglin = std::make_shared<Piglin>();
   droppingPiglin->setPos({4.5, 64.0, 0.5});
   world.addEntity(droppingPiglin);
   N1_CHECK(droppingPiglin->addToInventory(ItemStack(Items::GOLD_NUGGET, 3)).empty());
   world.rules.mobDrops = true;
+  ItemComponentData curse;
+  curse.getOrEmplace<ComponentId::Enchantments>().emplace(
+      "minecraft:vanishing_curse", 1);
+  droppingPiglin->setItemSlot(
+      EquipmentSlot::OffHand,
+      withItemComponents(ItemStack(Items::GOLD_INGOT, 1), std::move(curse)));
+  droppingPiglin->setGuaranteedDrop(EquipmentSlot::OffHand);
   droppingPiglin->die(world, DamageSource::fromKind(DamageKind::Generic));
+  N1_CHECK(droppingPiglin->getItemBySlot(EquipmentSlot::OffHand).is(Items::GOLD_INGOT));
   N1_CHECK(countItems(world, "minecraft:gold_nugget") == 3);
+  N1_CHECK(countItems(world, "minecraft:gold_ingot") == 0);
+
+  auto trading = std::make_shared<Piglin>();
+  trading->setPos({5.5, 64.0, 0.5});
+  world.addEntity(trading);
+  nearest->setItemSlot(EquipmentSlot::MainHand, ItemStack(Items::GOLD_INGOT, 1));
+  N1_CHECK(trading->interact(world, *nearest));
+  N1_CHECK(trading->dropChance(EquipmentSlot::OffHand) == 2.0f);
+  N1_CHECK(!trading->persistenceRequired);
+  trading->die(world, DamageSource::fromKind(DamageKind::Generic));
+  N1_CHECK(countItems(world, "minecraft:gold_ingot") == 1);
 }
 
 void testZoglinRetainsNearbyTarget() {
@@ -1213,6 +1235,26 @@ void testEndermanCarriedBlockDeathLoot() {
 }
 
 void testPiglinEquipmentDrops() {
+  {
+    World world;
+    Piglin piglin;
+    ItemComponentData curse;
+    curse.getOrEmplace<ComponentId::Enchantments>().emplace(
+        "minecraft:binding_curse", 1);
+    const auto bound = withItemComponents(ItemStack(Items::LEATHER_HELMET, 1),
+                                          std::move(curse));
+    const ItemStack iron(Items::IRON_HELMET, 1);
+    piglin.setItemSlot(EquipmentSlot::Head, bound);
+    N1_CHECK(!piglin.canReplaceCurrentItem(iron, bound, EquipmentSlot::Head));
+    N1_CHECK(!piglin.canReplaceCurrentItem(ItemStack(Items::GOLDEN_HELMET, 1),
+                                           bound, EquipmentSlot::Head));
+    // Mob.equipItemIfPossible still tries the empty main hand.
+    N1_CHECK(piglin.equipItemIfPossible(world, iron).is(Items::IRON_HELMET));
+    N1_CHECK(piglin.getItemBySlot(EquipmentSlot::MainHand).is(Items::IRON_HELMET));
+    N1_CHECK(piglin.equipItemIfPossible(world, iron).empty());
+    N1_CHECK(piglin.getItemBySlot(EquipmentSlot::Head).isSameItemSameComponents(bound));
+  }
+
   // Empty slot, then an existing item with deterministic drop outcomes.
   for (const auto oldChance : {std::optional<float>{}, std::optional{0.0f},
                                std::optional{2.0f}}) {

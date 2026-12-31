@@ -14,6 +14,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -115,6 +116,8 @@ public:
   bool isSpectator() const override { return spectator; }
   /// 切换旁观者模式并立即同步空间桶的 `Pushable` 位平面，确保其他生物推挤遍历立即忽略旁观者。
   void setSpectator(bool value) {
+    if (value && !spectator && isRegisteredInWorld() && lastWorldPtr())
+      removeEntitiesOnShoulder(*lastWorldPtr());
     spectator = value;
     syncSectionPushable();
   }
@@ -185,6 +188,11 @@ public:
   void completeUsingItem(World &world) override;
   void stopSleeping(World &world) override;
   void stopSleeping() override;
+  bool setEntityOnShoulder(World &world, nbt::Tag tag);
+  void removeEntitiesOnShoulder(World &world);
+  void startAutoSpinAttack(int ticks, float dmg, ItemStack weapon);
+  const nbt::Tag &getShoulderEntityLeft() const { return shoulders_[0]; }
+  const nbt::Tag &getShoulderEntityRight() const { return shoulders_[1]; }
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
 
@@ -303,6 +311,11 @@ public:
   // Inventory insertion also serves non-entity sources, e.g. arrows and buckets.
   std::function<void(const ItemStack &, int)> onItemCollected;
   std::function<void(const ItemStack &)> onHandDrop;
+  // Synchronous, before the rod takes damage. The entity is the hooked target
+  // or the bobber, and the loot view is valid only during the callback.
+  std::function<void(const ItemStack &, const Entity &, std::span<const ItemStack>)>
+      onFishingRodHooked;
+  std::function<void()> onFishCaught;
   std::function<void(const ItemStack &, const Entity &)> onThrownItemPickedUpByEntity;
   std::function<void(const ItemStack &, const Entity &)> onThrownItemPickedUpByPlayer;
   /// 41 格玩家背包任意槽位被世界系统或指令修改时通知会话层同步。
@@ -329,6 +342,11 @@ protected:
 
 private:
   void applyEquipmentSlotInternal(EquipmentSlot slot, const ItemStack &stack);
+  void setShoulderEntity(int slot, nbt::Tag tag);
+  void handleShoulderEntities(World &world);
+  std::array<nbt::Tag, 2> shoulders_{nbt::Tag::makeCompound(),
+                                     nbt::Tag::makeCompound()};
+  std::int64_t timeEntitySatOnShoulder_ = 0;
   bool changingDimension_ = false;
   std::optional<Pos> raidOmenPosition_;
   Vec3 lastClientMovement_{};

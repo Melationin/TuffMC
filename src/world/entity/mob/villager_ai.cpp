@@ -1522,7 +1522,7 @@ protected:
       for (int dy = -1; dy <= 1; ++dy) {
         for (int dz = -1; dz <= 1; ++dz) {
           const Pos p{base.x + dx, base.y + dy, base.z + dz};
-          if (isValidPos(world, p, *villager)) {
+          if (isValidPos(world, p)) {
             validFarmland_.push_back(p);
           }
         }
@@ -1617,15 +1617,14 @@ protected:
   }
 
 private:
-  static bool isValidPos(World &world, Pos p, const Villager &villager) {
+  static bool isValidPos(World &world, Pos p) {
     if (!world.isLoaded(p))
       return false;
     const BlockState state = world.getBlock(p);
     if (isMatureCrop(state))
       return true;
     const BlockState below = world.getBlock(p.relative(Direction::Down));
-    return state.isAir() && below.is(Blocks::FARMLAND) &&
-           villager.hasFarmSeeds();
+    return state.isAir() && below.is(Blocks::FARMLAND);
   }
 
   std::vector<Pos> validFarmland_;

@@ -86,6 +86,13 @@ protected:
   virtual bool canHitEntity(const Entity &target) const;
   virtual void onHitBlock(World &world, const BlockHitResult &hit);
   virtual void onHitEntity(World &world, const EntityHitResult &hit);
+  // Java onHit overrides continue here after super.onHit emits PROJECTILE_LAND.
+  struct Impact {
+    Vec3 location;
+    Entity *entity;
+    const BlockHitResult *block;
+  };
+  virtual void afterHit(World &, const Impact &) {}
 
   /// 同时保存运行时 `ownerId_` 与持久化 `ownerUuid_`，使发射者查找既能在本会话 O(1) 命中，也能跨存档恢复。
   mutable std::weak_ptr<Entity> ownerCache_;
@@ -315,7 +322,7 @@ public:
   Snowball();
 
 protected:
-  void onHitBlock(World &world, const BlockHitResult &hit) override;
+  void afterHit(World &world, const Impact &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;
 };
 
@@ -325,7 +332,7 @@ public:
   ThrownEgg();
 
 protected:
-  void onHitBlock(World &world, const BlockHitResult &hit) override;
+  void afterHit(World &world, const Impact &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;
 
 private:
@@ -342,7 +349,7 @@ public:
   void onInsideBubbleColumn(World &world, bool dragDown) override;
 
 protected:
-  void onHitBlock(World &world, const BlockHitResult &hit) override;
+  void afterHit(World &world, const Impact &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;
 
 private:
@@ -360,9 +367,8 @@ public:
   ThrownExperienceBottle();
 
 protected:
+  void afterHit(World &world, const Impact &hit) override;
   double getDefaultGravity() const override { return 0.07; }
-  void onHitBlock(World &world, const BlockHitResult &hit) override;
-  void onHitEntity(World &world, const EntityHitResult &hit) override;
 
 private:
   void shatter(World &world, Vec3 hitLocation, Vec3 roughDirection);
@@ -379,6 +385,7 @@ public:
   void push(double, double, double) {}
 
 protected:
+  void afterHit(World &world, const Impact &hit) override;
   bool canHitEntity(const Entity &target) const override;
   void onHitBlock(World &world, const BlockHitResult &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;

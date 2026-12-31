@@ -206,8 +206,9 @@ void AreaEffectCloud::tick(World &world) {
       continue;
     const double xd = living->position.x - position.x;
     const double zd = living->position.z - position.z;
-    if (xd * xd + zd * zd >
-        static_cast<double>(curRadius) * static_cast<double>(curRadius)) {
+    // AreaEffectCloud.java:228 squares the current radius in float.
+    const float radiusSquared = curRadius * curRadius;
+    if (!(xd * xd + zd * zd <= radiusSquared)) {
       continue;
     }
     victims_[living->id] = tickCount + reapplicationDelay_;

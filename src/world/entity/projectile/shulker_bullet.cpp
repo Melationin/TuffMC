@@ -305,10 +305,8 @@ void ShulkerBullet::destroyBullet() { discard(); }
 
 void ShulkerBullet::onHitEntity(World &world, const EntityHitResult &hit) {
   Projectile::onHitEntity(world, hit);
-  if (!hit.entity || hit.entity->isRemoved()) {
-    destroyBullet();
+  if (!hit.entity || hit.entity->isRemoved())
     return;
-  }
   Entity *owner = getOwner(world);
   const DamageSource damageSource =
       DamageSource::fromKind(DamageKind::Projectile, owner, this);
@@ -322,13 +320,9 @@ void ShulkerBullet::onHitEntity(World &world, const EntityHitResult &hit) {
           owner != nullptr ? owner : this);
     }
   }
-  destroyBullet();
 }
 
-void ShulkerBullet::onHitBlock(World &world, const BlockHitResult &hit) {
-  Projectile::onHitBlock(world, hit);
-  destroyBullet();
-}
+void ShulkerBullet::afterHit(World &, const Impact &) { destroyBullet(); }
 
 bool ShulkerBullet::hurt(World &world, DamageKind kind, float damage) {
   (void)world;

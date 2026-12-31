@@ -254,6 +254,55 @@ void testMixedEntitySequenceOrder() {
   std::cout << "entity_codec mixed_order=1" << std::endl;
 }
 
+void testExtendedFallingBlockRoundTrip() {
+  World world;
+  world.loadChunk(0, 0);
+  auto anvil = std::make_shared<FallingBlockEntity>(
+      world, Vec3{3.5, 100, 3.5}, defaultState("anvil"));
+  anvil->uuid = {121, 122, 123, 124};
+  anvil->setSilent(true);
+  anvil->setInvulnerable(true);
+  anvil->setNoGravity(true);
+  anvil->commandTags.insert("tagged");
+  anvil->portalCooldown = 8;
+  anvil->setAirSupply(123);
+  anvil->hurtEntities = false;
+  anvil->time = 34;
+  world.addEntity(anvil);
+  auto snap = world.snapshotChunkItemEntities(0, 0);
+  require(!snap.hasUnsupported && snap.records.size() == 1, snap.detail);
+  auto root = emptyEntityRoot(0, 0);
+  std::string error;
+  require(patchEntitySequence(root, snap.records, error), error);
+  auto decoded = decodeEntityChunk(encodeEntityChunk(root));
+  require(decoded.status == DecodeStatus::Ok && decoded.records.size() == 1,
+          decoded.detail);
+  const auto *full = std::get_if<GeneralEntityData>(&decoded.records[0].payload);
+  require(full != nullptr, "custom falling block must retain base entity data");
+  World restored;
+  restored.loadChunk(0, 0);
+  auto result = decodeEntityNbt(restored, full->tag);
+  auto copy = std::dynamic_pointer_cast<FallingBlockEntity>(result.entity);
+  require(copy && copy->uuid == anvil->uuid && copy->isNoGravity() &&
+              copy->isSilent() && copy->isInvulnerable() &&
+              copy->commandTags.contains("tagged") && copy->time == 34 &&
+              copy->portalCooldown == 8 && copy->airSupply() == 123 &&
+              !copy->hurtEntities && copy->blockState == anvil->blockState,
+          "falling block lost base state or explicit anvil damage setting");
+  restored.addEntity(copy);
+  restored.tick();
+  require(copy->position.y == 100 && copy->time == 35,
+          "restored no-gravity anvil stays suspended while ticking");
+
+  for (const auto *key : {"Time", "Tags", "TileEntityData"}) {
+    auto invalid = root;
+    invalid.value.get("Entities")->asList()[0].put(key, nbt::Tag::makeInt(-1));
+    require(decodeEntityChunk(encodeEntityChunk(invalid)).status ==
+                DecodeStatus::Unsupported,
+            "extended falling block must still validate stored fields");
+  }
+}
+
 void testFallingBlockRoundTrip() {
   FallingBlockEntityData falling = fallingFixture();
   nbt::RootTag root = entity_codec::emptyEntityRoot(-1, -1);
@@ -271,6 +320,11 @@ void testFallingBlockRoundTrip() {
               value.blockId == "minecraft:sand",
           "supported falling block fields round-trip");
   const auto &saved = root.value.asCompound()["Entities"].asList()[0];
+  auto anvil = saved;
+  anvil.erase("HurtEntities");
+  anvil.asCompound()["BlockState"].put("Name", nbt::Tag::makeString("minecraft:anvil"));
+  const auto legacy = decodeFallingBlockRecord(anvil, -1, -1, error);
+  require(legacy && legacy->hurtEntities, "legacy record honors missing anvil damage flag");
   require(saved.get("BlockState")->get("Name")->asStringView() ==
                   "minecraft:sand" &&
               saved.get("BlockState")->asCompound().size() == 1 &&
@@ -935,6 +989,105 @@ void testRegistryPersistence() {
   std::cout << "entity_codec registered general roots=" << count << '\n';
 }
 
+void testFallingAnvilDamageDefaults() {
+  World world;
+  world.loadChunk(0, 0);
+  const Vec3 pos{3.5, 64.0, 3.5};
+  auto input = [&](const char *block) {
+    FallingBlockEntity original(world, pos, defaultState(block));
+    original.uuid = {131, 1, 1, 1};
+    std::string error;
+    auto tag = encodeEntityNbt(original, error);
+    require(error.empty() && tag.erase("HurtEntities") &&
+                tag.erase("FallHurtAmount") && tag.erase("FallHurtMax"),
+            "prepare falling block without damage fields");
+    return tag;
+  };
+  auto decode = [&](const nbt::Tag &tag) {
+    auto result = decodeEntityNbt(world, tag);
+    auto block = std::dynamic_pointer_cast<FallingBlockEntity>(result.entity);
+    require(result.status == DecodeStatus::Ok && block,
+            "decode falling block: " + result.detail);
+    return block;
+  };
+  for (const char *name : {"anvil", "chipped_anvil", "damaged_anvil", "sand"}) {
+    auto block = decode(input(name));
+    const bool anvil = std::string(name) != "sand";
+    require(block->hurtEntities == anvil && block->fallDamagePerDistance == 0 &&
+                block->fallDamageMax == 40,
+            std::string("missing damage fields for ") + name);
+    std::string error;
+    const auto saved = encodeEntityNbt(*block, error);
+    const auto *flag = saved.get("HurtEntities");
+    require(error.empty() && flag && flag->type() == 1 &&
+                flag->asNumber() == (anvil ? 1 : 0),
+            "save resolved HurtEntities as a byte");
+  }
+
+  struct HitProbe final : LivingEntity {
+    HitProbe() : LivingEntity("minecraft:villager") {}
+    int hits = 0;
+    float last = -1;
+    DamageKind kind = DamageKind::Generic;
+    bool hurtServer(World &, const DamageSource &source, float amount) override {
+      ++hits;
+      last = amount;
+      kind = source.kind;
+      return true;
+    }
+  };
+  auto target = std::make_shared<HitProbe>();
+  target->setPos(pos);
+  world.addEntity(target);
+  struct PlayerProbe final : ServerPlayer {
+    using ServerPlayer::ServerPlayer;
+    int hits = 0;
+    bool hurtServer(World &, const DamageSource &, float) override {
+      ++hits;
+      return true;
+    }
+  };
+  auto player = std::make_shared<PlayerProbe>(world, pos, "AnvilTarget");
+  player->creative = true;
+  world.addEntity(player);
+  auto tag = input("anvil");
+  auto block = decode(tag);
+  block->causeFallDamage(world, 4.25, 1.0f, DamageKind::Fall);
+  require(target->hits == 1 && target->last == 0 && target->kind == DamageKind::Anvil,
+          "default anvil still dispatches zero damage");
+  require(player->hits == 0, "exclude creative players");
+  player->creative = false;
+  player->setSpectator(true);
+  add(tag, "FallHurtAmount", real(5, 2.5));
+  add(tag, "FallHurtMax", number(3, 9));
+  block = decode(tag);
+  block->causeFallDamage(world, 4.25, 1.0f, DamageKind::Fall);
+  require(target->hits == 2 && target->last == 9,
+          "omitted HurtEntities enables capped anvil damage");
+  require(player->hits == 0, "exclude spectator players");
+  player->setSpectator(false);
+  target->setHealth(0);
+  block = decode(tag);
+  block->causeFallDamage(world, 4.25, 1.0f, DamageKind::Fall);
+  require(player->hits == 1 && target->hits == 2,
+          "include survival players and exclude dead mobs");
+  target->setHealth(10);
+  add(tag, "HurtEntities", number(1, 0));
+  block = decode(tag);
+  block->causeFallDamage(world, 4.25, 1.0f, DamageKind::Fall);
+  require(!block->hurtEntities && target->hits == 2 && player->hits == 1,
+          "explicit false suppresses damage");
+  add(tag, "HurtEntities", number(3, 256));
+  require(!decode(tag)->hurtEntities, "HurtEntities uses the low byte");
+  add(tag, "HurtEntities", real(6, 0.75));
+  require(!decode(tag)->hurtEntities, "fractional boolean is floored");
+  add(tag, "HurtEntities", string("false"));
+  require(decode(tag)->hurtEntities, "non-numeric flag uses the anvil tag");
+  auto sand = input("sand");
+  add(sand, "HurtEntities", number(1, 1));
+  require(decode(sand)->hurtEntities, "explicit true overrides non-anvil default");
+}
+
 void testVirtualSaveDataAndEntityFactory() {
   World world;
   world.loadChunk(0, 0);
@@ -1321,11 +1474,13 @@ int main(int argc, char **argv) {
       testTntRoundTrip();
       testMixedEntitySequenceOrder();
       testFallingBlockRoundTrip();
+      testExtendedFallingBlockRoundTrip();
       testMixedEntitySequenceWithFalling();
       testMinecartRoundTrip();
       testMinecartSequenceOrder();
       testGeneralStageE6Codec();
       testRegistryPersistence();
+      testFallingAnvilDamageDefaults();
       testVirtualSaveDataAndEntityFactory();
     }
     testRejections();

@@ -319,6 +319,8 @@ public:
   // 对应 `Level.removeBlock`：写回该位置当前所属的流体遗留方块而非强制写空气，
   // 从而使含水宿主方块被破坏后能保留水体（`Level.java:276-280`）。`movedByPiston` 与原版一样设置标志位 64。
   bool removeBlock(Pos pos, bool movedByPiston = false);
+  bool destroyBlock(Pos pos, bool dropResources, Entity *breaker = nullptr,
+                    int updateLimit = 512);
   void rawSetBlock(Pos pos, BlockState state);
   // 将解码后的单个 16x16x16 区段直接批量导入已加载区块，避免逐格走 `setBlock` 开销。
   void importSectionBlocks(int cx, int cz, int sectionY,

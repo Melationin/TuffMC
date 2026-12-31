@@ -14,6 +14,7 @@
 #include "tuff/world/block/copper_family.hpp"
 #include "tuff/world/block/redstone.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
+#include "tuff/world/levelgen/value_providers.hpp"
 #include "tuff/world/loot/loot_table.hpp"
 #include "tuff/world/loot/loot_table_registry.hpp"
 #include "tuff/core/shapes.hpp"
@@ -334,23 +335,9 @@ void Projectile::tick(World &world) {
 void Projectile::onHitBlock(World &world, const BlockHitResult &hit) {
   const BlockState state = world.getBlock(hit.pos);
   state.block().onProjectileHit(world, state, hit, *this);
-  world.gameEvent(GameEventId::ProjectileLand, hit.pos,
-                  GameEventContext::of(this, state));
 }
 
-void Projectile::onHitEntity(World &world, const EntityHitResult &hit) {
-  if (hit.entity &&
-      world.hasTag(hit.entity->typeName(),
-                   EntityTypeTag::RedirectableProjectile)) {
-    if (auto *proj = dynamic_cast<Projectile *>(hit.entity)) {
-      Entity *myOwner = getOwner(world);
-      proj->deflect(world, ProjectileDeflection::AimDeflect, myOwner, myOwner,
-                    true);
-    }
-  }
-  world.gameEvent(GameEventId::ProjectileLand, hit.location,
-                  GameEventContext::of(this));
-}
+void Projectile::onHitEntity(World &, const EntityHitResult &) {}
 
 bool Projectile::deflect(World &world, ProjectileDeflection deflection,
                          const Entity *deflectingEntity, const Entity *newOwner,
@@ -433,7 +420,17 @@ Projectile::hitTargetOrDeflectSelf(World &world, const EntityHitResult &hit) {
       return defl;
     }
   }
+  if (hit.entity &&
+      world.hasTag(hit.entity->typeName(), EntityTypeTag::RedirectableProjectile)) {
+    if (auto *proj = dynamic_cast<Projectile *>(hit.entity)) {
+      Entity *owner = getOwner(world);
+      proj->deflect(world, ProjectileDeflection::AimDeflect, owner, owner, true);
+    }
+  }
   onHitEntity(world, hit);
+  world.gameEvent(GameEventId::ProjectileLand, hit.location,
+                  GameEventContext::of(this));
+  afterHit(world, {hit.location, hit.entity, nullptr});
   return ProjectileDeflection::None;
 }
 
@@ -449,6 +446,9 @@ Projectile::hitTargetOrDeflectSelf(World &world, const BlockHitResult &hit,
     }
   }
   onHitBlock(world, hit);
+  world.gameEvent(GameEventId::ProjectileLand, hit.pos,
+                  GameEventContext::of(this, world.getBlock(hit.pos)));
+  afterHit(world, {hit.location, nullptr, &hit});
   return ProjectileDeflection::None;
 }
 
@@ -661,6 +661,8 @@ void AbstractArrow::onHitEntity(World &world, const EntityHitResult &hit) {
     dmg = std::min<std::int64_t>(dmg + bonus,
                                  std::numeric_limits<std::int32_t>::max());
   }
+  if (auto *livingOwner = dynamic_cast<LivingEntity *>(owner))
+    livingOwner->setLastHurtMob(*hit.entity);
   const bool isEnderman = hit.entity->typeName() == "minecraft:enderman";
   const int prevFireTicks = hit.entity->remainingFireTicks;
   if (isOnFire() && !isEnderman)
@@ -1069,32 +1071,21 @@ bool ThrownTrident::tryPickup(ServerPlayer &player) {
                  : defaultPickupItem());
   pickupItem.count = 1;
 
-  if (pickup == Pickup::Allowed) {
-    if (player.onItemPickup)
-      return player.onItemPickup(pickupItem) > 0;
+  const auto addToInventory = [&] {
+    return !player.onItemPickup || player.onItemPickup(pickupItem) > 0;
+  };
+  if (pickup == Pickup::Allowed && addToInventory())
     return true;
-  }
-  if (pickup == Pickup::CreativeOnly) {
-    return player.creative;
-  }
-  if (noPhysics && owned) {
-    if (player.creative)
-      return true;
-    if (player.onItemPickup)
-      return player.onItemPickup(pickupItem) > 0;
+  if (pickup == Pickup::CreativeOnly && player.creative)
     return true;
-  }
-  return false;
+  return noPhysics && owned && addToInventory();
 }
 
 void ThrownTrident::playerTouch(World &world, ServerPlayer &player) {
   const bool owned =
-      (ownerUuid_ != std::array<std::int32_t, 4>{} && player.uuid == ownerUuid_);
-  const bool noOwner =
-      ownerId_ == 0 && ownerUuid_ == std::array<std::int32_t, 4>{};
-  if (owned || noOwner) {
+      ownerUuid_ != std::array<std::int32_t, 4>{} && player.uuid == ownerUuid_;
+  if (owned || !getOwner(world))
     AbstractArrow::playerTouch(world, player);
-  }
 }
 
 void ThrownTrident::tick(World &world) {
@@ -1104,7 +1095,8 @@ void ThrownTrident::tick(World &world) {
   Entity *currentOwner = getOwner(world);
   if (loyalty > 0 && (dealtDamage_ || noPhysics) && currentOwner != nullptr) {
     const bool acceptableOwner =
-        currentOwner->isAlive() && !currentOwner->isSpectator();
+        currentOwner->isAlive() &&
+        (!dynamic_cast<ServerPlayer *>(currentOwner) || !currentOwner->isSpectator());
     if (!acceptableOwner) {
       if (pickup == Pickup::Allowed) {
         ItemStack dropItem =
@@ -1114,9 +1106,10 @@ void ThrownTrident::tick(World &world) {
                        ? *firedFromWeapon()
                        : defaultPickupItem());
         dropItem.count = 1;
-        spawnAtLocation(world, dropItem);
+        world.spawnItemAt(position + Vec3{0, 0.1f, 0}, dropItem);
       }
       discard();
+      AbstractArrow::tick(world);
       return;
     }
 
@@ -1129,15 +1122,16 @@ void ThrownTrident::tick(World &world) {
       }
     }
 
-    setInGround(false);
+    // ThrownTrident.tick disables physics without clearing IN_GROUND.
     setNoPhysics(true);
     const Vec3 toOwner = currentOwner->eyePosition() - position;
     setPos(position.x,
            position.y + toOwner.y * 0.015 * static_cast<double>(loyalty),
            position.z);
     const double len = std::sqrt(toOwner.lengthSqr());
-    const Vec3 dir =
-        len > 1.0e-7 ? toOwner * (1.0 / len) : Vec3{0.0, 1.0, 0.0};
+    const Vec3 dir = len < 1.0e-5f
+                         ? Vec3{}
+                         : Vec3{toOwner.x / len, toOwner.y / len, toOwner.z / len};
     const double accel = 0.05 * static_cast<double>(loyalty);
     setDeltaMovement(deltaMovement * 0.95 + dir * accel);
     if (clientSideReturnTridentTickCount == 0) {
@@ -1148,17 +1142,6 @@ void ThrownTrident::tick(World &world) {
   }
 
   AbstractArrow::tick(world);
-
-  if (!isRemoved() && loyalty > 0 && noPhysics && currentOwner &&
-      currentOwner->isPlayer()) {
-    auto *sp = static_cast<ServerPlayer *>(currentOwner);
-    if (distanceToSqr(sp->eyePosition()) < 1.5 * 1.5 ||
-        distanceToSqr(sp->position) < 1.5 * 1.5 ||
-        boundingBox().intersects(sp->boundingBox())) {
-      shakeTime = 0;
-      playerTouch(world, *sp);
-    }
-  }
 }
 
 void ThrownTrident::tryTriggerChanneling(World &world, Pos targetPos,
@@ -1331,8 +1314,7 @@ Snowball::Snowball()
     : ThrowableItemProjectile("minecraft:snowball",
                               itemStack("minecraft:snowball", 1)) {}
 
-void Snowball::onHitBlock(World &world, const BlockHitResult &hit) {
-  Projectile::onHitBlock(world, hit);
+void Snowball::afterHit(World &world, const Impact &) {
   world.broadcastEntityEvent(*this, EntityEvent::Death);
   discard();
 }
@@ -1345,8 +1327,6 @@ void Snowball::onHitEntity(World &world, const EntityHitResult &hit) {
         DamageSource::fromKind(DamageKind::Projectile, getOwner(world), this);
     hit.entity->hurtServer(world, src, dmg);
   }
-  world.broadcastEntityEvent(*this, EntityEvent::Death);
-  discard();
 }
 
 ThrownEgg::ThrownEgg()
@@ -1391,8 +1371,7 @@ void ThrownEgg::hatchAndDiscard(World &world, Vec3 hitPos) {
   discard();
 }
 
-void ThrownEgg::onHitBlock(World &world, const BlockHitResult &hit) {
-  Projectile::onHitBlock(world, hit);
+void ThrownEgg::afterHit(World &world, const Impact &hit) {
   hatchAndDiscard(world, hit.location);
 }
 
@@ -1403,7 +1382,6 @@ void ThrownEgg::onHitEntity(World &world, const EntityHitResult &hit) {
         DamageSource::fromKind(DamageKind::Projectile, getOwner(world), this);
     hit.entity->hurtServer(world, src, 0.0f);
   }
-  hatchAndDiscard(world, hit.location);
 }
 
 ThrownEnderpearl::ThrownEnderpearl()
@@ -1496,8 +1474,7 @@ void ThrownEnderpearl::teleportOwnerOnHit(World &world) {
   discard();
 }
 
-void ThrownEnderpearl::onHitBlock(World &world, const BlockHitResult &hit) {
-  ThrowableItemProjectile::onHitBlock(world, hit);
+void ThrownEnderpearl::afterHit(World &world, const Impact &) {
   teleportOwnerOnHit(world);
 }
 
@@ -1508,7 +1485,6 @@ void ThrownEnderpearl::onHitEntity(World &world, const EntityHitResult &hit) {
         DamageSource::fromKind(DamageKind::Projectile, getOwner(world), this);
     hit.entity->hurtServer(world, src, 0.0f);
   }
-  teleportOwnerOnHit(world);
 }
 
 void ThrownEnderpearl::tick(World &world) {
@@ -1576,11 +1552,13 @@ void ThrownExperienceBottle::shatter(World &world, Vec3 hitLocation,
   discard();
 }
 
-void ThrownExperienceBottle::onHitBlock(World &world,
-                                        const BlockHitResult &hit) {
-  ThrowableItemProjectile::onHitBlock(world, hit);
+void ThrownExperienceBottle::afterHit(World &world, const Impact &hit) {
+  if (!hit.block) {
+    shatter(world, hit.location, deltaMovement * -1.0);
+    return;
+  }
   Vec3 normal{0.0, 0.0, 0.0};
-  switch (hit.direction) {
+  switch (hit.block->direction) {
   case Direction::Down:
     normal = {0.0, -1.0, 0.0};
     break;
@@ -1601,12 +1579,6 @@ void ThrownExperienceBottle::onHitBlock(World &world,
     break;
   }
   shatter(world, hit.location, normal);
-}
-
-void ThrownExperienceBottle::onHitEntity(World &world,
-                                         const EntityHitResult &hit) {
-  Projectile::onHitEntity(world, hit);
-  shatter(world, hit.location, deltaMovement * -1.0);
 }
 
 AbstractWindCharge::AbstractWindCharge(std::string typeName)
@@ -1651,8 +1623,11 @@ void AbstractWindCharge::onHitEntity(World &world, const EntityHitResult &hit) {
   Projectile::onHitEntity(world, hit);
   if (hit.entity) {
     auto *owner = dynamic_cast<LivingEntity *>(getOwner(world));
-    const DamageSource src =
+    if (owner)
+      owner->setLastHurtMob(*hit.entity);
+    DamageSource src =
         DamageSource::fromKind(DamageKind::Projectile, owner, this);
+    src.handlesPostAttackEffects = true;
     if (hit.entity->hurtServer(world, src, 1.0f)) {
       if (auto *living = dynamic_cast<LivingEntity *>(hit.entity)) {
         EnchantmentHelper::doPostAttackEffects(world, *living, src);
@@ -1660,8 +1635,9 @@ void AbstractWindCharge::onHitEntity(World &world, const EntityHitResult &hit) {
     }
   }
   explodeAt(world, position);
-  discard();
 }
+
+void AbstractWindCharge::afterHit(World &, const Impact &) { discard(); }
 
 void AbstractWindCharge::tick(World &world) {
   if (static_cast<int>(std::floor(position.y)) > world.maxY() + 30) {
@@ -1728,7 +1704,6 @@ void WindCharge::explodeAt(World &world, Vec3 pos) {
   world.explodeTriggerBlock(this, pos, 1.2f, 1.22f);
   world.playSound("minecraft:entity.wind_charge.wind_burst",
                   SoundSource::Blocks, pos, 1.0f, 1.0f);
-  discard();
 }
 
 BreezeWindCharge::BreezeWindCharge()
@@ -1738,7 +1713,6 @@ void BreezeWindCharge::explodeAt(World &world, Vec3 pos) {
   world.explodeTriggerBlock(this, pos, kBurstRadius, 1.0f);
   world.playSound("minecraft:entity.breeze.wind_burst", SoundSource::Hostile,
                   pos, 1.0f, 1.0f);
-  discard();
 }
 
 void Projectile::addAdditionalSaveData(nbt::Tag &compound) const {
@@ -2464,10 +2438,13 @@ int FishingHook::retrieve(World &world, ItemStack &rodStack) {
     if (Entity *target = findWorldEntityById(world, *hookedInEntityId)) {
       const Vec3 delta = (owner->position - position) * 0.1;
       target->addDeltaMovement(delta);
+      if (owner->onFishingRodHooked)
+        owner->onFishingRodHooked(rodStack, *target, {});
       world.broadcastEntityEvent(*this, EntityEvent::FishingRodReelIn);
       dmg = target->isItemEntity() ? 3 : 5;
     }
   } else if (nibble > 0) {
+    std::vector<ItemStack> items;
     if (const LootTable *table =
             world.lootTables().find("minecraft:gameplay/fishing")) {
       LootParams params;
@@ -2478,25 +2455,32 @@ int FishingHook::retrieve(World &world, ItemStack &rodStack) {
       params.luck = static_cast<float>(luck) +
                     static_cast<float>(
                         owner->attributes().getValue(AttributeId::Luck));
-      for (ItemStack &caught : table->getRandomItems(params)) {
-        if (caught.empty())
-          continue;
-        auto itemEnt = std::make_shared<ItemEntity>(world, position, caught);
-        const double xa = owner->position.x - position.x;
-        const double ya = owner->position.y - position.y;
-        const double za = owner->position.z - position.z;
-        const double dist = std::sqrt(xa * xa + ya * ya + za * za);
-        itemEnt->setDeltaMovement(xa * 0.1,
-                                  ya * 0.1 + std::sqrt(dist) * 0.08,
-                                  za * 0.1);
-        world.addEntity(std::move(itemEnt));
-        const int xp = 1 + world.random.nextInt(6);
-        world.addEntity(std::make_shared<ExperienceOrb>(
-            world,
-            Vec3{owner->position.x, owner->position.y + 0.5,
-                 owner->position.z + 0.5},
-            xp));
-      }
+      items = table->getRandomItems(params);
+    }
+    // FishingHook.retrieve triggers once with the whole roll, even if empty.
+    if (owner->onFishingRodHooked)
+      owner->onFishingRodHooked(rodStack, *this, items);
+    for (const ItemStack &caught : items) {
+      if (caught.empty())
+        continue;
+      auto itemEnt = std::make_shared<ItemEntity>(world, position, caught);
+      const double xa = owner->position.x - position.x;
+      const double ya = owner->position.y - position.y;
+      const double za = owner->position.z - position.z;
+      const double dist = std::sqrt(xa * xa + ya * ya + za * za);
+      itemEnt->setDeltaMovement(xa * 0.1,
+                                ya * 0.1 + std::sqrt(dist) * 0.08,
+                                za * 0.1);
+      world.addEntity(std::move(itemEnt));
+      const int xp = 1 + world.random.nextInt(6);
+      world.addEntity(std::make_shared<ExperienceOrb>(
+          world,
+          Vec3{owner->position.x, owner->position.y + 0.5,
+               owner->position.z + 0.5},
+          xp));
+      // FISH_CAUGHT increments once per matching stack, not per unit.
+      if (owner->onFishCaught && world.hasTag(*caught.item(), ItemTag::Fishes))
+        owner->onFishCaught();
     }
     dmg = 1;
   }
@@ -2587,11 +2571,18 @@ void FireworkRocketEntity::onHitEntity(World &world, const EntityHitResult &hit)
 }
 
 void FireworkRocketEntity::onHitBlock(World &world, const BlockHitResult &hit) {
-  Projectile::onHitBlock(world, hit);
+  struct Noop final : InsideBlockEffectApplier {
+    void apply(InsideBlockEffectType) override {}
+    void runBefore(InsideBlockEffectType, Callback) override {}
+    void runAfter(InsideBlockEffectType, Callback) override {}
+  } noop;
+  const BlockState state = world.getBlock(hit.pos);
+  state.block().entityInside(world, hit.pos, state, *this, noop, true);
   if (const auto *fw = item.components ? item.components->get<ComponentId::Fireworks>() : nullptr;
       fw && !fw->explosions.empty()) {
     explode(world);
   }
+  Projectile::onHitBlock(world, hit);
 }
 
 void FireworkRocketEntity::dealExplosionDamage(World &world) {
@@ -2677,22 +2668,38 @@ void FireworkRocketEntity::tick(World &world) {
   if (attachedToEntityId.has_value()) {
     Entity *raw = findWorldEntityById(world, *attachedToEntityId);
     auto *target = dynamic_cast<LivingEntity *>(raw);
-    if (target && target->isAlive()) {
+    if (target) {
+      Vec3 handAngle{};
       if (target->isFallFlying()) {
-        constexpr double degToRad = std::numbers::pi / 180.0;
-        const double rx = static_cast<double>(target->pitch) * degToRad;
-        const double ry = -static_cast<double>(target->yaw) * degToRad;
-        const double cosP = std::cos(rx);
-        const Vec3 look{std::sin(ry) * cosP, -std::sin(rx),
-                        std::cos(ry) * cosP};
+        // Entity.calculateViewVector (26.1): float angles and products, Mth table.
+        const auto view = [](float pitchDegrees, float yawDegrees) {
+          using namespace worldgen::worldgen_math;
+          constexpr float radians = static_cast<float>(std::numbers::pi / 180.0);
+          const float x = pitchDegrees * radians;
+          const float y = -yawDegrees * radians;
+          const float cosX = minecraftCos(x);
+          return Vec3{minecraftSin(y) * cosX, -minecraftSin(x),
+                      minecraftCos(y) * cosX};
+        };
+        const Vec3 look = view(target->pitch, target->yaw);
         const Vec3 mov = target->deltaMovement;
         target->setDeltaMovement(
             mov + Vec3{look.x * 0.1 + (look.x * 1.5 - mov.x) * 0.5,
                        look.y * 0.1 + (look.y * 1.5 - mov.y) * 0.5,
                        look.z * 0.1 + (look.z * 1.5 - mov.z) * 0.5});
         ++target->motionRevision;
+        // The held stacks can change between use and any subsequent tick.
+        if (auto *player = dynamic_cast<ServerPlayer *>(target)) {
+          const bool offOnly =
+              player->getItemBySlot(EquipmentSlot::OffHand).is(Items::FIREWORK_ROCKET) &&
+              !player->getItemBySlot(EquipmentSlot::MainHand).is(Items::FIREWORK_ROCKET);
+          const bool rightMain =
+              player->entityData().get<int>(ServerPlayer::kDataPlayerMainHandId) == 1;
+          const float offset = rightMain != offOnly ? 80.0f : -80.0f;
+          handAngle = view(0.0f, player->yaw + offset) * 0.5;
+        }
       }
-      setPos(target->position);
+      setPos(target->position + handAngle);
       setDeltaMovement(target->deltaMovement);
     }
     const Vec3 cur = position;
@@ -2734,9 +2741,7 @@ void FireworkRocketEntity::tick(World &world) {
       hitTargetOrDeflectSelf(world, blockHit, borderHit);
     }
   }
-  if (isRemoved())
-    return;
-
+  // 26.1 still advances life and checks expiry on the impact tick.
   updateRotation();
   if (life == 0 && !launchSoundPlayed_ && !isSilent()) {
     launchSoundPlayed_ = true;
@@ -2936,12 +2941,7 @@ void LlamaSpitEntity::tick(World &world) {
                        [&](const Entity &e) { return canHitEntity(e); });
 
   if (entityHit.has_value()) {
-    if (tryDeflectEntityHit(world, *entityHit)) {
-      setPos(entityHit->location);
-      updateRotation();
-      return;
-    }
-    onHitEntity(world, *entityHit);
+    hitTargetOrDeflectSelf(world, *entityHit);
   } else if (blockHit.hit) {
     hitTargetOrDeflectSelf(world, blockHit, borderHit);
   }
@@ -2965,8 +2965,9 @@ void LlamaSpitEntity::onHitEntity(World &world, const EntityHitResult &hit) {
   Projectile::onHitEntity(world, hit);
   if (auto *livingOwner = dynamic_cast<LivingEntity *>(getOwner(world));
       livingOwner != nullptr && hit.entity != nullptr) {
-    const DamageSource src =
+    DamageSource src =
         DamageSource::fromKind(DamageKind::Projectile, livingOwner, this);
+    src.handlesPostAttackEffects = true;
     if (hit.entity->hurtServer(world, src, 1.0f)) {
       if (auto *living = dynamic_cast<LivingEntity *>(hit.entity))
         EnchantmentHelper::doPostAttackEffects(world, *living, src);

@@ -5,6 +5,7 @@
 #include "tuff/simulation/block_entity_lifecycle.hpp"
 #include "tuff/simulation/containers/hopper_core.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/entity/ai/navigation/path_navigation.hpp"
@@ -867,6 +868,28 @@ bool World::removeBlock(Pos p, bool movedByPiston) {
   return setBlock(p, fluidState.getType().createLegacyBlock(fluidState),
                   3 | (movedByPiston ? 64 : 0));
 }
+
+bool World::destroyBlock(Pos p, bool dropResources, Entity *breaker,
+                         int updateLimit) {
+  // Level.destroyBlock captures both states before drops and neighbor updates.
+  const BlockState state = getBlock(p);
+  if (state.isAir())
+    return false;
+  const FluidState fluid = fluidStateOf(state);
+  if (!state.is(Blocks::FIRE) && !state.is(Blocks::SOUL_FIRE))
+    levelEventBlockState(LevelEvents::PARTICLES_DESTROY_BLOCK, p, state);
+  if (dropResources) {
+    BlockLootOptions opts;
+    opts.breaker = breaker;
+    dropBlockLoot(p, state, opts);
+  }
+  if (!setBlock(p, fluid.getType().createLegacyBlock(fluid),
+                BlockUpdateFlags::kAll, updateLimit))
+    return false;
+  gameEvent(GameEventId::BlockDestroy, p, GameEventContext::of(breaker, state));
+  return true;
+}
+
 BlockState World::updateFromNeighbourShapes(Pos p, const BlockState &input) {
   auto state = input;
   for (auto d : shapeOrder) {
