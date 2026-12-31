@@ -323,14 +323,23 @@ ItemStack Piglin::equipItemIfPossible(World &world, const ItemStack &stack) {
       !isPiglinWeaponItem(*item)) {
     return {};
   }
-  const ItemStack current = getItemBySlot(slot);
-  if (!canReplaceCurrentItem(stack, current, slot))
+  // Mob.equipItemIfPossible uses the final slot for both drop chances.
+  ItemStack current = getItemBySlot(slot);
+  bool canReplace = canReplaceCurrentItem(stack, current, slot);
+  if (isArmorSlot(slot) && !canReplace) {
+    slot = EquipmentSlot::MainHand;
+    current = getItemBySlot(slot);
+    canReplace = current.empty();
+  }
+  if (!canReplace || !canHoldItem(stack))
     return {};
-  if (!current.empty())
-    dropItemWithComponents(world, position, current);
+  if (!current.empty() &&
+      std::max(getRandom().nextFloat() - 0.1f, 0.0f) < dropChance(slot))
+    spawnAtLocation(world, current);
   ItemStack toEquip = stack;
-  toEquip.count = 1;
-  setItemSlot(slot, toEquip);
+  if (isArmorSlot(slot))
+    toEquip.count = 1;
+  setItemSlotAndDropWhenKilled(slot, toEquip);
   return toEquip;
 }
 

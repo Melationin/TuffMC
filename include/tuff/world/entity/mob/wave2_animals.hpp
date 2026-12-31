@@ -304,6 +304,7 @@ public:
   void applyGeneAttributes();
   bool canBeLeashed() const noexcept { return false; }
 
+  void tick(World &world) override;
   void aiStep(World &world) override;
   bool isFood(const ItemStack &stack) const override;
   std::shared_ptr<AgeableMob>

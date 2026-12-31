@@ -1552,7 +1552,7 @@ protected:
     if (!villager || !brain_)
       return;
     if (!targetPos_.has_value() ||
-        closerToCenterThan(*targetPos_, villager->position, 1.5)) {
+        closerToCenterThan(*targetPos_, villager->position, 1.0)) {
       if (targetPos_.has_value() && timestamp > nextOkStartTime_) {
         const Pos p = *targetPos_;
         BlockState state = world.getBlock(p);

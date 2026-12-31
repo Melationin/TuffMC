@@ -313,6 +313,26 @@ inline bool isResolvedContainerFullT(
   return false;
 }
 
+namespace hopper_detail {
+// Only the receiving inventory differs. A moving hopper has no block entity,
+// attached position, or block-hopper transfer cooldown.
+template <class W, class Traits>
+inline ItemStack receive(W &world, typename Traits::HopperHandle &dest,
+                         ItemStack stack, Direction face,
+                         typename Traits::ResolvedView *source = nullptr) {
+  if constexpr (requires { Traits::receiveItem(world, dest, std::move(stack)); }) {
+    return Traits::receiveItem(world, dest, std::move(stack));
+  } else {
+    auto view = Traits::viewForHopper(world, dest);
+    if (!Traits::viewValid(view))
+      return stack;
+    return addItemToResolvedT<W, Traits>(
+        world, source ? Traits::viewAsSingleHopper(*source) : nullptr, view,
+        std::move(stack), face);
+  }
+}
+} // namespace hopper_detail
+
 template <typename W, typename Traits = ContainerWorldTraits<W>,
           typename ItemEnt>
 inline bool addItemFromItemStackT(W &world, typename Traits::HopperHandle &dest,
@@ -322,13 +342,9 @@ inline bool addItemFromItemStackT(W &world, typename Traits::HopperHandle &dest,
   const ItemStack &curStack = Traits::itemEntityStack(itemEntity);
   if (curStack.empty())
     return false;
-  auto view = Traits::viewForHopper(world, dest);
-  if (!Traits::viewValid(view))
-    return false;
-  ItemStack copy = curStack;
-  const int origCount = copy.count;
-  ItemStack remainder = addItemToResolvedT<W, Traits>(
-      world, nullptr, view, std::move(copy), Direction::Up);
+  const int origCount = curStack.count;
+  ItemStack remainder = hopper_detail::receive<W, Traits>(
+      world, dest, curStack, Direction::Up);
   if (remainder.empty()) {
     Traits::updateItemEntityStack(world, itemEntity, {}, true);
     return true;
@@ -466,18 +482,11 @@ PullResult pullNonEmptySlot(W &world, typename Traits::HopperHandle &dest,
   };
   if (chest)
     Traits::viewSetHalfChanged(world, srcView, slot);
-  auto destView = Traits::viewForHopper(world, dest);
-  if (!Traits::viewValid(destView)) {
-    restore();
-    return PullResult::Detached;
-  }
-  ItemStack remainder = addItemToResolvedT<W, Traits>(
-      world, Traits::viewAsSingleHopper(srcView), destView, std::move(single),
-      Direction::Up);
+  ItemStack remainder = receive<W, Traits>(
+      world, dest, std::move(single), Direction::Up, &srcView);
   if (!remainder.empty()) {
     restore();
-    if (chest &&
-        !Traits::isContainerStillAt(world, Traits::hopperPos(dest), dest))
+    if (!Traits::isContainerStillAt(world, Traits::hopperPos(dest), dest))
       return PullResult::Detached;
     return PullResult::Skip;
   }
@@ -560,9 +569,8 @@ inline bool hopperSuckInItemsT(W &world, typename Traits::HopperHandle &self) {
     if (!Traits::isContainerStillAt(world, selfPos, self))
       return false;
     if (!boneMeal.empty()) {
-      auto destView = Traits::viewForHopper(world, self);
-      ItemStack remainder = addItemToResolvedT<W, Traits>(
-          world, nullptr, destView, std::move(boneMeal), Direction::Down);
+      ItemStack remainder = hopper_detail::receive<W, Traits>(
+          world, self, std::move(boneMeal), Direction::Down);
       if (!Traits::isContainerStillAt(world, selfPos, self))
         return false;
       if (remainder.empty()) {
@@ -583,10 +591,15 @@ inline bool hopperSuckInItemsT(W &world, typename Traits::HopperHandle &self) {
     return *extraResult;
   }
 
-  if (doesAboveBlockBlockHopperSuckT<W, Traits>(world, aboveState))
-    return false;
-
-  const Aabb suckBox = hopperSuckAabbWorldSim(selfPos);
+  Aabb suckBox;
+  if constexpr (requires { Traits::movingSuckBox(self); }) {
+    // Only grid-aligned hoppers are blocked by a full collision shape.
+    suckBox = Traits::movingSuckBox(self);
+  } else {
+    if (doesAboveBlockBlockHopperSuckT<W, Traits>(world, aboveState))
+      return false;
+    suckBox = hopperSuckAabbWorldSim(selfPos);
+  }
   bool sucked = false;
   Traits::forEachItemEntityInAabb(
       world, suckBox, [&](auto &itemEntity) -> bool {

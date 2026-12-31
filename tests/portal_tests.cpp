@@ -910,6 +910,30 @@ void testExitVelocityRotationAndPitchPreservation() {
     assert(std::abs(villager->deltaMovement.z - 0.3) < 1e-6);
     assert(std::abs(villager->yaw - 135.0f) < 1e-4f);
     assert(std::abs(villager->pitch - (-10.0f)) < 1e-4f);
+
+    // A player remains in the source dimension. A later environmental kill
+    // must still award XP in the destination (LivingEntity.dropExperience).
+    auto player = std::make_shared<ServerPlayer>(ow, Vec3{5.5, 70, 8.5});
+    auto victim = createMob(ow, "minecraft:zombie");
+    assert(victim);
+    victim->setPos({7.5, 70.0, 8.5});
+    ow.addEntity(player);
+    ow.addEntity(victim);
+    assert(victim->hurtServer(ow, DamageSource::fromKind(
+        DamageKind::PlayerAttack, player.get(), player.get()), 2.0f));
+    victim->baseTick(ow);
+    assert(victim->lastHurtByPlayerMemoryTime() == 99);
+    assert(teleportEntityThroughPortal(ow, victim, {7, 70, 8}, findWorld));
+    assert(victim->lastWorldPtr() == &nether);
+    assert(victim->lastHurtByPlayer() == player);
+    assert(victim->lastHurtByPlayerMemoryTime() == 99);
+    assert(!victim->lastHurtByMob());
+    assert(victim->hurtServer(
+        nether, DamageSource::fromKind(DamageKind::GenericKill), 1000.0f));
+    assert(std::any_of(nether.entities.begin(), nether.entities.end(),
+                       [](const auto &e) {
+                         return e->typeName() == "minecraft:experience_orb";
+                       }));
   }
 }
 

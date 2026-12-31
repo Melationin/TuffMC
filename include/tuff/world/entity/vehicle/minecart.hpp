@@ -109,10 +109,12 @@ public:
 
   bool isRideable() const override { return false; }
   bool hasPendingLootTable() const;
+  void kill(World &world) override;
 
 protected:
   Vec3 naturalSlowdown(World &world, Vec3 movement) override;
   void onDestroyDrop(World &world) override;
+  void dropCargo(World &world);
   std::vector<ItemStack> items_;
 };
 

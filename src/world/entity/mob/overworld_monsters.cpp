@@ -13,6 +13,7 @@
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/spawning/spawn_placement.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -838,6 +839,41 @@ bool Enderman::hurtServer(World &world, const DamageSource &source,
     teleport(world);
   }
   return result;
+}
+
+void Enderman::dropCustomDeathLoot(World &world, const DamageSource &source,
+                                   bool killedByPlayer) {
+  Monster::dropCustomDeathLoot(world, source, killedByPlayer);
+  const auto carried = getCarriedBlock();
+  if (!carried)
+    return;
+
+  // VanillaEnchantmentProviders.ENDERMAN_LOOT_DROP is Silk Touch I.
+  const auto tool = withItemEnchantment(itemStack("minecraft:diamond_axe", 1),
+                                        "minecraft:silk_touch", 1);
+  BlockDropsContext ctx;
+  ctx.tool = &tool;
+  ctx.breaker = this;
+  if (auto drops = carried->block().getDrops(world, blockPosition(), *carried,
+                                             ctx)) {
+    for (const auto &stack : *drops)
+      spawnAtLocation(world, stack);
+    return;
+  }
+
+  // The carried state has no block entity. World::evaluateBlockLoot would
+  // read the block entity at our feet and use the block center as origin.
+  if (const auto *table =
+          findBlockLootTable(carried->name(), world.lootTables())) {
+    LootParams params;
+    params.world = &world;
+    params.origin = position;
+    params.blockState = *carried;
+    params.tool = &tool;
+    params.thisEntity = this;
+    for (const auto &stack : table->getRandomItems(params))
+      spawnAtLocation(world, stack);
+  }
 }
 
 bool Enderman::isAllowedAdditionalSaveField(std::string_view name) const {

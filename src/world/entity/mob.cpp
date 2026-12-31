@@ -749,8 +749,9 @@ void Mob::readAdditionalSaveData(const nbt::Tag &compound) {
     setNoAi(*n != 0);
   if (auto l = integerField(compound, "LeftHanded"))
     setLeftHanded(*l != 0);
-  if (auto c = integerField(compound, "CanPickUpLoot"))
-    setCanPickUpLoot(*c != 0);
+  // Mob.readAdditionalSaveData uses false even for a mob whose constructor
+  // enabled pickup (e.g. /summon villager with only VillagerData).
+  setCanPickUpLoot(integerField(compound, "CanPickUpLoot").value_or(0) != 0);
   noActionTime = 0;
 
   dropChances_.fill(0.085f);
@@ -849,6 +850,7 @@ bool Mob::readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
       "HasVisualFire", "Invisible", "Tags", "Passengers",
       "Health", "HurtTime", "HurtByTimestamp", "DeathTime", "AbsorptionAmount",
       "attributes", "active_effects", "FallFlying", "sleeping_pos",
+      "last_hurt_by_player", "last_hurt_by_player_memory_time",
       "SleepingX", "SleepingY", "SleepingZ", "equipment",
       "ArmorItems", "HandItems", "ArmorDropChances", "HandDropChances",
       "CanPickUpLoot", "PersistenceRequired", "drop_chances", "Leashed",

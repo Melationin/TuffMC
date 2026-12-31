@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -1189,6 +1190,93 @@ void testDelayedZombifiedPiglinAlert() {
   N1_CHECK(ally->getTarget() == player);
 }
 
+void testEndermanCarriedBlockDeathLoot() {
+  World world;
+  world.rules.blockDrops = false; // Death loot is gated by mob drops instead.
+  auto kill = [&](std::optional<BlockState> carried, bool mobDrops) {
+    world.rules.mobDrops = mobDrops;
+    auto mob = std::make_shared<Enderman>();
+    mob->setPos({0.25, 64.0, 0.75});
+    mob->setCarriedBlock(carried);
+    world.addEntity(mob);
+    mob->die(world, DamageSource::fromKind(DamageKind::GenericKill));
+  };
+  kill(Blocks::SAND.defaultState(), false);
+  kill(std::nullopt, true);
+  N1_CHECK(countItems(world, "minecraft:sand") == 0);
+  kill(Blocks::SAND.defaultState(), true);
+  N1_CHECK(countItems(world, "minecraft:sand") == 1);
+  // A plain tool would give dirt. The carried block uses Silk Touch I.
+  kill(Blocks::GRASS_BLOCK.defaultState(), true);
+  N1_CHECK(countItems(world, "minecraft:grass_block") == 1);
+  N1_CHECK(countItems(world, "minecraft:dirt") == 0);
+}
+
+void testPiglinEquipmentDrops() {
+  // Empty slot, then an existing item with deterministic drop outcomes.
+  for (const auto oldChance : {std::optional<float>{}, std::optional{0.0f},
+                               std::optional{2.0f}}) {
+    World world;
+    world.rules.mobDrops = true;
+    world.rules.mobGriefing = true;
+    fillFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+    auto piglin = std::make_shared<Piglin>();
+    piglin->setPos({0.5, 64.0, 0.5});
+    piglin->setCanPickUpLoot(true);
+    if (oldChance) {
+      piglin->setItemSlot(EquipmentSlot::Head, ItemStack(Items::LEATHER_HELMET, 1));
+      piglin->setDropChance(EquipmentSlot::Head, *oldChance);
+    }
+    world.addEntity(piglin);
+    N1_CHECK(!piglin->isPersistenceRequired());
+    auto helmet = std::make_shared<ItemEntity>(
+        world, piglin->position, ItemStack(Items::IRON_HELMET, 1));
+    helmet->pickupDelay = 0;
+    world.addEntity(helmet);
+    piglin->aiStep(world);
+    N1_CHECK(helmet->isRemoved());
+    N1_CHECK(piglin->getItemBySlot(EquipmentSlot::Head).is(Items::IRON_HELMET));
+    N1_CHECK(piglin->isPersistenceRequired());
+    N1_CHECK(piglin->dropChance(EquipmentSlot::Head) == 2.0f);
+    N1_CHECK(countItems(world, "minecraft:leather_helmet") ==
+             (oldChance == 2.0f ? 1 : 0));
+    piglin->die(world, DamageSource::fromKind(DamageKind::Generic));
+    N1_CHECK(countItems(world, "minecraft:iron_helmet") == 1);
+  }
+
+  World world;
+  auto piglin = std::make_shared<Piglin>();
+  piglin->setItemSlot(EquipmentSlot::Head, ItemStack(Items::IRON_HELMET, 1));
+  const ItemStack weaker(Items::LEATHER_HELMET, 1);
+  N1_CHECK(!piglin->equipItemIfPossible(world, weaker).empty());
+  N1_CHECK(piglin->getItemBySlot(EquipmentSlot::MainHand).is(Items::LEATHER_HELMET));
+  N1_CHECK(piglin->getItemBySlot(EquipmentSlot::Head).is(Items::IRON_HELMET));
+  N1_CHECK(piglin->dropChance(EquipmentSlot::MainHand) == 2.0f);
+  N1_CHECK(piglin->equipItemIfPossible(world, weaker).empty());
+
+  // Isolate Mob.equipItemIfPossible from AI and item-spawn random draws.
+  piglin->getRandom().setSeed(0);
+  world.random.setSeed(4096);
+  Random expectedMob = piglin->getRandom();
+  Random expectedWorld = world.random;
+  Random worldProbe = expectedWorld;
+  constexpr float chance = 0.5f;
+  N1_CHECK(expectedMob.nextFloat() - 0.1f >= chance);
+  N1_CHECK(worldProbe.nextFloat() - 0.1f < chance);
+  piglin->setItemSlot(EquipmentSlot::Head, weaker);
+  piglin->setDropChance(EquipmentSlot::Head, chance);
+  const ItemStack better(Items::IRON_HELMET, 1);
+  N1_CHECK(!piglin->equipItemIfPossible(world, better).empty());
+  N1_CHECK(countItems(world, "minecraft:leather_helmet") == 0);
+  N1_CHECK(piglin->getRandom().nextFloat() == expectedMob.nextFloat());
+  N1_CHECK(world.random.nextFloat() == expectedWorld.nextFloat());
+
+  piglin->setItemSlot(EquipmentSlot::Head, ItemStack{});
+  N1_CHECK(!piglin->equipItemIfPossible(world, better).empty());
+  N1_CHECK(piglin->getRandom().nextFloat() == expectedMob.nextFloat());
+  N1_CHECK(world.random.nextFloat() == expectedWorld.nextFloat());
+}
+
 void testEndermanCleanWaterDamage() {
   World world;
   auto enderman = std::make_shared<Enderman>();
@@ -1480,12 +1568,14 @@ void testHostileAuditRegressions() {
   testOffhandBowAndSlimeContact();
   testSpiderPackSharesInfiniteEffect();
   testPiglinAngerAndLootRules();
+  testPiglinEquipmentDrops();
   testZoglinRetainsNearbyTarget();
   testPiglinBarterAndNetherConversions();
   testWallShulkerAndDragonWings();
   testPillagerChargedProjectiles();
   testDelayedZombifiedPiglinAlert();
   testEndermanCleanWaterDamage();
+  testEndermanCarriedBlockDeathLoot();
   testWardenTargetingAngerAndSonicBoom();
 }
 

@@ -10,6 +10,9 @@
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/mob/slime.hpp"
+#include "tuff/world/entity/mob/tamable_and_pets.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
+#include "tuff/world/level/level_effects.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
@@ -1941,8 +1944,10 @@ void LivingEntity::baseTick(World &world) {
     tickDeath(world);
   if (lastHurtByPlayerMemoryTime_ > 0) {
     --lastHurtByPlayerMemoryTime_;
-    if (lastHurtByPlayerMemoryTime_ == 0)
-      lastHurtByPlayer_.reset();
+  } else if (lastHurtByPlayerUuid_) {
+    // LivingEntity.baseTick clears the reference one tick after reaching zero.
+    lastHurtByPlayerUuid_.reset();
+    lastHurtByPlayer_.reset();
   }
   if (auto hurtByMob = lastHurtByMob()) {
     const bool wrongWorld =
@@ -1963,15 +1968,90 @@ void LivingEntity::baseTick(World &world) {
   yBodyRotO = yBodyRot;
 }
 
+std::shared_ptr<Entity> LivingEntity::lastHurtByPlayer() const {
+  if (!lastHurtByPlayerUuid_)
+    return {};
+  if (auto cached = lastHurtByPlayer_.lock();
+      cached && !cached->isRemoved() && cached->uuid == *lastHurtByPlayerUuid_)
+    return cached;
+
+  // EntityReference.getPlayer resolves by UUID in any dimension, including
+  // after a save/load or a player reconnect with a new runtime entity ID.
+  auto *world = lastWorldPtr();
+  if (!world || !isRegisteredInWorld())
+    return {};
+  auto player = world->entitySectionManager().findByUuid(*lastHurtByPlayerUuid_);
+  if (!player && world->observers().findEntityInOtherDimensions)
+    player = world->observers().findEntityInOtherDimensions(*lastHurtByPlayerUuid_);
+  if (!player || !player->isPlayer() || player->isRemoved())
+    return {};
+  lastHurtByPlayer_ = player;
+  return player;
+}
+
 void LivingEntity::triggerOnDeathMobEffects(World &world) {
   if (deathEffectsTriggered_)
     return;
   deathEffectsTriggered_ = true;
-  // Matches LivingEntity.remove(KILLED) -> triggerOnDeathMobEffects ->
-  // WindChargedMobEffect.onMobRemoved (LivingEntity.java:566-572, 708-731;
-  // WindChargedMobEffect.java:18-40).
+  // 26.1 LivingEntity.remove(KILLED) dispatches the effects still active
+  // at removal, at the final location. Ordinary despawn never enters here.
+  if (hasEffect(MobEffectId::Oozing)) {
+    const int maxCramming = world.rules.maxEntityCramming;
+    int toSpawn = 2;
+    if (maxCramming >= 1) {
+      int nearbySlimes = 0;
+      for (const Entity *other : world.entitiesIn(boundingBox().inflate(2.0))) {
+        if (other && other != this && other->typeName() == "minecraft:slime") {
+          ++nearbySlimes;
+          if (nearbySlimes >= maxCramming)
+            break;
+        }
+      }
+      toSpawn = std::clamp(maxCramming - nearbySlimes, 0, 2);
+    }
+    for (int i = 0; i < toSpawn; ++i) {
+      auto spawned = createEntityById(
+          world, "minecraft:slime",
+          {position.x, position.y + 0.5, position.z}, false);
+      if (auto *slime = dynamic_cast<Slime *>(spawned.get())) {
+        slime->setSize(2, true);
+        slime->yaw = world.random.nextFloat() * 360.0f;
+        slime->pitch = 0.0f;
+        slime->setYHeadRot(slime->yaw);
+        slime->setOldPosAndRot();
+        world.addEntity(std::move(spawned));
+      }
+    }
+  }
+  if (hasEffect(MobEffectId::Weaving) &&
+      (isPlayer() || world.rules.mobGriefing)) {
+    const int cobwebCount = 2 + getRandom().nextInt(2);
+    const Pos origin = blockPosition();
+    std::vector<Pos> placed;
+    placed.reserve(cobwebCount);
+    for (int attempt = 0; attempt < 15 && static_cast<int>(placed.size()) < cobwebCount; ++attempt) {
+      const Pos candidate{
+          origin.x + getRandom().nextInt(3) - 1,
+          origin.y + getRandom().nextInt(3) - 1,
+          origin.z + getRandom().nextInt(3) - 1,
+      };
+      if (std::find(placed.begin(), placed.end(), candidate) != placed.end())
+        continue;
+      const BlockState state = world.getBlock(candidate);
+      if (!state.isAir() && !state.block().metadata().replaceable)
+        continue;
+      const Pos below = candidate.relative(Direction::Down);
+      if (!faceSturdy(world, below, world.getBlock(below), Direction::Up))
+        continue;
+      placed.push_back(candidate);
+    }
+    for (const Pos &p : placed) {
+      world.setBlock(p, Blocks::COBWEB.defaultState(), 3);
+      world.levelEvent(LevelEvents::ANIMATION_SPAWN_COBWEB, p, 0);
+    }
+  }
   if (hasEffect(MobEffectId::WindCharged)) {
-    const float gustStrength = 3.0f + world.random.nextFloat() * 2.0f;
+    const float gustStrength = 3.0f + getRandom().nextFloat() * 2.0f;
     world.explodeTriggerBlock(
         this, {position.x, position.y + dimensions().height * 0.5, position.z},
         gustStrength);
@@ -1985,8 +2065,8 @@ void LivingEntity::tickDeath(World &world) {
 }
 
 void LivingEntity::finishDeath(World &world) {
-  triggerOnDeathMobEffects(world);
   world.broadcastEntityEvent(*this, EntityEvent::Poof);
+  triggerOnDeathMobEffects(world);
   discard();
 }
 
@@ -2209,6 +2289,12 @@ void LivingEntity::dropFromShearingLootTable(
   }
 }
 
+void LivingEntity::kill(World &world) {
+  // LivingEntity.kill (26.1) uses the normal damage and death pipeline.
+  hurtServer(world, DamageSource::fromKind(DamageKind::GenericKill),
+             std::numeric_limits<float>::max());
+}
+
 void LivingEntity::die(World &world, const DamageSource &source) {
   if (isRemoved() || dead_)
     return;
@@ -2232,59 +2318,6 @@ void LivingEntity::die(World &world, const DamageSource &source) {
     world.gameEvent(GameEventId::EntityDie, position,
                     GameEventContext::of(this));
     dropAllDeathLoot(world, source);
-    if (hasEffect(MobEffectId::Oozing) && !dynamic_cast<const Slime *>(this)) {
-      const int maxCramming = world.rules.maxEntityCramming;
-      int toSpawn = 2;
-      if (maxCramming >= 1) {
-        int nearbySlimes = 0;
-        for (const Entity *other : world.entitiesIn(boundingBox().inflate(2.0))) {
-          if (other && other != this && other->typeName() == "minecraft:slime") {
-            ++nearbySlimes;
-            if (nearbySlimes >= maxCramming)
-              break;
-          }
-        }
-        toSpawn = std::clamp(maxCramming - nearbySlimes, 0, 2);
-      }
-      for (int i = 0; i < toSpawn; ++i) {
-        auto spawned = createEntityById(
-            world, "minecraft:slime",
-            {position.x, position.y + 0.5, position.z}, false);
-        if (auto *slime = dynamic_cast<Slime *>(spawned.get())) {
-          slime->setSize(2, true);
-          slime->yaw = world.random.nextFloat() * 360.0f;
-          slime->pitch = 0.0f;
-          slime->setYHeadRot(slime->yaw);
-          slime->setOldPosAndRot();
-          world.addEntity(std::move(spawned));
-        }
-      }
-    }
-    if (hasEffect(MobEffectId::Weaving) &&
-        (isPlayer() || world.rules.mobGriefing)) {
-      const int cobwebCount = 2 + world.random.nextInt(2);
-      const Pos origin = blockPosition();
-      std::vector<Pos> placed;
-      placed.reserve(cobwebCount);
-      for (int attempt = 0; attempt < 15 && static_cast<int>(placed.size()) < cobwebCount; ++attempt) {
-        const Pos candidate{
-            origin.x + world.random.nextInt(3) - 1,
-            origin.y + world.random.nextInt(3) - 1,
-            origin.z + world.random.nextInt(3) - 1,
-        };
-        if (std::find(placed.begin(), placed.end(), candidate) != placed.end())
-          continue;
-        const BlockState state = world.getBlock(candidate);
-        if (!state.isAir() && !state.block().metadata().replaceable)
-          continue;
-        const Pos below = candidate.relative(Direction::Down);
-        if (!faceSturdy(world, below, world.getBlock(below), Direction::Up))
-          continue;
-        placed.push_back(candidate);
-      }
-      for (const Pos &p : placed)
-        world.setBlock(p, Blocks::COBWEB.defaultState());
-    }
     world.broadcastEntityEvent(*this, EntityEvent::Death);
   }
   setPose(Pose::Dying);
@@ -3101,9 +3134,17 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
   }
 
   if (source.causingEntity) {
+    // LivingEntity.resolvePlayerResponsibleForDamage. A tamed wolf gives
+    // its owner kill credit even if that player cannot currently be resolved.
     if (source.causingEntity->isPlayer()) {
+      lastHurtByPlayerUuid_ = source.causingEntity->uuid;
       lastHurtByPlayer_ = source.causingEntity->weak_from_this();
       lastHurtByPlayerMemoryTime_ = 100;
+    } else if (const auto *wolf = dynamic_cast<const Wolf *>(source.causingEntity);
+               wolf && wolf->isTame()) {
+      lastHurtByPlayerUuid_ = wolf->ownerUuid();
+      lastHurtByPlayer_.reset();
+      lastHurtByPlayerMemoryTime_ = lastHurtByPlayerUuid_ ? 100 : 0;
     }
     if (source.causingEntity->isLiving()) {
       if (auto attacker = std::dynamic_pointer_cast<LivingEntity>(
@@ -3351,6 +3392,12 @@ void LivingEntity::addAdditionalSaveData(nbt::Tag &compound) const {
   addTag(compound, "Health", realTag(5, health()));
   addTag(compound, "HurtTime", intTag(2, static_cast<std::int16_t>(hurtTime)));
   addTag(compound, "HurtByTimestamp", intTag(3, lastHurtByMobTimestamp_));
+  if (lastHurtByPlayerUuid_) {
+    const auto &u = *lastHurtByPlayerUuid_;
+    addTag(compound, "last_hurt_by_player", makeIntArray({u[0], u[1], u[2], u[3]}));
+    addTag(compound, "last_hurt_by_player_memory_time",
+           intTag(3, lastHurtByPlayerMemoryTime_));
+  }
   addTag(compound, "DeathTime",
          intTag(2, static_cast<std::int16_t>(deathTime)));
   addTag(compound, "AbsorptionAmount", realTag(5, absorptionAmount_));
@@ -3497,6 +3544,15 @@ void LivingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
     setHealth(maxHealth());
   if (auto ht = integerField(compound, "HurtTime"))
     hurtTime = static_cast<int>(*ht);
+  lastHurtByPlayer_.reset();
+  lastHurtByPlayerUuid_.reset();
+  if (const auto *tag = field(compound, "last_hurt_by_player");
+      tag && tag->isIntArray() && tag->asInts().size() == 4) {
+    const auto &u = tag->asInts();
+    lastHurtByPlayerUuid_ = EntityUuid{u[0], u[1], u[2], u[3]};
+  }
+  lastHurtByPlayerMemoryTime_ = static_cast<int>(
+      integerField(compound, "last_hurt_by_player_memory_time").value_or(0));
   if (auto hbt = integerField(compound, "HurtByTimestamp"))
     lastHurtByMobTimestamp_ = static_cast<int>(*hbt);
   if (auto dt = integerField(compound, "DeathTime"))

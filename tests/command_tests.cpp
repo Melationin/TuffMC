@@ -2143,16 +2143,27 @@ void testEntityInventoryMessagingAndExecuteCommands() {
 
   // --- 3. /kill ---
   require(run("kill @e[type=minecraft:cow]") == 2 &&
-              cow1->isRemoved() && cow2->isRemoved() &&
-              !pig1->isRemoved() && !sheep->isRemoved(),
-          "/kill @e[type=minecraft:cow] removes only cows");
+              !cow1->isAlive() && !cow2->isAlive() &&
+              !cow1->isRemoved() && !cow2->isRemoved() &&
+              pig1->isAlive() && sheep->isAlive(),
+          "/kill starts the normal death sequence only for selected cows");
+  for (int gt = 1; gt <= 20; ++gt) {
+    cowLiving->tick(world);
+    cow2Living->tick(world);
+    require(cow1->isRemoved() == (gt == 20) && cow2->isRemoved() == (gt == 20),
+            "/kill removes living targets on death tick 20");
+  }
+  auto stand = createEntityById(world, "minecraft:armor_stand", Vec3{0, 64, 0});
+  world.addEntity(stand);
+  require(run("kill @e[type=minecraft:armor_stand]") == 1 && stand->isRemoved(),
+          "/kill removes armor stands immediately");
   // Default /kill kills self
   auto tempVictim = createEntityById(world, "minecraft:sheep", Vec3{0.0, 64.0, 0.0});
   world.addEntity(tempVictim);
   {
     Source victimSrc = src.withEntity(tempVictim.get());
     require(dispatcher.run("kill", victimSrc, ctx) == 1 &&
-                tempVictim->isRemoved(),
+                !tempVictim->isAlive() && !tempVictim->isRemoved(),
             "/kill with no args kills source entity");
   }
 

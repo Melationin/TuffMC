@@ -5,6 +5,7 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/mob/monster.hpp"
+#include "tuff/world/entity/mob/tamable_and_pets.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/potion.hpp"
@@ -1864,6 +1865,70 @@ void testIndirectMagicPotionKnockback() {
   assert(victim.deltaMovement.z > 0.0);
 }
 
+void testPlayerCreditFromWolfAndReload() {
+  World w;
+  w.loadChunk(0, 0);
+  const Vec3 p{1.5, 64, 1.5};
+  auto owner = std::make_shared<ServerPlayer>(w, p, "Owner");
+  auto wolf = std::dynamic_pointer_cast<Wolf>(createMob(w, "minecraft:wolf"));
+  auto victim = createMob(w, "minecraft:zombie");
+  assert(wolf && victim);
+  w.addEntity(owner);
+  w.addEntity(wolf);
+  w.addEntity(victim);
+  victim->setPos(p);
+  wolf->tame(*owner);
+  const auto attack =
+      DamageSource::fromKind(DamageKind::MobAttack, wolf.get(), wolf.get());
+  assert(victim->hurtServer(w, attack, 3));
+  assert(victim->lastHurtByPlayerMemoryTime() == 100);
+  assert(victim->lastHurtByPlayer() == owner);
+  assert(victim->lastHurtByMob() == wolf);
+  victim->baseTick(w);
+  std::string error;
+  auto tag = entity_codec::encodeEntityNbt(*victim, error);
+  assert(error.empty() && tag.get("last_hurt_by_player"));
+  const auto &uuid = tag.get("last_hurt_by_player")->asInts();
+  assert(std::equal(uuid.begin(), uuid.end(), owner->uuid.begin(), owner->uuid.end()));
+
+  World target;
+  target.loadChunk(0, 0);
+  auto loaded = entity_codec::decodeEntityNbt(target, tag);
+  auto restored = std::dynamic_pointer_cast<LivingEntity>(loaded.entity);
+  assert(restored && target.addEntity(restored));
+  assert(restored->lastHurtByPlayerMemoryTime() == 99);
+  assert(!restored->lastHurtByPlayer());
+  target.observers().findEntityInOtherDimensions =
+      [&](const EntityUuid &id) -> std::shared_ptr<Entity> {
+    return id == owner->uuid ? owner : nullptr;
+  };
+  assert(restored->lastHurtByPlayer() == owner);
+  // At time zero XP is no longer eligible. EntityReference itself clears
+  // on the next baseTick, matching LivingEntity.java:477-481.
+  for (int i = 0; i < 99; ++i)
+    restored->baseTick(target);
+  assert(restored->lastHurtByPlayerMemoryTime() == 0);
+  assert(restored->lastHurtByPlayer() == owner);
+  restored->baseTick(target);
+  assert(!restored->lastHurtByPlayer());
+  const auto expired = entity_codec::encodeEntityNbt(*restored, error);
+  assert(error.empty() && !expired.get("last_hurt_by_player"));
+  assert(!expired.get("last_hurt_by_player_memory_time"));
+
+  // An unowned tamed wolf clears previous credit. An untamed wolf leaves
+  // another player's existing credit alone.
+  for (bool tame : {false, true}) {
+    auto z = createMob(w, "minecraft:zombie");
+    w.addEntity(z);
+    z->setLastHurtByPlayer(owner, 37);
+    wolf->setOwnerUuid(std::nullopt);
+    wolf->setTame(tame, false);
+    assert(z->hurtServer(w, attack, 3));
+    assert(z->lastHurtByPlayerMemoryTime() == (tame ? 0 : 37));
+    assert(z->lastHurtByPlayer() == (tame ? nullptr : owner));
+  }
+}
+
 void testPlayerDeathEffectsFireOnce() {
   World world;
   setupFloor(world, Blocks::STONE.defaultState(), -3, 3, 63, -3, 3);
@@ -2279,6 +2344,7 @@ int main() {
   testBatch1Worker2AuditParityFixes();
   testMinecartTntRetainsOnlySharedCausers();
   testIndirectMagicPotionKnockback();
+  testPlayerCreditFromWolfAndReload();
   testPlayerDeathEffectsFireOnce();
   testBlocksAttacksSaturationAndWear();
   testPeacefulStarvationFloor();

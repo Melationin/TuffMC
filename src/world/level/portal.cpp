@@ -1454,7 +1454,8 @@ void prepareEntityDimensionTransfer(World &sourceWorld, Entity &entity) {
   if (!living)
     return;
   living->setLastHurtByMob(nullptr);
-  living->setLastHurtByPlayer(nullptr, 0);
+  // Entity.restoreFrom keeps the player's UUID and remaining kill credit
+  // (LivingEntity.addAdditionalSaveData/readAdditionalSaveData).
   living->clearStabbedEntities();
   auto *mob = dynamic_cast<Mob *>(living);
   if (!mob)

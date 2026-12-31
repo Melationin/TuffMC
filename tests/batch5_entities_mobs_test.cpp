@@ -23,6 +23,7 @@
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_observers.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -829,6 +830,156 @@ void testUpgraded6MobAis() {
   }
 }
 
+int countNearbyItems(World &world, const Item &item) {
+  int count = 0;
+  for (auto *entity : world.entitiesIn(Aabb{0, 60, 0, 16, 70, 16})) {
+    auto *drop = dynamic_cast<ItemEntity *>(entity);
+    if (drop && !drop->isRemoved() && drop->item.is(item))
+      count += drop->item.count;
+  }
+  return count;
+}
+
+void testFoxBerryGoal() {
+  {
+    World world;
+    buildFlatFloor(world, 63, 0, 15, 0, 15, Blocks::DIRT.defaultState());
+    world.rules.mobGriefing = true;
+    world.rules.blockDrops = true;
+    const Pos pos{9, 64, 8};
+    const auto bush = Blocks::SWEET_BERRY_BUSH.defaultState();
+    world.setBlock(pos, bush.with(PropertyKind::Age, 2), 2);
+    auto fox = std::dynamic_pointer_cast<Fox>(createMob(world, "minecraft:fox"));
+    fox->setPos(Vec3{8.5, 64, 8.5});
+    fox->setItemSlot(EquipmentSlot::MainHand, ItemStack(Items::STICK, 1));
+    fox->setSleeping(true);
+    fox->setSitting(true);
+    world.addEntity(fox);
+    // Keep the stand position fixed to isolate the sleep and distance gates.
+    auto &goals = fox->goalSelector();
+    goals.tick(world);
+    B5_CHECK(fox->isSitting());
+    fox->setSleeping(false);
+    fox->setPos(Vec3{6.5, 64, 8.5});
+    for (int i = 0; i < 45; ++i)
+      goals.tick(world);
+    B5_CHECK(!fox->isSitting());
+    B5_CHECK(world.getBlock(pos) == bush.with(PropertyKind::Age, 2));
+    fox->setPos(Vec3{8.5, 64, 8.5});
+    for (int i = 0; i < 42; ++i)
+      goals.tick(world);
+    B5_CHECK(world.getBlock(pos) == bush.with(PropertyKind::Age, 1));
+    B5_CHECK(fox->getItemBySlot(EquipmentSlot::MainHand).is(Items::STICK));
+    const int dropped = countNearbyItems(world, Items::SWEET_BERRIES);
+    B5_CHECK(dropped == 1 || dropped == 2);
+  }
+  for (const auto *plant : {&Blocks::SWEET_BERRY_BUSH, &Blocks::CAVE_VINES,
+                            &Blocks::CAVE_VINES_PLANT}) {
+    World world;
+    buildFlatFloor(world, 63, 0, 15, 0, 15, Blocks::DIRT.defaultState());
+    const Pos pos{9, 64, 8};
+    const bool bush = plant == &Blocks::SWEET_BERRY_BUSH;
+    if (!bush) {
+      auto loot = std::make_shared<LootTableRegistry>();
+      std::string error;
+      B5_CHECK(loot->loadSingleJson("minecraft:harvest/cave_vine",
+          R"({"type":"minecraft:block_interact","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:glow_berries"}]}]})",
+          error));
+      world.setLootTables(loot);
+      world.setBlock(Pos{9, 65, 8}, Blocks::STONE.defaultState());
+    }
+    const auto ripe = bush ? plant->defaultState().with(PropertyKind::Age, 3)
+                           : plant->defaultState().with("berries", "true");
+    world.setBlock(pos, ripe, 2);
+    auto fox = std::dynamic_pointer_cast<Fox>(createMob(world, "minecraft:fox"));
+    fox->setPos(Vec3{8.5, 64, 8.5});
+    fox->setSitting(true);
+    fox->onGround = true;
+    world.addEntity(fox);
+    world.rules.mobGriefing = bush;
+    world.rules.blockDrops = plant != &Blocks::CAVE_VINES_PLANT;
+    // The first tick reaches the target, then 40 waits precede harvesting.
+    for (int i = 0; i < 41; ++i)
+      fox->tick(world);
+    B5_CHECK(!fox->isSitting());
+    B5_CHECK(world.getBlock(pos) == ripe);
+    if (!bush) {
+      fox->tick(world);
+      B5_CHECK(world.getBlock(pos) == ripe);
+      B5_CHECK(countNearbyItems(world, Items::GLOW_BERRIES) == 0);
+      world.rules.mobGriefing = true;
+    }
+    fox->tick(world);
+    if (bush) {
+      B5_CHECK(world.getBlock(pos) == ripe.with(PropertyKind::Age, 1));
+      B5_CHECK(fox->getItemBySlot(EquipmentSlot::MainHand).is(Items::SWEET_BERRIES));
+      const int dropped = countNearbyItems(world, Items::SWEET_BERRIES);
+      B5_CHECK(dropped == 1 || dropped == 2);
+    } else {
+      B5_CHECK(world.getBlock(pos) == ripe.with("berries", "false"));
+      B5_CHECK(fox->getItemBySlot(EquipmentSlot::MainHand).empty());
+      B5_CHECK(countNearbyItems(world, Items::GLOW_BERRIES) ==
+               (world.rules.blockDrops ? 1 : 0));
+    }
+  }
+}
+
+void testPandaSneezeGoal() {
+  World world;
+  buildFlatFloor(world, 63, 0, 15, 0, 15, Blocks::STONE.defaultState());
+  auto loot = std::make_shared<LootTableRegistry>();
+  std::string error;
+  // A guaranteed, non-vanilla gift distinguishes table dispatch from a
+  // hard-coded slime ball roll without relying on a rare drop.
+  B5_CHECK(loot->loadSingleJson("minecraft:gameplay/panda_sneeze",
+      R"({"type":"minecraft:gift","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]})",
+      error));
+  world.setLootTables(loot);
+  auto baby = std::dynamic_pointer_cast<Panda>(createMob(world, "minecraft:panda"));
+  baby->setAge(-24000);
+  baby->setMainGene(Panda::Gene::Weak);
+  baby->setHiddenGene(Panda::Gene::Weak);
+  baby->setPos(Vec3{8.5, 64, 8.5});
+  world.addEntity(baby);
+  baby->getRandom().setSeed(42);
+  world.random.setSeed(42);
+  world.rules.mobDrops = true;
+  // Run the actual Mob selector, without injecting the sneeze flag.
+  for (int i = 0; i < 10000 && !baby->isSneezing(); ++i) {
+    baby->setPos(Vec3{8.5, 64, 8.5});
+    baby->deltaMovement = {};
+    baby->onGround = true;
+    baby->tick(world);
+  }
+  B5_CHECK(baby->isSneezing() && baby->sneezeCounter() == 1);
+  auto adult = std::dynamic_pointer_cast<Panda>(createMob(world, "minecraft:panda"));
+  adult->setPos(Vec3{11.5, 64, 8.5});
+  world.addEntity(adult);
+  adult->onGround = true;
+  auto sitting = std::dynamic_pointer_cast<Panda>(createMob(world, "minecraft:panda"));
+  sitting->setPos(Vec3{5.5, 64, 8.5});
+  world.addEntity(sitting);
+  sitting->onGround = true;
+  sitting->sit(true);
+  for (int i = 0; i < 19; ++i)
+    baby->tick(world);
+  B5_CHECK(baby->isSneezing() && baby->sneezeCounter() == 20);
+  B5_CHECK(adult->deltaMovement.y == 0.0);
+  B5_CHECK(countNearbyItems(world, Items::EMERALD) == 0);
+  baby->tick(world);
+  B5_CHECK(!baby->isSneezing() && baby->sneezeCounter() == 0);
+  B5_CHECK(adult->deltaMovement.y > 0.0);
+  B5_CHECK(sitting->deltaMovement.y == 0.0);
+  B5_CHECK(countNearbyItems(world, Items::EMERALD) == 1);
+  world.rules.mobDrops = false;
+  adult->deltaMovement = {};
+  baby->sneeze(true);
+  baby->setSneezeCounter(20);
+  baby->tick(world);
+  B5_CHECK(adult->deltaMovement.y > 0.0);
+  B5_CHECK(countNearbyItems(world, Items::EMERALD) == 1);
+}
+
 void testParrotAndSniffer() {
   World world;
   buildFlatFloor(world, 63, -4, 4, -4, 4, Blocks::GRASS_BLOCK.defaultState());
@@ -973,6 +1124,8 @@ int main() {
   testMissing12EntityTypes();
   testWired11Mobs();
   testUpgraded6MobAis();
+  testFoxBerryGoal();
+  testPandaSneezeGoal();
   testParrotAndSniffer();
   testAquaticInteractions();
   testGolemEventsAndSounds();

@@ -166,6 +166,8 @@ public:
   const NeutralMobState &angerState() const noexcept { return anger_; }
 
 protected:
+  void dropCustomDeathLoot(World &world, const DamageSource &source,
+                           bool killedByPlayer) override;
   void registerGoals() override;
   bool isAllowedAdditionalSaveField(std::string_view name) const override;
 

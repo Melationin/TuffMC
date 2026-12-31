@@ -6,6 +6,8 @@
 #endif
 #include "team_check.hpp"
 #include "tuff/world/entity/mob/ender_dragon.hpp"
+#include "tuff/world/entity/mob/flying_and_witch.hpp"
+#include "tuff/world/entity/mob/happy_ghast.hpp"
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/world/level/player_data_storage.hpp"
@@ -1185,7 +1187,72 @@ void Entity::spawnAtLocation(World &world, const ItemStack &stack) {
 void Entity::rideTick(World &world) {
   sim::rideTick(*this, [&] { tick(world); });
 }
-Vec3 Entity::getVehicleAttachmentPoint(const Entity &) const { return {}; }
+Vec3 Entity::getVehicleAttachmentPoint(const Entity &vehicle) const {
+  // Entity.java:2345 and EntityAttachment.VEHICLE: the default is at the
+  // feet. All 26.1 vehicle points are vertical, so yaw leaves them unchanged.
+  const std::string_view id = typeName();
+  const auto *living = dynamic_cast<const LivingEntity *>(this);
+  float scale = living
+                    ? static_cast<float>(living->attributeValue(AttributeId::Scale))
+                    : 1.0f;
+  // Spider.java:178 and CaveSpider.java:60 override the dimensions lookup.
+  if (id == "minecraft:spider" || id == "minecraft:cave_spider") {
+    if (vehicle.dimensions().width > dimensions().width)
+      return {};
+    const double y = id == "minecraft:cave_spider" ? 0.21875 : 0.3125;
+    return {0.0, y * scale, 0.0};
+  }
+  if (pose() == Pose::Sleeping)
+    return {};
+
+  // EntityType.Builder.ridingOffset(float) stores the negated float as a
+  // double. Avatar instead registers a Vec3 directly (Avatar.java:18-38).
+  const bool baby = living && living->isBaby();
+  double y;
+  if (id == "minecraft:player" || id == "minecraft:mannequin") {
+    if (pose() == Pose::FallFlying || pose() == Pose::Swimming ||
+        pose() == Pose::SpinAttack || pose() == Pose::Dying)
+      return {};
+    y = 0.6;
+  } else if (id == "minecraft:zombie" || id == "minecraft:zombie_villager" ||
+             id == "minecraft:husk" || id == "minecraft:drowned" ||
+             id == "minecraft:zombified_piglin" || id == "minecraft:piglin") {
+    // These classes replace the entire dimensions object for babies.
+    y = baby ? (id == "minecraft:zombie_villager" ? 0.125f : 0.1875f) : 0.7f;
+  } else if (id == "minecraft:happy_ghast") {
+    scale = std::min(scale, 1.0f);
+    y = -0.5 * (baby ? HappyGhast::kBabyScale : 1.0f);
+  } else {
+    if (id == "minecraft:bogged" || id == "minecraft:parched" ||
+        id == "minecraft:skeleton" || id == "minecraft:stray" ||
+        id == "minecraft:piglin_brute")
+      y = 0.7f;
+    else if (id == "minecraft:evoker" || id == "minecraft:illusioner" ||
+             id == "minecraft:pillager" || id == "minecraft:vindicator")
+      y = 0.6f;
+    else if (id == "minecraft:allay" || id == "minecraft:vex")
+      y = -0.04f;
+    else if (id == "minecraft:ghast")
+      y = -0.5f;
+    else if (id == "minecraft:giant")
+      y = 3.75f;
+    else if (id == "minecraft:wither_skeleton")
+      y = 0.875f;
+    else if (id == "minecraft:phantom")
+      y = 0.125f;
+    else
+      return {};
+    // LivingEntity.getDefaultDimensions, then Phantom.java:206-209.
+    if (baby)
+      y *= 0.5f;
+    if (id == "minecraft:phantom") {
+      if (const auto *phantom = dynamic_cast<const Phantom *>(this))
+        y *= 1.0f + 0.15f * static_cast<float>(phantom->getPhantomSize());
+    }
+  }
+  // LivingEntity.java:3660-3666 scales the attachment once, after age/size.
+  return {0.0, y * scale, 0.0};
+}
 Vec3 Entity::getPassengerAttachmentPoint(const Entity &, EntityDimensions dims,
                                          float scale) const {
   return {0.0, static_cast<double>(dims.height) * static_cast<double>(scale),

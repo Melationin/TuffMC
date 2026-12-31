@@ -298,15 +298,37 @@ bool Allay::allayConsidersItemEqual(const ItemStack &a,
     return false;
   if (!a.isSameItem(b))
     return false;
-  const auto *pcA = a.components
-                        ? a.components->get<ComponentId::PotionContents>()
-                        : nullptr;
-  const auto *pcB = b.components
-                        ? b.components->get<ComponentId::PotionContents>()
-                        : nullptr;
-  const std::string pA = pcA ? pcA->potionId : std::string{};
-  const std::string pB = pcB ? pcB->potionId : std::string{};
-  return pA == pB;
+  // Allay.hasNonMatchingPotion compares the effective component, not the
+  // patch. In 26.1 every item prototype with POTION_CONTENTS defaults to EMPTY.
+  const auto potion = [](const ItemStack &stack) {
+    return stack.components
+               ? stack.components->query<ComponentId::PotionContents>()
+               : ComponentPatchQuery<PotionContentsData>{};
+  };
+  const auto left = potion(a);
+  const auto right = potion(b);
+  if (left.state == right.state && left.value == right.value)
+    return true;
+  if (!left.value || !right.value) {
+    constexpr auto key = "minecraft:potion_contents";
+    if (itemHasComponent(a, key) != itemHasComponent(b, key))
+      return false;
+    return (!left.value || left.value->empty()) &&
+           (!right.value || right.value->empty());
+  }
+
+  const auto &x = *left.value;
+  const auto &y = *right.value;
+  // MobEffectInstance.equals (26.1) excludes the hidden effect chain.
+  return x.potionId == y.potionId && x.customColor == y.customColor &&
+         x.customName == y.customName &&
+         std::equal(x.customEffects.begin(), x.customEffects.end(),
+                    y.customEffects.begin(), y.customEffects.end(),
+                    [](const MobEffectInstance &l, const MobEffectInstance &r) {
+                      return l.effect == r.effect && l.duration == r.duration &&
+                             l.amplifier == r.amplifier && l.ambient == r.ambient &&
+                             l.visible == r.visible && l.showIcon == r.showIcon;
+                    });
 }
 
 bool Allay::wantsToPickUp(World &world, const ItemStack &stack) const {

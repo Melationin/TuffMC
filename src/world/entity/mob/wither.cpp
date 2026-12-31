@@ -526,7 +526,7 @@ void WitherBoss::dropCustomDeathLoot(World &world, const DamageSource &source,
       world, Vec3{position.x, position.y + 0.5, position.z},
       itemStack(Items::NETHER_STAR, 1));
   star->pickupDelay = 10;
-  star->age = -32768; // ItemEntity.setExtendedLifetime()
+  star->age = -6000; // ItemEntity.setExtendedLifetime(), not unlimited lifetime.
   world.addEntity(std::move(star));
 }
 

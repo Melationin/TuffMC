@@ -57,6 +57,96 @@ int countItemEntities(const World &w, std::string_view itemId = {}) {
   return total;
 }
 
+void testMovingHopperSources() {
+  const Pos rail{8, 64, 7}, above{8, 65, 7};
+  auto setup = [&](World &w) {
+    w.loadChunk(0, 0);
+    w.setBlock({8, 63, 7}, defaultState("stone"));
+    w.setBlock(rail, defaultState("rail").with("shape", "east_west"));
+    auto cart = std::make_shared<MinecartHopper>(w, Vec3{8.93, 64.0625, 7.5});
+    w.addEntity(cart);
+    return cart;
+  };
+  for (bool drops : {false, true}) {
+    World w;
+    w.rules.entityDrops = drops;
+    auto cart = setup(w);
+    cart->setContainerItem(0, ItemStack(Items::STONE, 64));
+    cart->setContainerItem(4, ItemStack(Items::DIRT, 1));
+    cart->kill(w);
+    assert(cart->isRemoved() && cart->getContainerItem(0).empty());
+    assert(countItemEntities(w, "minecraft:stone") == 64);
+    assert(countItemEntities(w, "minecraft:dirt") == 1);
+    assert(countItemEntities(w) == 65); // No cart item on /kill.
+  }
+  // The upper box spans x=8.43..9.43. A grid-aligned search would pick
+  // the wrong cart on both sides of this boundary.
+  for (double x : {7.8, 9.7}) {
+    World w;
+    auto cart = setup(w);
+    auto src = std::make_shared<MinecartChest>(w, Vec3{x, 65.2, 7.5});
+    src->setContainerItem(0, ItemStack(Items::STONE, 2));
+    w.addEntity(src);
+    cart->tick(w);
+    const int moved = x > 9 ? 1 : 0;
+    assert(cart->getContainerItem(0).count == moved);
+    assert(src->getContainerItem(0).count == 2 - moved);
+  }
+  for (int fill : {0, 63, 64}) {
+    World w;
+    auto cart = setup(w);
+    if (fill)
+      for (int i = 0; i < 5; ++i)
+        cart->setContainerItem(i, ItemStack(Items::DIRT, fill));
+    w.setBlock(above, defaultState("composter").with("level", "8"));
+    cart->tick(w);
+    // SimpleContainer.removeItem calls OutputContainer.setChanged before
+    // insertion. Even a rejected transfer empties the composter in 26.1.
+    assert(w.getBlock(above).getView("level", "-") == "0");
+    const auto &stack = cart->getContainerItem(0);
+    assert(stack.is(fill ? Items::DIRT : Items::BONE_MEAL));
+    assert(stack.count == (fill ? fill : 1));
+  }
+  for (bool local : {false, true}) {
+    World w;
+    auto cart = setup(w);
+    w.addEntity(std::make_shared<MinecartChest>(w, Vec3{9.7, 65.2, 7.5}));
+    auto item = std::make_shared<ItemEntity>(
+        w, Vec3{8.93, local ? 64.2 : 65.2, 7.5}, ItemStack(Items::STONE, 2), Vec3{});
+    w.addEntity(item);
+    cart->tick(w);
+    assert(item->isRemoved() == local);
+    assert(cart->getContainerItem(0).count == (local ? 2 : 0));
+  }
+  {
+    World w;
+    auto cart = setup(w);
+    w.setBlock(above, defaultState("chest"));
+    w.containerEntity(above)->setItem(0, ItemStack(Items::GOLD_INGOT, 2));
+    auto src = std::make_shared<MinecartChest>(w, Vec3{9.7, 65.2, 7.5});
+    src->setContainerItem(0, ItemStack(Items::STONE, 2));
+    w.addEntity(src);
+    cart->tick(w);
+    assert(cart->getContainerItem(0).is(Items::GOLD_INGOT));
+    assert(w.containerEntity(above)->getItem(0).count == 1);
+    assert(src->getContainerItem(0).count == 2);
+  }
+  {
+    World w;
+    auto cart = setup(w);
+    auto src = std::make_shared<MinecartChest>(w, Vec3{9.7, 65.2, 7.5});
+    src->setContainerItem(0, ItemStack(Items::STONE, 2));
+    src->setContainerItem(1, ItemStack(Items::DIRT, 2));
+    w.addEntity(src);
+    for (int i = 0; i < 5; ++i)
+      cart->setContainerItem(i, ItemStack(Items::DIRT, 63));
+    cart->tick(w);
+    assert(src->getContainerItem(0).count == 2);
+    assert(src->getContainerItem(1).count == 1);
+    assert(cart->getContainerItem(0).count == 64);
+  }
+}
+
 // Vanilla 26.1: an ordinary hopper stays enabled. A cart is disabled after GT 1.
 // Covering a chest leaves the old outputs visible until a comparator update.
 void testChestPullUpdates(bool cart) {
@@ -3015,6 +3105,7 @@ void testS3CReauditContainerFixes() {
 } // namespace
 
 int main() {
+  testMovingHopperSources();
   testChestPullUpdates(true);
   testChestPullUpdates(false);
   testLateChestComparator();

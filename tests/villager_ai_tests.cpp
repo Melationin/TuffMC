@@ -1064,6 +1064,7 @@ void testNbtRoundtrip() {
           "decodeEntityNbt(Villager) failed: " + decodedV.detail);
   auto *v2 = dynamic_cast<Villager *>(decodedV.entity.get());
   require(v2 != nullptr, "decoded entity must be Villager");
+  require(v2->canPickUpLoot(), "explicit pickup flag survives loading");
   require(v2->villagerType() == VillagerTypeId::Taiga &&
               v2->profession() == VillagerProfessionId::Farmer &&
               v2->villagerLevel() == 4,
@@ -1389,7 +1390,19 @@ void testFarmerWork() {
                              "level", std::to_string(level)), 3);
     auto farmer = spawnVillager(world, {8.5, 64.0, 9.67});
     farmer->ensureAiInitialized();
-    farmer->setProfession(VillagerProfessionId::Farmer);
+    if (level == 1) {
+      // /summon and saved entities initialize the default brain before reading
+      // VillagerData. No setProfession call on the loaded farmer.
+      Villager saved;
+      saved.setProfession(VillagerProfessionId::Farmer);
+      auto tag = nbt::Tag::makeCompound();
+      saved.addAdditionalSaveData(tag);
+      tag.asCompound().erase("CanPickUpLoot");
+      farmer->readAdditionalSaveData(tag);
+      require(!farmer->canPickUpLoot(), "missing pickup flag defaults to false");
+    } else {
+      farmer->setProfession(VillagerProfessionId::Farmer);
+    }
     // Prevent wandering away while the secondary POI sensor starts.
     for (int x = 7; x <= 9; ++x)
       for (int z = 8; z <= 10; ++z)
@@ -1450,7 +1463,28 @@ void testFarmerWork() {
         wheat += it->item.count;
     require(wheat == (world.rules.blockDrops ? 1 : 0),
             "harvest uses wheat loot table and blockDrops");
-    world.tick();
+    if (level == 1) {
+      // The successful harvest above leaves this target active. Keep the
+      // farmer fixed during AI steps so navigation cannot cross the boundary.
+      const auto workAt = [&](Vec3 pos) {
+        farmer->setPos(pos);
+        world.setGameTime(world.gameTime() + 1);
+        farmer->customServerAiStep(world);
+      };
+      world.setBlock(crop, Blocks::WHEAT.defaultState().with("age", "7"), 3);
+      workAt({8.5, 64.5, 9.5}); // Exactly one block from the crop center.
+      require(world.getBlock(crop).is(Blocks::WHEAT),
+              "farmer must not harvest at the exact distance limit");
+      workAt({8.5, 64.0, 9.67});
+      require(world.getBlock(crop).isAir(), "harvest inside the radius");
+      workAt({8.5, 64.0, 9.6}); // Horizontal distance 0.9, vertical 0.5.
+      require(world.getBlock(crop).isAir() &&
+                  farmer->countItemInInventory("minecraft:wheat_seeds") == 1,
+              "planting must include vertical distance");
+      workAt({8.5, 64.0, 9.67});
+    } else {
+      world.tick();
+    }
     require(world.getBlock(crop).is(Blocks::WHEAT) &&
                 !farmer->countItemInInventory("minecraft:wheat_seeds"),
             "plant on the next work tick");

@@ -135,6 +135,79 @@ void testAllayDelivery() {
   W1C_CHECK(allay->canPickUpLootNow());
 }
 
+void testAllayPotionMatching() {
+  World world;
+  world.rules.mobGriefing = true;
+  auto allay = std::dynamic_pointer_cast<Allay>(createMob(world, "minecraft:allay"));
+  W1C_CHECK(allay && allay->inventorySlot().empty());
+  const auto bottle = [](const PotionContentsData &contents, bool named = false) {
+    ItemComponentData patch;
+    patch.set<ComponentId::PotionContents>(contents);
+    if (named)
+      patch.setCustomName("sample");
+    return withItemComponents(ItemStack(Items::POTION, 1), std::move(patch));
+  };
+  const auto accepts = [&](const ItemStack &sample, const ItemStack &candidate) {
+    allay->setItemSlot(EquipmentSlot::MainHand, sample);
+    return allay->wantsToPickUp(world, candidate);
+  };
+  PotionContentsData water;
+  water.potionId = "minecraft:water";
+  const auto plain = bottle(water);
+  W1C_CHECK(accepts(plain, bottle(water, true)));
+  W1C_CHECK(!accepts(plain, ItemStack(Items::APPLE, 1)));
+  auto changed = water;
+  changed.potionId = "minecraft:awkward";
+  W1C_CHECK(!accepts(plain, bottle(changed)));
+  changed = water;
+  changed.customColor = 0x123456;
+  W1C_CHECK(!accepts(plain, bottle(changed)));
+  W1C_CHECK(!accepts(bottle(changed), plain));
+  changed = water;
+  changed.customName = "sample";
+  W1C_CHECK(!accepts(plain, bottle(changed)));
+
+  auto mix = water;
+  mix.customEffects.emplace_back(MobEffectId::Speed, 100, 1);
+  mix.customEffects.emplace_back(MobEffectId::Poison, 50);
+  const auto sample = bottle(mix);
+  W1C_CHECK(!accepts(plain, sample));
+  W1C_CHECK(accepts(sample, bottle(mix)));
+  changed = mix;
+  std::swap(changed.customEffects[0], changed.customEffects[1]);
+  W1C_CHECK(!accepts(sample, bottle(changed)));
+  changed = mix;
+  changed.customEffects.pop_back();
+  W1C_CHECK(!accepts(sample, bottle(changed)));
+  const auto checkEffect = [&](auto mutate) {
+    auto other = mix;
+    mutate(other.customEffects.back());
+    W1C_CHECK(!accepts(sample, bottle(other)));
+  };
+  checkEffect([](auto &e) { e.effect = MobEffectId::Speed; });
+  checkEffect([](auto &e) { ++e.duration; });
+  checkEffect([](auto &e) { ++e.amplifier; });
+  checkEffect([](auto &e) { e.ambient = true; });
+  checkEffect([](auto &e) { e.visible = false; });
+  checkEffect([](auto &e) { e.showIcon = false; });
+  changed = mix;
+  changed.customEffects[0].hiddenEffect =
+      std::make_unique<MobEffectInstance>(MobEffectId::Speed, 200);
+  W1C_CHECK(accepts(sample, bottle(changed)));
+
+  const ItemStack defaultBottle(Items::POTION, 1);
+  ItemComponentData removed;
+  removed.markRemoved(ComponentId::PotionContents);
+  const auto stripped = withItemComponents(defaultBottle, std::move(removed));
+  W1C_CHECK(accepts(defaultBottle, bottle(PotionContentsData{})));
+  W1C_CHECK(!accepts(defaultBottle, stripped));
+  W1C_CHECK(accepts(stripped, stripped));
+  ItemComponentData added;
+  added.set<ComponentId::PotionContents>(PotionContentsData{});
+  const ItemStack apple(Items::APPLE, 1);
+  W1C_CHECK(!accepts(apple, withItemComponents(apple, std::move(added))));
+}
+
 void testAllayPickupBoundary() {
   World world;
   fillFloor(world, Blocks::STONE.defaultState(), 0, 15, 63, 0, 15);
@@ -686,6 +759,7 @@ void testCamelHuskAndZombieNautilus() {
 int main() {
   testBeeWiring();
   testAllayDelivery();
+  testAllayPotionMatching();
   testAllayPickupBoundary();
   testAllay();
   testSniffer();

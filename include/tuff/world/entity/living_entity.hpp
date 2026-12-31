@@ -289,6 +289,7 @@ public:
 
   bool hurt(World &world, DamageKind kind, float amount) override;
   /// 服务端伤害入口，使用完整的 `DamageSource` 语义（与 `Entity::hurt` 区分以兼容原版 26.1）。
+  void kill(World &world) override;
   bool hurtServer(World &world, const DamageSource &source,
                   float amount) override;
   virtual void knockback(World &world, double power, double xd, double zd);
@@ -327,17 +328,13 @@ public:
     lastHurtByMobTimestamp_ = tickCount;
   }
   int lastHurtByMobTimestamp() const noexcept { return lastHurtByMobTimestamp_; }
-  std::shared_ptr<Entity> lastHurtByPlayer() const noexcept {
-    auto locked = lastHurtByPlayer_.lock();
-    if (locked && locked->isRemoved())
-      return nullptr;
-    return locked;
-  }
+  std::shared_ptr<Entity> lastHurtByPlayer() const;
   int lastHurtByPlayerMemoryTime() const noexcept {
     return lastHurtByPlayerMemoryTime_;
   }
   void setLastHurtByPlayer(const std::shared_ptr<Entity> &player,
                            int memoryTicks = 100) noexcept {
+    lastHurtByPlayerUuid_ = player ? std::optional{player->uuid} : std::nullopt;
     lastHurtByPlayer_ = player;
     lastHurtByPlayerMemoryTime_ = memoryTicks;
   }
@@ -511,7 +508,9 @@ protected:
   float cachedHealth_ = 1.0f;
   float speed_ = 0.1f;
   int lastHurtByPlayerMemoryTime_ = 0;
-  std::weak_ptr<Entity> lastHurtByPlayer_;
+  // EntityReference<Player> retains the UUID even when its player is offline.
+  std::optional<EntityUuid> lastHurtByPlayerUuid_;
+  mutable std::weak_ptr<Entity> lastHurtByPlayer_;
   std::weak_ptr<LivingEntity> lastHurtByMob_;
   int lastHurtByMobTimestamp_ = 0;
   std::optional<DamageSource> lastDamageSource_;

@@ -343,8 +343,10 @@ void testWitherBossAndSkull() {
   bool foundNetherStar = false;
   for (const auto &e : world.entities) {
     if (auto *item = dynamic_cast<ItemEntity *>(e.get())) {
-      if (item->item.id() == "minecraft:nether_star")
+      if (item->item.id() == "minecraft:nether_star") {
+        BW_CHECK(item->age == -6000);
         foundNetherStar = true;
+      }
     }
   }
   BW_CHECK(foundNetherStar);

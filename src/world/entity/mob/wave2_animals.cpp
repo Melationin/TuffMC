@@ -1,7 +1,9 @@
 #include "universal_anger_goal.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/entity/mob/wave2_animals.hpp"
-#include "tuff/world/entity/mob/wave2_animals.hpp"
+#include "tuff/world/loot/loot_context.hpp"
+#include "tuff/world/loot/loot_table.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/ai/goal/animal_goals.hpp"
 #include "tuff/world/entity/ai/goal/combat_goals.hpp"
@@ -219,6 +221,167 @@ public:
 private:
   Dolphin &dolphin_;
   std::weak_ptr<ServerPlayer> player_;
+};
+
+// Fox.FoxEatBerriesGoal and its MoveToBlockGoal base (26.1).
+class FoxEatBerriesGoal final : public Goal {
+public:
+  explicit FoxEatBerriesGoal(Fox &fox) : fox_(fox) {
+    setFlags(Flag::Move | Flag::Jump);
+  }
+
+  bool canUse(World &world) override {
+    if (fox_.isSleeping())
+      return false;
+    if (delay_ > 0) {
+      --delay_;
+      return false;
+    }
+    delay_ = reducedTickDelay(200 + fox_.getRandom().nextInt(200));
+    const Pos base = fox_.blockPosition();
+    // verticalSearchStart=0, verticalSearchRange=1, offset y-1.
+    for (int dy : {-1, 0, -2}) {
+      for (int r = 0; r < 12; ++r) {
+        for (int x = 0; x <= r; x = x > 0 ? -x : 1 - x) {
+          for (int z = x < r && x > -r ? r : 0; z <= r;
+               z = z > 0 ? -z : 1 - z) {
+            const Pos pos{base.x + x, base.y + dy, base.z + z};
+            if (fox_.isWithinHome(pos) && valid(world, pos)) {
+              target_ = pos;
+              return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  bool canContinueToUse(World &world) override {
+    return tries_ >= -maxStay_ && tries_ <= 1200 && valid(world, target_);
+  }
+
+  void start(World &world) override {
+    waited_ = 0;
+    fox_.setSitting(false);
+    move(world);
+    tries_ = 0;
+    auto &random = fox_.getRandom();
+    maxStay_ = random.nextInt(random.nextInt(1200) + 1200) + 1200;
+  }
+
+  bool requiresUpdateEveryTick() const override { return true; }
+
+  void tick(World &world) override {
+    // The subclass reads the previous super.tick() result before updating it.
+    if (reached_) {
+      if (waited_ < 40)
+        ++waited_;
+      else if (world.rules.mobGriefing && world.isLoaded(target_))
+        harvest(world, world.getBlock(target_));
+    } else if (fox_.getRandom().nextFloat() < 0.05f && !fox_.isSilent()) {
+      world.playSound("minecraft:entity.fox.sniff", SoundSource::Neutral,
+                      fox_.position, 1.0f, 1.0f);
+    }
+    const Vec3 center = blockCenter(target_.relative(Direction::Up));
+    reached_ = (center - fox_.position).lengthSqr() < 4.0;
+    if (reached_)
+      --tries_;
+    else if (++tries_ % 100 == 0)
+      move(world);
+  }
+
+private:
+  static bool valid(World &world, Pos pos) {
+    if (!world.isLoaded(pos))
+      return false;
+    const auto state = world.getBlock(pos);
+    return (state.is(Blocks::SWEET_BERRY_BUSH) &&
+            propertyValue(state, PropertyKind::Age, 0) >= 2) ||
+           state.getView("berries", "false") == "true";
+  }
+
+  void move(World &world) {
+    fox_.navigation().moveTo(world, target_.x + 0.5, target_.y + 1.0,
+                             target_.z + 0.5, 1.2);
+  }
+
+  // Block.popResource samples the spawn position before checking blockDrops.
+  void pop(World &world, const ItemStack &stack) {
+    if (world.rules.blockDrops) {
+      world.spawnItem(target_, stack);
+    } else {
+      for (int i = 0; i < 3; ++i)
+        (void)world.random.nextDouble(-0.25, 0.25);
+    }
+  }
+
+  void harvest(World &world, BlockState state) {
+    if (state.is(Blocks::SWEET_BERRY_BUSH)) {
+      int count = 1 + world.random.nextInt(2) +
+                  (propertyValue(state, PropertyKind::Age, 0) == 3 ? 1 : 0);
+      if (fox_.getItemBySlot(EquipmentSlot::MainHand).empty()) {
+        fox_.setItemSlot(EquipmentSlot::MainHand,
+                         ItemStack(Items::SWEET_BERRIES, 1));
+        --count;
+      }
+      if (count > 0)
+        pop(world, ItemStack(Items::SWEET_BERRIES, count));
+      if (!fox_.isSilent())
+        world.playSound("minecraft:block.sweet_berry_bush.pick_berries",
+                        SoundSource::Neutral, fox_.position, 1.0f, 1.0f);
+      world.setBlock(target_, state.with(PropertyKind::Age, 1), 2);
+      world.gameEvent(GameEventId::BlockChange, target_,
+                      GameEventContext::of(&fox_));
+    } else if (state.getView("berries", "false") == "true") {
+      // CaveVines.use needs INTERACTING_ENTITY and Block.popResource's rule.
+      if (const auto *table =
+              world.lootTables().find("minecraft:harvest/cave_vine")) {
+        LootParams params;
+        params.world = &world;
+        params.blockState = state;
+        params.interactingEntity = &fox_;
+        for (const auto &drop : table->getRandomItems(params))
+          pop(world, drop);
+      }
+      world.playSound("minecraft:block.cave_vines.pick_berries",
+                      SoundSource::Blocks, target_, 1.0f,
+                      0.8f + world.random.nextFloat() * (1.2f - 0.8f));
+      const auto harvested = state.with("berries", "false");
+      world.setBlock(target_, harvested, 2);
+      world.gameEvent(GameEventId::BlockChange, target_,
+                      GameEventContext::of(&fox_, harvested));
+    }
+  }
+
+  Fox &fox_;
+  Pos target_{};
+  int delay_ = 0, tries_ = 0, maxStay_ = 0, waited_ = 0;
+  bool reached_ = false;
+};
+
+bool pandaCanPerformAction(const Panda &panda, const World &world) {
+  return !panda.isOnBack() && !(panda.isWorried() && world.isThundering()) &&
+         panda.eatCounter() <= 0 && !panda.isRolling() && !panda.isSitting();
+}
+
+class PandaSneezeGoal final : public Goal {
+public:
+  explicit PandaSneezeGoal(Panda &panda) : panda_(panda) {}
+
+  bool canUse(World &world) override {
+    if (!panda_.isBaby() || !pandaCanPerformAction(panda_, world))
+      return false;
+    auto &random = panda_.getRandom();
+    return (panda_.isWeak() && random.nextInt(reducedTickDelay(500)) == 1) ||
+           random.nextInt(reducedTickDelay(6000)) == 1;
+  }
+
+  bool canContinueToUse(World &) override { return false; }
+  void start(World &) override { panda_.sneeze(true); }
+
+private:
+  Panda &panda_;
 };
 
 class PandaBreedGoal final : public BreedGoal {
@@ -693,6 +856,7 @@ void Fox::clearTrusted() {
 void Fox::registerGoals() {
   goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
   goalSelector().addGoal(3, std::make_unique<BreedGoal>(*this, 1.0));
+  goalSelector().addGoal(10, std::make_unique<FoxEatBerriesGoal>(*this));
   goalSelector().addGoal(
       11, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));
   goalSelector().addGoal(12, std::make_unique<LookAtPlayerGoal>(*this, 24.0f));
@@ -1527,23 +1691,45 @@ void Panda::registerGoals() {
   goalSelector().addGoal(
       4, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));
   goalSelector().addGoal(6, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
+  goalSelector().addGoal(8, std::make_unique<PandaSneezeGoal>(*this));
+}
+
+void Panda::tick(World &world) {
+  Animal::tick(world);
+  if (!isSneezing())
+    return;
+  setSneezeCounter(sneezeCounter() + 1);
+  if (sneezeCounter() > 20) {
+    sneeze(false);
+    if (!isSilent())
+      world.playSound("minecraft:entity.panda.sneeze", SoundSource::Neutral,
+                      position, 1.0f, 1.0f);
+    for (auto *entity : world.entitiesIn(boundingBox().inflate(10.0))) {
+      auto *adult = dynamic_cast<Panda *>(entity);
+      if (adult && !adult->isBaby() && adult->onGround && !adult->isInWater() &&
+          pandaCanPerformAction(*adult, world))
+        adult->jumpFromGround(world);
+    }
+    if (world.rules.mobDrops) {
+      if (const auto *table =
+              world.lootTables().find("minecraft:gameplay/panda_sneeze")) {
+        LootParams params;
+        params.world = &world;
+        params.origin = position;
+        params.thisEntity = this;
+        for (const auto &drop : table->getRandomItems(params))
+          spawnAtLocation(world, drop);
+      }
+    }
+  } else if (sneezeCounter() == 1 && !isSilent()) {
+    world.playSound("minecraft:entity.panda.pre_sneeze", SoundSource::Neutral,
+                    position, 1.0f, 1.0f);
+  }
 }
 
 void Panda::aiStep(World &world) {
   if (unhappyCounter() > 0)
     setUnhappyCounter(unhappyCounter() - 1);
-  if (isSneezing()) {
-    const int next = sneezeCounter() + 1;
-    setSneezeCounter(next);
-    if (next >= 20) {
-      sneeze(false);
-      world.playSound("minecraft:entity.panda.sneeze", SoundSource::Neutral,
-                      position, 1.0f, 1.0f);
-      if (world.random.nextInt(700) == 0 && world.rules.mobDrops) {
-        world.spawnItemAt(position, "minecraft:slime_ball", 1);
-      }
-    }
-  }
   if (isRolling()) {
     ++rollCounter_;
     if (rollCounter_ > 32) {

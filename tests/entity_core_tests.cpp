@@ -7,6 +7,11 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/flying_and_witch.hpp"
+#include "tuff/world/entity/mob/happy_ghast.hpp"
+#include "tuff/world/entity/mob/monster.hpp"
+#include "tuff/world/entity/mob/overworld_monsters.hpp"
+#include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/mob/slime.hpp"
 #include "tuff/world/entity/mob/illagers.hpp"
 #include "tuff/world/entity/player.hpp"
@@ -206,6 +211,70 @@ void testSweptInsideBlockEffects() {
   assert(probe->remainingFireTicks <= 0);
   assert(probe->isInPowderSnow);
   assert(probe->ticksFrozen() > 0);
+}
+
+void testPassengerVehicleAttachments() {
+  World world;
+  world.loadChunk(0, 0);
+  world.spawnMinecart({3.5, 64.0625, 4.5});
+  auto cart = world.entities.back();
+  auto bogged = std::make_shared<Bogged>();
+  bogged->setPos(cart->position);
+  world.addEntity(bogged);
+  assert(bogged->startRiding(*cart, true, false));
+  // EntityType.MINECART passengerAttachments + EntityType.BOGGED ridingOffset.
+  // Reposition twice to catch cumulative offsets and preserve float widening.
+  for (double scale : {1.0, 1.5}) {
+    bogged->attributes().setBaseValue(AttributeId::Scale, scale);
+    cart->positionRider(*bogged);
+    cart->positionRider(*bogged);
+    const double expected = cart->position.y + 0.1875f - double(0.7f) * scale;
+    assert(std::abs(bogged->position.y - expected) < 1e-12);
+    assert(bogged->position.x == cart->position.x);
+    assert(bogged->position.z == cart->position.z);
+  }
+
+  auto check = [&](const Entity &rider, double y) {
+    const Vec3 offset = rider.getVehicleAttachmentPoint(*cart);
+    assert(offset.x == 0.0 && offset.z == 0.0);
+    assert(std::abs(offset.y - y) < 1e-12);
+  };
+  check(StepProbeEntity("minecraft:villager"), 0.0);
+  check(StepProbeEntity("minecraft:allay"), -0.04f);
+  check(StepProbeEntity("minecraft:evoker"), 0.6f);
+  check(StepProbeEntity("minecraft:giant"), 3.75);
+  check(StepProbeEntity("minecraft:wither_skeleton"), 0.875);
+  StepProbeEntity avatar("minecraft:player");
+  check(avatar, 0.6);
+  avatar.setPose(Pose::Crouching);
+  check(avatar, 0.6);
+  avatar.setPose(Pose::Swimming);
+  check(avatar, 0.0);
+
+  Zombie zombie("minecraft:zombie");
+  zombie.setBaby(true);
+  check(zombie, 0.1875);
+  ZombieVillager villager;
+  villager.setBaby(true);
+  check(villager, 0.125);
+  Phantom phantom;
+  phantom.setPhantomSize(2);
+  check(phantom, 0.125 * (1.0f + 0.15f * 2));
+  HappyGhast ghast;
+  ghast.attributes().setBaseValue(AttributeId::Scale, 2.0);
+  check(ghast, -0.5);
+  ghast.setBaby(true);
+  check(ghast, -0.5 * 0.2375f);
+
+  Spider spider;
+  CaveSpider cave;
+  check(spider, 0.3125);
+  check(cave, 0.0);
+  assert(cave.getVehicleAttachmentPoint(avatar).y == 0.21875);
+  StepProbeEntity sameWidth("minecraft:spider");
+  assert(spider.getVehicleAttachmentPoint(sameWidth).y == 0.3125);
+  StepProbeEntity wide("minecraft:ghast");
+  assert(spider.getVehicleAttachmentPoint(wide).y == 0.0);
 }
 
 void testRidingAndVehicleTree() {
@@ -4081,6 +4150,7 @@ int main() {
   testFluidInteraction();
   testSweptInsideBlockEffects();
   testRidingAndVehicleTree();
+  testPassengerVehicleAttachments();
   testEntitiesInPreservesSectionInsertionOrder();
   testEntitySectionBucketBoxOrderAndBitmaps();
   testNonPushableFilteringAndSameTickDiscard();

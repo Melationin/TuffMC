@@ -1332,6 +1332,10 @@ void Villager::readAdditionalSaveData(const nbt::Tag &compound) {
           .value_or(0) != 0;
 
   AbstractVillager::readAdditionalSaveData(compound);
+  // Villager.readAdditionalSaveData refreshes the brain after loading age and
+  // profession. The factory already registered the default (jobless) work
+  // package. Rebuild before the first brain tick, when a World is available.
+  brainNeedsRefresh_ = true;
 }
 
 // ===========================================================================

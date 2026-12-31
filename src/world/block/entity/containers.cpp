@@ -3,6 +3,7 @@
 #endif
 #include "tuff/world/entity/decoration/armor_stand.hpp"
 #include "tuff/world/entity/mob/overworld_monsters.hpp"
+#include "tuff/world/entity/vehicle/minecart.hpp"
 #include "tuff/world/entity/vehicle/vehicle.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #ifdef TUFF_CARPET
@@ -200,16 +201,6 @@ ItemStack consumeDispenseRemainder(World &world, Pos pos, Direction facing,
       world, hopperSource, dest, std::move(stack), slot, fromDirection);
 }
 
-ItemStack addItemToResolved(World &world, ContainerBlockEntity *source,
-                            ResolvedContainerView &dest, ItemStack stack,
-                            Direction fromDirection) {
-  auto *hopperSource = (source && source->type == BlockEntityType::Hopper)
-                           ? static_cast<HopperBlockEntity *>(source)
-                           : nullptr;
-  return sim::addItemToResolvedT<World, sim::ContainerWorldTraits<World>>(
-      world, hopperSource, dest, std::move(stack), fromDirection);
-}
-
 [[maybe_unused]] bool isResolvedContainerFull(
     World &world, const ResolvedContainerView &view) {
   return sim::isResolvedContainerFullT<World, sim::ContainerWorldTraits<World>>(
@@ -317,13 +308,14 @@ struct StorageContainerAdapter {
     }
   }
 
-  bool canTakeItem(const ContainerBlockEntity &dest, int slot,
+  template <class Traits>
+  bool canTakeItem(const typename Traits::HopperHandle &dest, int slot,
                    const ItemStack &stack) const {
     if (slot < 0 || slot >= size() || stack.empty())
       return false;
     if (kind == Kind::Jukebox) {
       for (int i = 0; i < dest.containerSize(); ++i) {
-        if (dest.getItem(i).empty())
+        if (Traits::hopperGetItem(dest, i).empty())
           return true;
       }
       return false;
@@ -331,7 +323,7 @@ struct StorageContainerAdapter {
     if (kind == Kind::ChiseledBookshelf) {
       const int maxS = effectiveMaxStack(stack);
       for (int i = 0; i < dest.containerSize(); ++i) {
-        const ItemStack &to = dest.getItem(i);
+        const ItemStack &to = Traits::hopperGetItem(dest, i);
         if (to.empty())
           return true;
         if (to.isSameItemSameComponents(stack) && to.count + 1 <= maxS)
@@ -505,35 +497,32 @@ ItemStack insertStackIntoStorage(World &world, StorageContainerAdapter &dest,
   return stack;
 }
 
-bool tryTakeFromStorage(World &world, HopperBlockEntity &destHopper,
+template <class Traits>
+bool tryTakeFromStorage(World &world, typename Traits::HopperHandle &destHopper,
                         StorageContainerAdapter &src) {
   if (!src.valid())
     return false;
   src.unpackIfNeeded(world);
   if (src.isEmpty())
     return false;
-  ResolvedContainerView destView;
-  destView.first = world.containerEntity(destHopper.pos);
-  if (!destView.valid())
-    return false;
   const int size = src.size();
   for (int slot = 0; slot < size; ++slot) {
     const ItemStack &itemStack = src.getItem(slot);
     if (itemStack.empty())
       continue;
-    if (!src.canTakeItem(destHopper, slot, itemStack))
+    if (!src.canTakeItem<Traits>(destHopper, slot, itemStack))
       continue;
     ItemStack single = itemStack;
     single.count = 1;
-    ItemStack remainder =
-        addItemToResolved(world, nullptr, destView, single, Direction::Up);
+    ItemStack remainder = sim::hopper_detail::receive<World, Traits>(
+        world, destHopper, std::move(single), Direction::Up);
     if (remainder.empty()) {
       ItemStack next = itemStack;
       --next.count;
       if (next.count <= 0)
         next = {};
       src.setSlotAndNotify(world, slot, next);
-      destHopper.setChanged(world);
+      Traits::setHopperChanged(world, destHopper);
       return true;
     }
   }
@@ -541,24 +530,44 @@ bool tryTakeFromStorage(World &world, HopperBlockEntity &destHopper,
 }
 
 // 对应 HopperBlockEntity.getEntityContainer：在目标格收集存活容器实体后随机抽选一个。
-ContainerEntity *pickRandomContainerEntityAt(World &world, Pos pos,
-                                             HopperBlockEntity *hopper = nullptr) {
-  const Aabb box{static_cast<double>(pos.x), static_cast<double>(pos.y),
-                 static_cast<double>(pos.z), pos.x + 1.0, pos.y + 1.0,
-                 pos.z + 1.0};
+ContainerEntity *pickRandomContainerIn(World &world, const Aabb &box,
+                                       HopperBlockEntity *hopper) {
+  // Preserve section order and the single nextInt call even for one match.
+  ContainerEntity *first = nullptr;
   std::vector<ContainerEntity *> candidates;
-  for (Entity *entity : world.entitiesIn(box)) {
-    if (!entity || entity->isRemoved() || !entity->isAlive())
-      continue;
-    if (auto *containerEntity = dynamic_cast<ContainerEntity *>(entity))
-      candidates.push_back(containerEntity);
-  }
-  if (candidates.empty())
+  world.forEachEntityInFlags(
+      box, static_cast<std::uint8_t>(EntitySectionFlag::Active), [&](Entity &e) {
+        auto *container = dynamic_cast<ContainerEntity *>(&e);
+        if (!container || !e.isAlive())
+          return;
+        if (!first) {
+          first = container;
+          return;
+        }
+        if (candidates.empty())
+          candidates.push_back(first);
+        candidates.push_back(container);
+      });
+  if (!first)
     return nullptr;
-  if (hopper && candidates.size() > 1)
+  if (candidates.empty()) {
+    (void)world.random.nextInt(1);
+    return first;
+  }
+  if (hopper)
     hopper->retryTransfer = true;
   return candidates[static_cast<std::size_t>(
       world.random.nextInt(static_cast<int>(candidates.size())))];
+}
+
+Aabb containerCell(Pos pos) {
+  return {static_cast<double>(pos.x), static_cast<double>(pos.y),
+          static_cast<double>(pos.z), pos.x + 1.0, pos.y + 1.0, pos.z + 1.0};
+}
+
+ContainerEntity *pickRandomContainerEntityAt(World &world, Pos pos,
+                                             HopperBlockEntity *hopper = nullptr) {
+  return pickRandomContainerIn(world, containerCell(pos), hopper);
 }
 
 [[maybe_unused]] bool tryTakeInItemFromSlot(
@@ -823,39 +832,100 @@ bool tryEjectIntoExtraTargetsWorld(World &world, Pos /*pos*/,
   return false;
 }
 
+} // namespace detail
+
+namespace {
+
+template <class Traits>
+std::optional<bool> pullExtra(World &world, typename Traits::HopperHandle &self,
+                              Pos abovePos, const Aabb &box,
+                              HopperBlockEntity *retryHopper) {
+  if (auto storage = resolveStorageContainer(world, abovePos); storage.valid())
+    return tryTakeFromStorage<Traits>(world, self, storage);
+
+  auto *src = pickRandomContainerIn(world, box, retryHopper);
+  if (!src)
+    return std::nullopt;
+  // An empty or incompatible source still blocks the upper item search.
+  for (int slot = 0; slot < src->containerSize(); ++slot) {
+    const ItemStack &stack = src->getContainerItem(slot);
+    if (stack.empty())
+      continue;
+    const ItemStack original = stack;
+    ItemStack single = src->removeContainerItem(slot, 1);
+    if (single.empty())
+      continue;
+    if (sim::hopper_detail::receive<World, Traits>(
+            world, self, std::move(single), Direction::Up).empty()) {
+      src->setContainerChanged(world);
+      Traits::setHopperChanged(world, self);
+      return true;
+    }
+    src->setContainerItem(slot, original);
+  }
+  return false;
+}
+
+struct CartIntake : sim::ContainerWorldTraits<World> {
+  using HopperHandle = MinecartHopper;
+
+  static Pos hopperPos(const MinecartHopper &cart) {
+    const auto &p = cart.position;
+    return {static_cast<int>(std::floor(p.x)),
+            static_cast<int>(std::floor(p.y + 0.5)),
+            static_cast<int>(std::floor(p.z))};
+  }
+  static Aabb movingSuckBox(const MinecartHopper &cart) {
+    const auto &p = cart.position;
+    return sim::hopperSuckAabbWorldSim({0, 0, 0}).move(p.x - 0.5, p.y, p.z - 0.5);
+  }
+  static std::optional<bool> trySuckFromExtraTargets(World &world,
+                                                     MinecartHopper &cart,
+                                                     Pos abovePos) {
+    const auto &p = cart.position;
+    const double y = p.y + 0.5 + 1.0;
+    return pullExtra<CartIntake>(world, cart, abovePos,
+                                 {p.x - 0.5, y - 0.5, p.z - 0.5,
+                                  p.x + 0.5, y + 0.5, p.z + 0.5}, nullptr);
+  }
+  static bool isContainerStillAt(const World &, Pos, const MinecartHopper &cart) {
+    return cart.isAlive();
+  }
+  static const ItemStack &hopperGetItem(const MinecartHopper &cart, int slot) {
+    return cart.getContainerItem(slot);
+  }
+  static ItemStack receiveItem(World &world, MinecartHopper &cart,
+                               ItemStack stack) {
+    if (!cart.isAlive())
+      return stack;
+    return cart.addItemToContainer(world, std::move(stack));
+  }
+  // addItemToContainer already notifies the destination on every insertion.
+  static void setHopperChanged(World &, MinecartHopper &) {}
+};
+
+} // namespace
+
+bool MinecartHopper::suckInItems(World &world) {
+  // Even a full cart attempts a pull. Rejected transfers can notify comparators.
+  if (sim::hopperSuckInItemsT<World, CartIntake>(world, *this))
+    return true;
+  bool consumed = false;
+  CartIntake::forEachItemEntityInAabb(
+      world, boundingBox().inflate(0.25, 0.0, 0.25), [&](ItemEntity &item) {
+        consumed = sim::addItemFromItemStackT<World, CartIntake>(world, *this, item);
+        return !consumed;
+      });
+  return consumed;
+}
+
+namespace detail {
+
 std::optional<bool> trySuckFromExtraTargetsWorld(World &world,
                                                  HopperBlockEntity &self,
                                                  Pos abovePos) {
-  if (StorageContainerAdapter storage =
-          resolveStorageContainer(world, abovePos);
-      storage.valid()) {
-    return tryTakeFromStorage(world, self, storage);
-  }
-
-  if (ContainerEntity *containerEntity =
-          pickRandomContainerEntityAt(world, abovePos, &self)) {
-    if (containerEntity->isContainerEmpty())
-      return false;
-    ResolvedContainerView destView;
-    destView.first = world.containerEntity(self.pos);
-    for (int i = 0; i < containerEntity->containerSize(); ++i) {
-      const ItemStack &itemStack = containerEntity->getContainerItem(i);
-      if (itemStack.empty())
-        continue;
-      const ItemStack original = itemStack;
-      ItemStack single = containerEntity->removeContainerItem(i, 1);
-      ItemStack remainder =
-          addItemToResolved(world, nullptr, destView, single, Direction::Up);
-      if (remainder.empty()) {
-        containerEntity->setContainerChanged(world);
-        self.setChanged(world);
-        return true;
-      }
-      containerEntity->setContainerItem(i, original);
-    }
-    return false;
-  }
-  return std::nullopt;
+  return pullExtra<sim::ContainerWorldTraits<World>>(
+      world, self, abovePos, containerCell(abovePos), &self);
 }
 
 } // namespace detail

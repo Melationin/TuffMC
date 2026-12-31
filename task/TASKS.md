@@ -1947,3 +1947,9 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 参照 Java 26.1 EntityType.java 608–622、1107–1122 和 Entity.java 2122、3896。统一实体工厂与区块保存判定，排除玩家、闪电、浮漂、拴绳结等不随区块保存的对象，补齐箭、船及特殊矿车状态。保存命令等待写入结果，失败保留重试机会并记录维度、区块、实体 ID、UUID 和位置。
 - entity_codec、world_chunk_manager 覆盖注册表 149 个通用实体的默认状态往返、专用路径、卸载重载、写入失败与重试。WSL 全套 CTest 204/204 通过，25.45 秒。
 - Carpet + Servux 测试服 SHA256 c5ab58bb185f72cd03f5ee807a93ce95f73746716567a21ea73b22c1d3092c44。~/tmp/tuff-sv-b917/{fixed,failure}.{py,log} 分别验证重启保留钻石块、箭、矿车、橡木船和盔甲架，以及带 TileEntityData 的特殊下落方块触发两种 save-all 失败并在移除后成功重试。未覆盖任意自定义 NBT，无法追溯旧服三个区块当时的实体。未替换运行中的服务器，未推送。
+
+### Java 26.1 实体审查 P0（基线 28ad2a8，本地未提交）
+
+- 按 MinecartHopper.suckInItems、HopperBlockEntity、ComposterBlock、AbstractMinecartContainer.remove 对齐漏斗矿车上方容器实体、特殊输出、局部掉落物回退和容器矿车 /kill 货物。涉及 hopper_core.hpp、containers.cpp、vehicle/minecart.*。
+- 对照 EnderMan.dropCustomDeathLoot、WitherBoss、Mob.equipItemIfPossible、HarvestFarmland、Villager.readAdditionalSaveData、Mob.readAdditionalSaveData、Allay、Fox、Panda，修正 mob.cpp 和 mob/ 对应实现及声明。实服追加验证发现并修正默认职业 AI 在读档后未重建和缺省 CanPickUpLoot 处理。按 LivingEntity.kill/remove、ArmorStand.kill、Entity.restoreFrom、EntityType.ridingOffset 修正 living_entity.*、decoration/armor_stand.*、entity_base.cpp、level/portal.cpp 的死亡、玩家记忆和乘客挂点。
+- 13 个定向 CTest 和全套 204/204 通过（WSL2 Release，GCC 13.3，jemalloc，mods/servux，32.33 秒）。TUFF SHA256 51547e81ad4d054e04a571d11998217c6894a9d2f8f326db67a22253f0ca3b7b。26.1 原版与 TUFF 临时服对照包括矿车 20 场景第 1、2 GT 接收状态、驯狼归属跨维度 5 经验、死亡第 20 GT 渗浆与织网、农民、悦灵、狐狸及熊猫等。原版与 TUFF 织网 2/3 格，封闭 45 只幼年熊猫 1600 GT 自定义礼物表 148/144 件。未逐种验证乘客，未等待下界之星自然消失，未验证随机序列或概率一致，未测 MSPT。复核包 TUFF-P0-28ad2a8 含各项依据、场景脚本、MCA 快照与测试日志。
