@@ -1869,6 +1869,48 @@ void testItemEntityVanilla261Parity() {
   assert(splashItem->wasTouchingWater);
 }
 
+void testItemOverlapAndWaterFireOrder() {
+  World world;
+  world.loadChunk(0, 0);
+  buildStoneFloor(world, 0, 0);
+  auto makeItem = [&](Vec3 pos) {
+    auto item = std::make_shared<ItemEntity>(
+        world, pos, itemStack("minecraft:stone", 1), Vec3{});
+    item->setNoGravity(true);
+    world.addEntity(item);
+    return item;
+  };
+  auto boat = std::make_shared<Boat>(world, Vec3{5.5, 64.0, 5.5});
+  boat->setNoGravity(true);
+  world.addEntity(boat);
+  auto inside = makeItem({5.5, 64.05, 5.5});
+  auto clear = makeItem({7.5, 64.05, 5.5});
+  world.worldBorder().setCenter(8.0, 8.0);
+  world.worldBorder().setSize(16.0);
+  auto edge = makeItem({0.05, 66.2, 4.5});
+  auto inner = makeItem({0.25, 66.2, 6.5});
+  world.tick();
+  assert(inside->noPhysics && inside->deltaMovement.lengthSqr() > 0.0);
+  assert(edge->noPhysics && edge->deltaMovement.lengthSqr() > 0.0);
+  assert(!clear->noPhysics && clear->deltaMovement.lengthSqr() == 0.0);
+  assert(!inner->noPhysics && inner->deltaMovement.lengthSqr() == 0.0);
+
+  auto burning = [&](int x, int fire, int health) {
+    world.setBlock({x, 64, 9}, defaultState("water"), 0);
+    auto item = makeItem({x + 0.5, 64.3, 9.5});
+    item->remainingFireTicks = fire;
+    item->health = health;
+    return item;
+  };
+  auto fatal = burning(3, 100, 1);
+  auto hit = burning(6, 100, 5);
+  auto safe = burning(9, 99, 1);
+  world.tick();
+  assert(fatal->isRemoved());
+  assert(hit->health == 4 && hit->remainingFireTicks <= 0);
+  assert(!safe->isRemoved() && safe->health == 1 && safe->remainingFireTicks <= 0);
+}
+
 void testPerTypeSectionIndexAndAvoidEntityGoal() {
   World world;
   buildStoneFloor(world, 0, 0);
@@ -4227,6 +4269,7 @@ int main() {
   testSynchedEntityDataCachedMirrors();
   testNoCollisionSingleCellFastPathParity();
   testItemEntityVanilla261Parity();
+  testItemOverlapAndWaterFireOrder();
   testPerTypeSectionIndexAndAvoidEntityGoal();
   testVehicleNoGravityParity();
   testMinecartOccupiedAndContainerSlowdownParity();

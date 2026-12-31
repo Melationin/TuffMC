@@ -332,8 +332,11 @@ void escapeThroughEmptyCollision() {
   world.rawSetBlock({1, 64, 1}, defaultState("smooth_stone"));
   world.rawSetBlock({2, 64, 1}, defaultState("rail"));
   ItemEntity item(world, {1.5, 64.0, 1.5}, itemStack("white_carpet"), {});
+  item.getRandom().setSeed(42);
+  Random expected(42);
+  const float speed = expected.nextFloat() * 0.2f + 0.1f;
   item.moveTowardsClosestSpace(world, 1.5, 64.125, 1.5);
-  require(item.deltaMovement.x > 0 && close(item.deltaMovement.y, 0) &&
+  require(item.deltaMovement.x == speed && close(item.deltaMovement.y, 0) &&
               close(item.deltaMovement.z, 0),
           "empty rail collision is a valid exit from an embedded block");
 }

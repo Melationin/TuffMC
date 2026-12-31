@@ -384,7 +384,7 @@ void ItemEntity::tick(World &world) {
     bool isNoGravity() const { return self.isNoGravity(); }
     Vec3 &deltaMovement() { return self.deltaMovement; }
     bool refreshNoPhysics() {
-      self.noPhysics = !world.noCollision(self.boundingBox().deflate(1.0e-7));
+      self.noPhysics = !world.noCollision(&self, self.boundingBox().deflate(1.0e-7));
       return self.noPhysics;
     }
     void pushOutOfBlocks() {

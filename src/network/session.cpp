@@ -1736,14 +1736,13 @@ void Session::finishJoin() {
 void Session::finishRespawn() {
   joinPositionPending_ = false;
   respawning_ = false;
-  awaitingTeleportFlags_ = 0;
   awaitingTeleportPos_ = position_;
   awaitingTeleportTime_ = playTickCount_;
   teleportPending_ = true;
   resetMovePosition();
   Writer out;
   out.varInt(pendingTeleportId_);
-  positionPacket(out, position_, respawnMotion_, yaw_, pitch_);
+  positionPacket(out, position_, respawnMotion_, yaw_, pitch_, awaitingTeleportFlags_);
   respawnMotion_ = {};
   packet(data_.playClientbound.playerPosition, std::move(out));
   sendSetHealth();
@@ -1763,16 +1762,16 @@ void Session::finishRespawn() {
 
 void Session::switchDimension(World &targetWorld, const DimensionStem &stem,
                               Vec3 spawnPos, float yaw, float pitch,
-                              Vec3 deltaMovement) {
+                              Vec3 deltaMovement, int deltaFlags) {
   switchOrRespawnDimension(targetWorld, stem, spawnPos, yaw, pitch,
-                           deltaMovement, 3);
+                           deltaMovement, 3, deltaFlags);
 }
 
 void Session::switchOrRespawnDimension(World &targetWorld,
                                        const DimensionStem &stem, Vec3 spawnPos,
                                        float yaw, float pitch,
                                        Vec3 deltaMovement,
-                                       std::uint8_t dataToKeep) {
+                                       std::uint8_t dataToKeep, int deltaFlags) {
   const int height = targetWorld.maxY() - targetWorld.minY();
   if (height < kDimensionMinHeight || (height & 15) != 0 ||
       (targetWorld.minY() & 15) != 0)
@@ -1801,7 +1800,11 @@ void Session::switchOrRespawnDimension(World &targetWorld,
   position_ = spawnPos;
   yaw_ = std::fmod(yaw, 360.0f);
   pitch_ = std::clamp(pitch, -90.0f, 90.0f);
-  respawnMotion_ = deltaMovement;
+  // /tp sends a zero delta on preserved axes. Other transitions (e.g.
+  // portals) send an absolute velocity. The server keeps the resolved value.
+  respawnMotion_ = {(deltaFlags & (1 << 5)) ? 0.0 : deltaMovement.x,
+                    (deltaFlags & (1 << 6)) ? 0.0 : deltaMovement.y,
+                    (deltaFlags & (1 << 7)) ? 0.0 : deltaMovement.z};
   if (playerEntity_) {
     playerEntity_->yaw = yaw_;
     playerEntity_->pitch = pitch_;
@@ -1817,7 +1820,7 @@ void Session::switchOrRespawnDimension(World &targetWorld,
     world_->addEntityWithId(playerEntity_, options_.playerId);
   }
   teleportPending_ = true;
-  awaitingTeleportFlags_ = 0;
+  awaitingTeleportFlags_ = deltaFlags;
   awaitingTeleportPos_ = position_;
   awaitingTeleportTime_ = playTickCount_;
   if (++pendingTeleportId_ == std::numeric_limits<int>::max())

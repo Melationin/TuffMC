@@ -4052,7 +4052,7 @@ void registerSpreadPlayersCommand(Dispatcher &dispatcher) {
 
     for (const auto &[e, dest] : placements) {
       if (ctx.teleportEntity) {
-        ctx.teleportEntity(*e, *w, dest, e->yaw, e->pitch);
+        ctx.teleportEntity(*e, *w, dest, e->yaw, e->pitch, {});
       } else {
         const Vec3 previous = e->position;
         e->setPos(dest);

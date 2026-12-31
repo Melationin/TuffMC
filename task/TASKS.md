@@ -1975,3 +1975,10 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - 对照 26.1 FishingHook.java:434–478、FishingRodHookedTrigger.java:26–75、FishingHookPredicate.matches、VanillaHusbandryAdvancements.addFish 和 ServerPlayer.awardStat。修改 projectile/projectile.cpp、player.hpp、session.cpp、session_progression.hpp/.cpp 和 advancement_system.hpp/.cpp。在拉拽目标后或取得完整战利品后触发 fishing_rod_hooked，支持钩到的物品、鱼竿、实体及开阔水域条件。内置 fishy_business 以四种鱼取或，fish_caught 和计分板则按 #minecraft:fishes 每堆加一。
 - tests/batch1_gameplay_fixes_test.cpp 增加收竿协议回归，含空竿、钩回物品、空战利品、混合堆和条件过滤。WSL2 GCC 13.3 Release、jemalloc、mods/servux 增量构建，定向 4/4 和全套 CTest 205/205 通过。
 - 26.1 与 TUFF 临时服实测，钩回 4 件鳕鱼均完成进度且不计数。自然咬钩、固定战利品为木棍 1、鲑鱼 3、鳕鱼 1 时，双方统计和计分板均为 2。用数据包将鱼类标签替换为仅含木棍后均为 1，进度仍记录鳕鱼和鲑鱼，额外推进 30 GT 后背包一致。未逐刻比对飞行和拾取时序，未覆盖全部自定义谓词、图形客户端或随机序列。复核包 F:/source/TUFF-D07-bd18b17，未推送。
+
+## 2026-12-31 掉落物四项 P0 和投掷者关系（17b6c6f 上未提交）
+
+- 对照 26.1 ItemEntity、CollisionGetter、Entity.moveTowardsClosestSpace 和 WaterFluid.entityInside，修改 src/world/entity/item/item_entity.cpp、entity_base.cpp。脱困检测传源实体，纳入船和世界边界，挤出用实体 RNG 及 float 运算。采样水时不再提前灭火，保留 baseTick 伤害再应用方块效果。
+- 依据 TeleportCommand、LocalCoordinates、PositionMoveRotation、Relative、ExecuteCommand 与 EntityReference，更新 command.hpp、entity_and_execute_commands.cpp、scoreboard_and_data_commands.cpp、server_main.cpp、session.hpp/.cpp、session_gameplay_and_peers.cpp。按轴应用 /tp 速度，向玩家发送相应速度掩码，命令传送回调增加 SwizzleMask 参数。execute on origin 支持物品的 Thrower，区分 Owner 和跨维目标。
+- command_tests.cpp、entity_core_tests.cpp、entity_tests.cpp 补充回归。首次全套发现 untested_gaps_tests.cpp 的旧断言混淆流体采样与灭火，拆为两个阶段验证。WSL2 GCC 13.3 Release、jemalloc、mods/servux，最终全套 CTest 205/205 通过。
+- Java 26.1 和 TUFF 分别用临时服、协议 775 客户端跑六组。船、边界触发挤出，水中 Fire 100/99 结算一致，绝对传送归零和相对水平分量一致，物品来源能跨维查找。实际收竿两端 GT 9 入包，交叉回放分别同为 GT 9/10。未锁定随机序列，挤出距离与浮标高度不同。玩家包的速度位与朝向通过，位置编码仍可能不同。未测性能或其它 P1。复核包 F:/source/TUFF-items-fix-17b6c6f，未推送。

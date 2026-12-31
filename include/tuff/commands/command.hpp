@@ -121,7 +121,9 @@ struct Context {
   ServerWorldSet *worlds = nullptr;
   std::function<WorldChunkManager *(World *)> chunkManagerForWorld;
   std::int64_t worldSeed = 0;
-  std::function<void(Entity &, World &, Vec3, float, float)> teleportEntity;
+  // The destination is resolved; the mask preserves velocity on relative axes.
+  std::function<void(Entity &, World &, Vec3, float, float, SwizzleMask)>
+      teleportEntity;
   std::function<void(std::string_view message)> broadcastChat;
   std::function<void(int)> setDefaultGameMode;
   std::function<int()> getDefaultGameMode;

@@ -454,7 +454,7 @@ void Session::sendTitle(const TitleBroadcast &title) {
   }
   }
 }
-void Session::teleportPlayer(Vec3 pos, float yaw, float pitch) {
+void Session::teleportPlayer(Vec3 pos, float yaw, float pitch, int deltaFlags) {
   clientIsFloating_ = false;
   aboveGroundTickCount_ = 0;
   position_ = pos;
@@ -470,7 +470,7 @@ void Session::teleportPlayer(Vec3 pos, float yaw, float pitch) {
   }
   if (phase_ != Phase::Play)
     return;
-  sendTeleportPosition(0);
+  sendTeleportPosition(deltaFlags);
 }
 
 void Session::sendTeleportPosition(int relativeFlags) {
@@ -484,8 +484,8 @@ void Session::sendTeleportPosition(int relativeFlags) {
     pendingTeleportId_ = 0;
   Writer tp;
   tp.varInt(pendingTeleportId_);
-  positionPacket(tp, position_, {}, relativeFlags ? 0.0f : yaw_,
-                 relativeFlags ? 0.0f : pitch_, relativeFlags);
+  positionPacket(tp, position_, {}, (relativeFlags & (1 << 3)) ? 0.0f : yaw_,
+                 (relativeFlags & (1 << 4)) ? 0.0f : pitch_, relativeFlags);
   packet(data_.playClientbound.playerPosition, std::move(tp));
 }
 void Session::registerAdminBroadcast() {

@@ -3852,7 +3852,10 @@ int runServer(int argc, char **argv) {
       }
     }
     commandContext.teleportEntity = [&](Entity &entity, World &targetWorld,
-                                        Vec3 pos, float yaw, float pitch) {
+                                        Vec3 pos, float yaw, float pitch,
+                                        command::SwizzleMask relativeDelta) {
+      // Relative.DELTA_X/Y/Z occupy bits 5..7 in the player position packet.
+      const int deltaFlags = relativeDelta.mask << 5;
       std::shared_ptr<Connection> owner;
       for (auto &c : connections) {
         if (isConnectionActive(*c) && !c->session->closed() &&
@@ -3899,12 +3902,12 @@ int runServer(int argc, char **argv) {
             }
             owner->session->switchDimension(*targetLevel->world,
                                             targetLevel->stem, pos, yaw, pitch,
-                                            {});
+                                            entity.deltaMovement, deltaFlags);
             flushConnection(owner);
             return;
           }
         }
-        owner->session->teleportPlayer(pos, yaw, pitch);
+        owner->session->teleportPlayer(pos, yaw, pitch, deltaFlags);
         flushConnection(owner);
         return;
       }

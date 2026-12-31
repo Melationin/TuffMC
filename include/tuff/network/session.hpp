@@ -546,7 +546,7 @@ public:
   //（保留玩家实体 ID，应用跨维位置/旋转/速度并同步难度与玩家能力）。
   void switchDimension(World &targetWorld, const DimensionStem &stem,
                        Vec3 spawnPos, float yaw = 0, float pitch = 0,
-                       Vec3 deltaMovement = {});
+                       Vec3 deltaMovement = {}, int deltaFlags = 0);
   struct RespawnDimensionTarget {
     World *world = nullptr;
     const DimensionStem *stem = nullptr;
@@ -576,7 +576,7 @@ public:
   // 发送标题控制数据包（clear/reset/title/subtitle/actionbar/times）。
   void sendTitle(const TitleBroadcast &title);
   // 服务端主动传送当前玩家到指定坐标与朝向并同步 player_position。
-  void teleportPlayer(Vec3 pos, float yaw, float pitch);
+  void teleportPlayer(Vec3 pos, float yaw, float pitch, int deltaFlags = 0);
   // 非阻塞轮询异步 Mojang 在线正版验证结果；已由 tick() 自动调用，亦可外部显式驱动。
   void pollAsyncLogin();
   // 主动断开会话并向客户端发送断连包。
@@ -755,7 +755,8 @@ private:
   void performRespawn();
   void switchOrRespawnDimension(World &targetWorld, const DimensionStem &stem,
                                 Vec3 spawnPos, float yaw, float pitch,
-                                Vec3 deltaMovement, std::uint8_t dataToKeep);
+                                Vec3 deltaMovement, std::uint8_t dataToKeep,
+                                int deltaFlags = 0);
   void handleSetBeaconPacket(Reader &in);
   void handleSetCommandBlockPacket(Reader &in);
   void handleSetStructureBlockPacket(Reader &in);

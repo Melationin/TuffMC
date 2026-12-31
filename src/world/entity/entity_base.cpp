@@ -917,7 +917,7 @@ void Entity::moveTowardsClosestSpace(World &world, double x, double y,
       }
     }
   }
-  double speed = world.random.nextFloat() * 0.2 + 0.1;
+  const float speed = random_.nextFloat() * 0.2f + 0.1f;
   Vec3 scaled = deltaMovement * 0.75;
   if (closestDirection == Direction::West)
     deltaMovement = {-speed, scaled.y, scaled.z};
@@ -1121,8 +1121,8 @@ bool Entity::updateFluidInteraction(World &world) {
     if (!wasTouchingWater && !firstTick_) {
       doWaterSplashEffect(world);
     }
+    // WaterFluid.entityInside queues Extinguish after baseTick's fire damage.
     wasTouchingWater = true;
-    clearFire();
   } else {
     wasTouchingWater = false;
   }

@@ -2107,11 +2107,37 @@ void testEntityInventoryMessagingAndExecuteCommands() {
   require(run("teleport @e[type=minecraft:sheep] 0.0 64.0 0.0 facing entity Bob eyes") == 1 &&
               std::abs(sheep->yaw) < 1e-3f && sheep->pitch < -1.0f,
           "/teleport facing entity <target> eyes aims upward toward Bob's eyes");
+  // Relative coordinates keep velocity per axis, independently of rotation.
+  sheep->setDeltaMovement(0.25, 0.1, 0.5);
+  require(run("tp @e[type=sheep] ~1 ~3 8.5") == 1 &&
+              sheep->deltaMovement.x == 0.25 && sheep->deltaMovement.y == 0.0 &&
+              sheep->deltaMovement.z == 0.0,
+          "/tp mixed coordinates preserve only relative X after landing");
+  sheep->setDeltaMovement(0.25, 0.1, 0.5);
+  require(run("tp @e[type=sheep] ^ ^1 ^2") == 1 &&
+              sheep->deltaMovement.x == 0.25 && sheep->deltaMovement.y == 0.0 &&
+              sheep->deltaMovement.z == 0.5,
+          "/tp local coordinates keep horizontal velocity");
+  require(run("tp @e[type=sheep] Bob") == 1 &&
+              sheep->deltaMovement.lengthSqr() == 0.0,
+          "/tp entity destination resets velocity");
+
+  sheep->setSharedFlag(Entity::kFlagFallFlying, true);
+  sheep->setDeltaMovement(0.25, 0.1, 0.5);
+  require(run("tp @e[type=sheep] 1.0 ~ 2.0") == 1 &&
+              sheep->deltaMovement.x == 0.0 && sheep->deltaMovement.y == 0.1 &&
+              sheep->deltaMovement.z == 0.0,
+          "/tp gliding keeps relative vertical motion only");
+  sheep->setSharedFlag(Entity::kFlagFallFlying, false);
+
   // ctx.teleportEntity hook invocation
   int hookCalls = 0;
   Vec3 hookPos{};
   float hookYaw = 0.0f;
-  ctx.teleportEntity = [&](Entity &ent, World &, Vec3 pos, float yaw, float pitch) {
+  SwizzleMask hookDelta;
+  ctx.teleportEntity = [&](Entity &ent, World &, Vec3 pos, float yaw, float pitch,
+                           SwizzleMask relativeDelta) {
+    hookDelta = relativeDelta;
     ++hookCalls;
     hookPos = pos;
     hookYaw = yaw;
@@ -2123,7 +2149,29 @@ void testEntityInventoryMessagingAndExecuteCommands() {
               hookCalls == 1 && std::abs(hookPos.x - 1.0) < 1e-6 &&
               std::abs(hookYaw - 45.0f) < 1e-4f,
           "/tp invokes ctx.teleportEntity hook");
+  sheep->setDeltaMovement(0.25, 0.1, 0.5);
+  require(run("tp @e[type=sheep] 1.0 64.0 ~1") == 1 &&
+              hookDelta.mask == SwizzleMask::kZ && sheep->deltaMovement.x == 0.0 &&
+              sheep->deltaMovement.z == 0.5,
+          "/tp passes relative Z to the server");
   ctx.teleportEntity = {};
+
+  auto thrown = std::make_shared<ItemEntity>(
+      world, Vec3{3.0, 67.0, 1.0}, itemStack("minecraft:cod", 1), Vec3{});
+  thrown->setTarget(p2->uuid);
+  world.addEntity(thrown);
+  const char *origin = "execute as @e[type=item] on origin run tag @s add origin_test";
+  require(run(origin) == 0, "pickup target alone is not the item origin");
+  thrown->setThrower(p1.get());
+  require(run(origin) == 1 && run("execute if entity @a[name=Alice,tag=origin_test]") == 1,
+          "item origin follows Thrower even when Owner differs");
+  auto remote = createEntityById(nether, "minecraft:cow", Vec3{3.0, 64.0, 0.0});
+  nether.addEntity(remote);
+  thrown->setThrower(remote.get());
+  require(run(origin) == 1, "item origin can be in another dimension");
+  remote->discard();
+  require(run(origin) == 0, "removed item thrower is not an origin");
+  thrown->discard();
 
   // --- 2. /damage ---
   auto *cowLiving = dynamic_cast<LivingEntity *>(cow1.get());

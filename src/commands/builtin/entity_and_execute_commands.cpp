@@ -176,7 +176,8 @@ struct TeleportLookAt {
 
 bool performSingleTeleport(const Context &ctx, Source &src, Entity &target,
                            World *destWorld, Vec3 destPos, float yaw,
-                           float pitch, const TeleportLookAt *lookAt) {
+                           float pitch, const TeleportLookAt *lookAt,
+                           SwizzleMask relativeDelta) {
   if (!isInSpawnableBounds(destPos)) {
     src.failure("commands.teleport.invalidPosition");
     return false;
@@ -198,8 +199,15 @@ bool performSingleTeleport(const Context &ctx, Source &src, Entity &target,
     std::tie(finalYaw, finalPitch) = computeFacing(from, to);
   }
 
+  // Entity.teleportTo supplies Vec3.ZERO. PositionMoveRotation adds back
+  // just the relative velocity components, even on a dimension change.
+  const Vec3 old = target.deltaMovement;
+  target.setDeltaMovement(relativeDelta.hasX() ? old.x : 0.0,
+                          relativeDelta.hasY() ? old.y : 0.0,
+                          relativeDelta.hasZ() ? old.z : 0.0);
   if (ctx.teleportEntity && effectiveWorld) {
-    ctx.teleportEntity(target, *effectiveWorld, destPos, finalYaw, finalPitch);
+    ctx.teleportEntity(target, *effectiveWorld, destPos, finalYaw, finalPitch,
+                       relativeDelta);
   } else {
     if (oldWorld && effectiveWorld && oldWorld != effectiveWorld) {
       auto owned = oldWorld->entitySectionManager().findById(target.id);
@@ -222,10 +230,13 @@ bool performSingleTeleport(const Context &ctx, Source &src, Entity &target,
     }
   }
 
-  if (!target.isFallFlying()) {
-    target.deltaMovement = target.deltaMovement.multiply(1.0, 0.0, 1.0);
+  if (!(target.isLiving() && target.isFallFlying())) {
+    target.deltaMovement.y = 0.0;
     target.onGround = true;
   }
+  if (target.deltaMovement.x != old.x || target.deltaMovement.y != old.y ||
+      target.deltaMovement.z != old.z)
+    ++target.motionRevision;
   return true;
 }
 
@@ -242,7 +253,7 @@ int teleportToEntity(const Context &ctx, Source &src,
   World *destWorld = findEntityWorld(ctx, src, dest);
   for (Entity *e : targets) {
     if (!performSingleTeleport(ctx, src, *e, destWorld, dest->position,
-                               dest->yaw, dest->pitch, nullptr)) {
+                               dest->yaw, dest->pitch, nullptr, {})) {
       return 0;
     }
   }
@@ -269,6 +280,14 @@ int teleportToPos(const Context &ctx, Source &src,
   }
   World *destWorld = resolveWorld(ctx, src);
   const Vec3 destPos = location.resolve(src);
+  // TeleportCommand.getRelatives and LocalCoordinates.is[XYZ]Relative.
+  SwizzleMask relativeDelta;
+  if (location.local || location.x.relative)
+    relativeDelta.mask |= SwizzleMask::kX;
+  if (location.local || location.y.relative)
+    relativeDelta.mask |= SwizzleMask::kY;
+  if (location.local || location.z.relative)
+    relativeDelta.mask |= SwizzleMask::kZ;
   std::optional<std::pair<float, float>> resolvedRot;
   if (rotation)
     resolvedRot = rotation->resolve(src);
@@ -277,7 +296,7 @@ int teleportToPos(const Context &ctx, Source &src,
     const float yaw = resolvedRot ? resolvedRot->first : e->yaw;
     const float pitch = resolvedRot ? resolvedRot->second : e->pitch;
     if (!performSingleTeleport(ctx, src, *e, destWorld, destPos, yaw, pitch,
-                               lookAt)) {
+                               lookAt, relativeDelta)) {
       return 0;
     }
   }
@@ -2672,6 +2691,13 @@ void registerExecuteCommand(Dispatcher &dispatcher) {
                         World *w = resolveWorld(ctx, src);
                         if (!w)
                           return nullptr;
+                        // ItemEntity.getOwner is the thrower, not the pickup target.
+                        if (auto *item = dynamic_cast<ItemEntity *>(&e)) {
+                          if (!item->thrower)
+                            return nullptr;
+                          return findEntityByUuidInContext(ctx, src,
+                                                           *item->thrower);
+                        }
                         if (auto *proj = dynamic_cast<Projectile *>(&e))
                           return proj->getOwner(*w);
                         if (auto *tnt = dynamic_cast<PrimedTnt *>(&e))
