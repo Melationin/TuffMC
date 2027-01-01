@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "universal_anger_goal.hpp"
 #include "tuff/world/entity/mob/overworld_monsters.hpp"
@@ -484,9 +487,22 @@ bool TamableAnimal::maybeTeleportTo(World &world, int x, int y, int z) {
   if (!canTeleportTo(world, Pos{x, y, z})) {
     return false;
   }
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action teleport(world, this, TP_TELEPORT);
+  if (teleport) {
+    teleport.text = "follow_owner";
+    teleport.pos = {x, y, z};
+    teleport.destination = {x + 0.5, static_cast<double>(y), z + 0.5};
+    if (!teleport.allow())
+      return false;
+  }
+#endif
   snapToMob(*this, static_cast<double>(x) + 0.5, static_cast<double>(y),
             static_cast<double>(z) + 0.5, yaw);
   navigation().stop();
+#ifdef TUFF_PLUGIN_LOADER
+  teleport.finish(true);
+#endif
   return true;
 }
 

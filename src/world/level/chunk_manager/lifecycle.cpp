@@ -1570,7 +1570,11 @@ ChunkShutdownResult WorldChunkManager::close() {
           continue;
         controller_->updateDemand(position, ticket_levels::NoTicketSource);
         (void)controller_->retryEviction(position);
-        drain();
+        // All live-world saves have settled. Unloading a chunk can publish a
+        // boundary relight for its neighbours. Do not dirty their saved
+        // versions with light from a partially dismantled world. Keep draining
+        // IO and checking eviction failures, including any real late writes.
+        controller_->drain();
       }
       for (const ChunkTicketPos &position : initiallyManaged) {
         ChunkPersistenceState *chunkPtr = findManagedChunk(position);
@@ -1607,7 +1611,8 @@ ChunkShutdownResult WorldChunkManager::close() {
       else
         result.fatalError += "; " + detail;
     }
-    drain();
+    // No more saves can be scheduled after the storage worker closes.
+    controller_->drain();
     detachWorldCallbacks();
   } catch (const std::exception &error) {
     result.fatalError = error.what();

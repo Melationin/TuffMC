@@ -18,10 +18,10 @@ bool MenuController::isWithinBlockInteractionRange(Pos p, double buffer) const {
   return playerEntity_ && inBlockRange(playerEntity_->eyePosition(), p,
                                       playerEntity_->blockInteractionRange() + buffer);
 }
-ServerPlayerGameMode MenuController::actions() {
+ServerPlayerGameMode &MenuController::actions() {
   if (client_)
     return client_->actions();
-  return ServerPlayerGameMode(*world_, playerEntity_.get(), selectedSlot_);
+  return playerEntity_->gameModeController(*world_);
 }
 void MenuController::send(std::string_view name, Writer &&out) {
   if (client_)
@@ -46,8 +46,7 @@ void MenuController::sendSyncedPacket(const Bytes &bytes) {
 void MenuController::setSlot(int i, ItemStack item) {
   if (client_)
     return client_->setSlot(i, std::move(item));
-  inventory_.at(i) = std::move(item);
-  playerEntity_->setInventoryItem(i, inventory_[i]);
+  playerEntity_->setInventoryItem(i, std::move(item));
 }
 
 namespace {
@@ -58,12 +57,13 @@ std::string display(const ItemStack &item) {
 class LocalMenus final : public LocalPlayerMenu, private MenuController {
 public:
   LocalMenus(World &world, ServerPlayer &player)
-      : MenuController(world, nullptr, player.position) {
+      : MenuController(world, nullptr, player.position, player.menus) {
+    player.menus = menuState_;
     // The player owns this adapter. Borrowing through an empty control block
     // avoids a reference cycle and leaves enable_shared_from_this untouched.
+    pendingSlots_.reset();
     playerEntity_ = std::shared_ptr<ServerPlayer>(std::shared_ptr<ServerPlayer>{}, &player);
     phase_ = Phase::Play;
-    pull();
   }
 
   void tick() override {
@@ -71,7 +71,6 @@ public:
       validate();
   }
   void close() override {
-    pull();
     closeCurrentContainer(false);
   }
   void openBlock(Pos pos) override {
@@ -89,7 +88,6 @@ public:
     openMerchantScreen(merchant);
   }
   bool openVehicle(Entity &vehicle) override {
-    pull();
     auto e = world_->entitySectionManager().findById(vehicle.id);
     return e.get() == &vehicle && openVehicleInventory(e);
   }
@@ -129,17 +127,25 @@ public:
   bool click(int slot, int button, int type) override {
     if (!validate() || (slot != -999 && (slot < 0 || slot >= activeMenuSlotCount())))
       return false;
-    if (type == 1 && (slot < 0 || itemAt(slot).empty()))
-      return false;
-    const auto before = type == 1 ? itemAt(slot) : ItemStack{};
-    const auto inventory = type == 1 ? inventory_ : std::array<ItemStack, 41>{};
     MenuClick click;
     click.cid = openContainer_ ? openContainer_->containerId : 0;
     click.slotNum = slot;
     click.buttonNum = button;
     click.input = type;
+    if (type != 1) {
+      applyClick(click);
+      return true;
+    }
+    if (slot < 0)
+      return false;
+    const auto before = itemAt(slot);
+    if (before.empty())
+      return false;
+    // A result slot can refill with the same stack. Compare only, never
+    // restore this snapshot over changes made by the menu or player.
+    const auto inventoryBefore = playerInventory();
     applyClick(click);
-    return type != 1 || inventory != inventory_ || itemAt(slot) != before;
+    return inventoryBefore != playerInventory() || itemAt(slot) != before;
   }
   bool select(int offer) override {
     if (!validate() || !openContainer_ || !openContainer_->isMerchantMenu)
@@ -252,14 +258,7 @@ public:
   }
 
 private:
-  void pull() {
-    selectedSlot_ = playerEntity_->selectedSlot;
-    inventory_ = playerEntity_->inventory;
-    position_ = playerEntity_->position;
-    gameMode_ = playerEntity_->creative ? 1 : 0;
-  }
   bool validate() {
-    pull();
     if (!openContainer_) {
       updateCraftingOutput();
       return true;
@@ -278,7 +277,7 @@ private:
       return activeMenuSlotItem(slot);
     const auto &m = *openContainer_;
     if (slot >= m.slotCount)
-      return inventory_.at((slot - m.slotCount + 9) % 36);
+      return playerInventory().at((slot - m.slotCount + 9) % 36);
     if (m.isEnderChestMenu)
       return playerEntity_->enderChestInventory().at(slot);
     if (m.isLecternMenu) {

@@ -1,3 +1,7 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#include "mods/plugin_loader/bridge/gui.hpp"
+#endif
 #include "network/inbound.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #ifdef TUFF_CARPET
@@ -477,7 +481,16 @@ ProtocolData::ProtocolData(const std::filesystem::path &directory)
       packet("play", "clientbound", "player_info_update");
   playClientbound.playerInfoRemove =
       packet("play", "clientbound", "player_info_remove");
+  statusPongResponse = packet("status", "clientbound", "pong_response");
+  configurationKeepAlive = packet("configuration", "clientbound", "keep_alive");
   playClientbound.keepAlive = packet("play", "clientbound", "keep_alive");
+  playClientbound.pongResponse = packet("play", "clientbound", "pong_response");
+  playClientbound.blockChangedAck = packet("play", "clientbound", "block_changed_ack");
+  playClientbound.setHeldSlot = packet("play", "clientbound", "set_held_slot");
+  playClientbound.setChunkCacheRadius = packet("play", "clientbound", "set_chunk_cache_radius");
+  playClientbound.playerAbilities = packet("play", "clientbound", "player_abilities");
+  playClientbound.moveVehicle = packet("play", "clientbound", "move_vehicle");
+  playClientbound.commandSuggestions = packet("play", "clientbound", "command_suggestions");
   playClientbound.setTime = packet("play", "clientbound", "set_time");
   playClientbound.setHealth = packet("play", "clientbound", "set_health");
   playClientbound.cooldown = packet("play", "clientbound", "cooldown");
@@ -634,8 +647,8 @@ Session::Session(World &world, const ProtocolData &data, ServerOptions options)
   availableChunks_.reserve(options_.chunks.size());
   for (const auto &[cx, cz] : options_.chunks)
     availableChunks_.insert(packChunkPosKey(cx, cz));
-  firstGoodPos_ = position_;
-  lastGoodPos_ = position_;
+  firstGoodPos_ = playerPos();
+  lastGoodPos_ = playerPos();
   onCommandBroadcast = options_.onCommandBroadcast;
   registerAdminBroadcast();
   registerPeerSession();
@@ -655,7 +668,7 @@ void Session::assertWorldThread(const char *context) const noexcept {
 bool Session::canUseGameMasterBlocks() const noexcept {
   if (phase_ != Phase::Play || options_.commandPermissionLevel < 2)
     return false;
-  return playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
+  return playerEntity_ ? playerEntity_->creative : (playerMode() == 1);
 }
 
 void Session::detachFromWorld() {
@@ -663,6 +676,10 @@ void Session::detachFromWorld() {
   if (worldDetached_ || detachingFromWorld_)
     return;
   detachingFromWorld_ = true;
+#ifdef TUFF_PLUGIN_LOADER
+  if (plugin::guiHooks)
+    plugin::guiHooks->detach(*this, true);
+#endif
 #ifdef TUFF_CARPET
   if (commandRevision_)
     carpet::monitor::loggerDisconnected(username_);
@@ -706,7 +723,7 @@ void Session::attachPlayerEntity() {
   if (worldDetached_ || (playerEntity_ && !playerEntity_->isRemoved()))
     return;
   auto player = std::make_shared<ServerPlayer>(
-      *world_, position_, username_.empty() ? std::string("Player") : username_);
+      *world_, playerPos(), username_.empty() ? std::string("Player") : username_);
   for (std::size_t i = 0; i < 4; ++i) {
     const std::uint32_t word =
         (static_cast<std::uint32_t>(uuid_[i * 4]) << 24) |
@@ -715,26 +732,10 @@ void Session::attachPlayerEntity() {
         static_cast<std::uint32_t>(uuid_[i * 4 + 3]);
     player->uuid[i] = static_cast<std::int32_t>(word);
   }
-  player->yaw = yaw_;
-  player->pitch = pitch_;
-  player->creative = (gameMode_ == 1);
-  {
-    auto &reachAttr =
-        player->attributes().ensure(AttributeId::BlockInteractionRange);
-    if (player->creative) {
-      reachAttr.addOrUpdateTransientModifier(AttributeModifier{
-          "minecraft:creative_mode_block_range", 0.5, AttributeOp::AddValue});
-    } else {
-      reachAttr.removeModifier("minecraft:creative_mode_block_range");
-    }
-  }
-  player->setSpectator(gameMode_ == 3);
-  player->noPhysics = (gameMode_ == 3);
-  player->mayBuild = (gameMode_ == 0 || gameMode_ == 1);
-  player->flying = (gameMode_ == 1 || gameMode_ == 3);
-#ifdef TUFF_CARPET
-  carpet::syncPhysics(*player);
-#endif
+  player->yaw = playerYaw();
+  player->pitch = playerPitch();
+  player->flying = playerMode() == 1 || playerMode() == 3;
+  player->applyGameMode(playerMode());
   player->entityData().set(ServerPlayer::kDataPlayerMainHandId,
                            playerMainHand_);
   player->entityData().set(
@@ -745,8 +746,8 @@ void Session::attachPlayerEntity() {
     if (item.empty() || phase_ != Phase::Play)
       return 0;
     return insertPlayerPickup(
-        item, selectedSlot_, playerEntity_ && playerEntity_->creative,
-        [&](int slot) -> const ItemStack & { return inventory_[slot]; },
+        item, playerSelectedSlot(), playerEntity_ && playerEntity_->creative,
+        [&](int slot) -> const ItemStack & { return playerInventory()[slot]; },
         [&](int slot, ItemStack stack) { setSlot(slot, std::move(stack)); });
   };
   // ServerPlayer.awardStat also updates all objectives for this stat.
@@ -800,44 +801,21 @@ void Session::attachPlayerEntity() {
       pickupTrigger(CriteriaTriggerId::ThrownItemPickedUpByPlayer);
   player->onInventorySlotChanged = [this](int slot, const ItemStack &item) {
     if (syncingPlayerEquipment_ || !playerEntity_ || slot < 0 ||
-        slot >= static_cast<int>(inventory_.size()))
+        slot >= static_cast<int>(playerInventory().size()))
       return;
-    inventory_[static_cast<std::size_t>(slot)] = item;
+
     if (phase_ == Phase::Play) {
       Writer out;
       out.varInt(slot);
-      stack(out, inventory_[static_cast<std::size_t>(slot)]);
+      stack(out, item);
       packet(data_.playClientbound.setPlayerInventory, std::move(out));
     }
-  };
-  player->onEquipmentChanged = [this](EquipmentSlot, const ItemStack &) {
-    if (syncingPlayerEquipment_ || !playerEntity_ || phase_ != Phase::Play)
-      return;
-    auto syncSlotFromPlayer = [&](int invSlot, EquipmentSlot eqSlot) {
-      const ItemStack &cur = playerEntity_->getItemBySlot(eqSlot);
-      if (!cur.isSameItemSameComponents(inventory_[invSlot]) ||
-          cur.count != inventory_[invSlot].count) {
-        inventory_[invSlot] = cur;
-        Writer out;
-        out.varInt(invSlot);
-        stack(out, inventory_[invSlot]);
-        packet(data_.playClientbound.setPlayerInventory, std::move(out));
-      }
-    };
-    syncSlotFromPlayer(selectedSlot_, EquipmentSlot::MainHand);
-    syncSlotFromPlayer(40, EquipmentSlot::OffHand);
-    syncSlotFromPlayer(36, EquipmentSlot::Feet);
-    syncSlotFromPlayer(37, EquipmentSlot::Legs);
-    syncSlotFromPlayer(38, EquipmentSlot::Chest);
-    syncSlotFromPlayer(39, EquipmentSlot::Head);
   };
   player->onExperienceChanged = [this]() { sendExperience(); };
   player->onPositionTeleport = [this](Vec3 pos) {
     if (!playerEntity_ || phase_ != Phase::Play)
       return;
-    position_ = pos;
-    yaw_ = playerEntity_->yaw;
-    pitch_ = playerEntity_->pitch;
+    lastReportedPos_ = pos;
     resetMovePosition();
     // Relative.ROTATION | Relative.DELTA, including ROTATE_DELTA (26.1).
     constexpr int rotationAndDelta = (3 << 3) | (15 << 5);
@@ -864,15 +842,36 @@ void Session::attachPlayerEntity() {
     player->profileProperties.push_back(
         ProfileProperty{prop.name, prop.value, prop.signature});
   }
+  if (playerEntity_)
+    player->progression = playerEntity_->progression;
+  player->menus = menuState_;
+  player->inventory = std::move(playerInventory());
+  player->selectedSlot = playerSelectedSlot();
   playerEntity_ = player;
+  pendingSlots_.reset();
+  if (progression_)
+    progression_->bindPlayer(*playerEntity_);
   syncHeldEquipment();
   world_->addEntityWithId(std::move(player), options_.playerId);
+}
+
+void Session::setProgression(SessionProgression *progression) {
+  progression_ = progression;
+  if (progression_ && playerEntity_)
+    progression_->bindPlayer(*playerEntity_);
 }
 
 void Session::detachPlayerEntity() {
   assertWorldThread("Session::detachPlayerEntity");
   if (!playerEntity_)
     return;
+  lastReportedPos_ = playerPos();
+  pendingYaw_ = playerYaw();
+  pendingPitch_ = playerPitch();
+  pendingMode_ = playerMode();
+  pendingSelection_ = playerSelectedSlot();
+  pendingShift_ = playerShift();
+  pendingSlots_ = std::make_unique<Slots>(playerInventory());
   auto player = std::move(playerEntity_);
   player->onItemPickup = {};
   player->onItemCollected = {};
@@ -882,7 +881,6 @@ void Session::detachPlayerEntity() {
   player->onThrownItemPickedUpByEntity = {};
   player->onThrownItemPickedUpByPlayer = {};
   player->onInventorySlotChanged = {};
-  player->onEquipmentChanged = {};
   player->onExperienceChanged = {};
   player->onPositionTeleport = {};
   player->cooldowns.onCooldownChanged = {};
@@ -997,7 +995,7 @@ void appendEncodedOutPacket(Bytes &dst, OutPacket &packet,
     else
       dst.insert(dst.end(), produced.begin(), produced.end());
   } else if (packet.packetId >= 0) {
-    framePacketInto(dst, packet.packetId, packet.bytes,
+    framePacketInto(dst, packet.packetId, packet.payload(),
                     packet.compressionThreshold);
   } else if (!packet.bytes.empty()) {
     if (packet.preframedBody && packet.compressionThreshold >= 0) {
@@ -1033,6 +1031,14 @@ void Session::packet(int id, Writer &&payload) {
     enqueue(OutPacket{std::move(payload.data), id, {}, 0, {},
                       activeCompressionThreshold(), false, encryptionEnabled_,
                       std::nullopt});
+}
+void Session::scalarPacket(int id, ScalarPayload payload) {
+  OutPacket item{};
+  item.packetId = id;
+  item.compressionThreshold = activeCompressionThreshold();
+  item.encrypted = encryptionEnabled_;
+  item.scalar = payload;
+  enqueue(std::move(item));
 }
 void Session::enqueue(OutPacket item) {
   if (closed())
@@ -1078,6 +1084,11 @@ void Session::send(std::string_view name, const Writer &payload) {
   packet(data_.packet(phaseName(phase_), "clientbound", name), payload);
 }
 void Session::send(std::string_view name, Writer &&payload) {
+#ifdef TUFF_PLUGIN_LOADER
+  if (plugin::guiHooks && (name == "open_screen" || name == "mount_screen_open" ||
+                           name == "player_combat_kill"))
+    plugin::guiHooks->detach(*this, false);
+#endif
   if (!closed())
     packet(data_.packet(phaseName(phase_), "clientbound", name),
            std::move(payload));
@@ -1254,11 +1265,9 @@ void Session::handle(const InboundPacket &in) {
                  ",\"online\":" + std::to_string(online) + sample +
                  "},\"description\":{\"text\":\"" + jsonEscape(options_.motd) +
                  "\"},\"enforcesSecureChat\":false}");
-      send("status_response", out);
+      send("status_response", std::move(out));
     } else if (id == 1) {
-      Writer out;
-      out.i64(in.get<std::int64_t>());
-      send("pong_response", out);
+      scalarPacket(data_.statusPongResponse, ScalarPayload::i64(in.get<std::int64_t>()));
       phase_ = Phase::Closed;
     } else
       throw ProtocolError("bad status packet");
@@ -1492,7 +1501,7 @@ void Session::writeCommonPlayerSpawnInfo(Writer &out, const std::string &dimId,
   out.varInt(dimTypeRegistryId);
   out.string(dimId);
   out.i64(hashedSeed);
-  out.u8(static_cast<std::uint8_t>(gameMode_));
+  out.u8(static_cast<std::uint8_t>(playerMode()));
   out.u8(255);
   out.bool_(false);
   out.bool_(isFlat);
@@ -1593,11 +1602,11 @@ void Session::join() {
   knownTabUuids_.insert(uuid_);
   out = {};
   const std::uint8_t abilityFlags =
-      (gameMode_ == 1) ? 0x0F : ((gameMode_ == 3) ? 0x07 : 0x00);
+      (playerMode() == 1) ? 0x0F : ((playerMode() == 3) ? 0x07 : 0x00);
   out.u8(abilityFlags);
   out.f32(0.05f);
   out.f32(0.1f);
-  send("player_abilities", out);
+  packet(data_.playClientbound.playerAbilities, std::move(out));
   out = {};
   const Pos defaultWorldSpawn{0, 64, 0};
   const Vec3 defaultOptionSpawn = ServerOptions{}.spawn;
@@ -1606,9 +1615,9 @@ void Session::join() {
   const Pos spawnBlock =
       (world_->worldSpawn != defaultWorldSpawn || usesDefaultOptionSpawn)
           ? world_->worldSpawn
-          : Pos{static_cast<int>(std::floor(position_.x)),
-                static_cast<int>(std::floor(position_.y)),
-                static_cast<int>(std::floor(position_.z))};
+          : Pos{static_cast<int>(std::floor(playerPos().x)),
+                static_cast<int>(std::floor(playerPos().y)),
+                static_cast<int>(std::floor(playerPos().z))};
   const float spawnYaw = [](const auto &w) -> float {
     if constexpr (requires { w.spawnAngle(); }) {
       return w.spawnAngle();
@@ -1621,10 +1630,9 @@ void Session::join() {
   out.position(spawnBlock);
   out.f32(spawnYaw);
   out.f32(world_->worldSpawnPitch);
-  send("set_default_spawn_position", out);
-  out = {};
-  out.varInt(effectiveViewDistance_);
-  send("set_chunk_cache_radius", out);
+  send("set_default_spawn_position", std::move(out));
+  scalarPacket(data_.playClientbound.setChunkCacheRadius,
+               ScalarPayload::varInt(effectiveViewDistance_));
   sendCommands();
   sendUpdateRecipes();
   {
@@ -1711,13 +1719,13 @@ void Session::finishJoin() {
     }
   }
   awaitingTeleportFlags_ = 0;
-  awaitingTeleportPos_ = position_;
+  awaitingTeleportPos_ = playerPos();
   awaitingTeleportTime_ = playTickCount_;
   teleportPending_ = true;
   resetMovePosition();
   out = {};
   out.varInt(pendingTeleportId_);
-  positionPacket(out, position_, {}, yaw_, pitch_);
+  positionPacket(out, playerPos(), {}, playerYaw(), playerPitch());
   packet(data_.playClientbound.playerPosition, std::move(out));
   broadcastEntities();
   // TODO: recipes, commands, achievements, player avatars and
@@ -1727,13 +1735,13 @@ void Session::finishJoin() {
 void Session::finishRespawn() {
   joinPositionPending_ = false;
   respawning_ = false;
-  awaitingTeleportPos_ = position_;
+  awaitingTeleportPos_ = playerPos();
   awaitingTeleportTime_ = playTickCount_;
   teleportPending_ = true;
   resetMovePosition();
   Writer out;
   out.varInt(pendingTeleportId_);
-  positionPacket(out, position_, respawnMotion_, yaw_, pitch_, awaitingTeleportFlags_);
+  positionPacket(out, playerPos(), respawnMotion_, playerYaw(), playerPitch(), awaitingTeleportFlags_);
   respawnMotion_ = {};
   packet(data_.playClientbound.playerPosition, std::move(out));
   sendSetHealth();
@@ -1769,7 +1777,12 @@ void Session::switchOrRespawnDimension(World &targetWorld,
     throw ProtocolError("network dimension height must be section-aligned");
   if (openContainer_)
     closeCurrentContainer(true);
+#ifdef TUFF_PLUGIN_LOADER
+  if (plugin::guiHooks)
+    plugin::guiHooks->detach(*this, false);
+#endif
   World *const oldWorld = world_;
+  const auto oldDimensionId = currentDimensionId_;
   unregisterAdminBroadcast();
   if (playerEntity_ && !playerEntity_->isRemoved()) {
     playerEntity_->stopRiding();
@@ -1788,19 +1801,17 @@ void Session::switchOrRespawnDimension(World &targetWorld,
                                 : (!stem.typeId.empty()
                                        ? normalizeDimensionId(stem.typeId)
                                        : normalizeDimensionId(targetWorld.dimension().id));
-  position_ = spawnPos;
-  yaw_ = std::fmod(yaw, 360.0f);
-  pitch_ = std::clamp(pitch, -90.0f, 90.0f);
+  lastReportedPos_ = spawnPos;
+  playerYaw() = std::fmod(yaw, 360.0f);
+  playerPitch() = std::clamp(pitch, -90.0f, 90.0f);
   // /tp sends a zero delta on preserved axes. Other transitions (e.g.
   // portals) send an absolute velocity. The server keeps the resolved value.
   respawnMotion_ = {(deltaFlags & (1 << 5)) ? 0.0 : deltaMovement.x,
                     (deltaFlags & (1 << 6)) ? 0.0 : deltaMovement.y,
                     (deltaFlags & (1 << 7)) ? 0.0 : deltaMovement.z};
   if (playerEntity_) {
-    playerEntity_->yaw = yaw_;
-    playerEntity_->pitch = pitch_;
-    playerEntity_->setYHeadRot(yaw_);
-    playerEntity_->yHeadRotO = yaw_;
+    playerEntity_->setYHeadRot(playerYaw());
+    playerEntity_->yHeadRotO = playerYaw();
     playerEntity_->setPos(spawnPos);
     playerEntity_->setDeltaMovement(deltaMovement);
     ++playerEntity_->motionRevision;
@@ -1809,10 +1820,13 @@ void Session::switchOrRespawnDimension(World &targetWorld,
     if (&targetWorld != oldWorld)
       playerEntity_->setChangingDimension(true);
     world_->addEntityWithId(playerEntity_, options_.playerId);
+    if (progression_ && currentDimensionId_ != oldDimensionId)
+      progression_->onDimensionChanged(oldDimensionId, currentDimensionId_,
+                                       *playerEntity_, &world_->tagBundle());
   }
   teleportPending_ = true;
   awaitingTeleportFlags_ = deltaFlags;
-  awaitingTeleportPos_ = position_;
+  awaitingTeleportPos_ = playerPos();
   awaitingTeleportTime_ = playTickCount_;
   if (++pendingTeleportId_ == std::numeric_limits<int>::max())
     pendingTeleportId_ = 0;
@@ -1849,26 +1863,25 @@ void Session::switchOrRespawnDimension(World &targetWorld,
   out.position(world_->worldSpawn);
   out.f32(world_->worldSpawnYaw);
   out.f32(world_->worldSpawnPitch);
-  send("set_default_spawn_position", out);
+  send("set_default_spawn_position", std::move(out));
   out = {};
   const std::uint8_t abilityFlags =
-      (gameMode_ == 1) ? 0x0F : ((gameMode_ == 3) ? 0x07 : 0x00);
+      (playerMode() == 1) ? 0x0F : ((playerMode() == 3) ? 0x07 : 0x00);
   out.u8(abilityFlags);
   out.f32(0.05f);
   out.f32(0.1f);
-  send("player_abilities", out);
+  packet(data_.playClientbound.playerAbilities, std::move(out));
   sendSetHealth();
   sendExperience();
   sendPlayerInventoryContent();
   sendSetTime();
-  out = {};
-  out.varInt(effectiveViewDistance_);
-  send("set_chunk_cache_radius", out);
+  scalarPacket(data_.playClientbound.setChunkCacheRadius,
+               ScalarPayload::varInt(effectiveViewDistance_));
   if (managedResidency_ || managedChunks_) {
     syncManagedResidency();
   } else {
-    const int cx0 = chunkCoord(position_.x);
-    const int cz0 = chunkCoord(position_.z);
+    const int cx0 = chunkCoord(playerPos().x);
+    const int cz0 = chunkCoord(playerPos().z);
     for (int dx = -effectiveViewDistance_; dx <= effectiveViewDistance_; ++dx)
       for (int dz = -effectiveViewDistance_; dz <= effectiveViewDistance_; ++dz)
         if (world_->isChunkLoaded(cx0 + dx, cz0 + dz))
@@ -1914,11 +1927,15 @@ void Session::stack(Writer &out, const ItemStack &item) const {
   tuff::net::writeItemStack(out, data_.registry, item);
 }
 void MenuController::syncHeldEquipment() {
-  if (!playerEntity_)
+  if (playerEntity_)
+    playerEntity_->refreshInventoryEquipment();
+}
+
+void Session::publishRestoredInventory() {
+  if (!playerEntity_ || phase_ != Phase::Play)
     return;
-  syncingPlayerEquipment_ = true;
-  playerEntity_->syncInventoryFromSession(inventory_, selectedSlot_);
-  syncingPlayerEquipment_ = false;
+  scalarPacket(data_.playClientbound.setHeldSlot, ScalarPayload::varInt(playerSelectedSlot()));
+  sendPlayerInventoryContent();
 }
 
 void Session::sendExperience() {
@@ -1999,15 +2016,17 @@ void Session::syncPlayerMobEffects() {
 }
 
 void Session::setSlot(int slot, ItemStack item) {
-  inventory_.at(slot) = std::move(item);
-  if (playerEntity_ && !syncingPlayerEquipment_) {
+  if (playerEntity_) {
+    const bool previous = syncingPlayerEquipment_;
     syncingPlayerEquipment_ = true;
-    playerEntity_->setInventoryItem(slot, inventory_[slot]);
-    syncingPlayerEquipment_ = false;
+    playerEntity_->setInventoryItem(slot, std::move(item));
+    syncingPlayerEquipment_ = previous;
+  } else {
+    playerInventory().at(slot) = std::move(item);
   }
   Writer out;
   out.varInt(slot);
-  stack(out, inventory_[slot]);
+  stack(out, playerInventory()[slot]);
   packet(data_.playClientbound.setPlayerInventory, std::move(out));
 }
 bool Session::canInteract(Pos p) const {
@@ -2047,8 +2066,8 @@ bool Session::isWithinBlockInteractionRange(Pos pos, double buffer) const {
   const Vec3 eye =
       (playerEntity_ && !playerEntity_->isRemoved())
           ? playerEntity_->eyePosition()
-          : (position_ + Vec3{0.0, sneaking_ ? 1.27 : 1.62, 0.0});
-  double blockReach = (gameMode_ == 1) ? 5.0 : 4.5;
+          : (playerPos() + Vec3{0.0, playerShift() ? 1.27 : 1.62, 0.0});
+  double blockReach = (playerMode() == 1) ? 5.0 : 4.5;
   if (playerEntity_ && !playerEntity_->isRemoved()) {
     blockReach = playerEntity_->attributeValue(AttributeId::BlockInteractionRange);
   }
@@ -2062,14 +2081,13 @@ void Session::playerInteract(const InboundPacket &in) {
     return;
   if (hand < 0 || hand > 1)
     return;
-  sneaking_ = secondary;
   playerEntity_->setShiftKeyDown(secondary);
   // Keep the target alive through callbacks that can remove it.
   if (auto target = world_->entitySectionManager().findById(targetId)) {
     if (!playerEntity_->isWithinEntityInteractionRange(*target, 3.0))
       return;
     syncHeldEquipment();
-    auto action = actions();
+    EntityInteractionHooks action;
     action.syncingEquipment = &syncingPlayerEquipment_;
     action.openVehicle = [&](Entity &) { return openVehicleInventory(target); };
     action.openTrade = [&](AbstractVillager &merchant) {
@@ -2077,7 +2095,22 @@ void Session::playerInteract(const InboundPacket &in) {
         closeVehicleInventoryContainer(true);
       openMerchantScreen(merchant);
     };
-    action.interact(*target, location, hand == 1);
+#ifdef TUFF_PLUGIN_LOADER
+    plugin::Action useEntity(*world_, playerEntity_.get(), TP_INTERACT_ENTITY);
+    if (useEntity) {
+      useEntity.flags = hand | (secondary ? 2u : 0u);
+      useEntity.text = target->typeName();
+      useEntity.value = targetId;
+      useEntity.destination = {location.x, location.y, location.z};
+      if (!useEntity.allow()) {
+        sendPlayerInventoryContent();
+        return;
+      }
+      useEntity.finish(actions().interact(*target, location, hand == 1, action));
+      return;
+    }
+#endif
+    actions().interact(*target, location, hand == 1, action);
     return;
   }
 }
@@ -2085,7 +2118,7 @@ void Session::playerInteract(const InboundPacket &in) {
 void Session::resetMovePosition() {
   const Vec3 cur = (playerEntity_ && !playerEntity_->isRemoved())
                        ? playerEntity_->position
-                       : position_;
+                       : playerPos();
   firstGoodPos_ = cur;
   lastGoodPos_ = cur;
 }
@@ -2099,7 +2132,7 @@ bool Session::updateAwaitingTeleport() {
       if (awaitingTeleportFlags_ != 0)
         sendTeleportPosition(awaitingTeleportFlags_);
       else
-        teleportPlayer(*awaitingTeleportPos_, yaw_, pitch_);
+        teleportPlayer(*awaitingTeleportPos_, playerYaw(), playerPitch());
     }
     return true;
   }
@@ -2127,12 +2160,9 @@ bool Session::keepConnectionAlive() {
     keepAliveSent_ = connectionTicks_;
     keepAliveSentWall_ = now;
     keepAliveLastWall_ = now;
-    Writer out;
-    out.i64(*keepAlive_);
-    if (phase_ == Phase::Configuration)
-      send("keep_alive", std::move(out));
-    else
-      packet(data_.playClientbound.keepAlive, std::move(out));
+    scalarPacket(phase_ == Phase::Configuration ? data_.configurationKeepAlive
+                                                : data_.playClientbound.keepAlive,
+                 ScalarPayload::i64(*keepAlive_));
   }
   return true;
 }
@@ -2159,20 +2189,28 @@ void Session::handleKeepAlive(const InboundPacket &in) {
 
 void Session::play(const InboundPacket &in) {
   const auto is = [&](std::string_view name) { return in.name == name; };
+#ifdef TUFF_PLUGIN_LOADER
+  if (plugin::guiHooks) {
+    if (is("container_close") && plugin::guiHooks->close(*this, in.get<int>()))
+      return;
+    if ((is("set_creative_mode_slot") || is("container_button_click") ||
+         is("container_slot_state_changed") || is("place_recipe") ||
+         is("bundle_item_selected")) && plugin::guiHooks->correct(*this))
+      return;
+  }
+#endif
   if (is("accept_teleportation")) {
     const int tpId = in.get<int>();
     if (tpId == pendingTeleportId_) {
       if (awaitingTeleportPos_) {
-        position_ = *awaitingTeleportPos_;
+        lastReportedPos_ = *awaitingTeleportPos_;
         if (playerEntity_ && !playerEntity_->isRemoved()) {
-          playerEntity_->setPos(position_);
-          playerEntity_->yaw = yaw_;
-          playerEntity_->pitch = pitch_;
-          playerEntity_->setYHeadRot(yaw_);
+          playerEntity_->setPos(*awaitingTeleportPos_);
+          playerEntity_->setYHeadRot(playerYaw());
           playerEntity_->setOldPosAndRot();
         }
-        firstGoodPos_ = position_;
-        lastGoodPos_ = position_;
+        firstGoodPos_ = playerPos();
+        lastGoodPos_ = playerPos();
         awaitingTeleportPos_.reset();
       }
       teleportPending_ = false;
@@ -2182,17 +2220,16 @@ void Session::play(const InboundPacket &in) {
   } else if (is("keep_alive")) {
     handleKeepAlive(in);
   } else if (is("ping_request")) {
-    Writer out;
-    out.i64(in.get<std::int64_t>());
-    send("pong_response", out);
+    scalarPacket(data_.playClientbound.pongResponse,
+                 ScalarPayload::i64(in.get<std::int64_t>()));
   } else if (is("move_player_pos") || is("move_player_pos_rot") ||
              is("move_player_rot") || is("move_player_status_only")) {
     const bool hasPos = is("move_player_pos") || is("move_player_pos_rot");
     const bool hasRot = is("move_player_rot") || is("move_player_pos_rot");
     Vec3 pos = (playerEntity_ && !playerEntity_->isRemoved())
                    ? playerEntity_->position
-                   : position_;
-    float yaw = yaw_, pitch = pitch_;
+                   : playerPos();
+    float yaw = playerYaw(), pitch = playerPitch();
     const auto &move = in.get<inbound::Move>();
     if (hasPos)
       pos = move.pos;
@@ -2215,12 +2252,10 @@ void Session::play(const InboundPacket &in) {
     if (updateAwaitingTeleport()) {
       // Matches ServerGamePacketListenerImpl.handleMovePlayer (1067-1069):
       // allow rotation updates while awaiting teleport ack.
-      yaw_ = wrappedYaw;
-      pitch_ = clampedPitch;
+      playerYaw() = wrappedYaw;
+      playerPitch() = clampedPitch;
       if (playerEntity_ && !playerEntity_->isRemoved()) {
-        playerEntity_->yaw = yaw_;
-        playerEntity_->pitch = pitch_;
-        playerEntity_->setYHeadRot(yaw_);
+        playerEntity_->setYHeadRot(playerYaw());
       }
       return;
     }
@@ -2234,18 +2269,18 @@ void Session::play(const InboundPacket &in) {
     }
 
     if (!playerEntity_ || playerEntity_->isRemoved()) {
-      position_ = pos;
-      yaw_ = wrappedYaw;
-      pitch_ = clampedPitch;
-      lastGoodPos_ = position_;
+      lastReportedPos_ = pos;
+      playerYaw() = wrappedYaw;
+      playerPitch() = clampedPitch;
+      lastGoodPos_ = playerPos();
       return;
     }
 
     if (playerEntity_->isPassenger()) {
-      position_ = playerEntity_->position;
-      yaw_ = wrappedYaw;
-      pitch_ = clampedPitch;
-      playerEntity_->applyClientMovement(*world_, position_, yaw_, pitch_,
+      lastReportedPos_ = playerEntity_->position;
+      playerYaw() = wrappedYaw;
+      playerPitch() = clampedPitch;
+      playerEntity_->applyClientMovement(*world_, playerPos(), playerYaw(), playerPitch(),
                                          onGroundNow);
       return;
     }
@@ -2255,11 +2290,9 @@ void Session::play(const InboundPacket &in) {
       if (hasPos && (pos - firstGoodPos_).lengthSqr() > 1.0) {
         teleportPlayer(startPos, wrappedYaw, clampedPitch);
       } else {
-        yaw_ = wrappedYaw;
-        pitch_ = clampedPitch;
-        playerEntity_->yaw = yaw_;
-        playerEntity_->pitch = pitch_;
-        playerEntity_->setYHeadRot(yaw_);
+        playerYaw() = wrappedYaw;
+        playerPitch() = clampedPitch;
+        playerEntity_->setYHeadRot(playerYaw());
       }
       return;
     }
@@ -2342,13 +2375,22 @@ void Session::play(const InboundPacket &in) {
       }
     }
 
+#ifdef TUFF_PLUGIN_LOADER
+    plugin::Action moving(*world_, playerEntity_.get(), TP_MOVE);
+    if (moving && hasPos) {
+      moving.destination = {pos.x, pos.y, pos.z};
+      moving.flags = moveFlags;
+      if (!moving.allow()) {
+        teleportPlayer(startPos, playerYaw(), playerPitch());
+        return;
+      }
+    }
+#endif
     const Vec3 moveDelta = pos - startPos;
     const bool standsOnSomething =
         onGroundNow || playerEntity_->verticalCollisionBelow;
-    position_ = pos;
-    yaw_ = wrappedYaw;
-    pitch_ = clampedPitch;
-    playerEntity_->applyClientMovement(*world_, position_, yaw_, pitch_,
+    lastReportedPos_ = pos;
+    playerEntity_->applyClientMovement(*world_, pos, wrappedYaw, clampedPitch,
                                        onGroundNow, resolvedMovement);
     playerEntity_->horizontalCollision = horizontalCollisionNow;
     lastGoodPos_ = playerEntity_->position;
@@ -2361,16 +2403,31 @@ void Session::play(const InboundPacket &in) {
         !playerEntity_->isFallFlying() && !playerEntity_->isInWater(*world_) &&
         !playerEntity_->isInLava(*world_) &&
         !playerEntity_->onClimbable(*world_) && noBlocksAroundPlayer();
+#ifdef TUFF_PLUGIN_LOADER
+    if (hasPos) moving.finish(true);
+#endif
   } else if (is("set_carried_item")) {
     int slot = in.get<int>();
     if (slot < 0 || slot > 8)
       throw ProtocolError("invalid held slot");
+#ifdef TUFF_PLUGIN_LOADER
+    plugin::Action held(*world_, playerEntity_.get(), TP_HELD_SLOT);
+    held.flags = playerSelectedSlot();
+    held.value = slot;
+    if (!held.allow()) {
+      scalarPacket(data_.playClientbound.setHeldSlot, ScalarPayload::varInt(playerSelectedSlot()));
+      return;
+    }
+#endif
+
     if (playerEntity_)
       playerEntity_->resetAttackStrengthTicker();
-    if (slot != selectedSlot_ && activeUse_ && activeUse_->handSlot != 40)
+    if (slot != playerSelectedSlot() && activeUse_ && activeUse_->handSlot != 40)
       cancelActiveUse();
-    selectedSlot_ = slot;
-    syncHeldEquipment();
+    selectPlayerSlot(slot);
+#ifdef TUFF_PLUGIN_LOADER
+    held.finish(true);
+#endif
   } else if (is("set_creative_mode_slot"))
     creativeSlot(in);
   else if (is("player_action"))
@@ -2436,6 +2493,15 @@ void Session::play(const InboundPacket &in) {
         !playerEntity_->isWithinEntityInteractionRange(*target, 3.0))
       return;
     syncHeldEquipment();
+#ifdef TUFF_PLUGIN_LOADER
+    plugin::Action attack(*world_, playerEntity_.get(), TP_ATTACK);
+    if (attack) {
+      attack.text = target->typeName();
+      attack.value = targetId;
+      if (attack.allow()) attack.finish(playerEntity_->attack(*world_, *target));
+      return;
+    }
+#endif
     (void)playerEntity_->attack(*world_, *target);
   } else if (is("chat")) {
     handleChatPacket(in);
@@ -2459,14 +2525,25 @@ void Session::play(const InboundPacket &in) {
     const bool shift = (flags & 32) != 0;
     // Input.sprint is a key, not the sprint state (e.g. double-tap W).
     // START_SPRINTING / STOP_SPRINTING are handled by player_command.
-    sneaking_ = shift;
+    if (!playerEntity_)
+      pendingShift_ = shift;
     if (playerEntity_ && !playerEntity_->isRemoved()) {
       playerEntity_->zza =
           (forward == backward) ? 0.0f : (forward ? 1.0f : -1.0f);
       playerEntity_->xxa = (left == right) ? 0.0f : (left ? 1.0f : -1.0f);
       playerEntity_->jumping = jump;
-      playerEntity_->setShiftKeyDown(sneaking_);
-      if (sneaking_ && playerEntity_->isPassenger())
+#ifdef TUFF_PLUGIN_LOADER
+    const bool wasShift = playerShift();
+#endif
+      playerEntity_->setShiftKeyDown(shift);
+#ifdef TUFF_PLUGIN_LOADER
+      if (wasShift != shift) {
+        plugin::Action key(*world_, playerEntity_.get(), TP_SNEAK);
+        key.value = shift;
+        key.finish(true);
+      }
+#endif
+      if (playerShift() && playerEntity_->isPassenger())
         playerEntity_->stopRiding();
     }
   } else if (is("chunk_batch_received")) {
@@ -2515,6 +2592,11 @@ void Session::play(const InboundPacket &in) {
     } else {
       containerClose(in);
     }
+#ifdef TUFF_PLUGIN_LOADER
+    plugin::Action closedMenu(*world_, playerEntity_.get(), TP_MENU_CLOSE);
+    closedMenu.value = in.get<int>();
+    closedMenu.finish(true);
+#endif
   } else if (is("client_command")) {
     const int action = in.get<int>();
     if (action == 0)
@@ -2550,23 +2632,29 @@ void Session::play(const InboundPacket &in) {
           playerEntity_->stopSleeping(*world_);
           if (bedOpt)
             sendBlockUpdate(*bedOpt);
-          position_ = playerEntity_->position;
-          yaw_ = playerEntity_->yaw;
-          pitch_ = playerEntity_->pitch;
+          lastReportedPos_ = playerEntity_->position;
           wasSleeping_ = false;
           teleportPending_ = true;
           ++pendingTeleportId_;
           Writer tp;
           tp.varInt(pendingTeleportId_);
-          positionPacket(tp, position_, {}, yaw_, pitch_);
+          positionPacket(tp, playerPos(), {}, playerYaw(), playerPitch());
           packet(data_.playClientbound.playerPosition, std::move(tp));
         }
-      } else if (action == 1) {
-        if (!playerEntity_->isRemoved())
-          playerEntity_->setSprinting(true);
-      } else if (action == 2) {
-        if (!playerEntity_->isRemoved())
-          playerEntity_->setSprinting(false);
+      } else if (action == 1 || action == 2) {
+        if (!playerEntity_->isRemoved()) {
+#ifdef TUFF_PLUGIN_LOADER
+          const bool previous = playerEntity_->isSprinting();
+#endif
+          playerEntity_->setSprinting(action == 1);
+#ifdef TUFF_PLUGIN_LOADER
+          if (previous != playerEntity_->isSprinting()) {
+            plugin::Action sprint(*world_, playerEntity_.get(), TP_SPRINT);
+            sprint.value = playerEntity_->isSprinting();
+            sprint.finish(true);
+          }
+#endif
+        }
       } else if (action == 3) {
         auto veh = playerEntity_->getVehicle();
         if (auto *horse = dynamic_cast<AbstractHorse *>(veh.get());
@@ -2629,7 +2717,17 @@ void Session::play(const InboundPacket &in) {
     const std::uint8_t flags = in.get<std::uint8_t>();
     if (playerEntity_) {
       const bool canFly = playerEntity_->creative || playerEntity_->spectator;
+#ifdef TUFF_PLUGIN_LOADER
+      const bool wasFlying = playerEntity_->flying;
+#endif
       playerEntity_->flying = ((flags & 0x02) != 0) && canFly;
+#ifdef TUFF_PLUGIN_LOADER
+      if (playerEntity_->flying != wasFlying) {
+        plugin::Action flying(*world_, playerEntity_.get(), TP_FLIGHT);
+        flying.value = playerEntity_->flying;
+        flying.finish(true);
+      }
+#endif
 #ifdef TUFF_CARPET
       carpet::syncPhysics(*playerEntity_);
 #endif
@@ -2639,6 +2737,11 @@ void Session::play(const InboundPacket &in) {
   } else if (is("select_trade")) {
     const int tradeIdx = in.get<int>();
     selectTrade(tradeIdx);
+#ifdef TUFF_PLUGIN_LOADER
+    plugin::Action trade(*world_, playerEntity_.get(), TP_TRADE_SELECT);
+    trade.value = tradeIdx;
+    trade.finish(true);
+#endif
   } else if (is("rename_item")) {
     renameItem(in);
   } else if (is("bundle_item_selected")) {
@@ -2663,7 +2766,7 @@ void Session::play(const InboundPacket &in) {
   } else if (is("edit_book")) {
     const auto &[slot, pages, title] = in.get<inbound::Book>();
     if ((slot >= 0 && slot <= 8) || slot == 40) {
-      ItemStack slotStack = inventory_[slot];
+      ItemStack slotStack = playerInventory()[slot];
       if (editBookItem(slotStack, pages, title, username_))
         setSlot(slot, std::move(slotStack));
     }
@@ -2695,7 +2798,7 @@ void Session::play(const InboundPacket &in) {
       mv.f64(root.position.z);
       mv.f32(root.yaw);
       mv.f32(root.pitch);
-      send("move_vehicle", std::move(mv));
+      packet(data_.playClientbound.moveVehicle, std::move(mv));
       return;
     }
     const Vec3 prevRoot = root.position;
@@ -2717,7 +2820,7 @@ void Session::play(const InboundPacket &in) {
       if (p && !p->isRemoved())
         root.positionRider(*p);
     }
-    position_ = playerEntity_->position;
+    lastReportedPos_ = playerEntity_->position;
     root.applyEffectsFromBlocks(*world_, prevRoot, pos);
     if (borderClamped) {
       Writer mv;
@@ -2726,7 +2829,7 @@ void Session::play(const InboundPacket &in) {
       mv.f64(root.position.z);
       mv.f32(root.yaw);
       mv.f32(root.pitch);
-      send("move_vehicle", std::move(mv));
+      packet(data_.playClientbound.moveVehicle, std::move(mv));
     }
   } else if (is("paddle_boat")) {
     const auto &[left, right] = in.get<inbound::Paddle>();
@@ -2743,14 +2846,32 @@ void Session::play(const InboundPacket &in) {
     if (hand < 0 || hand > 1)
       throw ProtocolError("invalid swing");
     if (playerEntity_ && !playerEntity_->isRemoved()) {
+#ifdef TUFF_PLUGIN_LOADER
+      plugin::Action swing(*world_, playerEntity_.get(), TP_SWING);
+      swing.flags = hand;
+      swing.finish(true);
+#endif
       const std::uint8_t action = (hand == 0) ? 0 : 3;
       if (world_->observers().entityAnimateObserver)
         world_->observers().entityAnimateObserver(playerEntity_->id, action);
     }
   } else if (is("client_information")) {
     handleClientInformation(in);
-#if defined(TUFF_CARPET) || defined(TUFF_SERVUX)
+#if defined(TUFF_CARPET) || defined(TUFF_SERVUX) || defined(TUFF_PLUGIN_LOADER)
   } else if (is("custom_payload")) {
+#ifdef TUFF_PLUGIN_LOADER
+    const auto &payload = in.get<inbound::Payload>();
+    if (payload.channel.size() <= 128 && payload.data.size() <= 32767) {
+      plugin::Action message(*world_, playerEntity_.get(), TP_PAYLOAD);
+      if (message) {
+        message.text = payload.channel;
+        if (!payload.data.empty())
+          message.data.assign(reinterpret_cast<const char *>(payload.data.data()), payload.data.size());
+        message.finish(true);
+      }
+    }
+#endif
+
 #ifdef TUFF_SERVUX
     const auto &servux = in.get<inbound::Payload>();
     Reader servuxBody(servux.data);

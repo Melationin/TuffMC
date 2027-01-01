@@ -6,6 +6,7 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/player_game_mode.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_stack.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
@@ -271,7 +272,8 @@ void testIceSilkTouch(const ProtocolData &data) {
 
   setMainHand(session, makeSilkTouchPickaxe());
   sendPlayerAction(session, data, 0, sSilk, 1, 1);
-  world.setGameTime(world.gameTime() + 40);
+  for (int i = 0; i < 40; ++i)
+    session.playerEntity()->gameModeController(world).tick();
   sendPlayerAction(session, data, 2, sSilk, 1, 2);
   require(world.getBlock(sSilk).isAir() &&
               countItemEntities(world, "minecraft:ice") >= 1,
@@ -279,7 +281,8 @@ void testIceSilkTouch(const ProtocolData &data) {
 
   setMainHand(session, ItemStack(&Items::DIAMOND_PICKAXE, 1));
   sendPlayerAction(session, data, 0, sPlain, 1, 3);
-  world.setGameTime(world.gameTime() + 40);
+  for (int i = 0; i < 40; ++i)
+    session.playerEntity()->gameModeController(world).tick();
   sendPlayerAction(session, data, 2, sPlain, 1, 4);
   require(world.getBlock(sPlain).is(Blocks::WATER),
           "Session non-Silk-Touch break converts ice into water");
@@ -740,7 +743,8 @@ void testAdventureCanBreakAndCanPlaceOn(const ProtocolData &data) {
   world.setBlock(orePos, Blocks::REDSTONE_ORE.defaultState());
   setMainHand(session, ItemStack(&Items::DIAMOND_PICKAXE, 1));
   sendPlayerAction(session, data, 0, stonePos, 1, 1);
-  world.setGameTime(world.gameTime() + 100);
+  for (int i = 0; i < 100; ++i)
+    session.playerEntity()->gameModeController(world).tick();
   sendPlayerAction(session, data, 2, stonePos, 1, 2);
   sendPlayerAction(session, data, 0, orePos, 1, 3);
   require(world.getBlock(stonePos).is(Blocks::STONE),
@@ -755,10 +759,12 @@ void testAdventureCanBreakAndCanPlaceOn(const ProtocolData &data) {
                            Items::DIAMOND_PICKAXE, "minecraft:can_break",
                            parseSnbt(R"({blocks:"#minecraft:mineable/pickaxe"})")));
   sendPlayerAction(session, data, 0, stonePos, 1, 4);
-  world.setGameTime(world.gameTime() + 100);
+  for (int i = 0; i < 100; ++i)
+    session.playerEntity()->gameModeController(world).tick();
   sendPlayerAction(session, data, 2, stonePos, 1, 5);
   sendPlayerAction(session, data, 0, planksPos, 1, 6);
-  world.setGameTime(world.gameTime() + 100);
+  for (int i = 0; i < 100; ++i)
+    session.playerEntity()->gameModeController(world).tick();
   sendPlayerAction(session, data, 2, planksPos, 1, 7);
   require(world.getBlock(stonePos).isAir() &&
               world.getBlock(planksPos).is(Blocks::OAK_PLANKS),
@@ -799,10 +805,12 @@ void testAdventureCanBreakAndCanPlaceOn(const ProtocolData &data) {
           Items::DIAMOND_AXE, "minecraft:can_break",
           parseSnbt(R"({blocks:"minecraft:chest",nbt:{LootTable:"minecraft:chests/simple_dungeon"}})")));
   sendPlayerAction(session, data, 0, matchChest, 1, 10);
-  world.setGameTime(world.gameTime() + 100);
+  for (int i = 0; i < 100; ++i)
+    session.playerEntity()->gameModeController(world).tick();
   sendPlayerAction(session, data, 2, matchChest, 1, 11);
   sendPlayerAction(session, data, 0, otherChest, 1, 12);
-  world.setGameTime(world.gameTime() + 100);
+  for (int i = 0; i < 100; ++i)
+    session.playerEntity()->gameModeController(world).tick();
   sendPlayerAction(session, data, 2, otherChest, 1, 13);
   require(world.getBlock(matchChest).isAir() &&
               world.getBlock(otherChest).is(Blocks::CHEST),

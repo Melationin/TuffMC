@@ -24,11 +24,11 @@ struct PlayerBlockResult {
 // One synchronous interaction. Sessions can have a separate inventory mirror
 // and, during setup, no attached player. Unbound hooks have no UI effects.
 struct PlayerBlockInteraction {
-  explicit PlayerBlockInteraction(ServerPlayerGameMode actions)
-      : mode(std::move(actions)) {}
+  explicit PlayerBlockInteraction(ServerPlayerGameMode &actions)
+      : mode(actions) {}
   PlayerBlockInteraction(World &world, ServerPlayer &player);
 
-  ServerPlayerGameMode mode;
+  ServerPlayerGameMode &mode;
   Vec3 fallbackPosition{};
   int fallbackGameMode = 0;
   bool fallbackTextFiltering = false;

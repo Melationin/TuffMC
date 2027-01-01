@@ -122,13 +122,13 @@ def rewrite(path, source, groups, original, handlers, headers, verify):
     return result
 
 
-def generate(root, destination, files, mods, functions, rules, report, verify):
+def generate(root, destination, files, mods, functions, rules, report, verify, parallel_map=map):
     handlers = {key: rule["handler"] for key, rule in rules.items()}
     available = {f"{name}/{f.relative_to(mod['base'])}": f
                  for name, mod in mods.items() for f in mod["headers"]}
     pending = {}
     report["generated"] = {}
-    for path in files:
+    def transform(path):
         rel = path.relative_to(root).as_posix()
         source = path.read_bytes()
         check(hashlib.sha256(source).hexdigest() == report["sources"][rel],
@@ -140,9 +140,12 @@ def generate(root, destination, files, mods, functions, rules, report, verify):
         originals = {fn["usr"]: fn for fn in functions if fn["file"] == rel}
         data = rewrite(path, source, groups, originals, handlers, headers,
                        lambda text: verify(path, text))
+        return rel, data, len(groups)
+
+    for rel, data, sites in parallel_map(transform, files):
         pending[rel] = data
         report["generated"][rel] = dict(sha256=hashlib.sha256(data).hexdigest(),
-                                        sites=len(groups), verified=True)
+                                        sites=sites, verified=True)
     # No generated translation unit is published until all of them verify.
     for rel, data in pending.items():
         publish(destination / rel, data)

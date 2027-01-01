@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.20)
+project(SdkFixtures LANGUAGES CXX)
+find_package(TuffPlugin 1.0 CONFIG REQUIRED)
+tuff_add_plugin(fault fault.cpp)
+tuff_add_plugin(callbacks callbacks.cpp)

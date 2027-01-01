@@ -775,8 +775,12 @@ bool WorldChunkManager::evictLoaded(const ChunkTicketPos &position,
     return false;
   }
   chunk.clearFlag(ChunkPersistenceState::kDynamicBlocked);
-  bool allowTransientDrop = false;
-  if (transientUnloadBlocker(position, reason)) {
+  // A client disconnect can enqueue a chest lid event after the last tick.
+  // Only normal evictions can wait one tick for transient block events.
+  // removeManagedChunk independently rejects active ticks and generation pins,
+  // and we still require all terrain, scheduled ticks and entities to be saved.
+  bool allowTransientDrop = closing_.load(std::memory_order_acquire);
+  if (!allowTransientDrop && transientUnloadBlocker(position, reason)) {
     if (!chunk.transientEventRetryScheduled) {
       chunk.transientEventRetryScheduled = true;
       chunk.transientEventRetryTime = world_.gameTime() + 1;

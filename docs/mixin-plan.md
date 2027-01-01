@@ -58,7 +58,7 @@ cmake --build build-apple --target tuff_server -j6
 - [苹果奖励](../tools/mixin/examples/apple/apple.hpp)修饰 `tryDestroyBlock` 的 6 个显式返回。只有实际移除成功时才给玩家一个苹果，生存模式背包满时生成带目标玩家的掉落物。创造模式沿用库存的溢出消耗规则。
 - [钻石块保护](../tools/mixin/examples/protect_diamond/protect_diamond.hpp)在权限和工具检查后、声明 `isBeehive` 前调用 `cancel_with(false)`，并请求同步方块状态。仅拦截该玩家挖掘路径，不拦截命令或爆炸。
 - `TUFF_INJECT` 可在入口或完整语句前后声明 `cancellable()`。末参为 `mx::Callback&` 时用 `cancel()` 退出 void 方法，标量返回方法用 `mx::CallbackReturn<T>&` 和 `cancel_with(value)`。回调只在本次同步调用期间有效。取消在处理器返回后生效，直接退出外围函数，跳过后续处理器和原返回值修饰链。它不会回滚已经执行的操作。
-- 生成器支持上述注入、同步 void 包装及标量返回修饰。仅支持头文件形式的 Mod，要求外围函数参数具名且无右值引用。独占操作只能分析。每次构建都会重新规划和复验，同内容保留时间戳。生成文件替代原编译单元，输出位于 `build-apple/tuff-mixin/tuff_core/`，其中 `report.json` 记录生成时的匹配与诊断。原源码保持不变。
+- 生成器支持上述注入、同步 void 包装及标量返回修饰。仅支持头文件形式的 Mod，要求外围函数参数具名且无右值引用。独占操作只能分析。每次构建都会重新规划，按预处理指纹复用扫描与复验记录，同内容保留时间戳。详见[增量扫描](mod-development.md#5-增量扫描与复核构建)。生成文件替代原编译单元，输出位于 `build-apple/tuff-mixin/tuff_core/`，其中 `report.json` 记录生成时的匹配与诊断。原源码保持不变。
 - 在独立工具模式给 `plan.py` 传 `--emit` 仅生成和复验，编译使用上面的 CMake 入口。使用独立构建目录保留无 Mod 版本。[苹果真服测试](../tools/mixin/test_apple.py)用两名协议 775 测试玩家和临时世界，参数见 `--help`。
 
 ## 写一个 Mod

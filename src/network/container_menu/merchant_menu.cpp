@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/production.hpp"
+#endif
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "network/container_menu/menu_internal.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
@@ -172,6 +175,7 @@ void MenuController::selectTrade(int tradeIndex) {
   openContainer_->merchantSelectionHint = tradeIndex;
   const auto &offers = merchant->getOffers(*world_).offers;
   if (tradeIndex >= 0 && static_cast<std::size_t>(tradeIndex) < offers.size()) {
+    auto &items = playerInventory();
     auto moveBackToInv = [&](int paySlot) -> bool {
       ItemStack s =
           openContainer_->merchantSlots[static_cast<std::size_t>(paySlot)];
@@ -179,23 +183,23 @@ void MenuController::selectTrade(int tradeIndex) {
         return true;
       auto mergeRange = [&](int start, int end) {
         for (int i = start; i <= end && !s.empty(); ++i) {
-          if (!inventory_[i].empty() &&
-              inventory_[i].isSameItemSameComponents(s) &&
-              inventory_[i].count < inventory_[i].maxStackSize()) {
-            const int add = std::min(s.count, inventory_[i].maxStackSize() -
-                                                  inventory_[i].count);
-            inventory_[i].count += add;
+          if (!items[i].empty() &&
+              items[i].isSameItemSameComponents(s) &&
+              items[i].count < items[i].maxStackSize()) {
+            const int add =
+                std::min(s.count, items[i].maxStackSize() - items[i].count);
+            items[i].count += add;
             s.count -= add;
           }
         }
       };
       auto emptyRange = [&](int start, int end) {
         for (int i = start; i <= end && !s.empty(); ++i) {
-          if (inventory_[i].empty()) {
+          if (items[i].empty()) {
             const int take = std::min(s.count, s.maxStackSize());
             ItemStack placed = s;
             placed.count = take;
-            inventory_[i] = std::move(placed);
+            items[i] = std::move(placed);
             s.count -= take;
           }
         }
@@ -217,7 +221,7 @@ void MenuController::selectTrade(int tradeIndex) {
           return;
         auto pullRange = [&](int start, int end) {
           for (int i = start; i <= end; ++i) {
-            ItemStack &inv = inventory_[i];
+            ItemStack &inv = items[i];
             if (inv.empty() || !itemMatchesCost(cost, inv))
               continue;
             ItemStack &cur =
@@ -266,11 +270,31 @@ std::optional<ItemStack> MenuController::performOneMerchantTrade() {
     return std::nullopt;
   ItemStack &s0 = openContainer_->merchantSlots[0];
   ItemStack &s1 = openContainer_->merchantSlots[1];
+#ifdef TUFF_PLUGIN_LOADER
+  const auto &out = offer.getResult();
+  const ItemStack &preview = openContainer_->merchantSlots[2];
+  if (out.empty() || !out.isSameItemSameComponents(preview) ||
+      out.count != preview.count ||
+      (!offer.satisfiedBy(s0, s1) && !offer.satisfiedBy(s1, s0)))
+    return std::nullopt;
+  int yield = out.count;
+  plugin::Production trade;
+  if (!trade.allow(*world_, playerEntity_.get(), TP_TRADE,
+                   merchant->blockPosition(), out.id(), std::to_string(merchant->id),
+                   static_cast<uint32_t>(idx), yield, out.count))
+    return std::nullopt;
+#endif
   if (!offer.take(s0, s1) && !offer.take(s1, s0))
     return std::nullopt;
-  ItemStack out = offer.assemble();
+  ItemStack result = offer.assemble();
+#ifdef TUFF_PLUGIN_LOADER
+  result.count = yield;
+#endif
   merchant->notifyTrade(*world_, offer, playerEntity_.get());
-  return out;
+#ifdef TUFF_PLUGIN_LOADER
+  trade.finish(true);
+#endif
+  return result;
 }
 
 void MenuController::handleMerchantPickupOutput(int buttonNum) {
@@ -332,10 +356,10 @@ void MenuController::handleMerchantQuickMove(MenuClickContext &ctx, int slotNum,
 }
 
 void MenuController::handleMerchantSwapOutput(int invIdx) {
-  if (!inventory_[invIdx].empty())
+  if (!playerInventory()[invIdx].empty())
     return;
   if (auto bought = performOneMerchantTrade()) {
-    inventory_[invIdx] = std::move(*bought);
+    playerInventory()[invIdx] = std::move(*bought);
     updateMerchantSellItem();
     if (AbstractVillager *merchant = findOpenMerchant())
       sendMerchantOffers(*merchant);
@@ -343,8 +367,8 @@ void MenuController::handleMerchantSwapOutput(int invIdx) {
 }
 
 void MenuController::handleMerchantThrowOutput() {
-  if (!world_->isChunkLoaded(chunkCoord(position_.x),
-                             chunkCoord(position_.z))) {
+  if (!world_->isChunkLoaded(chunkCoord(playerPos().x),
+                             chunkCoord(playerPos().z))) {
     return;
   }
   if (auto bought = performOneMerchantTrade()) {

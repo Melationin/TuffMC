@@ -541,7 +541,7 @@ std::string defaultTuffTomlTemplate() {
          "worldgen = 0          # WorldGenScheduler worker 数\n"
          "light = 1             # 每维度 LightService 后台线程数\n"
          "chunk_io = 1          # 每维度区块写回 I/O 线程\n"
-         "network = 1           # 网络收发线程\n"
+         "network = 0           # 0 = auto, 1..64 = fixed, 网络收发线程\n"
          "\n"
          "[memory]\n"
          "allocator = \"jemalloc\"   # jemalloc | mimalloc | system（经 include/tuff/core/allocator.hpp 切换）\n"
@@ -699,6 +699,12 @@ TuffTomlLoadResult parseTuffToml(std::string_view text,
             return out;
           }
           out.config.threadsWorldgen = entry;
+        } else if (key == "network") {
+          if (v < 0 || v > 64) {
+            rangeFail("must be in 0..64");
+            return out;
+          }
+          out.config.threadsNetwork = entry;
         } else {
           if (v < 1) {
             rangeFail("must be >= 1");
@@ -708,8 +714,6 @@ TuffTomlLoadResult parseTuffToml(std::string_view text,
             out.config.threadsLight = entry;
           else if (key == "chunk_io")
             out.config.threadsChunkIo = entry;
-          else if (key == "network")
-            out.config.threadsNetwork = entry;
         }
       } else if (section == "memory" && key == "allocator") {
         const std::string &v = *entry.asString();

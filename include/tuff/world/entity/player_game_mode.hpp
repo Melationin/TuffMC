@@ -44,13 +44,23 @@ struct AirUse {
   bool consumable = false;
 };
 
-// A short-lived action context. A network connection supplies its own slot
-// mirror and protocol callbacks. Local players use their inventory directly.
-// Only BlockBreakingState and PlayerContainer survive across ticks.
+// Borrowed for one synchronous interact() only. Menu callbacks can themselves
+// enter the controller and must never be retained by a player.
+struct EntityInteractionHooks {
+  std::function<bool(Entity &)> openVehicle;
+  std::function<void(AbstractVillager &)> openTrade;
+  bool *syncingEquipment = nullptr;
+};
+
+// Owned by ServerPlayer. The connection supplies protocol callbacks while
+// attached; a local player uses its own inventory directly.
 class ServerPlayerGameMode {
 public:
   ServerPlayerGameMode(World &, ServerPlayer *, int selected);
-  World &world() const { return level_; }
+  ServerPlayerGameMode(const ServerPlayerGameMode &) = delete;
+  ServerPlayerGameMode &operator=(const ServerPlayerGameMode &) = delete;
+  World &world() const { return *level_; }
+  void resetCallbacks();
   ServerPlayer *playerEntity() const { return player_; }
   int selected;
   int permission = 0;
@@ -64,14 +74,12 @@ public:
   std::function<bool(Pos)> canVisit, canInteract, protectedBlock;
   std::function<void(Pos)> refresh, protectionMessage;
   std::function<void(const Block &)> mined;
-  std::function<bool(Entity &)> openVehicle;
-  std::function<void(AbstractVillager &)> openTrade;
-  bool *syncingEquipment = nullptr;
 
   float blockDestroyProgress(const BlockState &, const ItemStack &) const;
-  void clear(BlockBreakingState &);
-  bool handleBlockBreak(BlockBreakingState &, DigAction, Pos, Direction);
-  void tickBlockBreaking(BlockBreakingState &);
+  const BlockBreakingState &breaking() const { return breaking_; }
+  void clearBlockBreaking();
+  bool handleBlockBreak(DigAction, Pos, Direction);
+  void tick();
   bool tryDestroyBlock(Pos);
   void blockUpdate(Pos pos, const BlockState &) { if (refresh) refresh(pos); }
 
@@ -79,15 +87,20 @@ public:
   ItemUseParams itemParams(int handSlot);
   AirUse useItem(int handSlot);
   void releaseItem(int handSlot, int ticks);
-  bool interact(Entity &, Vec3 location, bool offhand);
+  bool interact(Entity &, Vec3 location, bool offhand,
+                const EntityInteractionHooks &hooks = {});
   void vehicleMenuEvent(Entity &, bool opening);
   void swapHands();
   bool dropSlot(int slot, bool stack);
   ResolvedContainerView openContainer(Pos, PlayerContainer &, const std::function<void()> &closePrevious);
 
 private:
-  World &level_;
+  friend class ServerPlayer;
+  void updatePlayerState();
+  World *level_;
   ServerPlayer *player_;
+  BlockBreakingState breaking_;
+  std::int64_t gameTicks_ = 0;
   ItemStack mainHandItem() const;
   void crack(Pos, int stage);
 };

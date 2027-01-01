@@ -238,8 +238,6 @@ public:
     if (vehicleMenu_ && !vehicleInRange(level))
       closeMenu(level);
     if (level.runsNormally()) {
-      if (breaking_.active())
-        actions(level).tickBlockBreaking(breaking_);
       // Carpet Action.tick: inactive on waiting ticks and BEFORE interval 1
       // (except continuous). A one-shot also stops immediately after execute.
       auto tickAction = [&](Action &action, auto inactive, auto execute) {
@@ -337,7 +335,7 @@ private:
                             });
   }
 
-  BlockBreakingState breaking_;
+  // Client-side held attack only. Server progress belongs to gameModeController().
   float damage_ = 0;
   int hitDelay_ = 0;
   std::unique_ptr<LocalPlayerMenu> screens_;
@@ -384,10 +382,12 @@ private:
     }
   }
 
-  ServerPlayerGameMode actions(World &level) {
-    ServerPlayerGameMode mode(level, this, selectedSlot);
-    if (spawnProtected)
-      mode.protectedBlock = [this, &level](Pos p) { return spawnProtected(level, p); };
+  ServerPlayerGameMode &actions(World &level) {
+    auto &mode = gameModeController(level);
+    if (!mode.protectedBlock)
+      mode.protectedBlock = [this, controller = &mode](Pos p) {
+        return spawnProtected && spawnProtected(controller->world(), p);
+      };
     return mode;
   }
 
@@ -396,13 +396,11 @@ private:
       menu->openBlock(p);
       return true;
     }
-    ServerPlayerGameMode mode(level, this, selectedSlot);
-    return mode.openContainer(p, menu_, [&] { closeMenu(level); }).valid();
+    return actions(level).openContainer(p, menu_, [&] { closeMenu(level); }).valid();
   }
 
   void abortMining(World &level) {
-    if (breaking_.active())
-      actions(level).clear(breaking_);
+    actions(level).clearBlockBreaking();
     damage_ = 0;
   }
 
@@ -431,10 +429,10 @@ private:
       --hitDelay_;
       return false;
     }
-    auto mode = actions(level);
-    if (breaking_.current != hit.pos || creative) {
+    auto &mode = actions(level);
+    if (mode.breaking().current != hit.pos || creative) {
       abortMining(level);
-      const bool broken = mode.handleBlockBreak(breaking_, DigAction::Start, hit.pos, hit.direction);
+      const bool broken = mode.handleBlockBreak(DigAction::Start, hit.pos, hit.direction);
       if (creative)
         hitDelay_ = 5;
       return creative || broken;
@@ -443,7 +441,7 @@ private:
     // damage reaches 1. The shared server check still handles early stops.
     damage_ += mode.blockDestroyProgress(level.getBlock(hit.pos), getInventoryItem(selectedSlot));
     if (damage_ >= 1.0f) {
-      mode.handleBlockBreak(breaking_, DigAction::Stop, hit.pos, hit.direction);
+      mode.handleBlockBreak(DigAction::Stop, hit.pos, hit.direction);
       damage_ = 0;
       hitDelay_ = 5;
       return true;
@@ -455,10 +453,9 @@ private:
     // Java getMaxY is inclusive, TUFF maxY is exclusive.
     if (hit.pos.y >= level.maxY() - 1 - (hit.direction == Direction::Up ? 1 : 0))
       return false;
-    PlayerBlockInteraction use(level, *this);
+    auto &mode = actions(level);
+    PlayerBlockInteraction use(mode.world(), *this);
     use.clocks = clocks;
-    if (spawnProtected)
-      use.mode.protectedBlock = [this, &level](Pos p) { return spawnProtected(level, p); };
     use.openMenu = [this, &level](Pos p, const BlockState &) { (void)openMenu(level, p); };
     const PlayerBlockHit target{hit.pos, hit.direction, hit.location.x - hit.pos.x,
                                 hit.location.y - hit.pos.y, hit.location.z - hit.pos.z,
@@ -480,10 +477,11 @@ private:
       const auto held = getInventoryItem(slot);
       if (entity) {
         auto &target = *entity->entity;
-        ServerPlayerGameMode mode(level, this, selectedSlot);
+        auto &mode = actions(level);
+        EntityInteractionHooks hooks;
         if (createMenu)
-          mode.openTrade = [this](AbstractVillager &merchant) { screens()->openTrade(merchant); };
-        mode.openVehicle = [&](Entity &vehicle) {
+          hooks.openTrade = [this](AbstractVillager &merchant) { screens()->openTrade(merchant); };
+        hooks.openVehicle = [&](Entity &vehicle) {
           if (auto *menu = screens())
             return menu->openVehicle(vehicle);
           closeMenu(level);
@@ -491,7 +489,7 @@ private:
           mode.vehicleMenuEvent(vehicle, true);
           return true;
         };
-        if (!target.isPlayer() && mode.interact(target, entity->location - target.position, slot == 40))
+        if (!target.isPlayer() && mode.interact(target, entity->location - target.position, slot == 40, hooks))
           return true;
       } else if (hit.hit && useBlock(level, hit, slot, held)) {
         return true;

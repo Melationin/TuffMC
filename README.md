@@ -4,7 +4,7 @@ TUFF 是一款面向 Minecraft Java 版 26.1 的高性能逻辑模拟器，也�
 
 ## 编译
 
-Linux / WSL 需要 C++20 编译器、CMake 3.24+、Ninja、zlib 和 jemalloc 开发包。
+Linux / WSL 需要 C++20 编译器、CMake 3.24+、Ninja、zlib 和 jemalloc 开发包。首次配置服务端时 CMake 会下载并校验 Standalone Asio 1.36.0，离线构建可指定 `-DTUFF_ASIO_INCLUDE_DIR=/path/to/asio/include`。
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTUFF_BUILD_TOOLS=ON

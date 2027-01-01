@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/mob/nether_mobs.hpp"
 #include "tuff/world/entity/mob/piglin.hpp"
@@ -1943,6 +1946,17 @@ bool PiglinAi::mobInteract(World &world, Piglin &body, ServerPlayer &player,
 }
 
 void PiglinAi::pickUpItem(World &world, Piglin &body, ItemEntity &itemEntity) {
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action pickup(world, &body, TP_PICKUP);
+  if (pickup) {
+    pickup.pos = itemEntity.blockPosition();
+    pickup.text = itemEntity.item.id();
+    pickup.data = body.typeName();
+    pickup.value = itemEntity.item.count;
+    if (!pickup.allow())
+      return;
+  }
+#endif
   itemEntity.notifyPickup(world, body);
   body.brain().eraseMemory(MemoryModuleType::WalkTarget);
   body.navigation().stop();
@@ -1977,6 +1991,13 @@ void PiglinAi::pickUpItem(World &world, Piglin &body, ItemEntity &itemEntity) {
     if (equipped.empty())
       putInInventory(world, body, taken);
   }
+#ifdef TUFF_PLUGIN_LOADER
+  if (pickup) {
+    pickup.flags = itemEntity.isRemoved() ? 0u : static_cast<uint32_t>(itemEntity.item.count);
+    pickup.value -= pickup.flags;
+    pickup.finish(pickup.value > 0);
+  }
+#endif
 }
 
 void PiglinAi::stopHoldingOffHandItem(World &world, Piglin &body,

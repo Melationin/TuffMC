@@ -1,0 +1,10 @@
+[plugin]
+schema = 1
+id = "test.server"
+version = "1.0.0"
+abi_major = 1
+min_abi_minor = 2
+requires = ["command@1", "player.read@1", "server@1"]
+
+[library]
+linux_x86_64 = "server_probe.so"

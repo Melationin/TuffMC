@@ -5077,6 +5077,35 @@ void testRealItemEntityCrossRegionMigration(
             << std::endl;
 }
 
+void testFinalChestEventAtShutdown() {
+  auto store = std::make_shared<FakeStore>();
+  const ChunkTicketPos pos{0, 0};
+  store->setPayload(pos, makeChunkNbt(pos));
+  World world(-64, 320);
+  const Pos chest{4, 64, 6};
+  {
+    WorldChunkManager manager(world, store);
+    manager.setForced(pos, true);
+    require(waitManager(manager, [&] { return world.isChunkLoaded(0, 0); }),
+            "load final chest event fixture");
+    require(manager.setBlock(chest, Blocks::CHEST.defaultState()), "place chest");
+    world.blockEvent(chest, BlockRef(Blocks::CHEST), 1, 0);
+    require(world.blockEventCount() > 0, "lid event pending at shutdown");
+    const auto time = world.gameTime();
+    const auto result = manager.close();
+    require(result.complete && result.unsavedChunks.empty() &&
+                !world.isChunkLoaded(0, 0) && world.blockEventCount() == 0 &&
+                world.gameTime() == time, "close without advancing a synthetic tick");
+  }
+  World reloaded(-64, 320);
+  WorldChunkManager reader(reloaded, store);
+  reader.setForced(pos, true);
+  require(waitManager(reader, [&] { return reloaded.isChunkLoaded(0, 0); }) &&
+              reloaded.getBlock(chest).is(Blocks::CHEST),
+          "saved chest survives final transient event");
+  require(reader.close().complete, "close reopened chest fixture");
+}
+
 void testTransientBlockEventDoesNotBecomeStickyBlocker() {
   auto store = std::make_shared<FakeStore>();
   const ChunkTicketPos position{13, 0};
@@ -5357,7 +5386,41 @@ void testManagedLightDelayedNeighborCompletion() {
                    world.getBrightness({16, 20, 8}) == 14;
           }),
           "late-loaded dark neighbor receives cross-border block light 14");
-  require(manager.close().complete, "neighbor completion test closes cleanly");
+  // Force the light worker to finish any boundary relight between evictions.
+  // With light sources on both sides either eviction order can publish a
+  // changed revision for the survivor. Only the intact world's light belongs
+  // in the save, even if the worker runs faster than the shutdown loop.
+  require(manager.setBlock({16, 20, 1}, Blocks::REDSTONE_LAMP.defaultState()
+                                            .with("lit", "true")),
+          "place second boundary lamp before shutdown");
+  int unloads = 0;
+  world.observers().lightChunkLifecycleObserver = [&](int cx, int, bool loaded) {
+    if (!loaded) {
+      if (++unloads == 1) {
+        // Inject a late light-only revision without changing a world block.
+        // The real worker may otherwise finish after both chunks are gone.
+        const auto lamp = Blocks::REDSTONE_LAMP.defaultState().with("lit", "true");
+        require(world.lightService()->reportBlockCell(
+                    {(1 - cx) * 16 + 8, 20, 8, lamp.id()}) != 0,
+                "late light-only update queued for still-loaded neighbor");
+      }
+      require(world.lightService()->flushAndWait(std::chrono::seconds(2)),
+              "shutdown boundary relight completes");
+    }
+  };
+  const auto closed = manager.close();
+  world.observers().lightChunkLifecycleObserver = {};
+  require(closed.complete && closed.unsavedChunks.empty() && unloads == 2,
+          "neighbor completion test closes cleanly");
+  const auto west = store->latestPayload(origin);
+  require(west.has_value(), "west neighbor persisted on shutdown");
+  const auto decodedWest = decodeChunkNbt(*west);
+  const auto westSec = std::find_if(
+      decodedWest.sections.begin(), decodedWest.sections.end(),
+      [](const terrain::Section &s) { return s.y == 1; });
+  require(decodedWest.isLightOn && westSec != decodedWest.sections.end() &&
+              extractNibbleAt(westSec->blockLight, 15, 4, 1) == 14,
+          "west disk snapshot includes east lamp before teardown");
   auto savedEast = store->latestPayload(eastNeighbor);
   require(savedEast.has_value(), "east neighbor persisted on shutdown");
   const DecodedChunk decodedEast = decodeChunkNbt(*savedEast);
@@ -7797,6 +7860,7 @@ int main(int argc, char **argv) {
     testNoDemandUnloadSkipsHeldCooldownAndTickTimeLoop();
     testDynamicBlockerBacklogRefillsWithinBudget();
     testTransientBlockEventDoesNotBecomeStickyBlocker();
+    testFinalChestEventAtShutdown();
     testCloseDrainsPendingSnapshot();
     testCloseFailureAndLateReadReports();
     testManagedLightPlaceBreakAnvilRoundTripAndCleanReload();

@@ -1,3 +1,7 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#include "mods/plugin_loader/bridge/combat.hpp"
+#endif
 #ifdef TUFF_CARPET
 #include "mods/carpet/gameplay.hpp"
 #endif
@@ -63,7 +67,101 @@ bool World::hasEntityUuid(
     const std::array<std::int32_t, 4> &uuid) const {
   return entityManager_->hasUuid(uuid);
 }
+#ifdef TUFF_PLUGIN_LOADER
+bool plugin::spawnFresh(World &world, const std::shared_ptr<Entity> &entity,
+                        const char *reason) {
+  if (!entity || entity->isRemoved() || entity->id || entity->isPlayer())
+    return false;
+  plugin::Action event(world, nullptr, TP_SPAWN_BEFORE);
+  if (event) {
+    event.pos = entity->blockPosition();
+    event.text = entity->typeName();
+    event.data = reason;
+    const auto &p = entity->position;
+    const std::array<double, 3> original{p.x, p.y, p.z};
+    event.destination = original;
+    event.mutableFields = TP_EDIT_DESTINATION;
+    if (!event.allow())
+      return false;
+    if (event.destination != original) {
+      const auto [x, y, z] = event.destination;
+      if (!(x >= -30000000 && x < 30000000 && z >= -30000000 &&
+            z < 30000000 && y >= world.minY() && y < world.maxY()) ||
+          !world.worldBorder().isWithinBounds(x, z) ||
+          !world.isLoaded({static_cast<int>(std::floor(x)),
+                           static_cast<int>(std::floor(y)),
+                           static_cast<int>(std::floor(z))})) {
+        event.finish(false);
+        return false;
+      }
+      entity->setPos(x, y, z);
+      entity->oldPosition = entity->position;
+    }
+  }
+  const bool added = world.addEntityWithId(entity, 0) != nullptr;
+  if (added && event) {
+    event.uuid = entity->uuid;
+    event.pos = entity->blockPosition();
+  }
+  event.finish(added);
+  return added;
+}
+
+static bool addDeathDrop(World &world, Entity &victim,
+                         const std::shared_ptr<ItemEntity> &drop) {
+  plugin::Action event(world, &victim, TP_DEATH_DROP);
+  if (event) {
+    auto &stack = drop->item;
+    event.text = stack.id();
+    event.data = victim.typeName();
+    event.value = stack.count;
+    event.destination = {drop->position.x, drop->position.y, drop->position.z};
+    event.mutableFields = TP_EDIT_TEXT | TP_EDIT_VALUE;
+    event.minValue = 1;
+    event.maxValue = 99;
+    if (!event.allow())
+      return false;
+    if (event.text != stack.id() || event.value != stack.count) {
+      const Item *type = itemByName(event.text);
+      if (!type || event.text == "minecraft:air" ||
+          !(event.value >= 1 && event.value <= 99) ||
+          std::trunc(event.value) != event.value) {
+        event.finish(false);
+        return false;
+      }
+      // Keep components on count-only edits. Replacing the type starts
+      // from its own defaults instead of carrying incompatible components.
+      ItemStack next = type == stack.item() ? stack : itemStack(type, 1);
+      if (next.empty() || next.id() != event.text ||
+          event.value > next.maxStackSize()) {
+        event.finish(false);
+        return false;
+      }
+      next.count = static_cast<int>(event.value);
+      stack = std::move(next);
+    }
+  }
+  const bool added = plugin::spawnFresh(world, drop, "death_drop");
+  if (added && event)
+    event.destination = {drop->position.x, drop->position.y, drop->position.z};
+  event.finish(added);
+  return added;
+}
+#endif
+
 std::shared_ptr<Entity> World::addEntity(std::shared_ptr<Entity> entity) {
+#ifdef TUFF_PLUGIN_LOADER
+  // Some custom loot (piglin inventory, extended-lifetime nether star)
+  // constructs ItemEntity directly. Only intercept fresh, anonymous items
+  // in this victim's synchronous loot call, never loaded/transferred bodies.
+  if (auto *loot = plugin::DeathLoot::current; loot && &loot->world == this &&
+      entity && !entity->id && !entity->isRemoved() &&
+      entity->uuid == EntityUuid{} && entity->isItemEntity()) {
+    plugin::DeathLoot::Scope pause(nullptr);
+    if (auto item = std::dynamic_pointer_cast<ItemEntity>(entity))
+      return addDeathDrop(*this, loot->victim, item) ? entity : nullptr;
+  }
+#endif
   return addEntityWithId(std::move(entity), 0);
 }
 
@@ -123,6 +221,21 @@ std::shared_ptr<Entity> World::addEntityWithId(std::shared_ptr<Entity> entity,
   if (observers().entityAddedObserver)
     observers().entityAddedObserver(*entity);
   entity->lastWorld_ = this;
+#ifdef TUFF_PLUGIN_LOADER
+  // Registration also covers loads and transfers. Callers may already have
+  // committed state, so this is an observation, never a spawn veto.
+  plugin::Action joined(*this, entity.get(), TP_SPAWN);
+  if (joined) {
+    joined.pos = entity->blockPosition();
+    joined.text = entity->typeName();
+    // Zero means no Mob reason. This is the stored reason, not proof
+    // of which caller added the entity (e.g. reattaching a live body).
+    if (const auto *mob = dynamic_cast<const Mob *>(entity.get()))
+      joined.value = 1 + static_cast<int>(mob->spawnReason());
+    joined.flags = fixedId > 0 ? 1u : 0u;
+    joined.finish(true);
+  }
+#endif
   entity->onAddedToWorld(*this);
   return entity;
 }
@@ -134,6 +247,16 @@ void World::notifyEntityRemoved(Entity &entity) {
     entity.removalObserved_ = true;
     observers().entityRemovedObserver(entity.id);
   }
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action removed(*this, &entity, TP_REMOVE);
+  if (removed) {
+    removed.pos = entity.blockPosition();
+    removed.text = entity.typeName();
+    // Dimension detach keeps the body alive, unlike discard.
+    removed.flags = entity.isRemoved() ? 0u : 1u;
+    removed.finish(true);
+  }
+#endif
 }
 void World::onPlayerMoved(Entity &player) {
   playerGrid_.updatePosition(player);
@@ -2491,17 +2614,41 @@ void World::spawnItemAt(Vec3 pos, const ItemStack &stack,
   auto entity = std::make_shared<ItemEntity>(*this, pos, stack);
   if (defaultPickupDelay)
     entity->pickupDelay = 10;
+#ifdef TUFF_PLUGIN_LOADER
+  auto *loot = plugin::DeathLoot::current;
+  plugin::DeathLoot::Scope pause(nullptr);
+  const bool added = loot && &loot->world == this
+                         ? addDeathDrop(*this, loot->victim, entity)
+                         : plugin::spawnFresh(*this, entity, "world_item");
+  plugin::Action drop(*this, nullptr, TP_DROP);
+  if (drop) {
+    drop.pos = entity->blockPosition();
+    drop.text = entity->item.id();
+    drop.value = entity->item.count;
+    drop.finish(added);
+  }
+  if (!added)
+    return;
+  pos = entity->position;
+#else
   addEntity(entity);
+#endif
   log.push_back({"entity_spawn",
                  {static_cast<int>(std::floor(pos.x)),
                   static_cast<int>(std::floor(pos.y)),
                   static_cast<int>(std::floor(pos.z))},
-                 "minecraft:item:" + canonical(std::string(stack.id()))});
+                 "minecraft:item:" + canonical(std::string(entity->item.id()))});
 }
 void World::spawnPrimedTnt(Vec3 pos, int fuse) {
   auto entity = std::make_shared<PrimedTnt>(*this, pos);
   entity->fuse = fuse;
+#ifdef TUFF_PLUGIN_LOADER
+  if (!plugin::spawnFresh(*this, entity, "primed_tnt"))
+    return;
+  pos = entity->position;
+#else
   addEntity(entity);
+#endif
   log.push_back({"entity_spawn",
                  {static_cast<int>(std::floor(pos.x)),
                   static_cast<int>(std::floor(pos.y)),
@@ -2510,7 +2657,13 @@ void World::spawnPrimedTnt(Vec3 pos, int fuse) {
 }
 void World::spawnFallingBlock(Vec3 pos, const BlockState &state) {
   auto entity = std::make_shared<FallingBlockEntity>(*this, pos, state);
+#ifdef TUFF_PLUGIN_LOADER
+  if (!plugin::spawnFresh(*this, entity, "falling_block"))
+    return;
+  pos = entity->position;
+#else
   addEntity(entity);
+#endif
   log.push_back({"entity_spawn",
                  {static_cast<int>(std::floor(pos.x)),
                   static_cast<int>(std::floor(pos.y)),
@@ -2519,7 +2672,13 @@ void World::spawnFallingBlock(Vec3 pos, const BlockState &state) {
 }
 void World::spawnMinecart(Vec3 pos) {
   auto entity = std::make_shared<Minecart>(*this, pos);
+#ifdef TUFF_PLUGIN_LOADER
+  if (!plugin::spawnFresh(*this, entity, "minecart"))
+    return;
+  pos = entity->position;
+#else
   addEntity(entity);
+#endif
   log.push_back({"entity_spawn",
                  {static_cast<int>(std::floor(pos.x)),
                   static_cast<int>(std::floor(pos.y)),
@@ -2529,12 +2688,18 @@ void World::spawnMinecart(Vec3 pos) {
 bool World::primeTntBlock(Pos pos, LivingEntity *igniter) {
   if (!rules.tntExplodes)
     return false;
-  const Vec3 spawnPos{pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5};
+  Vec3 spawnPos{pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5};
   auto entity = std::make_shared<PrimedTnt>(*this, spawnPos);
   entity->fuse = 80;
   if (igniter != nullptr)
     entity->setOwner(igniter);
+#ifdef TUFF_PLUGIN_LOADER
+  if (!plugin::spawnFresh(*this, entity, "prime_tnt_block"))
+    return false;
+  spawnPos = entity->position;
+#else
   addEntity(entity);
+#endif
   log.push_back({"entity_spawn",
                  {static_cast<int>(std::floor(spawnPos.x)),
                   static_cast<int>(std::floor(spawnPos.y)),

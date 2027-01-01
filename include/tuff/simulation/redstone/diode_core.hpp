@@ -115,13 +115,12 @@ inline bool comparatorShouldTurnOn(W &world, Pos pos, const BlockState &state) {
 }
 
 template <class W>
-inline void comparatorRefreshOutputState(W &world, Pos pos,
-                                         const BlockState &state) {
-  const int outputValue = comparatorCalculateOutput(world, pos, state);
-  const int oldValue = world.comparatorOutput(pos);
+inline void commitComparator(W &world, Pos pos, const BlockState &state,
+                             int oldValue, int outputValue, bool edited) {
   world.setComparatorOutput(pos, outputValue);
   if (oldValue != outputValue || !comparatorSubtractOf(state)) {
-    const bool sourceOn = comparatorShouldTurnOn(world, pos, state);
+    const bool sourceOn = edited ? outputValue > 0
+                                 : comparatorShouldTurnOn(world, pos, state);
     const bool isOn = poweredOf(state);
     if (isOn && !sourceOn) {
       world.setBlock(pos, state.with(PropertyKind::Powered, std::uint8_t{0}),
@@ -132,6 +131,19 @@ inline void comparatorRefreshOutputState(W &world, Pos pos,
     }
     diodeUpdateNeighborsInFront(world, pos, state);
   }
+}
+
+template <class W>
+inline void comparatorRefreshOutputState(W &world, Pos pos,
+                                         const BlockState &state) {
+  const int outputValue = comparatorCalculateOutput(world, pos, state);
+  const int oldValue = world.comparatorOutput(pos);
+  if constexpr (requires { RedstoneWorldTraits<W>::refreshComparator(
+                    world, pos, state, oldValue, outputValue); })
+    RedstoneWorldTraits<W>::refreshComparator(world, pos, state, oldValue,
+                                              outputValue);
+  else
+    commitComparator(world, pos, state, oldValue, outputValue, false);
 }
 
 template <class W>
@@ -209,7 +221,8 @@ inline bool comparatorUseT(W &world, Pos pos, const BlockState &state) {
   const BlockState next = state.with(PropertyKind::Mode, nextMode);
   RedstoneWorldTraits<W>::playSound(world, "minecraft:block.comparator.click",
                                     pos, 0.3f, nextMode != 0 ? 0.55f : 0.5f);
-  world.setBlock(pos, next, 2);
+  if (!writeSignal(world, pos, next, 2))
+    return false;
   diode_detail::comparatorRefreshOutputState(world, pos, next);
   return true;
 }
@@ -275,8 +288,8 @@ inline void repeaterTickT(W &world, Pos pos, const BlockState &state) {
       world.setBlock(pos, state.with(PropertyKind::Powered, std::uint8_t{0}),
                      2);
     } else if (!on) {
-      world.setBlock(pos, state.with(PropertyKind::Powered, std::uint8_t{1}),
-                     2);
+      if (!writeSignal(world, pos, state.with(PropertyKind::Powered, std::uint8_t{1}), 2))
+        return;
       if (!shouldTurnOn)
         world.scheduleTick(pos, state.block(), diode_detail::delayOf(state) * 2,
                            kTickPriorityVeryHigh);

@@ -17,15 +17,14 @@
 #include "tuff/network/progression_sync.hpp"
 #include "tuff/world/item/item_stack.hpp"
 #include "tuff/world/item/recipe.hpp"
-#include "tuff/world/level/advancement_system.hpp"
-#include "tuff/world/level/recipe_book.hpp"
-#include "tuff/world/level/stats_counter.hpp"
+#include "tuff/world/entity/player_progression.hpp"
 
 #include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -94,7 +93,7 @@ private:
   std::vector<std::size_t> byDisplayId_;
 };
 
-/// 单个在线玩家会话的进度、统计与配方书状态控制器。
+/// 玩家进度协议适配器。登录前可先加载，绑定后与 ServerPlayer 共享状态。
 class SessionProgression {
 public:
   SessionProgression();
@@ -102,6 +101,12 @@ public:
                               const RecipeDisplayCatalog *recipes = nullptr);
   explicit SessionProgression(const AdvancementRegistry *registry,
                               const RecipeDisplayCatalog *recipes = nullptr);
+
+  SessionProgression(const SessionProgression &) = delete;
+  SessionProgression &operator=(const SessionProgression &) = delete;
+
+  // Adopt player data or publish pre-login state. Never reload on respawn.
+  void bindPlayer(ServerPlayer &player);
 
   void setAdvancementRegistry(const AdvancementRegistry *registry) {
     advancementRegistry_ = registry;
@@ -118,16 +123,16 @@ public:
                           : RecipeDisplayCatalog::defaultCatalog();
   }
 
-  PlayerAdvancements &advancements() noexcept { return advancements_; }
+  PlayerAdvancements &advancements() noexcept { return state_->advancements; }
   const PlayerAdvancements &advancements() const noexcept {
-    return advancements_;
+    return state_->advancements;
   }
-  ServerStatsCounter &stats() noexcept { return stats_; }
-  const ServerStatsCounter &stats() const noexcept { return stats_; }
-  ServerRecipeBook &recipeBook() noexcept { return recipeBook_; }
-  const ServerRecipeBook &recipeBook() const noexcept { return recipeBook_; }
+  ServerStatsCounter &stats() noexcept { return state_->stats; }
+  const ServerStatsCounter &stats() const noexcept { return state_->stats; }
+  ServerRecipeBook &recipeBook() noexcept { return state_->recipeBook; }
+  const ServerRecipeBook &recipeBook() const noexcept { return state_->recipeBook; }
   const std::optional<std::string> &selectedAdvancementTab() const noexcept {
-    return selectedAdvancementTab_;
+    return state_->selectedAdvancementTab;
   }
 
   /// 重置内部运行态并重新绑定进度奖励/播报回调。
@@ -211,6 +216,9 @@ public:
                           const WorldTagBundle *tags = nullptr);
   void onDimensionChanged(std::string_view from, std::string_view to,
                           const WorldTagBundle *tags = nullptr);
+  void onDimensionChanged(std::string_view from, std::string_view to,
+                          const ServerPlayer &player,
+                          const WorldTagBundle *tags = nullptr);
   void onFishingRodHooked(const ItemStack &rod, const Entity &target,
                           std::span<const ItemStack> loot,
                           const WorldTagBundle *tags = nullptr);
@@ -257,24 +265,23 @@ private:
   std::vector<std::string> expandRecipeTargets(
       const std::vector<std::string> &ids, bool onlyKnown) const;
 
-  PlayerAdvancements advancements_;
-  ServerStatsCounter stats_;
-  ServerRecipeBook recipeBook_;
+  // Remains available for disconnect persistence after entity removal.
+  std::shared_ptr<PlayerProgression> state_ = std::make_shared<PlayerProgression>();
+  struct Binding {
+    SessionProgression &adapter;
+  };
+  std::shared_ptr<Binding> binding_;
+  bool bound_ = false;
+  void resetSyncState();
   const AdvancementRegistry *advancementRegistry_ = nullptr;
   const RecipeDisplayCatalog *recipeCatalog_ = nullptr;
-  std::optional<std::string> selectedAdvancementTab_;
   bool tabDirty_ = false;
   std::vector<std::string> pendingAddedRecipes_;
   std::vector<std::int32_t> pendingRemovedDisplayIds_;
-  int pendingRewardXp_ = 0;
-  std::vector<std::string> pendingRewardFunctions_;
-  std::vector<std::string> pendingRewardLoot_;
-  std::vector<tuff::adv::AdvancementDefinition> pendingAnnouncements_;
   std::array<ItemStack, 9> lastPlacedGrid_{};
   ItemStack lastPlacedOutput_{};
   int lastPlacedGridWidth_ = 0;
   int lastPlacedGridHeight_ = 0;
-  std::int64_t tickCounter_ = 0;
 };
 
 // ---------------------------------------------------------------------------

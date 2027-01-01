@@ -1,10 +1,14 @@
 // Clang 18 front end for the read-only planner. One invocation per translation
 // unit.
 #include <clang/AST/Attr.h>
+#include <clang/Basic/Version.h>
 #include <clang/AST/DeclCXX.h>
 #include <clang/AST/ExprCXX.h>
 #include <clang/AST/ExprConcepts.h>
+#include <clang/Frontend/CompilerInstance.h>
+#include <clang/Frontend/Utils.h>
 #include <clang/Index/USRGeneration.h>
+#include <llvm/Support/SHA256.h>
 #include <clang/Lex/PreprocessingRecord.h>
 #include <clang/Tooling/Tooling.h>
 #include <cstdlib>
@@ -28,6 +32,22 @@ std::string usr(const Decl *d) {
     fail("cannot identify declaration");
   return s.str().str();
 }
+
+// Use the same driver, virtual main file and include search as the AST pass.
+// Preserve line markers and macro definitions, including system headers.
+class Fingerprint final : public PreprocessorFrontendAction {
+  void ExecuteAction() override {
+    PreprocessorOutputOptions opts;
+    opts.ShowCPP = opts.ShowMacros = opts.ShowLineMarkers = true;
+    llvm::SmallString<1024> buffer;
+    llvm::raw_svector_ostream out(buffer);
+    DoPrintPreprocessedInput(getCompilerInstance().getPreprocessor(), &out, opts);
+    llvm::SHA256 hash;
+    hash.update(getClangFullVersion());
+    hash.update(buffer.str());
+    llvm::outs() << llvm::toHex(hash.final());
+  }
+};
 
 class Scanner {
   ASTContext &ctx;
@@ -414,6 +434,11 @@ int main(int argc, char **argv) {
     args.insert(args.end(),
                 {"-DTUFF_MIXIN_ANALYSIS=1", "-Wno-pragma-once-outside-header",
                  "-Werror=ignored-attributes"});
+  if (std::string(argv[3]) == "--fingerprint") {
+    args.erase(args.begin());
+    return !tooling::runToolOnCodeWithArgs(std::make_unique<Fingerprint>(),
+                                           (*source)->getBuffer(), args, argv[2]);
+  }
   auto unit =
       tooling::buildASTFromCodeWithArgs((*source)->getBuffer(), args, argv[2]);
   if (!unit || unit->getDiagnostics().hasErrorOccurred())

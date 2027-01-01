@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
 #include "world/entity/block_clip.hpp"
 #include "universal_anger_goal.hpp"
 #include "tuff/world/entity/mob/overworld_monsters.hpp"
@@ -57,6 +60,14 @@ bool randomTeleportEntity(Mob &mob, World &world, double xx, double yy,
   bool ok = false;
   Pos pos{static_cast<int>(std::floor(xx)), static_cast<int>(std::floor(yy)),
           static_cast<int>(std::floor(zz))};
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action teleport(world, &mob, TP_TELEPORT);
+  if (teleport) {
+    teleport.text = "enderman";
+    teleport.pos = pos;
+    teleport.destination = {xx, yy, zz};
+  }
+#endif
   if (world.isChunkLoaded(pos.x >> 4, pos.z >> 4)) {
     bool landed = false;
     while (!landed && pos.y > world.minY()) {
@@ -69,6 +80,15 @@ bool randomTeleportEntity(Mob &mob, World &world, double xx, double yy,
       }
     }
     if (landed) {
+#ifdef TUFF_PLUGIN_LOADER
+      // Authorize the descended target before even a temporary setPos.
+      if (teleport) {
+        teleport.pos = pos;
+        teleport.destination = {xx, y, zz};
+        if (!teleport.allow())
+          return false;
+      }
+#endif
       mob.setPos(xx, y, zz);
       if (world.noCollision(&mob, mob.boundingBox()) &&
           !world.containsAnyLiquid(mob.boundingBox())) {
@@ -78,6 +98,9 @@ bool randomTeleportEntity(Mob &mob, World &world, double xx, double yy,
   }
   if (!ok) {
     mob.setPos(prev);
+#ifdef TUFF_PLUGIN_LOADER
+    teleport.finish(false);
+#endif
     return false;
   }
   mob.resetFallDistance();
@@ -85,6 +108,9 @@ bool randomTeleportEntity(Mob &mob, World &world, double xx, double yy,
   world.synchronizeEntityAfterMove(mob, prev);
   world.gameEvent(GameEventId::Teleport, prev, GameEventContext::of(&mob));
   world.broadcastEntityEvent(mob, EntityEvent::Teleport);
+#ifdef TUFF_PLUGIN_LOADER
+  teleport.finish(true);
+#endif
   return true;
 }
 

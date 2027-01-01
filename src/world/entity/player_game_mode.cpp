@@ -2,6 +2,10 @@
 #include "mods/carpet/player_rules.hpp"
 #endif
 #include "tuff/world/entity/player_game_mode.hpp"
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/mining.hpp"
+#include "mods/plugin_loader/bridge/interaction.hpp"
+#endif
 #include "tuff/world/entity/player_menu.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/entity/mob/equine.hpp"
@@ -32,6 +36,7 @@
 #include "tuff/world/block/entity/block_entity.hpp"
 #include <charconv>
 #include <limits>
+#include <utility>
 
 namespace tuff {
 namespace {
@@ -334,24 +339,66 @@ bool inBlockRange(Vec3 eye, Pos p, double range) {
   return dx * dx + dy * dy + dz * dz < range * range;
 }
 
-ServerPlayerGameMode::ServerPlayerGameMode(World &world, ServerPlayer *player,
-                                           int selectedSlot)
-    : selected(selectedSlot), level_(world), player_(player) {
-  if (player) {
-    permission = player->permissionLevel;
-    breakerId = player->id;
-    yaw = player->yaw;
-    pitch = player->pitch;
-    sneaking = player->isShiftKeyDown();
-    gameMaster = player->creative && permission >= 2;
-    eye = player->eyePosition();
-    slot = [player](int i) -> const ItemStack & { return player->getInventoryItem(i); };
-    setSlot = [player](int i, ItemStack item) { player->setInventoryItem(i, std::move(item)); };
+void ServerPlayer::onRemovedFromWorld(World &level) {
+  if (gameModeController_ && gameModeController_->level_ == &level) {
+    gameModeController_->clearBlockBreaking();
+    gameModeController_->resetCallbacks();
   }
-  canVisit = [&world](Pos p) { return world.isLoaded(p); };
-  canInteract = [&world, player](Pos p) {
-    return world.isLoaded(p) && world.worldBorder().isWithinBounds(p) &&
-           (!player || inBlockRange(player->eyePosition(), p, player->blockInteractionRange() + 1.0));
+  Player::onRemovedFromWorld(level);
+}
+
+ServerPlayerGameMode &ServerPlayer::gameModeController(World &level) {
+  if (!gameModeController_) {
+    gameModeController_ = std::make_unique<ServerPlayerGameMode>(level, this, selectedSlot);
+    return *gameModeController_;
+  }
+  auto &mode = *gameModeController_;
+  if (mode.level_ != &level) {
+    // Normal transfers clear cracks before leaving. Never dereference an old
+    // level here or apply a delayed STOP to the same coordinates in a new one.
+    mode.breaking_ = {};
+    mode.level_ = &level;
+    mode.resetCallbacks();
+  }
+  mode.updatePlayerState();
+  return mode;
+}
+
+ServerPlayerGameMode::ServerPlayerGameMode(World &level, ServerPlayer *player,
+                                           int selectedSlot)
+    : selected(selectedSlot), level_(&level), player_(player) {
+  updatePlayerState();
+  resetCallbacks();
+}
+
+void ServerPlayerGameMode::updatePlayerState() {
+  if (!player_)
+    return;
+  selected = player_->selectedSlot;
+  permission = player_->permissionLevel;
+  breakerId = player_->id;
+  yaw = player_->yaw;
+  pitch = player_->pitch;
+  sneaking = player_->isShiftKeyDown();
+  gameMaster = player_->creative && permission >= 2;
+  eye = player_->eyePosition();
+}
+
+void ServerPlayerGameMode::resetCallbacks() {
+  protectedBlock = {};
+  protectionMessage = {};
+  refresh = {};
+  mined = {};
+  slot = {};
+  setSlot = {};
+  if (player_) {
+    slot = [this](int i) -> const ItemStack & { return player_->getInventoryItem(i); };
+    setSlot = [this](int i, ItemStack item) { player_->setInventoryItem(i, std::move(item)); };
+  }
+  canVisit = [this](Pos p) { return world().isLoaded(p); };
+  canInteract = [this](Pos p) {
+    return world().isLoaded(p) && world().worldBorder().isWithinBounds(p) &&
+           (!player_ || inBlockRange(player_->eyePosition(), p, player_->blockInteractionRange() + 1.0));
   };
 }
 
@@ -370,7 +417,7 @@ float ServerPlayerGameMode::blockDestroyProgress(const BlockState &state,
   float speed = held.empty()
                     ? 1.0f
                     : held.destroySpeed(state,
-                                        &level_.tagBundle());
+                                        &world().tagBundle());
   if (speed > 1.0f) {
     const int eff = held.enchantmentLevel("minecraft:efficiency");
     if (eff > 0)
@@ -420,14 +467,14 @@ float ServerPlayerGameMode::blockDestroyProgress(const BlockState &state,
   const bool canHarvest =
       !blockRequiresCorrectToolForDrops(state) ||
       (!held.empty() &&
-       held.isCorrectToolForDrops(state, &level_.tagBundle()));
+       held.isCorrectToolForDrops(state, &world().tagBundle()));
   const int modifier = canHarvest ? 30 : 100;
   return speed / hardness / static_cast<float>(modifier);
 }
 
 bool ServerPlayerGameMode::tryDestroyBlock(Pos targetPos) {
-  if (!level_.isLoaded(targetPos) ||
-      !level_.worldBorder().isWithinBounds(targetPos) ||
+  if (!world().isLoaded(targetPos) ||
+      !world().worldBorder().isWithinBounds(targetPos) ||
       (protectedBlock && protectedBlock(targetPos)))
     return false;
   const bool creative = !player_ || player_->creative;
@@ -439,12 +486,12 @@ bool ServerPlayerGameMode::tryDestroyBlock(Pos targetPos) {
 
   const ItemStack mainHand = mainHandItem();
   if (!creative && adventure &&
-      !adventurePredicateAllows(level_, targetPos, mainHand,
+      !adventurePredicateAllows(world(), targetPos, mainHand,
                                 "minecraft:can_break")) {
     return false;
   }
 
-  const BlockState old = level_.getBlock(targetPos);
+  const BlockState old = world().getBlock(targetPos);
   // Matches 26.1 ServerPlayerGameMode.destroyBlock (272-275):
   // GameMasterBlock requires creative + gamemaster permission (>= 2).
   const bool isGameMasterBlock =
@@ -457,19 +504,34 @@ bool ServerPlayerGameMode::tryDestroyBlock(Pos targetPos) {
     return false;
   }
   const ItemToolUse tool = itemToolUse(mainHand);
+#ifdef TUFF_PLUGIN_LOADER
+  // Keep the apple Mixin's six return sites. Native checks short-circuit
+  // before the veto, which must precede even creative container drops.
+  auto *const mining =
+      player_ && !old.isAir() ? plugin::miningSink(world()) : nullptr;
+  std::uint64_t action = 0;
+  if ((creative && !tool.canDestroyInCreative) ||
+      (mining && !plugin::allowMining(*mining, *this, *player_, targetPos,
+                                      old, action)))
+#else
   if (creative && !tool.canDestroyInCreative)
+#endif
     return false;
+#ifdef TUFF_PLUGIN_LOADER
+  // Mining was authorized above, before creative drops or tool damage.
+  plugin::PhysicsCommit miningCommit(world());
+#endif
   const bool isBeehive =
       old.is(Blocks::BEEHIVE) || old.is(Blocks::BEE_NEST);
   const auto capturedBe =
       (nonCreativePlay || old.block().isShulkerBox() || isBeehive)
-          ? level_.getBlockEntity(targetPos) : nullptr;
+          ? world().getBlockEntity(targetPos) : nullptr;
   if (creative) {
     if (const auto shulker = blockEntityCast<ShulkerBoxBlockEntity>(capturedBe))
-      dropCreativeShulkerBox(level_, targetPos, old, *shulker);
+      dropCreativeShulkerBox(world(), targetPos, old, *shulker);
     else if (isBeehive) {
       if (const auto hive = blockEntityCast<BeehiveBlockEntity>(capturedBe))
-        dropCreativeBeehive(level_, targetPos, old, *hive);
+        dropCreativeBeehive(world(), targetPos, old, *hive);
     }
   }
   const ItemStack held = nonCreativePlay ? mainHand : ItemStack{};
@@ -481,7 +543,7 @@ bool ServerPlayerGameMode::tryDestroyBlock(Pos targetPos) {
       !stackHasEnchantmentTag(held,
                               "#minecraft:prevents_decorated_pot_shattering")) {
     destroyState = old.with(PropertyKind::Cracked, std::uint8_t{1});
-    level_.setBlock(targetPos, destroyState, 260);
+    world().setBlock(targetPos, destroyState, 260);
   }
   // Matches DoublePlantBlock.playerWillDestroy / playerDestroy
   // (DoublePlantBlock.java:98-116): survival evaluates double-plant loot BEFORE
@@ -502,32 +564,37 @@ bool ServerPlayerGameMode::tryDestroyBlock(Pos targetPos) {
     BlockLootOptions opts;
     opts.tool = &held;
     opts.breaker = player_;
-    level_.dropBlockLoot(targetPos, destroyState, opts);
+    world().dropBlockLoot(targetPos, destroyState, opts);
   } else {
-    destroyState.block().playerWillDestroy(level_, targetPos, destroyState,
+    destroyState.block().playerWillDestroy(world(), targetPos, destroyState,
                                            creative, mainHand);
   }
   // Matches Block.playerWillDestroy (Block.java:512): emit player-attributed
   // BLOCK_DESTROY before removeBlock mutates the world state.
   if (!destroyState.isAir()) {
-    level_.gameEvent(GameEventId::BlockDestroy, targetPos,
+    world().gameEvent(GameEventId::BlockDestroy, targetPos,
                       GameEventContext::of(player_, destroyState));
   }
+#ifdef TUFF_PLUGIN_LOADER
+  // Do not credit a replacement removed by either Carpet or vanilla.
+  // A pot may legitimately have been cracked by this attempt.
+  const bool sameTarget = mining && world().getBlock(targetPos) == destroyState;
+#endif
 #ifdef TUFF_CARPET
-  const auto fluid = fluidStateOf(level_.getBlock(targetPos));
+  const auto fluid = fluidStateOf(world().getBlock(targetPos));
   const bool removed = carpet::interactionUpdates
-      ? level_.removeBlock(targetPos)
-      : level_.setBlock(targetPos, fluid.getType().createLegacyBlock(fluid),
+      ? world().removeBlock(targetPos)
+      : world().setBlock(targetPos, fluid.getType().createLegacyBlock(fluid),
                          carpet::quietFlags(3));
 #else
-  const bool removed = level_.removeBlock(targetPos);
+  const bool removed = world().removeBlock(targetPos);
 #endif
   if (nonCreativePlay && removed && !destroyState.isAir()) {
     const bool canHarvest =
         !blockRequiresCorrectToolForDrops(destroyState) ||
         (!held.empty() &&
          held.isCorrectToolForDrops(destroyState,
-                                    &level_.tagBundle()));
+                                    &world().tagBundle()));
     if (canHarvest) {
       if (mined)
         mined(destroyState.block());
@@ -536,8 +603,8 @@ bool ServerPlayerGameMode::tryDestroyBlock(Pos targetPos) {
         opts.tool = &held;
         opts.breaker = player_;
         opts.blockEntity = capturedBe.get();
-        level_.dropBlockLoot(targetPos, destroyState, opts);
-        destroyState.block().playerDestroy(level_, targetPos, destroyState, held);
+        world().dropBlockLoot(targetPos, destroyState, opts);
+        destroyState.block().playerDestroy(world(), targetPos, destroyState, held);
       }
     }
     if ((destroyState.is(Blocks::BEEHIVE) ||
@@ -545,51 +612,57 @@ bool ServerPlayerGameMode::tryDestroyBlock(Pos targetPos) {
         !stackHasEnchantmentTag(held,
                                 "#minecraft:prevents_bee_spawns_when_mining")) {
       if (auto hive = blockEntityCast<BeehiveBlockEntity>(capturedBe)) {
-        hive->emptyAllLivingFromHive(level_, targetPos, destroyState,
+        hive->emptyAllLivingFromHive(world(), targetPos, destroyState,
                                      player_,
                                      BeeReleaseStatus::Emergency);
-        level_.updateNeighbourForOutputSignal(targetPos, destroyState.block());
-        hive->angerNearbyBees(level_, targetPos, player_);
+        world().updateNeighbourForOutputSignal(targetPos, destroyState.block());
+        hive->angerNearbyBees(world(), targetPos, player_);
       }
     }
     const bool wearsTool =
-        held.is(Items::SHEARS) ? !level_.hasTag(destroyState, BlockTag::Fire)
+        held.is(Items::SHEARS) ? !world().hasTag(destroyState, BlockTag::Fire)
                               : old.block().metadata().hardness != 0.0f;
     if (wearsTool && tool.damagePerBlock > 0 &&
         held.isDamageableItem()) {
       ItemStack damaged = held;
       const bool broken =
-          damaged.hurtAndBreak(tool.damagePerBlock, false, &level_.random);
+          damaged.hurtAndBreak(tool.damagePerBlock, false, &world().random);
       if (!slot(selected).empty())
         setSlot(selected, std::move(damaged));
       else if (player_)
         player_->setItemSlot(EquipmentSlot::MainHand, std::move(damaged));
       if (broken && player_)
-        player_->broadcastBreakEvent(level_, EquipmentSlot::MainHand);
+        player_->broadcastBreakEvent(world(), EquipmentSlot::MainHand);
     }
-    if (player_ && isGuardedByPiglins(level_, old)) {
-      PiglinAi::angerNearbyPiglins(level_, *player_, false);
+    if (player_ && isGuardedByPiglins(world(), old)) {
+      PiglinAi::angerNearbyPiglins(world(), *player_, false);
     }
   }
+#ifdef TUFF_PLUGIN_LOADER
+  // The native write and all loot, statistics and durability work finished.
+  // Stack-local correlation leaves no pending record on an injected return.
+  if (removed && sameTarget)
+    mining->after(world(), *player_, targetPos, old, action);
+#endif
   return removed;
 }
 
 
 void ServerPlayerGameMode::crack(Pos p, int stage) {
-  if (auto &broadcast = level_.observers().blockDestructionObserver)
+  if (auto &broadcast = world().observers().blockDestructionObserver)
     broadcast(breakerId, p, stage);
 }
 
-void ServerPlayerGameMode::clear(BlockBreakingState &state) {
+void ServerPlayerGameMode::clearBlockBreaking() {
+  const auto state = std::exchange(breaking_, BlockBreakingState{});
   if (state.current)
     crack(*state.current, -1);
   if (state.delayed)
     crack(*state.delayed, -1);
-  state = {};
 }
 
-bool ServerPlayerGameMode::handleBlockBreak(BlockBreakingState &state,
-                                           DigAction action, Pos p, Direction face) {
+bool ServerPlayerGameMode::handleBlockBreak(DigAction action, Pos p, Direction face) {
+  auto &state = breaking_;
   if (!canInteract(p) || (player_ && player_->spectator))
     return false;
   const bool creative = !player_ || player_->creative;
@@ -603,19 +676,19 @@ bool ServerPlayerGameMode::handleBlockBreak(BlockBreakingState &state,
   }
   const ItemStack held = mainHandItem();
   const bool mayBreak = creative || player_->mayBuild ||
-      adventurePredicateAllows(level_, p, held, "minecraft:can_break");
+      adventurePredicateAllows(world(), p, held, "minecraft:can_break");
   if (action == DigAction::Start) {
     if (protectedBlock && protectedBlock(p)) {
-      clear(state);
+      clearBlockBreaking();
       if (protectionMessage)
         protectionMessage(p);
       return false;
     }
     if (creative || !mayBreak) {
-      clear(state);
+      clearBlockBreaking();
       return creative && tryDestroyBlock(p);
     }
-    const BlockState old = level_.getBlock(p);
+    const BlockState old = world().getBlock(p);
     if (!old.isAir()) {
       BlockUseContext ctx;
       constexpr Direction dirs[]{Direction::South, Direction::West, Direction::North, Direction::East};
@@ -628,28 +701,28 @@ bool ServerPlayerGameMode::handleBlockBreak(BlockBreakingState &state,
       ctx.permissionLevel = permission;
       ctx.heldItem = held.empty() ? nullptr : &held;
       ctx.sourceEntity = player_;
-      old.block().attack(level_, p, old, ctx);
+      old.block().attack(world(), p, old, ctx);
     }
-    const auto block = level_.getBlock(p);
+    const auto block = world().getBlock(p);
     if (block.isAir() || block.block().metadata().hardness < 0) {
-      clear(state);
+      clearBlockBreaking();
       return false;
     }
     const float fraction = blockDestroyProgress(block, held);
     if (fraction >= 1.0f) {
-      clear(state);
+      clearBlockBreaking();
       return tryDestroyBlock(p);
     }
     if (state.current && *state.current != p)
       crack(*state.current, -1);
     state.current = p;
-    state.startTick = level_.gameTime();
+    state.startTick = gameTicks_;
     state.stage = static_cast<int>(fraction * 10.0f);
     crack(p, state.stage);
   } else if (!creative && state.current == p) {
-    const auto block = level_.getBlock(p);
+    const auto block = world().getBlock(p);
     const bool valid = mayBreak && !block.isAir() && block.block().metadata().hardness >= 0;
-    const auto elapsed = std::max<std::int64_t>(0, level_.gameTime() - state.startTick);
+    const auto elapsed = std::max<std::int64_t>(0, gameTicks_ - state.startTick);
     if (valid && blockDestroyProgress(block, held) * static_cast<float>(elapsed + 1) < 0.7f) {
       if (!state.delayed) {
         state.current.reset();
@@ -666,17 +739,20 @@ bool ServerPlayerGameMode::handleBlockBreak(BlockBreakingState &state,
   return false;
 }
 
-void ServerPlayerGameMode::tickBlockBreaking(BlockBreakingState &state) {
+void ServerPlayerGameMode::tick() {
+  // ServerPlayerGameMode.tick uses player ticks, independent of level time.
+  ++gameTicks_;
+  auto &state = breaking_;
   const bool delayed = state.delayed.has_value();
   auto &target = delayed ? state.delayed : state.current;
   if (!target)
     return;
   const Pos p = *target;
-  const auto block = level_.isLoaded(p) ? level_.getBlock(p) : airState();
+  const auto block = world().isLoaded(p) ? world().getBlock(p) : airState();
   const bool valid = !block.isAir() && block.block().metadata().hardness >= 0;
   if (valid) {
     const auto start = delayed ? state.delayedStart : state.startTick;
-    const auto elapsed = std::max<std::int64_t>(0, level_.gameTime() - start);
+    const auto elapsed = std::max<std::int64_t>(0, gameTicks_ - start);
     const float fraction = blockDestroyProgress(block, mainHandItem()) *
                            static_cast<float>(elapsed + 1);
     const int stage = static_cast<int>(fraction * 10.0f);
@@ -690,6 +766,13 @@ void ServerPlayerGameMode::tickBlockBreaking(BlockBreakingState &state) {
   target.reset();
   state.stage = -1;
   crack(p, -1);
+#ifdef TUFF_PLUGIN_LOADER
+  // Crack cleanup above is shared with vanilla. Only a deferred plugin
+  // veto needs an extra correction, never a direct START/STOP packet.
+  if (valid && refresh && plugin::miningSink(world()))
+    plugin::finishDelayedMining(*this, p);
+  else
+#endif
   if (valid)
     tryDestroyBlock(p);
 }
@@ -753,6 +836,15 @@ AirUse ServerPlayerGameMode::useItem(int handSlot) {
   const Item *heldDef = held.item();
   auto params = itemParams(handSlot);
   std::set<int> mapIdsBefore;
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action interact(world(), player_, TP_INTERACT);
+  if (!plugin::allowUse(interact, *this, player_ ? player_->blockPosition() : Pos{},
+                        handSlot, held, plugin::AirUse)) {
+    plugin::repairAirBucket(world(), params, held, out.result.updatedBlocks);
+    return out;
+  }
+  plugin::BucketUse bucket(*this, handSlot, held, &params);
+#endif
   if (heldDef == &Items::MAP) {
     for (int i = 0; i <= 40; ++i) {
       const auto &slotItem = slot(i);
@@ -799,7 +891,7 @@ AirUse ServerPlayerGameMode::useItem(int handSlot) {
     }
   }
   ItemStack updated = held;
-  out.result = useItemInAir(level_, updated, params);
+  out.result = useItemInAir(world(), updated, params);
   const auto &res = out.result;
   // Matches Java 26.1 KnowledgeBookItem.use (KnowledgeBookItem.java:26-53):
   // knowledge books consume 1 item in Survival BEFORE recipe validation, so
@@ -839,6 +931,10 @@ AirUse ServerPlayerGameMode::useItem(int handSlot) {
       out.consumable = !heldDef->behaviours().use && itemIsConsumable(held);
     }
   }
+#ifdef TUFF_PLUGIN_LOADER
+  bucket.finish(res.consumesAction());
+  interact.finish(res.consumesAction());
+#endif
   return out;
 }
 
@@ -848,7 +944,7 @@ void ServerPlayerGameMode::releaseItem(int handSlot, int ticks) {
     return;
   auto updated = held;
   auto params = itemParams(handSlot);
-  const auto result = releaseUsingItem(level_, updated, params, ticks);
+  const auto result = releaseUsingItem(world(), updated, params, ticks);
   if (result.consumesAction() && updated != held)
     setSlot(handSlot, std::move(updated));
 }
@@ -860,7 +956,7 @@ void ServerPlayerGameMode::swapHands() {
   setSlot(selected, off);
   setSlot(40, main);
   if (player_ && main != off)
-    level_.broadcastEntityEventToTrackingOnly(*player_, EntityEvent::SwapHands);
+    world().broadcastEntityEventToTrackingOnly(*player_, EntityEvent::SwapHands);
 }
 
 bool ServerPlayerGameMode::dropSlot(int index, bool whole) {
@@ -872,7 +968,7 @@ bool ServerPlayerGameMode::dropSlot(int index, bool whole) {
   auto dropped = held;
   if (!whole)
     dropped.count = 1;
-  if (!player_->drop(level_, dropped, false, true))
+  if (!player_->drop(world(), dropped, false, true))
     return false;
   held.count -= dropped.count;
   setSlot(index, held.count > 0 ? std::move(held) : ItemStack{});
@@ -883,13 +979,15 @@ void ServerPlayerGameMode::vehicleMenuEvent(Entity &vehicle, bool opening) {
   if (!player_ || !dynamic_cast<ContainerEntity *>(&vehicle) ||
       dynamic_cast<MinecartHopper *>(&vehicle))
     return;
-  level_.gameEvent(opening ? GameEventId::ContainerOpen : GameEventId::ContainerClose,
+  world().gameEvent(opening ? GameEventId::ContainerOpen : GameEventId::ContainerClose,
                    vehicle.position, GameEventContext::of(player_));
   if (opening)
-    PiglinAi::angerNearbyPiglins(level_, *player_, true);
+    PiglinAi::angerNearbyPiglins(world(), *player_, true);
 }
 
-bool ServerPlayerGameMode::interact(Entity &target, Vec3 location, bool offhand) {
+bool ServerPlayerGameMode::interact(Entity &target, Vec3 location, bool offhand,
+                                    const EntityInteractionHooks &hooks) {
+  const auto &[openVehicle, openTrade, syncingEquipment] = hooks;
   if (!player_ || target.isRemoved() || &target == player_)
     return false;
   auto &player = *player_;
@@ -913,30 +1011,32 @@ bool ServerPlayerGameMode::interact(Entity &target, Vec3 location, bool offhand)
   }
   auto *piglin = dynamic_cast<Piglin *>(&target);
   auto interactAt = [&](auto &entity) {
-    if constexpr (requires { entity.interactAt(level_, player, location, offhand); })
-      return entity.interactAt(level_, player, location, offhand);
+    if constexpr (requires { entity.interactAt(world(), player, location, offhand); })
+      return entity.interactAt(world(), player, location, offhand);
     return false;
   };
   auto interactHand = [&] {
     if (auto *frame = dynamic_cast<ItemFrame *>(&target))
-      return frame->interact(level_, player, offhand);
+      return frame->interact(world(), player, offhand);
     if (auto *knot = dynamic_cast<LeashFenceKnotEntity *>(&target))
-      return knot->interact(level_, player, offhand);
+      return knot->interact(world(), player, offhand);
     if (piglin)
-      return piglin->interact(level_, player, offhand);
-    return !offhand && target.interact(level_, player);
+      return piglin->interact(world(), player, offhand);
+    return !offhand && target.interact(world(), player);
   };
   auto hand = offhand ? EquipmentSlot::OffHand : EquipmentSlot::MainHand;
   const ItemStack before = player.getItemBySlot(hand);
   bool handled = interactAt(target) || interactHand();
   const auto after = player.getItemBySlot(hand);
-  if (before != after)
+  // setItemSlot already publishes a mapped inventory change. Do not send a
+  // second slot packet when the interaction has updated that same slot.
+  if (before != after && slot(handSlot) != after)
     setSlot(handSlot, after);
   if (!handled) {
     if (auto *living = dynamic_cast<LivingEntity *>(&target)) {
       auto held = slot(handSlot);
       if (!held.empty() &&
-          interactItemOnLivingEntity(level_, held, player, *living,
+          interactItemOnLivingEntity(world(), held, player, *living,
                                      player.creative, !offhand).consumesAction()) {
         if (held != slot(handSlot))
           setSlot(handSlot, std::move(held));
@@ -949,7 +1049,7 @@ bool ServerPlayerGameMode::interact(Entity &target, Vec3 location, bool offhand)
       const auto off = slot(40);
       const bool syncing = syncingEquipment && std::exchange(*syncingEquipment, true);
       player.setItemSlot(EquipmentSlot::MainHand, off);
-      handled = target.interact(level_, player);
+      handled = target.interact(world(), player);
       const auto changed = player.getItemBySlot(EquipmentSlot::MainHand);
       player.setItemSlot(EquipmentSlot::MainHand, saved);
       if (syncingEquipment)
@@ -972,25 +1072,25 @@ bool ServerPlayerGameMode::interact(Entity &target, Vec3 location, bool offhand)
 
 ResolvedContainerView ServerPlayerGameMode::openContainer(
     Pos pos, PlayerContainer &menu, const std::function<void()> &closePrevious) {
-  if (!level_.isLoaded(pos))
+  if (!world().isLoaded(pos))
     return {};
-  const auto state = level_.getBlock(pos);
+  const auto state = world().getBlock(pos);
   if (!blockEntityTypeDesc(blockEntityTypeForBlock(state)).isContainer())
     return {};
-  ensureContainerBlockEntity(level_, pos, state);
-  auto view = resolveContainerView(level_, pos, false, false);
+  ensureContainerBlockEntity(world(), pos, state);
+  auto view = resolveContainerView(world(), pos, false, false);
   if (!view.valid() || (player_ && player_->spectator &&
       (view.first->lootTable || (view.second && view.second->lootTable))))
     return {};
-  view.first->unpackLootTable(level_, player_);
+  view.first->unpackLootTable(world(), player_);
   if (view.second)
-    view.second->unpackLootTable(level_, player_);
+    view.second->unpackLootTable(world(), player_);
   closePrevious();
   menu = {pos, view.first, view.second, view.size()};
   const double range = player_ ? player_->attributes().getValue(AttributeId::BlockInteractionRange) : 4.5;
-  containerUpdateOpenCount(level_, view, +1, player_, range);
-  if (player_ && !player_->creative && !player_->spectator && isGuardedByPiglins(level_, state))
-    PiglinAi::angerNearbyPiglins(level_, *player_, true);
+  containerUpdateOpenCount(world(), view, +1, player_, range);
+  if (player_ && !player_->creative && !player_->spectator && isGuardedByPiglins(world(), state))
+    PiglinAi::angerNearbyPiglins(world(), *player_, true);
   return view;
 }
 

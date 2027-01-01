@@ -1,5 +1,7 @@
 """TUFF Mixin planner and opt-in generator for a bounded set of Ninja compile commands."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import os
 import hashlib
 import json
 from pathlib import Path
@@ -7,7 +9,6 @@ import re
 import shlex
 import subprocess
 import sys
-import tempfile
 import tomllib
 
 from emit import generate, publish
@@ -104,8 +105,10 @@ def compile_flags(db, target, src, build, temp, mapped=None):
         pch = build / prefix / "cmake_pch.hxx"
         check(flags[-3:] == ["-Winvalid-pch", "-include", str(pch)] and b'"' not in pch.read_bytes(),
               "unexpected forced include or relative PCH include")
-        text = temp / "analysis.hxx"
-        text.write_bytes(pch.read_bytes())
+        # Stable path for line markers, distinct copies for concurrent profiles.
+        data = pch.read_bytes()
+        text = temp / (hashlib.sha256(data).hexdigest() + ".hxx")
+        publish(text, data)
         flags[-3:] = ["-include", str(text)]
     for flag in flags:
         check(flag in ("-O3", "-O2", "-g", "-std=c++20", "-Wall", "-Wextra", "-Wpedantic",
@@ -134,8 +137,12 @@ def plan(args, report):
               "only header-defined Mods can be emitted", "MX201")
         check(all(f.suffix == ".cpp" and not f.is_relative_to(destination) for f in files),
               "emit needs original .cpp inputs", "MX201")
-    with tempfile.TemporaryDirectory() as directory:
-        profiles = [compile_flags(db, args.target, f, build, Path(directory),
+    cache = destination / "scan-cache"
+    scanner = args.scanner.resolve()
+    identity = digest(scanner)
+    diagnostics, hits = {}, {}
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        profiles = [compile_flags(db, args.target, f, build, cache / "includes",
                                   destination / f.relative_to(root) if args.mapped else None)
                     for f in files]
         check(all(p == profiles[0] for p in profiles), "split translation units by compile profile")
@@ -148,20 +155,53 @@ def plan(args, report):
 
         def scan(mode, f, extra=(), content=None):
             profile = verification if mode == "verify" else flags
-            run = subprocess.run([args.scanner.resolve(), mode, f, *profile, *extra], cwd=build,
-                                 capture_output=True, input=content)
-            diagnostics = run.stderr.decode(errors="replace")
-            check(run.returncode == 0, f"{f}: {diagnostics.strip()}",
-                  "MX401" if mode == "verify" else "MX201")
-            if diagnostics:
-                print(diagnostics, file=sys.stderr, end="")
-            return json.loads(run.stdout)
+            def invoke(*options):
+                return subprocess.run([scanner, mode, f, *options, *profile, *extra],
+                                      cwd=build, capture_output=True, input=content)
 
+            # Re-preprocess even on hits. This catches new shadow headers,
+            # __has_include changes and transitive edits with preserved mtimes.
+            entry = None
+            if not args.no_cache:
+                fingerprint = invoke("--fingerprint")
+                if not fingerprint.returncode and re.fullmatch(rb"[0-9a-fA-F]{64}", fingerprint.stdout):
+                    slot = hashlib.sha256(json.dumps([mode, str(f)]).encode()).hexdigest()
+                    entry = cache / (slot + ".json")
+                    key = hashlib.sha256(json.dumps([
+                        identity, mode, str(f), profile, extra, fingerprint.stdout.decode(),
+                        digest(f) if content is None else hashlib.sha256(content).hexdigest()
+                    ]).encode()).hexdigest()
+                    try:
+                        saved, checksum, payload = entry.read_bytes().split(b"\n", 2)
+                        if saved == key.encode() and hashlib.sha256(payload).hexdigest().encode() == checksum:
+                            cached = json.loads(payload)
+                            hits[mode, f] = True
+                            return cached
+                    except (OSError, ValueError):
+                        pass
+            run = invoke()
+            message = run.stderr.decode(errors="replace")
+            check(run.returncode == 0, f"{f}: {message.strip()}",
+                  "MX401" if mode == "verify" else "MX201")
+            if message:
+                diagnostics[mode, str(f)] = message
+            records = json.loads(run.stdout)
+            if entry is not None:
+                checksum = hashlib.sha256(run.stdout).hexdigest()
+                publish(entry, f"{key}\n{checksum}\n".encode() + run.stdout)
+            return records
+
+        # Submit independent units together. Consume futures in declaration
+        # order so worker completion never decides conflicts or diagnostics.
+        report["sources"] = {str(f.relative_to(root)): digest(f) for f in files}
+        headers = {(name, h): pool.submit(scan, "handlers", h, ["-I" + str(SDK), "-I" + str(m["base"])])
+                   for name, m in mods.items() for h in m["headers"]}
+        targets = {f: pool.submit(scan, "target", f) for f in files}
         rules, records_by_name = {}, {}
         for name, mod in mods.items():
             for header in mod["headers"]:
                 rel = str(header.relative_to(mod["base"]))
-                records = scan("handlers", header, ["-I" + str(SDK), "-I" + str(mod["base"])])
+                records = headers[name, header].result()
                 check(records, f"{name}: no markers in {rel}")
                 for record in records:
                     record["header"] = f"{name}/{rel}"
@@ -177,16 +217,19 @@ def plan(args, report):
                           "MX301")
                     rules[rule["id"]] = rule
         functions = []
-        report["sources"] = {}
         for src in files:
             rel = src.relative_to(root).as_posix()
-            report["sources"][rel] = digest(src)
-            functions.extend(dict(fn, file=rel) for fn in scan("target", src))
+            functions.extend(dict(fn, file=rel) for fn in targets[src].result())
             check(digest(src) == report["sources"][rel], f"changed during scan: {src}")
         resolve(rules, functions, mods, report)
         if args.emit:
             generate(root, destination, files, mods, functions, rules, report,
-                     lambda path, text: scan("verify", path, content=text))
+                     lambda path, text: scan("verify", path, content=text), pool.map)
+    if args.mapped:
+        print(f"Mixin scan cache: {len(hits)}/{len(headers) + 2 * len(files)} hits, "
+              f"jobs={args.jobs}", file=sys.stderr)
+    for key in sorted(diagnostics):
+        print(diagnostics[key], file=sys.stderr, end="")
     report["ok"] = True
     if args.emit:
         report["manifest"] = catalog(mods, report)
@@ -231,7 +274,11 @@ def main():
     cli.add_argument("--mod", action="append", type=Path, required=True)
     cli.add_argument("--emit", action="store_true", help="write verified sources under BUILD/tuff-mixin")
     cli.add_argument("--mapped", action="store_true", help=argparse.SUPPRESS)
+    cli.add_argument("--jobs", type=int, default=os.getenv("TUFF_MIXIN_JOBS", min(6, os.cpu_count() or 1)))
+    cli.add_argument("--no-cache", action="store_true", default=os.getenv("TUFF_MIXIN_CACHE") == "0")
     args = cli.parse_args()
+    if args.jobs < 1:
+        cli.error("--jobs must be positive")
     report = dict(ok=False, mode="emit" if args.emit else "plan", target=args.target, warnings=[])
     try:
         plan(args, report)

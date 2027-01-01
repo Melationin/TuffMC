@@ -6,6 +6,7 @@
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/player_menu_state.hpp"
 #include "tuff/world/entity/player_game_mode.hpp"
 #include "tuff/network/crypto.hpp"
 #include "tuff/network/wire.hpp"
@@ -32,19 +33,7 @@ struct MenuClickContext;
 struct InboundPacket;
 class InboundStream;
 class SessionProgression;
-enum class StationMenuKind : std::uint8_t {
-  None = 0,
-  Crafting,
-  Enchantment,
-  Merchant,
-  Anvil,
-  Stonecutter,
-  Smithing,
-  Loom,
-  Cartography,
-  Grindstone,
-  Crafter,
-};
+using ::tuff::StationMenuKind;
 // 由固定版本的原版编解码器导出的不可变协议数据（对齐 26.1 / 协议 775）。
 // 所有网络注册表 ID 均严格来自该导出数据，绝不从本模拟器较小的内置注册表中推断。
 struct ProtocolData {
@@ -84,6 +73,13 @@ struct ProtocolData {
     int playerInfoUpdate = -1;
     int playerInfoRemove = -1;
     int keepAlive = -1;
+    int pongResponse = -1;
+    int blockChangedAck = -1;
+    int setHeldSlot = -1;
+    int setChunkCacheRadius = -1;
+    int playerAbilities = -1;
+    int moveVehicle = -1;
+    int commandSuggestions = -1;
     int setTime = -1;
     int setHealth = -1;
     int cooldown = -1;
@@ -112,6 +108,7 @@ struct ProtocolData {
   phmap::flat_hash_map<std::string, int> explosionEffectIds;
   phmap::flat_hash_map<std::string, int> dimensionTypeIds;
   PlayPacketIds playClientbound;
+  int statusPongResponse = -1, configurationKeepAlive = -1;
   std::vector<std::string> playServerbound, configServerbound;
   int dimensionId = 0;
   int chatTypeChatId = 0;
@@ -239,13 +236,15 @@ std::unique_ptr<LocalPlayerMenu> createLocalMenu(World &, ServerPlayer &);
 struct MenuClick;
 class MenuController {
 protected:
-  MenuController(World &world, Session *client, Vec3 position)
-      : world_(&world), position_(position), client_(client) {}
+  MenuController(World &world, Session *client, Vec3 position,
+                 std::shared_ptr<PlayerMenuState> menus = {})
+      : menuState_(menus ? std::move(menus) : std::make_shared<PlayerMenuState>()),
+        world_(&world), lastReportedPos_(position), client_(client) {}
   Session *client() const noexcept { return client_; }
   bool closed() const noexcept { return phase_ == Phase::Closed; }
   bool hasChunk(Pos) const;
   bool isWithinBlockInteractionRange(Pos, double) const;
-  ServerPlayerGameMode actions();
+  ServerPlayerGameMode &actions();
   void send(std::string_view, Writer &&);
   void stack(Writer &, const ItemStack &) const;
   void writeExactComponents(Writer &, const ItemStack &) const;
@@ -354,90 +353,55 @@ protected:
   void sendVehicleInventoryContent();
   void syncVehicleInventoryContainer();
   void closeVehicleInventoryContainer(bool notifyClient);
-  struct OpenContainer {
-    int containerId = 0;
-    int menuTypeId = 0;
-    Pos pos{};
-    BlockEntityType type = BlockEntityType::Chest;
-    int slotCount = 0;
-    int stateId = 1;
-    std::uint64_t lastSeenModCount = 0;
-    int quickCraftMode = -1;
-    int quickCraftEvent = 0;
-    std::vector<int> quickCraftSlots;
-    StationMenuKind stationKind = StationMenuKind::None;
-    bool isEnchantmentMenu = false;
-    std::array<ItemStack, 2> transientSlots{};
-    std::array<ItemStack, 4> stationSlots{};
-    std::optional<std::string> anvilItemName;
-    int anvilCost = 0;
-    int anvilRepairItemCountCost = 0;
-    bool anvilOnlyRenaming = false;
-    int stonecutterSelectedRecipe = -1;
-    ItemStack stonecutterLastInput;
-    std::vector<const StonecutterRecipe *> stonecutterVisibleRecipes;
-    std::int64_t stonecutterLastSoundTime = -1;
-    int smithingRecipeError = 0;
-    int loomSelectedPatternIndex = -1;
-    std::vector<std::string> loomSelectablePatterns;
-    std::int64_t loomLastSoundTime = -1;
-    std::int64_t cartographyLastSoundTime = -1;
-    std::array<int, 9> lastCrafterSlotStates{
-        {-1, -1, -1, -1, -1, -1, -1, -1, -1}};
-    int lastCrafterTriggered = -1;
-    std::array<int, 3> enchantCosts{0, 0, 0};
-    std::array<int, 3> enchantClues{-1, -1, -1};
-    std::array<int, 3> enchantLevelClues{-1, -1, -1};
-    int enchantmentSeed = 0;
-    int lastBrewTime = -1;
-    int lastFuel = -1;
-    bool isMerchantMenu = false;
-    int merchantEntityId = 0;
-    std::array<ItemStack, 3> merchantSlots{};
-    int merchantSelectionHint = -1;
-    std::optional<std::size_t> activeMerchantOfferIdx;
-    std::size_t lastMerchantOffersCount = 0;
-    int lastMerchantXp = 0;
-    int lastMerchantLevel = 0;
-    bool isCraftingMenu = false;
-    bool isBeaconMenu = false;
-    bool isEnderChestMenu = false;
-    bool isLecternMenu = false;
-    bool isVehicleInventoryMenu = false;
-    bool isMountMenu = false;
-    int vehicleEntityId = 0;
-    std::vector<ItemStack> vehicleContents;
-    int mountInventoryColumns = 0;
-    int lastLecternPage = -1;
-    std::array<int, 3> lastBeaconData{{-1, -1, -1}};
-    std::array<ItemStack, 10> craftingSlots{};
-    int lastFurnaceLitTime = -1;
-    int lastFurnaceLitTotal = -1;
-    int lastFurnaceCookTime = -1;
-    int lastFurnaceCookTotal = -1;
-  };
-  std::optional<OpenContainer> openContainer_;
+  using OpenContainer = PlayerMenuState::OpenContainer;
+  // Bind once. The adapter also covers login, disconnect and packet-only
+  // sessions. A local adapter can borrow an existing player's live menu.
+  const std::shared_ptr<PlayerMenuState> menuState_;
+  decltype(PlayerMenuState::openContainer) &openContainer_ = menuState_->openContainer;
+  decltype(PlayerMenuState::carriedItem) &carriedItem_ = menuState_->carriedItem;
+  decltype(PlayerMenuState::bundleSelectedItems) &bundleSelectedItems_ = menuState_->bundleSelectedItems;
+  decltype(PlayerMenuState::craftingGrid) &craftingGrid_ = menuState_->craftingGrid;
+  decltype(PlayerMenuState::craftingOutput) &craftingOutput_ = menuState_->craftingOutput;
+  decltype(PlayerMenuState::unreturnedOverflowItems) &unreturnedOverflowItems_ = menuState_->unreturnedOverflowItems;
+  decltype(PlayerMenuState::invQuickCraftMode) &invQuickCraftMode_ = menuState_->invQuickCraftMode;
+  decltype(PlayerMenuState::invQuickCraftEvent) &invQuickCraftEvent_ = menuState_->invQuickCraftEvent;
+  decltype(PlayerMenuState::invQuickCraftSlots) &invQuickCraftSlots_ = menuState_->invQuickCraftSlots;
+  decltype(PlayerMenuState::playerContainer) &playerContainer_ = menuState_->playerContainer;
   std::array<ItemStack, 27> enderChestFallback_{};
   bool syncingPlayerEquipment_ = false;
   int nextContainerId_ = 1;
   int invStateId_ = 0;
-  ItemStack carriedItem_;
-  phmap::flat_hash_map<int, int> bundleSelectedItems_;
-  std::array<ItemStack, 4> craftingGrid_{};
-  ItemStack craftingOutput_;
-  std::vector<ItemStack> unreturnedOverflowItems_;
-  int invQuickCraftMode_ = -1;
-  int invQuickCraftEvent_ = 0;
-  std::vector<int> invQuickCraftSlots_;
   World *world_;
   bool detachingFromWorld_ = false;
   std::shared_ptr<ServerPlayer> playerEntity_;
   Phase phase_ = Phase::Handshake;
-  int gameMode_ = 1;
-  Vec3 position_;
-  std::array<ItemStack, 41> inventory_{};
-  int selectedSlot_ = 0;
-  PlayerContainer playerContainer_;
+  // Before joining (and in packet-only tests) there is no world player.
+  // Transfer these slots once on attach. Live menus always use the entity.
+  using Slots = std::array<ItemStack, 41>;
+  std::unique_ptr<Slots> pendingSlots_ = std::make_unique<Slots>();
+  int pendingMode_ = 1, pendingSelection_ = 0;
+  Vec3 lastReportedPos_;
+  Slots &playerInventory() noexcept {
+    return playerEntity_ ? playerEntity_->inventory : *pendingSlots_;
+  }
+  const Slots &playerInventory() const noexcept {
+    return playerEntity_ ? playerEntity_->inventory : *pendingSlots_;
+  }
+  void selectPlayerSlot(int slot) {
+    if (playerEntity_)
+      playerEntity_->setSelectedSlot(slot);
+    else
+      pendingSelection_ = slot;
+  }
+  int playerSelectedSlot() const noexcept {
+    return playerEntity_ ? playerEntity_->selectedSlot : pendingSelection_;
+  }
+  Vec3 playerPos() const noexcept {
+    return playerEntity_ ? playerEntity_->position : lastReportedPos_;
+  }
+  int playerMode() const noexcept {
+    return playerEntity_ ? playerEntity_->effectiveGameMode() : pendingMode_;
+  }
   SessionProgression *progression_ = nullptr;
 private:
   Session *client_;
@@ -491,9 +455,7 @@ public:
   void setLeaveHandler(std::function<void(Session &)> handler) {
     options_.onSessionLeave = std::move(handler);
   }
-  void setProgression(SessionProgression *progression) noexcept {
-    progression_ = progression;
-  }
+  void setProgression(SessionProgression *progression);
   SessionProgression *progression() const noexcept { return progression_; }
   void sendMapItemData(int mapId, const MapItemSavedData &data);
   // 仅用于受管加载票世界（ticketed-world）：该指针在 Session 生命周期内归服务端所有。
@@ -511,6 +473,7 @@ public:
   // All viewers must belong to one world. The batch lives for one broadcast.
   static void broadcastEntities(std::span<Session *const> viewers);
   void entityAdded(const Entity &);
+  static void broadcastEntityAdded(const Entity &, std::span<Session *const>);
   void entityRemoved(int entityId);
   // 在单刻计时完成后调用；发包耗时本身不计入该刻的挂钟持续时间统计。
   void sendTickTime(double milliseconds, std::int64_t tick, std::size_t samples = 1);
@@ -577,7 +540,8 @@ public:
   void sendDifficulty(Difficulty difficulty, bool locked = false);
   void sendGameEvent(std::uint8_t event, float param);
   void setGameMode(int mode);
-  int gameMode() const noexcept { return gameMode_; }
+  void publishRestoredInventory();
+  int gameMode() const noexcept { return playerMode(); }
   bool canUseGameMasterBlocks() const noexcept;
   // 发送单条指令反馈消息（ClientboundSystemChatPacket）。
   void sendCommandMessage(const command::Message &);
@@ -622,10 +586,10 @@ public:
   bool closed() const { return phase_ == Phase::Closed; }
   bool closedByBackpressure() const noexcept { return backpressureClosed_; }
   const std::string &error() const { return error_; }
-  Vec3 playerPosition() const { return position_; }
+  Vec3 playerPosition() const { return playerPos(); }
   int playerId() const { return options_.playerId; }
   const std::string &username() const { return username_; }
-  const std::array<ItemStack, 41> &inventory() const { return inventory_; }
+  const std::array<ItemStack, 41> &inventory() const { return playerInventory(); }
   int openContainerId() const {
     return openContainer_ ? openContainer_->containerId : 0;
   }
@@ -647,25 +611,15 @@ public:
       onCommandBroadcast;
 
 private:
-  // 对应原版 ServerEntity 跟踪状态：保存 VecDeltaCodec 坐标基准、量化旋转角以及更新/传送计时器；
-  // 本会话当前可见的每个实体对应一条记录。
+  // The world broadcast owns each send baseline through its visible pairings.
+  // The last viewer leaving releases it without a global world/ID registry.
+  struct TrackingState;
   struct TrackedEntity {
-    Vec3 base;
-    Vec3 lastMovement;
-    std::uint64_t lastMotionRevision = 0;
-    std::uint64_t lastDataRevision = 0;
-    std::uint8_t yRot = 0, xRot = 0;
-    /// `ServerEntity.lastSentYHeadRot`：单独跟踪头部朝向，
-    /// 只有量化后的角度变化 >= 1 才发送 `rotate_head`。
-    std::uint8_t yHeadRot = 0;
-    std::vector<int> lastPassengerIds;
-    std::array<ItemStack, static_cast<std::size_t>(EquipmentSlot::Count)>
-        lastEquipment{};
-    int tickCount = 0;
-    int teleportDelay = 0;
+    std::shared_ptr<TrackingState> state;
     std::uint64_t lastSeenGeneration = 0;
-    bool wasOnGround = false;
   };
+  using Audience = std::span<Session *const>;
+  struct WorldTrackingBatch;
   void handle(const InboundPacket &);
   void handleLoginKey(const InboundPacket &);
   void finishOnlineLogin(const std::optional<crypto::AuthProfile> &profile);
@@ -706,6 +660,7 @@ private:
   void send(std::string_view name, Writer &&payload);
   void packet(int id, const Writer &payload = {});
   void packet(int id, Writer &&payload);
+  void scalarPacket(int id, ScalarPayload payload);
   void enqueue(OutPacket packet);
   void queue(Bytes bytes);
   void queueDeferred(std::function<Bytes()> producer,
@@ -714,24 +669,23 @@ private:
   void acknowledge(int sequence);
   void sendBlockUpdate(Pos);
   void setSlot(int slot, ItemStack stack);
-  ServerPlayerGameMode actions();
+  ServerPlayerGameMode &actions();
   void encodeItemComponents(
       const ItemStack &, std::vector<std::pair<int, Writer>> &encoded) const;
   void writeExactComponents(Writer &, const ItemStack &) const;
   void writeComponentPatch(Writer &, const ItemStack &) const;
   void stack(Writer &, const ItemStack &) const;
   void syncEntities();
-  struct TrackingDelta;
-  void trackCandidate(const Entity &, std::uint64_t chunk, int trackingChunks,
-                      TrackingDelta *shared);
+  bool seesCandidate(const Entity &, std::uint64_t chunk, int trackingChunks) const;
   void finishTracking();
-  void sendEntitySpawn(const Entity &, TrackedEntity &);
-  void sendEntityChanges(const Entity &, TrackedEntity &, TrackingDelta *);
-  void sendEntityDataValues(int entityId,
-                            std::span<const EntityDataEntry> entries);
-  void sendEntityEquipment(const LivingEntity &, TrackedEntity &,
-                           bool initial);
-  void sendPassengers(const Entity &, TrackedEntity &);
+  void trackingPacket(Audience, int id, Writer &&);
+  void trackingFrame(Audience, const Bytes &);
+  void sendEntitySpawn(const Entity &, TrackingState &, Audience);
+  void sendEntityChanges(const Entity &, TrackingState &, Audience);
+  void sendEntityDataValues(int entityId, std::span<const EntityDataEntry> entries,
+                            Audience recipients = {});
+  void sendEntityEquipment(const LivingEntity &, TrackingState &, Audience);
+  void sendPassengers(const Entity &, TrackingState &, Audience);
   // 仅刷新可用区块集合；Play 阶段的视野数据包必须由 join() 在强制登录包之后发送，
   // 绝不能在配置完成阶段提前触发。
   void syncManagedResidency();
@@ -880,7 +834,10 @@ private:
   std::vector<crypto::AuthProfileProperty> loginProperties_;
   std::optional<crypto::Aes128Cfb8> txCipher_;
   std::optional<std::array<std::uint8_t, 16>> pendingRxKey_;
-  bool sneaking_ = false;
+  bool pendingShift_ = false;
+  bool playerShift() const noexcept {
+    return playerEntity_ ? playerEntity_->isShiftKeyDown() : pendingShift_;
+  }
   int effectiveViewDistance_ = 3;
   std::string clientLanguage_ = "en_us";
   int clientViewDistance_ = 3;
@@ -900,7 +857,11 @@ private:
   std::string username_, error_;
   Uuid uuid_{};
   Vec3 respawnMotion_{};
-  float yaw_ = 0, pitch_ = 0;
+  float pendingYaw_ = 0, pendingPitch_ = 0;
+  float &playerYaw() noexcept { return playerEntity_ ? playerEntity_->yaw : pendingYaw_; }
+  float &playerPitch() noexcept { return playerEntity_ ? playerEntity_->pitch : pendingPitch_; }
+  float playerYaw() const noexcept { return playerEntity_ ? playerEntity_->yaw : pendingYaw_; }
+  float playerPitch() const noexcept { return playerEntity_ ? playerEntity_->pitch : pendingPitch_; }
   struct ActiveItemUse {
     int handSlot = -1;
     std::int64_t startTick = 0;
@@ -920,7 +881,7 @@ private:
   bool wasSleeping_ = false;
   std::function<std::optional<RespawnDimensionTarget>(std::string_view)>
       respawnDimensionResolver_;
-  BlockBreakingState breaking_;
+  std::unique_ptr<ServerPlayerGameMode> protocolGameMode_;
   phmap::flat_hash_map<int, TrackedEntity> trackedEntities_;
   std::vector<Entity *> entityScanScratch_;
   std::vector<int> removedEntityIdsScratch_;

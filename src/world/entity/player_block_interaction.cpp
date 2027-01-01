@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/interaction.hpp"
+#endif
 #include "tuff/world/entity/entity_section_manager.hpp"
 #ifdef TUFF_CARPET
 #include "mods/carpet/player_rules.hpp"
@@ -36,7 +39,7 @@ bool canReplaceForPlacement(const BlockState &state, const ItemStack &held,
 } // namespace
 
 PlayerBlockInteraction::PlayerBlockInteraction(World &world, ServerPlayer &player)
-    : mode(world, &player, player.selectedSlot), requireLoadedAdjacent(true) {
+    : mode(player.gameModeController(world)), requireLoadedAdjacent(true) {
   onItemUsed = [&player, &world](const ItemUseResult &result,
                                  const ItemStack &, int slot) {
     const auto &after = player.getInventoryItem(slot);
@@ -252,14 +255,27 @@ PlayerBlockResult PlayerBlockInteraction::useOn(PlayerBlockHit hit, int handSlot
     params.player = actor;
     params.callerTicksUse = true;
     ItemStack updatedHeld = held;
+#ifdef TUFF_PLUGIN_LOADER
+    // Item::useOn may change several cells or damage a tool before it
+    // returns. TP_INTERACT / TP_BUCKET own the whole transaction.
+    plugin::PhysicsCommit itemCommit(world);
+    plugin::BucketUse bucket(mode, handSlot, held, &params);
+#endif
     const ItemUseResult res = useItemOnBlock(world, updatedHeld, params);
     if (res.outcome == InteractionOutcome::Fail)
       itemUseFailed = true;
-    if (!res.consumesAction())
+    if (!res.consumesAction()) {
+#ifdef TUFF_PLUGIN_LOADER
+      bucket.finish(false);
+#endif
       return false;
+    }
     if (updatedHeld != held) {
       setSlot(handSlot, std::move(updatedHeld));
     }
+#ifdef TUFF_PLUGIN_LOADER
+    bucket.finish(true);
+#endif
     if (onItemUsed)
       onItemUsed(res, held, handSlot);
     return true;
@@ -280,6 +296,16 @@ PlayerBlockResult PlayerBlockInteraction::useOn(PlayerBlockHit hit, int handSlot
        old.block().blockEntityType() == BlockEntityType::TrialSpawner);
   if (canInteract(clicked) && !suppressBlockUse && !bypassBrushableBlockUse &&
       !useEggOnSpawner) {
+#ifdef TUFF_PLUGIN_LOADER
+    plugin::Action blockUse(world, actor, TP_INTERACT);
+    if (!plugin::allowUse(blockUse, mode, clicked, handSlot, held,
+                          plugin::BlockUse | (static_cast<unsigned>(face) << 8))) {
+      plugin::repairUseOn(mode, clicked, target, facing, old, held);
+      return {false, target, target};
+    }
+    // TP_INTERACT owns block callbacks (door halves, cauldron + hand).
+    plugin::PhysicsCommit blockCommit(world);
+#endif
     bool consumeHeld = false;
     int consumeCount = 0;
     BlockUseContext useCtx;
@@ -384,8 +410,24 @@ PlayerBlockResult PlayerBlockInteraction::useOn(PlayerBlockHit hit, int handSlot
           setSlot(40, afterOffhand);
       }
     } else if (old.block().isCauldron()) {
+#ifdef TUFF_PLUGIN_LOADER
+      std::optional<plugin::Action> cauldron;
+      if (held.is(Items::BUCKET) || held.is(Items::WATER_BUCKET) ||
+          held.is(Items::LAVA_BUCKET) || held.is(Items::POWDER_SNOW_BUCKET)) {
+        cauldron.emplace(world, actor, TP_BUCKET);
+        if (!plugin::allowUse(*cauldron, mode, clicked, handSlot, held,
+                              plugin::Cauldron | (held.is(Items::BUCKET) ? plugin::BucketFill : 0u))) {
+          blockUse.finish(false);
+          return {false, target, target};
+        }
+      }
+#endif
       usedItemOn =
           cauldronUseItemOnHand(world, clicked, old, useCtx, hand == 1);
+#ifdef TUFF_PLUGIN_LOADER
+      if (cauldron)
+        cauldron->finish(usedItemOn);
+#endif
     } else {
       usedItemOn = old.block().useItemOn(world, clicked, old, useCtx);
     }
@@ -461,6 +503,9 @@ PlayerBlockResult PlayerBlockInteraction::useOn(PlayerBlockHit hit, int handSlot
     blockConsumed = usedItemOn || usedWithoutItem;
     if (usedWithoutItem && signBeforeUse && !signBeforeUse->isWaxed && editExistingSign)
       editExistingSign(clicked, old);
+#ifdef TUFF_PLUGIN_LOADER
+    blockUse.finish(blockConsumed);
+#endif
   }
   const Item *heldItemDef = held.empty() ? nullptr : held.item();
   const bool hasBlockToPlace =
@@ -473,6 +518,17 @@ PlayerBlockResult PlayerBlockInteraction::useOn(PlayerBlockHit hit, int handSlot
                                             "minecraft:can_place_on"));
   Pos notifyTarget = target;
   bool consumed = blockConsumed;
+#ifdef TUFF_PLUGIN_LOADER
+  std::optional<plugin::Action> itemUse;
+  if (!blockConsumed && canPlaceByMode && !held.empty()) {
+    itemUse.emplace(world, actor, TP_INTERACT);
+    if (!plugin::allowUse(*itemUse, mode, clicked, handSlot, held,
+                          plugin::ItemOn | (static_cast<unsigned>(face) << 8))) {
+      plugin::repairUseOn(mode, clicked, target, facing, old, held);
+      return {false, target, target};
+    }
+  }
+#endif
   if (blockConsumed) {
     // Handled via Block::useItemOn / Block::useWithoutItem.
   } else if (!canPlaceByMode) {
@@ -620,6 +676,18 @@ PlayerBlockResult PlayerBlockInteraction::useOn(PlayerBlockHit hit, int handSlot
           if (!carpet::interactionUpdates)
             placeFlags = carpet::quietFlags(placeFlags);
 #endif
+#ifdef TUFF_PLUGIN_LOADER
+          plugin::Placement placement(mode);
+          if (!placement.allow(mode, placeTarget, state, handSlot, held,
+                               static_cast<unsigned>(placeCtx.clickedFace) << 8)) {
+            if (itemUse)
+              itemUse->finish(false);
+            return {false, target, notifyTarget};
+          }
+          // Both TP_PLACE decisions precede the first write. The companion
+          // cell is installed later by setPlacedBy, after component updates.
+          plugin::PhysicsCommit placementCommit(world);
+#endif
           if (world.setBlock(placeTarget, state, placeFlags)) {
             consumed = true;
 #ifdef TUFF_CARPET
@@ -756,6 +824,9 @@ PlayerBlockResult PlayerBlockInteraction::useOn(PlayerBlockHit hit, int handSlot
               setSlot(handSlot, nextHeld.count > 0 ? nextHeld : ItemStack{});
             }
           }
+#ifdef TUFF_PLUGIN_LOADER
+          placement.finish(consumed);
+#endif
         }
       }
       // TODO: exact Mth trigonometric lookup ties, replaceable-by-item
@@ -764,6 +835,10 @@ PlayerBlockResult PlayerBlockInteraction::useOn(PlayerBlockHit hit, int handSlot
       diagnostic("TODO: unsupported placement item");
     }
   }
+#ifdef TUFF_PLUGIN_LOADER
+  if (itemUse)
+    itemUse->finish(consumed);
+#endif
   return {consumed, target, notifyTarget};
 }
 

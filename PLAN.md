@@ -20,7 +20,9 @@
 
 - **MOD-Carpet 原生生电工具**　对照 Fabric Carpet v26.1，编译期选择假人、命令与规则，保留不加载 Mod 的构建路径。验收覆盖假人真实玩家列表与实体生命周期、规则切换与持久化、计数和诊断命令、服务端控制台和完整 CTest。Scarpet 和客户端协议不在范围内。具体边界见 [Carpet 手册](mods/carpet/README.md)。
 
-[插件与 Mod 开发计划](docs/plugins-and-mods-plan.md)单独列出待决策项和未来验收条件。编译期 Mod 参见 [Mixin 语法](docs/mixin-syntax.md)与 [AST 实施路线](docs/mixin-implementation.md)。[规划与源码生成](docs/mixin-plan.md)已接入可选 CMake 构建，提供苹果奖励和钻石块保护示例。
+- **PL-001～096 动态插件（分期）**　一个可选 TUFF Mod 提供插件 API 与加载器，具体 C++ 插件动态加载。先验证 PL-001～008，再交付在线加载与挖掘保护。见[设计与接入依据](docs/plugin-api.md)和[分阶段任务及验收](docs/plugin-roadmap.md)。
+
+[插件与 Mod 开发计划](docs/plugins-and-mods-plan.md)列出两类扩展的边界。编译期 Mod 参见 [Mixin 语法](docs/mixin-syntax.md)与 [AST 实施路线](docs/mixin-implementation.md)。[规划与源码生成](docs/mixin-plan.md)已接入可选 CMake 构建，提供苹果奖励和钻石块保护示例。
 
 ## 阶段 0 — 文档与流程对齐
 

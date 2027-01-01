@@ -1,0 +1,10 @@
+[plugin]
+schema = 1
+id = "demo.home"
+version = "1.0.0"
+abi_major = 1
+min_abi_minor = 4
+requires = ["command@1", "world@1", "entity@1", "entity.data@1"]
+
+[library]
+linux_x86_64 = "home.so"

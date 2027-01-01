@@ -85,6 +85,8 @@ void joinPlayer(Session &session, const ProtocolData &data,
 }
 
 void movePlayer(Session &session, const ProtocolData &data, Vec3 pos) {
+  // Player tick restores normal physics. Bypass obstacles for each test move.
+  session.playerEntity()->noPhysics = true;
   Writer w;
   w.f64(pos.x);
   w.f64(pos.y);
@@ -236,8 +238,6 @@ void testContainerDistanceValidity(const ProtocolData &data) {
   Session session(world, data, opts);
   joinPlayer(session, data, "DistChecker");
   session.setGameMode(0);
-  // testContainerDistanceValidity moves along z=4.5 straight past blocks placed at z=4.
-  session.playerEntity()->noPhysics = true;
 
   const int closeId = data.packet("play", "clientbound", "container_close");
 

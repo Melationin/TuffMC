@@ -110,7 +110,8 @@ inline void redstoneTorchTickT(W &world, Pos pos, const BlockState &state) {
 
   if (litOf(state)) {
     if (neighborSignal) {
-      world.setBlock(pos, state.with(PropertyKind::Lit, std::uint8_t{0}), 3);
+      if (!writeSignal(world, pos, state.with(PropertyKind::Lit, std::uint8_t{0}), 3))
+        return;
       if (torch_detail::torchIsToggledTooFrequently(world, pos, true)) {
         RedstoneWorldTraits<W>::levelEventTorchBurnout(world, pos);
         world.scheduleTick(pos, world.getBlock(pos).block(), 160);

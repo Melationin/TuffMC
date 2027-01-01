@@ -2,6 +2,7 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/network/outbox.hpp"
 #include "tuff/network/session.hpp"
+#include "tuff/network/session_progression.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
 #include "tuff/world/block/redstone.hpp"
@@ -221,6 +222,75 @@ void sendMove(Session &session, const ProtocolData &data, Vec3 pos, float yaw,
   w.u8(onGround ? 1 : 0);
   session.receive(
       frame(data.packet("play", "serverbound", "move_player_pos_rot"), w.data));
+}
+
+void testAuthoritativePlayer(const ProtocolData &data) {
+  World world;
+  world.loadChunk(0, 0);
+  const Pos target{4, 63, 4};
+  world.setBlock(target, Blocks::STONE.defaultState(), 2);
+  ServerOptions opts;
+  opts.spawn = {4.5, 64.0, 4.5};
+  opts.chunks = {{0, 0}};
+  opts.spawnPlayerEntity = true;
+  opts.playerId = 2091;
+  std::shared_ptr<ServerPlayer> player;
+  World nether(netherDimensionType(), 1000000, "minecraft:the_nether");
+  nether.loadChunk(0, 0);
+  nether.setBlock(target, Blocks::STONE.defaultState(), 2);
+  SessionProgression progression;
+  {
+    Session session(world, data, opts);
+    session.setProgression(&progression);
+    joinPlayer(session, data, "Authority");
+    session.setGameMode(0);
+    player = session.playerEntity();
+    assert(player && &session.inventory() == &player->inventory);
+    assert(player->menus && &session.carriedItem() == &player->menus->carriedItem);
+    assert(player->progression && &player->progression->stats == &progression.stats());
+    player->setPos({4.25, 64.0, 4.5});
+    assert(session.playerPosition().x == 4.25);
+    player->applyGameMode(2);
+    assert(session.gameMode() == 2);
+    session.setGameMode(1);
+    setCreativeSlotHelper(session, data, 36, "minecraft:stone");
+    assert(player->getInventoryItem(0).id() == "minecraft:stone");
+    player->setSelectedSlot(1);
+    (void)drainPackets(session);
+    player->setItemSlot(EquipmentSlot::MainHand, itemStack("minecraft:apple", 2));
+    assert(session.inventory()[1].count == 2);
+    const int slotPacket = data.packet("play", "clientbound", "set_player_inventory");
+    int sent = 0;
+    for (const auto &packet : drainPackets(session))
+      if (packet.id == slotPacket) {
+        Reader in(packet.payload);
+        assert(in.varInt() == 1);
+        ++sent;
+      }
+    assert(sent == 1);
+    session.setGameMode(0);
+    auto &mode = player->gameModeController(world);
+    sendPlayerAction(session, data, 0, target);
+    assert(mode.breaking().current == target);
+    sendPlayerAction(session, data, 2, target);
+    assert(mode.breaking().delayed == target);
+    assert(&mode == &player->gameModeController(world));
+    // No connection or level-clock progress should complete the dig.
+    for (int i = 0; i < 4; ++i)
+      session.tick();
+    assert(mode.breaking().delayed == target);
+    DimensionStem stem{"minecraft:the_nether", "minecraft:the_nether", netherDimensionType()};
+    session.switchDimension(nether, stem, opts.spawn);
+    assert(&mode == &player->gameModeController(nether));
+    assert(&mode.world() == &nether && !mode.breaking().active());
+    assert(&player->progression->stats == &progression.stats());
+    assert(&session.inventory() == &player->inventory && session.inventory()[1].count == 2);
+    assert(!nether.getBlock(target).isAir());
+  }
+  auto &mode = player->gameModeController(nether);
+  assert(!mode.breaking().active() && !mode.mined && !mode.refresh);
+  player->setInventoryItem(1, {});
+  assert(player->getInventoryItem(1).empty());
 }
 
 void testPearlTeleport(const ProtocolData &data) {
@@ -1799,6 +1869,10 @@ int main(int argc, char **argv) {
       if (e.get() == sessionA.playerEntity().get())
         inNether = true;
     assert(inNether);
+    // The destination world is local to this block. Detach while its
+    // observers and entity manager are still alive.
+    sessionA.detachFromWorld();
+    assert(!sessionA.playerEntity());
   }
 
   // Disconnecting Bob removes Bob's ServerPlayer and notifies sessions tracking Bob.
@@ -2329,6 +2403,7 @@ int main(int argc, char **argv) {
     assert(pearlRespawn);
   }
 
+  testAuthoritativePlayer(data);
   testPearlTeleport(data);
   testBatch2SyncAndCombat(data);
   testBatch2DeathKeepInventoryAndRespawn(data);

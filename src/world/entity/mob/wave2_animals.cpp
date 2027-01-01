@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
 #include "universal_anger_goal.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/entity/mob/wave2_animals.hpp"
@@ -803,12 +806,26 @@ bool Dolphin::interact(World &world, ServerPlayer &player) {
 void Dolphin::pickUpItem(World &world, ItemEntity &entity) {
   if (!getItemBySlot(EquipmentSlot::MainHand).empty() || !canHoldItem(entity.item))
     return;
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action pickup(world, this, TP_PICKUP);
+  if (pickup) {
+    pickup.pos = entity.blockPosition();
+    pickup.text = entity.item.id();
+    pickup.data = typeName();
+    pickup.value = entity.item.count;
+    if (!pickup.allow())
+      return;
+  }
+#endif
   entity.notifyPickup(world, *this);
   setItemSlot(EquipmentSlot::MainHand, entity.item);
   setGuaranteedDrop(EquipmentSlot::MainHand);
   if (world.observers().entityTakenObserver)
     world.observers().entityTakenObserver(id, entity.id, entity.item.count);
   entity.discard();
+#ifdef TUFF_PLUGIN_LOADER
+  pickup.finish(true);
+#endif
 }
 
 void Dolphin::tick(World &world) {
@@ -995,6 +1012,17 @@ void Fox::aiStep(World &world) {
         if (dropped.empty() || !dropped.item() || !dropped.item()->isFood())
           continue;
         if (distanceToSqr(*itemEnt) <= 4.0) {
+#ifdef TUFF_PLUGIN_LOADER
+          plugin::Action pickup(world, this, TP_PICKUP);
+          if (pickup) {
+            pickup.pos = itemEnt->blockPosition();
+            pickup.text = itemEnt->item.id();
+            pickup.data = typeName();
+            pickup.value = itemEnt->item.count;
+            if (!pickup.allow())
+              continue;
+          }
+#endif
           itemEnt->notifyPickup(world, *this);
           ItemStack taken = dropped;
           taken.count = 1;
@@ -1007,6 +1035,13 @@ void Fox::aiStep(World &world) {
           } else {
             itemEnt->discard();
           }
+#ifdef TUFF_PLUGIN_LOADER
+          if (pickup) {
+            pickup.flags = itemEnt->isRemoved() ? 0u : static_cast<uint32_t>(itemEnt->item.count);
+            pickup.value -= pickup.flags;
+            pickup.finish(pickup.value > 0);
+          }
+#endif
           break;
         }
         navigation().moveTo(world, itemEnt->position.x, itemEnt->position.y,

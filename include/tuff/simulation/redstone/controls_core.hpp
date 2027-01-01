@@ -156,7 +156,8 @@ inline void pressurePlateApplySignal(W &world, Pos pos, const BlockState &state,
                               static_cast<std::uint8_t>(signal))
                  : state.with(PropertyKind::Powered,
                               signal > 0 ? std::uint8_t{1} : std::uint8_t{0});
-    world.setBlock(pos, next, 2);
+    if (!writeSignal(world, pos, next, 2, &signal))
+      return;
     pressurePlateUpdateNeighbours(world, pos, next);
     if (oldSignal == 0 && signal > 0) {
       RedstoneWorldTraits<W>::playSound(world, pressurePlateSoundId(next, true),
@@ -207,7 +208,8 @@ inline void buttonCheckPressed(W &world, Pos pos, const BlockState &state) {
     const BlockState next = state.with(
         PropertyKind::Powered,
         shouldBePressed ? std::uint8_t{1} : std::uint8_t{0});
-    world.setBlock(pos, next, 3);
+    if (!writeSignal(world, pos, next, 3))
+      return;
     faceAttachedUpdateNeighbours(world, pos, state);
     RedstoneWorldTraits<W>::playSound(
         world, buttonSoundId(next, shouldBePressed), pos, 1.0f, 1.0f);
@@ -381,7 +383,8 @@ inline bool leverUseT(W &world, Pos pos, const BlockState &state,
   const BlockState next =
       state.with(PropertyKind::Powered,
                  poweredOf(state) ? std::uint8_t{0} : std::uint8_t{1});
-  world.setBlock(pos, next, 3);
+  if (!writeSignal(world, pos, next, 3))
+    return false;
   controls_detail::faceAttachedUpdateNeighbours(world, pos, next);
   RedstoneWorldTraits<W>::playSound(world, "minecraft:block.lever.click", pos,
                                     0.3f, poweredOf(next) ? 0.6f : 0.5f);
@@ -399,7 +402,8 @@ inline bool buttonUseT(W &world, Pos pos, const BlockState &state,
   if (!state.block().isButton() || poweredOf(state))
     return false;
   const BlockState next = state.with(PropertyKind::Powered, std::uint8_t{1});
-  world.setBlock(pos, next, 3);
+  if (!writeSignal(world, pos, next, 3))
+    return false;
   controls_detail::faceAttachedUpdateNeighbours(world, pos, next);
   world.scheduleTick(pos, next.block(), controls_detail::buttonPressedTime(next));
   const std::optional<int> excludePlayer =
@@ -427,9 +431,9 @@ inline void targetHitT(W &world, Pos pos, const BlockState &state, int power,
   if (!state.is(Blocks::TARGET))
     return;
   const int clamped = std::clamp(power, 0, 15);
-  world.setBlock(
-      pos, state.with(PropertyKind::Power, static_cast<std::uint8_t>(clamped)),
-      3);
+  if (!writeSignal(world, pos, state.with(PropertyKind::Power,
+                                          static_cast<std::uint8_t>(clamped)), 3))
+    return;
   world.scheduleTick(pos, state.block(), duration);
 }
 

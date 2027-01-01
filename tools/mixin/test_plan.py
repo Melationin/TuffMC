@@ -114,6 +114,35 @@ struct {owner} Handler {{
             self.assertEqual(report["sources"]["one.cpp"], hashlib.sha256(original).hexdigest())
         return run.stdout
 
+    def test_scan_cache(self):
+        # The header changes without any edit to the translation unit.
+        import os
+        if os.environ.get("TUFF_MIXIN_CACHE") == "0":
+            self.skipTest("cache disabled")
+        nested = self.root / "nested.hpp"
+        nested.write_text("using Marker = int;\n")
+        self.src.write_text('#include "nested.hpp"\n' + SOURCE)
+        first = self.invoke()
+        entries = list((self.root / "tuff-mixin/test/scan-cache").glob("*.json"))
+        self.assertEqual(len(entries), 2)
+        for p in entries:
+            os.utime(p, (1, 1))
+        self.assertEqual(first, self.invoke())
+        self.assertTrue(all(p.stat().st_mtime == 1 for p in entries))
+        # A changed flag must bypass the old AST even with identical source.
+        db = self.root / "compile_commands.json"
+        original = db.read_text()
+        db.write_text(original.replace("-std=c++20", "-std=c++20 -DMarker=int"))
+        self.invoke(error="MX201")
+        db.write_text(original)
+        nested.write_text("using Marker = int;\nstatic_assert(false);\n")
+        self.invoke(error="MX201")
+        nested.write_text("using Marker = int;\n")
+        for p in entries:
+            p.write_bytes(b"broken")
+        self.assertEqual(first, self.invoke())
+        self.assertTrue(all(p.stat().st_size > 64 for p in entries))
+
     def test_emit_and_run(self):
         # The wrapper and observer order, fallthrough, argument evaluation,
         # multiple return edits, and the inactive lambda all have observable effects.

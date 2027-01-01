@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/production.hpp"
+#endif
 #ifdef TUFF_CARPET
 #include "mods/carpet/player_rules.hpp"
 #endif
@@ -3488,13 +3491,22 @@ std::optional<ItemStack> tryHostCustomDispenseWorld(
 }
 
 std::optional<sim::SimCraftingMatch>
-matchCrafterRecipeWorld(World &world, Pos /*pos*/,
-                        CrafterBlockEntity &crafter) {
+#ifdef TUFF_PLUGIN_LOADER
+matchCrafterRecipeWorld(World &world, Pos pos, CrafterBlockEntity &crafter,
+                        plugin::Production *craft) {
+#else
+matchCrafterRecipeWorld(World &world, Pos, CrafterBlockEntity &crafter) {
+#endif
   auto match = world.recipes().matchCrafter(crafter.items, world);
   if (!match || match->result.empty())
     return std::nullopt;
   sim::SimCraftingMatch out;
   out.result = match->result;
+#ifdef TUFF_PLUGIN_LOADER
+  if (craft && !craft->allow(world, nullptr, TP_CRAFT, pos, out.result.id(),
+                             match->recipeId, 0, out.result.count, out.result.count))
+    return std::nullopt;
+#endif
   applyMapPostProcessing(world, out.result);
   out.remainders =
       RecipeRegistry::remainingItemsForCrafting(crafter.items, *match);

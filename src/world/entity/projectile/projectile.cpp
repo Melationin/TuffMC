@@ -1,8 +1,13 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/projectile.hpp"
+#endif
 #ifdef TUFF_CARPET
 #include "mods/carpet/events.hpp"
 #endif
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
+#include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/entity/projectiles.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/world/entity/decorative_entities.hpp"
@@ -420,6 +425,16 @@ Projectile::hitTargetOrDeflectSelf(World &world, const EntityHitResult &hit) {
       return defl;
     }
   }
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action impact(world, getOwner(world), TP_PROJECTILE_HIT);
+  const bool notify = impact && hit.entity && !hit.entity->isRemoved() && !isRemoved();
+  if (notify) {
+    plugin::describeImpact(impact, *this, hit.location, hit.entity->blockPosition(),
+                           hit.entity->typeName(), hit.entity->id);
+    if (!impact.allow())
+      return plugin::cancelImpact(world, *this);
+  }
+#endif
   if (hit.entity &&
       world.hasTag(hit.entity->typeName(), EntityTypeTag::RedirectableProjectile)) {
     if (auto *proj = dynamic_cast<Projectile *>(hit.entity)) {
@@ -431,6 +446,9 @@ Projectile::hitTargetOrDeflectSelf(World &world, const EntityHitResult &hit) {
   world.gameEvent(GameEventId::ProjectileLand, hit.location,
                   GameEventContext::of(this));
   afterHit(world, {hit.location, hit.entity, nullptr});
+#ifdef TUFF_PLUGIN_LOADER
+  if (notify) impact.finish(true);
+#endif
   return ProjectileDeflection::None;
 }
 
@@ -445,10 +463,23 @@ Projectile::hitTargetOrDeflectSelf(World &world, const BlockHitResult &hit,
       return defl;
     }
   }
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action impact(world, getOwner(world), TP_PROJECTILE_HIT);
+  const bool notify = impact && hit.hit && !isWorldBorderHit && !isRemoved();
+  if (notify) {
+    plugin::describeImpact(impact, *this, hit.location, hit.pos,
+                           world.getBlock(hit.pos).block().name());
+    if (!impact.allow())
+      return plugin::cancelImpact(world, *this);
+  }
+#endif
   onHitBlock(world, hit);
   world.gameEvent(GameEventId::ProjectileLand, hit.pos,
                   GameEventContext::of(this, world.getBlock(hit.pos)));
   afterHit(world, {hit.location, nullptr, &hit});
+#ifdef TUFF_PLUGIN_LOADER
+  if (notify) impact.finish(true);
+#endif
   return ProjectileDeflection::None;
 }
 
@@ -1419,6 +1450,25 @@ void ThrownEnderpearl::teleportOwnerOnHit(World &world) {
                        : (!living || !living->isSleeping())) {
       const Vec3 teleportPos = oldPosition;
       const Vec3 prev = owner->position;
+#ifdef TUFF_PLUGIN_LOADER
+      // Bind to the destination (pearl) world. Veto before the mite roll,
+      // dismount, transfer, position packet and fall damage.
+      plugin::Action teleport(world, owner, TP_TELEPORT);
+      if (teleport) {
+        teleport.text = "ender_pearl";
+        teleport.destination = {teleportPos.x, teleportPos.y, teleportPos.z};
+        teleport.flags = crossDimension ? 1u : 0u;
+        teleport.pos = {static_cast<int>(std::floor(teleportPos.x)),
+                        static_cast<int>(std::floor(teleportPos.y)),
+                        static_cast<int>(std::floor(teleportPos.z))};
+        if (!teleport.allow()) {
+          ticketTimer_ = 0;
+          hasTicketChunk_ = false;
+          discard();
+          return;
+        }
+      }
+#endif
       auto *player = dynamic_cast<ServerPlayer *>(owner);
       if (player) {
         if (world.random.nextFloat() < 0.05f &&
@@ -1444,6 +1494,9 @@ void ThrownEnderpearl::teleportOwnerOnHit(World &world) {
       if (crossDimension) {
         const auto &transfer = world.observers().transferPearlOwner;
         if (!transfer || !transfer(*owner, teleportPos)) {
+#ifdef TUFF_PLUGIN_LOADER
+          teleport.finish(false);
+#endif
           discard();
           return;
         }
@@ -1465,6 +1518,9 @@ void ThrownEnderpearl::teleportOwnerOnHit(World &world) {
             5.0f);
       if (!crossDimension && !player)
         world.synchronizeEntityAfterMove(*owner, prev);
+#ifdef TUFF_PLUGIN_LOADER
+      teleport.finish(true);
+#endif
       world.playSound("minecraft:entity.player.teleport", SoundSource::Players,
                       teleportPos, 1.0f, 1.0f);
     }
@@ -2368,6 +2424,12 @@ void FishingHook::tick(World &world) {
     } else if (blockHit.hit) {
       hitTargetOrDeflectSelf(world, blockHit, borderHit);
     }
+#ifdef TUFF_PLUGIN_LOADER
+    if (isRemoved()) {
+      clearOwnerHook(world);
+      return;
+    }
+#endif
   } else if (currentState == State::HookedInEntity) {
     if (hookedInEntityId.has_value()) {
       Entity *target = findWorldEntityById(world, *hookedInEntityId);

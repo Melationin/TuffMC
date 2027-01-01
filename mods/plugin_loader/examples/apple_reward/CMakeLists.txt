@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.20)
+project(apple_reward LANGUAGES CXX)
+find_package(TuffPlugin 1.4 CONFIG REQUIRED)
+tuff_add_plugin(apple_reward apple_reward.cpp)
+install(TARGETS apple_reward LIBRARY DESTINATION .)
+install(FILES plugin.toml DESTINATION .)

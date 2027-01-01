@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/vehicle.hpp"
+#endif
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/simulation/minecart_motion.hpp"
 #include "world/entity/internal.hpp"
@@ -357,6 +360,9 @@ void Minecart::applyMinecartGravity(World &) {
     deltaMovement.y -= minecart_sim::gravity(isInWater());
 }
 void Minecart::tick(World &world) {
+#ifdef TUFF_PLUGIN_LOADER
+  const auto from = position;
+#endif
   tickHurtDecay();
   checkBelowWorld(world);
   handlePortal(world);
@@ -375,6 +381,9 @@ void Minecart::tick(World &world) {
     fallDistance *= 0.5;
   }
   firstTick_ = false;
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::vehicleMoved(world, *this, from);
+#endif
 }
 
 void Minecart::move(World &world, MoverType moverType, Vec3 movement) {

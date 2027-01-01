@@ -513,7 +513,15 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
   }
 
   bool unsupported = false;
-  if (!ent->readAdditionalSaveDataChecked(world, tag, unsupported,
+  // Plugin data belongs to the base entity. Keep it out of strict subtype
+  // field validators, including on a host built without the plugin loader.
+  const auto *saved = field(tag, "tuff:plugin_data");
+  std::optional<nbt::Tag> subtype;
+  if (saved) {
+    subtype.emplace(tag);
+    subtype->erase("tuff:plugin_data");
+  }
+  if (!ent->readAdditionalSaveDataChecked(world, subtype ? *subtype : tag, unsupported,
                                           out.detail)) {
     out.status =
         unsupported ? DecodeStatus::Unsupported : DecodeStatus::Corrupt;
@@ -578,6 +586,10 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
       if (entry.isString() && !entry.asStringView().empty())
         ent->commandTags.insert(entry.asString());
     }
+  }
+  if (saved) {
+    if (!ent->extraNbt) ent->extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+    ent->extraNbt->put("tuff:plugin_data", *saved);
   }
   ent->syncDataFields();
 

@@ -8,6 +8,7 @@
 #include "tuff/world/level/server_worlds.hpp"
 #include <cassert>
 #include <cmath>
+#include <type_traits>
 #include <vector>
 #include "tuff/world/level/world_observers.hpp"
 
@@ -28,6 +29,55 @@ void loadFlatArea(World &world, int minCx = -1, int maxCx = 2, int minCz = -1,
       }
     }
   }
+}
+
+static_assert(std::is_base_of_v<LivingEntity, Avatar> && std::is_abstract_v<Avatar>);
+static_assert(std::is_base_of_v<Avatar, Player> && std::is_abstract_v<Player>);
+static_assert(std::is_base_of_v<Player, ServerPlayer>);
+
+void testPlayerLayers() {
+  World world;
+  loadFlatArea(world, 0, 0, 0, 0);
+  auto server = std::make_shared<ServerPlayer>(world, Vec3{4.5, 64, 4.5}, "Layers");
+  Player &player = *server;
+  Avatar &avatar = player;
+  assert(avatar.isPlayer() && avatar.getMainArm() == 1);
+  avatar.setMainArm(0);
+  assert(server->entityData().get<int>(ServerPlayer::kDataPlayerMainHandId) == 0);
+  server->entityData().set(Avatar::kDataPlayerModeCustomisationId, std::int8_t{5});
+  assert(avatar.isModelPartShown(5) && !avatar.isModelPartShown(3));
+  const auto dying = avatar.getDimensions(Pose::Dying);
+  assert(dying.fixed && dying.width == 0.2f && dying.height == 0.2f &&
+         dying.eyeHeight == 1.62f);
+
+  world.addEntity(server);
+  player.takeXpDelay = 3;
+  player.cooldowns.addCooldown(std::string("minecraft:stone"), 3);
+  server->wardenSpawnTracker.cooldownTicks = 3;
+  server->invulnerableTime = 3;
+  world.tick();
+  assert(player.takeXpDelay == 2 && player.timeSinceRest == 1);
+  assert(player.cooldowns.remainingTicks("minecraft:stone") == 2);
+  assert(player.attackStrengthTicker == 1);
+  assert(server->wardenSpawnTracker.cooldownTicks == 2);
+  assert(server->invulnerableTime == 2);
+
+  player.inventory[3] = itemStack("minecraft:stone", 7);
+  player.syncInventoryFromSession(player.inventory, 3);
+  assert(server->getItemBySlot(EquipmentSlot::MainHand).count == 7);
+  player.setEnderChestItem(26, itemStack("minecraft:diamond", 2));
+  world.tick();
+  assert(player.attackStrengthTicker == 0);
+  auto saved = PlayerDataStorage::encodePlayer(*server);
+  ServerPlayer restored(world);
+  PlayerDataStorage::decodePlayer(restored, saved);
+  assert(restored.position.x == player.position.x &&
+         restored.position.y == player.position.y &&
+         restored.position.z == player.position.z);
+  assert(restored.selectedSlot == 3 && restored.getInventoryItem(3).count == 7);
+  assert(restored.getItemBySlot(EquipmentSlot::MainHand).count == 7);
+  assert(restored.getEnderChestItem(26).count == 2);
+  assert(restored.wardenSpawnTracker.cooldownTicks == 1);
 }
 
 void testShoulderParrots() {
@@ -473,6 +523,7 @@ void testFallDamageSprintAndElytra() {
 } // namespace
 
 int main() {
+  testPlayerLayers();
   testShoulderParrots();
   testPressurePlatesAndRedstoneOre();
   testTripwireHooksActivation();

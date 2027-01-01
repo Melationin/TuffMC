@@ -1990,3 +1990,76 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - tests/protocol_tests.cpp 覆盖跨阶段拼包和分片，四视野对比生成、移动、数据改变与移除的完整输出及字段同步次数。测试固定了物品初始随机朝向。首次回归发现无创造权限时畸形包会错误断开，已改为按权限消费解码结果。WSL2 GCC Release + Servux 最终 CTest 205/205。Carpet 相关文件另过语法检查，未运行带 Carpet 的完整服务器。
 - 临时副本经 tuff_server --nogui 实测，GDB 显示接收/解码、逻辑、编码分属三个线程，4 人各 109 区块，8 连接跨阶段分片及压缩流水共 7200 次 ping 回复全部有序。backpressure_test.py 320 GT，1 个积压断连，健康端交互与流体更新通过。
 - 2048 个静止掉落物、8 人同中心，独立广播与批处理各 6 轮交替，每轮 120 次，单次广播中位数 2.018 / 1.162 ms，字段同步 16384 / 2048 次。该测量使用同一构建的两条路径，未测整服 MSPT 收益。复核文件在 F:/source/TUFF-net-17b6c6f。未做原版差分、Windows 实机及公网认证测试，保留原有工作区改动，未提交推送。
+
+## 2027-01-01 网络实体追踪三项 P0（基线 4d9588d3d0b26889c2440a0b19d3e19c4753b7a4，未提交）
+
+- 对照 Java 26.1 的 ServerEntity.sendChanges、sendPairingData 和 ChunkMap.TrackedEntity。include/tuff/network/{session,wire}.hpp、src/network/{session_tracking,session,server_main}.cpp 在世界线程按实体和兼容的发送状态分组，部分观察者更新时分离基准，组内复用移动与元数据等增量及只读包体。装备、乘客按需保留快照。压缩、加密和队列计费逐连接处理。更新 docs/protocol775.md，未修改模拟核心。
+- tests/protocol_tests.cpp 比较独立与批量路径连续 425 次广播，覆盖单独推进、重新配对、装备和乘客清空及两种压缩阈值。WSL2 GCC 13.3 Release + Servux 全量 CTest 205/205。临时副本启动 tuff_server --nogui，4 个协议客户端观察同一掉落物，从生成到移除各 14 包，顺序和解压后内容相同。backpressure_test.py 320 GT，积压断开 1 条连接，健康端交互和流体更新通过。
+- 同一视野 2048 个掉落物，固定 UUID 和初始朝向，生成后预热 60 次，计时 120 次，旧新交替 6 对。每轮单次广播均值的中位数，1/4/8 人静止分别从 0.112/0.317/0.606 降至 0.107/0.215/0.312 ms，移动旋转并周期改变物品数量时从 0.216/0.624/1.342 降至 0.209/0.352/0.509 ms。各场景包数和编码流校验值一致。仅计广播入队，不含写线程或世界模拟。GCC 对象布局从每对 376 B 变为每对 24 B 加每组 112 B，OutPacket 从 128 B 变为 144 B。未计分配器、控制块、容器容量和可选快照。
+- 复核材料位于 F:/source/TUFF-track-4d9588d。未测整服 MSPT、Windows 运行、真实 Java 服务端差分和公网认证。未推送。
+
+## 2027-01-01 Asio 多线程网络与 C++20 协程（4d9588d3d0b26889c2440a0b19d3e19c4753b7a4 加上条未提交修改）
+
+- 参考 Horizon 92ec36f79dbf02be76a3bf427fadf54e856b23d9 的 crates/horizon-client/src/lan/io_pool.rs、Standalone Asio 1.36.0 的 co_spawn / use_awaitable 和 Java 26.1 Connection 的事件循环与游戏线程职责。CMakeLists.txt 固定 Asio 下载和校验，提供离线头文件目录。src/network/network_pool.{hpp,cpp} 和 server_main.cpp 将监听与收发改成固定归属的异步连接，每个线程独占 io_context，每连接读写各一个长期协程。入站批次、解码阶段确认、独立加密流、SPSC 出站限额和积压隔离保留。游戏逻辑、KeepAlive 的生成和超时策略仍留在主线程。
+- include/tuff/server/config/effective_config.hpp、src/server/config/{effective_config,toml_lite}.cpp 启用 threads.network 和 TUFF_THREADS_NETWORK。0 自动选择，1 到 64 显式指定，开发模式另有 --network-threads。README.md、docs/{server_guide,protocol775}.md 记录依赖与配置。未改动用户存档或已安装服务器。
+- tests/server_config_cli_eula_test.cpp 和 validation/protocol775/socket_test.py 覆盖配置边界、环境变量、单线程和 3 线程 TCP、批量有序回复及交错断连。WSL2 GCC 13.3 Release、jemalloc、Servux 全量 CTest 205/205，含慢连接背压。Windows MinGW G++ 15.2 仅对两个服务端源文件做语法检查，未运行 Windows、在线认证或真实 Java 端差分。
+- 通过 tuff_server --nogui 启动独立测试副本，16 个协议 775 连接，旧版一读一写与新版 6 个 I/O 线程在每场景交替 6 对，各核验 9384960 次按序回复。默认阈值 256 的连续单包吞吐中位数 26391 → 23537 次/秒，128 包一批 1810146 → 1791755 次/秒。4 KiB 可压缩自定义入站载荷后接 ping，每批 64 组，227037 → 473045 组/秒。强制压缩小包每批 128 次，246024 → 661463 次/秒。6 线程在高频小包上有 CPU 和延迟回退，另补 3 轮未配对的 2 线程控制。未用全程 STOPPED 统计推算计时段整服 MSPT。
+- 复核包在 F:/source/TUFF-asio-p0，含旧基线和增量补丁、二进制哈希、构建参数、原始逐批时间、每线程 CPU、日志和复跑脚本。本轮未提交、未推送。
+
+
+## 2027-01-01 网络主线程开销 P0 和 P1
+
+- 基线 commit 4d9588d3d0b26889c2440a0b19d3e19c4753b7a4 加工作树中已有实体追踪和多线程 Asio，沿用上次 6 线程产物，SHA256 5c1558cfcbd807320c4c7cbe0e3aff8c7ddddb4e2c91f820a821065ebc0166b4。本轮本地修改未提交、未推送。
+- 依据本仓库 NetworkPool 的读写协程与 OutboundQueue 生产者/消费者边界、Session 的协议阶段切换和 26.1 导出 packet_ids.tsv、server_main 的票据刷新和 TickPacing 截止时间。P0 在 src/network/network_pool.{cpp,hpp}、src/network/server_main.cpp、include/tuff/network/tick_pacing.hpp 实现按 I/O 线程合并写通知、精确截止时间等待、区块票需求去重及独立维护节奏。仍然逐连接检查需求，登录、出站和断连检查未移出主线程。
+- P1 在上述网络入口登记非空接收队列，按原连接顺序每轮每连接最多处理一个批次，保留异步登录恢复。include/tuff/network/{session,wire}.hpp 和 src/network/{session,session_gameplay_and_peers,session_world_interaction,wire}.cpp 预解析常用包 ID，单值回复内联，转移已有 Writer 的所有权。GCC x64 的 OutPacket 由 144 增至 152 字节，队列继续按 sizeof 计费。同步 docs/protocol775.md。
+- tests/light_protocol_tests.cpp、tests/protocol_tests.cpp、validation/protocol775/socket_test.py 检查亚毫秒截止时间、单值边界、压缩封帧和断线压缩后的槽位复用。WSL2 GCC 13.3 Release + jemalloc + Servux 增量构建，P0 与 P1 阶段定向各 7/7，新增回归后 CTest 205/205。8 连接流水线另验 7200 条按序回复。Windows MinGW GCC 15.2 对改动网络源文件和协议测试作语法检查，补上 -Isrc 后会话单元通过，保留原有 NOMINMAX 重定义警告，未运行 Windows 实服。
+- i9-13980HX，三个版本均由 tuff_server --nogui 启动，16 个回环连接，视距与模拟距离 3，独立测试副本。每场景 6 轮覆盖全部版本顺序，共 90 次实服启动、28154880 条正式回复，无背压断开。每条回复主线程 CPU 微秒中位数按基线、P0、P0+P1 排列，20 Hz 为 114.563 / 72.765 / 69.082，连续单包为 20.680 / 17.435 / 16.521，128 包为 0.352 / 0.347 / 0.205，4 KiB 自定义载荷加 Ping 为 1.273 / 1.256 / 1.034，阈值 1 强制压缩为 0.558 / 0.547 / 0.331。4 KiB 吞吐中位数仍低 2.2%。独立诊断每 48000 回复主线程 EPOLL_CTL_MOD 调用中位数 37429 / 31565 / 28889。调用量不能直接换算线程唤醒次数。每轮请求生成 109 区块，缓冲生成 1551，保存 88，驻留安装和淘汰次数随异步时序变化。
+- F:/source/TUFF-net6-4d95 收录原始 RTT、CPU、测试日志、补丁和复跑方式。主线程 CPU 含并行窗口中的游戏刻与维护工作，未测真实多人跑图、重负载生电 MSPT、公网、原版 26.1 服务端差分，未改模拟核心。
+
+
+## 2027-01-01 动态插件 API 规划与任务拆分
+
+- 基线 commit 4d9588d3d0b26889c2440a0b19d3e19c4753b7a4，feat/plugins-and-mods 工作树含既有 Asio、网络主循环与 Mixin 增量扫描改动。用户确认 API 与加载器作为一个 TUFF Mod，具体 C++ 插件动态加载。只完成设计与计划，未提交或推送。
+- 核对 CMakeLists.txt、tools/mixin 的单目标与 MX201 边界、Carpet/Servux 构建和命令注入、Node::addChild、runServer、Session::playerAction、ServerPlayerGameMode::tryDestroyBlock 及假人路径。参考 Paper 官方生命周期、事件、调度、命令与持久数据文档，链接收录于设计稿。
+- 新增 docs/plugin-api.md、docs/plugin-roadmap.md，更新 PLAN.md、docs/dynamic-plugins.md 和 docs/plugins-and-mods-plan.md 的导航、旧版说明和失效的定位。PL-001～096 分为六组，第一组仅验证工具链、跨库调用、生命周期与默认构建隔离。
+- 通过脚本核对 96 个编号连续、不重复、依赖存在且无环，PL-096 传递覆盖其余 95 项。M3 运维与 M4 玩法可按直接前置分线推进。检查五份规划文件的本地链接、章节锚点、表格列和代码围栏。未修改运行时代码，不构建、不跑 CTest 或实服，未验证 DLL/SO 加载及 Paper 行为兼容性。
+
+## 2027-01-01 PL-001～030 动态插件 M0 与 M1 预览
+
+- 本地分支 feat/plugins-and-mods，基线 4d9588d3d0b26889c2440a0b19d3e19c4753b7a4。以启动时工作树为准，包含既有 Asio、网络、玩家、Mixin 及规划修改。WSL2 独立镜像和增量构建目录，Ubuntu x86-64、GNU 13.3、LLVM 18、Ninja、Release、jemalloc、关闭 Unity。五名子智能体均用 medium 分别负责跨库探针与 SDK、实服脚本、清单与依赖、命令根、共享库，主线程集成宿主与验收。未提交、未推送、未发布，新增提交号无。
+- 源码范围为根 CMakeLists.txt、src/network/server_main.cpp、src/network/session_gameplay_and_peers.cpp 和 mods/plugin_loader。命令锚点为 src/commands/command.cpp 的 registerTickCommand 调用之后。runServer 在启动检查后创建宿主，控制台轮询前处理队首，按全服实际模拟步调度，退出时关闭。客户端命令入口只在选用 Mod 后标记直接调用来源。PLAN.md、docs/plugin-api.md、docs/plugin-roadmap.md、docs/dynamic-plugins.md、docs/plugins-and-mods-plan.md 更新导航。[操作及复测命令](../mods/plugin_loader/README.md)。
+- PL-001～005 先分别构建不带 Mod、仅加载器、Carpet + Servux + 加载器三种服务端。plain 的 nm 插件符号计数为 0，启动 inotify 未见 plugins 目录访问，无追踪文件。组合注入数为 6 + 1 + 1，故意打错锚点得到 MX102。core 薄桥检查无网络引用。--list-mods --json 和不接受 EULA 的退出不创建宿主。独立三维度临时服的启动与停止各一次，普通 4 步、冻结后 1 + 5 步合计 10 步，未按维度重复计数。
+- PL-006～008 独立 C 宿主与 C++ 库、单导出符号和 21 个协商与双向回调用例通过。关闭引擎测试后仍可运行 plugin_loader_probe。M0 空世界每个组合轮换 3 轮，每轮 sprint 3000 步。无 Mod、仅加载器、三 Mod 启动中位数分别为 391.618、415.237、425.358 ms，控制台发令至报告的墙钟中位数为 33.910、25.860、27.309 µs/步。首个 plain 为 109.759 µs/步，波动大，不能推断优化收益。M0 无追踪空桩单独微测 5 轮每轮一千万次，管理边界和模拟步中位数分别为 0.809 和 0.823 ns，不代表 M1 调度成本或真实 MSPT。
+- PL-009～015 sdk/、examples/、runtime/catalog 和 runtime/library 实现预览 C ABI、可迁移 CMake 包、独立构建、严格清单、目录与能力校验、依赖排序、元数据复核和密封内存映像。关闭 BUILD_TESTING 和 TUFF_BUILD_TESTS 运行 ninja -C b plugin_loader_tests 通过。验证 C11/C++20 布局、异常、ELF 导出、31 个隔离加载用例、目录别名、替换和依赖图。不提供任意目录安装、非可信代码隔离或恶意文件篡改认证。
+- PL-016～021 host/ 下的 Host 与 Instance 实现后台准备、主线程安装、代际、命令和任务回滚、仅直接本地控制台可用的管理请求、依赖保护、重新启用和退出逆序清理。两种带加载器的实服均用 tests/transactions.py 验证 create/load/enable 故障、命令冲突、依赖撤回、拒绝停用仍被依赖的插件、状态查询和启动名单。未注入进程崩溃、内存耗尽或任意析构故障。停用不会 dlclose。
+- PL-022～028 host/game、host/commands、bridge/ 和 runtime/scheduler.hpp 提供只读玩家快照与已加载方块、权限覆盖、独占命令根、补全重发、同步调度。实测旧代际、过期回复、错宿主、错类型、错误线程、同名断线重连、主世界与下界往返。换维度后玩家句柄保持、实体代际和世界句柄变化，冻结后刚传入下界时目的区块未装入，返回 TP_NOT_LOADED。实测 freeze、step、sprint、嵌套任务次步派发、停用清理。SDK 测试覆盖自行取消与单次回调抛异常后的捕获释放。未单独实测死亡换体、真实命令方块发起管理请求、区块票计数及大规模并发压力。
+- PL-029～030 通过 tests/live.py，真实协议 775、本机回环 TCP、两名玩家先加入，随后安装独立编译的 demo.hello。检查原版命令树包、命名空间与短名称补全、控制台和玩家执行、错误参数位置、OP/撤权、UUID 授权与拒绝、execute 转发管理命令失败、每 20 步消息及重启。独立版 100 轮停用和再启用，每客户端与日志各 102 次，包含起始两次。三 Mod 组合另测 2 轮，每客户端与日志各 4 次。均干净停止并验证无启用名单重启。全量构建后 ctest --test-dir b --output-on-failure -j5 通过 204/204，用时 27.48 秒。Mod 测试未加入引擎 CTest。
+- 最终独立版 SHA256 94dca27bf988101c2366b435321abd4d648db4eddaab0c3d4be12cc6d64f9ab3，三 Mod 版 6940cec6f4934b7f5b6eaf72205551d4c719120daaba8fc7bd95d5f12c6672ea，Hello 346237ecfe2c82434d2f2b5ad07d569fcee78d990103f65b15b8ba8d6b516ad2。本机证据目录 F:/source/TUFF-PL-0101/evidence。当前 Linux glibc 和密封 memfd 加载路径依赖 Linux Mixin 工具链，未验证原生 Windows、Paper/JAR 或图形客户端。未进入 PL-031。
+
+## 2027-01-01 动态插件 M2、M3 本地预览（PL-031～060）
+
+- 仍基于 feat/plugins-and-mods 的 4d9588d3d0b26889c2440a0b19d3e19c4753b7a4 和未提交的 M1 工作树。保留既有网络、玩家、Mixin 和规划改动。中等思考等级子智能体分别实现挖掘接点、事件表、私有数据与保护示例、后台执行器、服务代理和实服夹具。WSL2、GNU 13.3、Ninja、Release、jemalloc、LLVM 18，独立增量镜像与回环临时服。未提交、未推送、未发布，无新增提交号。
+- PL-031～038 在 mods/plugin_loader/bridge/mining、runtime/events、host/hub、host/game、src/network/server_main.cpp 和 src/world/entity/player_game_mode.cpp 接通玩家生命周期与按 World 绑定的挖掘回调。原生检查通过后、isBeehive 和掉落前允许单向否决，成功事件在实际移除与结算后发出，延迟挖完时单独纠正。直接包沿用 Session::playerAction 原有刷新和 ACK。接点使用 TUFF_PLUGIN_LOADER 条件编译，仍由 tuff_core 的命令 Mixin 注入加载器。构建混合示例时统一生成单元编译参数，原有苹果 Mixin 的 6 个返回点与保护示例的 isBeehive 锚点均命中。
+- PL-039～046 SDK 1.1 增加事件、动作、配置与键值接口，runtime/storage 管理私有目录、临时文件和备份。examples/protection 和 examples/apple_reward 两个独立 C++ 库可直接在线装入。奖励在后续管理边界核查连接、实体、维度和代际，再走原生拾取、创造消耗及生存溢出路径。tests/mining.py 在无 Mod、加载器、Carpet + Servux + 加载器三种真实服务端通过，核对创造/生存、延迟、ABORT、重复 STOP、原生拒绝、方块与裂纹、磨损、统计、满背包、最后空位 63→64 及溢出捡回至 65、假人、错误配置不替换、保护区重启恢复。tests/event_trace.py 检查登录、断线、停服、前后事件与结果 ID、观察者不可领奖及五 Mod 共存，合并示例时两处成功挖掘合计 4 个苹果。旧 example.protect_diamond 单独调用 blockUpdate，叠加网络原逻辑会发两次同状态更新和一次 ACK，动态保护独立否决只发一次纠正。保留原示例。
+- PL-047～055 runtime/worker 和 services 负责限额、回投、取消、排空与可撤销代理。host/instance、host/host 与 host/hub 处理注册、隔离、故障和诊断。tests/transactions.py 验证玩家任务在同 UUID 重连后丢弃，另测下界往返、旧句柄、线程和启动依赖。tests/required.py 验证缺少必需保护时无 LISTENING、反复否决、抛错后全服拦截、坏候选回滚、恢复、控制台解除与重启。运行时故障默认停用普通插件及硬依赖消费者。保护错误会保留宿主拒绝策略。仅进程内可信插件。
+- PL-056～060 从 plugin-updates/<id> 准备同 ID 不同版本候选，独立实例和映像，候选不写私有数据，硬依赖集合变化、仍被依赖或仍有后台任务的替换均拒绝。管理边界完成切换，不覆盖磁盘原包。tests/ops.py 检查实际装载、饱和与跨插件进度、慢回调、抛错、隔离进程 SIGABRT、停用超时与重试、服务换版与旧代理、菱形依赖逆序清理。20 次队列插件启停对比，映像保持 2 个、106448 字节，进程 RSS 159800→159804 KiB，线程 47→47。坏候选和成功候选分别新增一个常驻映像。故意阻塞 80 ms 的命令测得 80.105 ms 回调，最长控制台响应 80.55 ms，故意拖延取消的管理边界最大 50.240 ms。均为单轮诊断，不是逐刻 MSPT 或延迟上界。实服脚本和其他构建可能同期执行。
+- [安装和测试](../mods/plugin_loader/README.md)与[恢复和降级](../mods/plugin_loader/OPERATIONS.md)。独立 Mod 目标 plugin_loader_tests 通过，ninja -C b -j8、ctest --test-dir b --output-on-failure -j5 通过 204/204，用时 37.08 s。新版 Hello 实服启停 100 次、原 1.0 二进制另测 2 次。关闭加载器后重新编译，SHA256 与 M1 的 plain 二进制完全相同，nm 无插件符号且 inotify 无目录访问。恢复加载器后重编哈希仍为 2ea8bc924cd65735ef5fb273d5298ee780b6e8674d1b26d4364564a0c045858f。复核目录 F:/source/TUFF-PL-0101/m23。
+- 范围限制：实服额外验证连续 12 个挖掘动作跨过必需保护换版，动作 3～5 由 1.0.0 否决、6～14 由 1.2.0 否决，方块与内容物保留。冻结 GT 27 内两次有效挖掘，加载器版增加 2 个苹果、叠加旧奖励 Mod 增加 4 个。未跑 Mojang Java 26.1 服务端差分、图形客户端、Windows DLL 或长时间生产服压力，未逐项注入系统断电、任意原生内存破坏、插件私建线程、所有回调中的无限循环。仅支持指定玩家挖掘链和苹果奖励。未进入 M4。
+
+## 2027-01-01  动态 C++ 插件 M4 预览及 Bukkit 能力盘点
+
+- 在 feat/plugins-and-mods 的 4d9588d3d0b26889c2440a0b19d3e19c4753b7a4 和既有未提交 M0–M3 等改动上继续。未提交、未推送。按 [M4 设计](../docs/plugin-roadmap.md) 对照 TUFF 26.1 的真实操作入口和 Spigot Javadoc 索引，未运行 Java/Paper 差分。
+- mods/plugin_loader 的 sdk、bridge、host、runtime、examples、tests 和 build.cmake 增加 ABI 1.2、世界和实体句柄、四个领域子表、交互决策、只读后置、频道隔离、临时票和存档扩展。宿主改动覆盖 src/network 的 server_main、session、菜单及 src/world 的交互、实体、碰撞后的玩家位置提交、世界更新和存档入口。无加载器的通用实体解码也保留 tuff:plugin_data，避免子类校验误拒绝该字段，不放宽其他字段校验。
+- WSL2 Linux x86-64，Release，GCC 13，Ninja，jemalloc。独立 plugin_loader_tests 通过，完整 CTest 204/204。协议 775 实服回归含 M4 交互、网络、服务器、三个存档阶段、Home、生命周期、100 次热启停、旧版 Hello、故障恢复和保护。五 Mod 组合下 event_trace、interaction、domains 通过。全程仅使用临时测试副本。
+- [接口与限制](../docs/plugin-m4.md) 和 [事件清单](../docs/bukkit-events.csv) 分开标明已接入及未覆盖。未达 95% 目标，无 Java JAR、Windows DLL 或完整 GUI 支持，未复测无加载器性能，未将全部 PL-061 至 PL-086 标为验收完成。
+
+## 2027-01-01  动态 C++ 插件 M4 玩法扩展，SDK 1.3
+
+- 在 feat/plugins-and-mods 的 4d9588d3d0b26889c2440a0b19d3e19c4753b7a4 及已有未提交内容上继续，未提交、未推送。mods/plugin_loader 下更新 SDK、桥接、分发、宿主、测试与构建。动作修改按监听器暂存。加入虚拟菜单、方块物理、战斗与生成掉落、合成与生产、跨维及载具。核心变更涉及 src/network、src/world 及 include/tuff/simulation 的容器、红石和流体可选宿主接口。依据 26.1 现有模拟入口及同批 Spigot 类型索引，未做原版或 Paper 差分。
+- WSL2 GCC 13 Release，加载器专用测试通过，CTest 204/204，单加载器 16 组集成脚本通过，单端五组最终专项与五 Mod 组合七组串行复测通过。关闭插件宏后 30 个编译单元语法检查通过。并发停服在 1.2 和 1.3 组合服都观察到未保存区块报错，未修改区块管理器。详见 [复测、条件与未解决项](../docs/plugin-1.3.md) 和 [部分事件映射](../docs/bukkit-events-1.3.csv)。
+
+## 2027-01-02  停服区块持久化与动态插件 SDK 1.4
+
+- feat/plugins-and-mods，基线 4d9588d3d0b26889c2440a0b19d3e19c4753b7a4 加既有工作区改动。未提交、未推送。只用临时存档。先修 src/world/level/chunk_manager/lifecycle.cpp 的停服卸载阶段光照重标脏，再处理 residency_persistence.cpp 的关箱事件等待。tests/world_chunk_manager_tests.cpp 验证光照持久化、箱盖事件、关服不加刻与重载。原版 26.1 已有模拟入口与 TUFF 自身存储生命周期为依据，未执行 Java/Paper 差分。
+- mods/plugin_loader 的 sdk、host、bridge、runtime、examples、tests、build.cmake，src/network 的服务端和会话，src/world 的天气、实体和物品路径增加按坐标访问容器、Boss 血条、经验、治疗、复活、点火、投射物、天气、聊天及指令改写。修正点火解冻，订阅位图扩展至 65 种事件。
+- WSL2 Linux x86-64，GCC 13 Release。最终完整 CTest 204/204，加载器专用测试通过，单加载器 21 组、五 Mod 12 组集成通过。最终停服并发 27 组通过，含 9 次容器重开核对。关闭加载器宏的 32 个编译单元语法检查通过。详见 [原始故障、测试条件和未覆盖路径](../docs/plugin-1.4.md) 和 [部分事件映射](../docs/bukkit-events-1.4.csv)。未验证 95% 目标。

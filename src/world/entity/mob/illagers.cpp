@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/ai/util/random_pos.hpp"
 #include "tuff/world/entity/mob/illagers.hpp"
@@ -1511,6 +1514,17 @@ bool Raider::pickUpBanner(World &world, ItemEntity &banner) {
   if (!self)
     return false;
 
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action pickup(world, this, TP_PICKUP);
+  if (pickup) {
+    pickup.pos = banner.blockPosition();
+    pickup.text = banner.item.id();
+    pickup.data = typeName();
+    pickup.value = banner.item.count;
+    if (!pickup.allow())
+      return true; // Handled. Do not retry this banner as ordinary equipment.
+  }
+#endif
   constexpr auto slot = EquipmentSlot::Head;
   const ItemStack &current = getItemBySlot(slot);
   if (!current.empty() &&
@@ -1525,6 +1539,9 @@ bool Raider::pickUpBanner(World &world, ItemEntity &banner) {
   raid->setLeader(wave_, self);
   setItemSlot(slot, stack);
   setPatrolLeader(true);
+#ifdef TUFF_PLUGIN_LOADER
+  pickup.finish(true);
+#endif
   return true;
 }
 

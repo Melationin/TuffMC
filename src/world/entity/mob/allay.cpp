@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
 #include "world/entity/block_clip.hpp"
 #include "world/entity/ai/pathfinder/fly_node_evaluator.hpp"
 #include "tuff/world/entity/mob/allay.hpp"
@@ -518,6 +521,17 @@ void Allay::aiStep(World &world) {
         continue;
       if (!wantsToPickUp(world, ie->item))
         continue;
+#ifdef TUFF_PLUGIN_LOADER
+      plugin::Action pickup(world, this, TP_PICKUP);
+      if (pickup) {
+        pickup.pos = ie->blockPosition();
+        pickup.text = ie->item.id();
+        pickup.data = typeName();
+        pickup.value = ie->item.count;
+        if (!pickup.allow())
+          continue;
+      }
+#endif
       if (inventorySlot_.empty()) {
         ie->notifyPickup(world, *this);
         inventorySlot_ = ie->item;
@@ -536,6 +550,13 @@ void Allay::aiStep(World &world) {
             ie->syncDataFields();
         }
       }
+#ifdef TUFF_PLUGIN_LOADER
+      if (pickup) {
+        pickup.flags = ie->isRemoved() ? 0u : static_cast<uint32_t>(ie->item.count);
+        pickup.value -= pickup.flags;
+        pickup.finish(pickup.value > 0);
+      }
+#endif
       if (!inventorySlot_.empty())
         break;
     }

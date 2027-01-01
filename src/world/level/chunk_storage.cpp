@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
 #include "world/level/internal.hpp"
 #include "world/gameplay_bindings.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
@@ -1309,6 +1312,12 @@ bool World::installGeneratedProtoChunk(
     for (auto &sec : chunk->postProcessing)
       sec.clear();
   }
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action installed(*this, nullptr, TP_CHUNK_LOAD);
+  installed.pos = {pos.x, 0, pos.z};
+  installed.flags = 1;
+  installed.finish(true);
+#endif
   return true;
 }
 
@@ -1538,6 +1547,13 @@ void World::loadChunk(int x, int z, bool registerLight) {
     if (!wasLoaded && observers_->lightChunkLifecycleObserver)
       observers_->lightChunkLifecycleObserver(x, z, true);
   }
+#ifdef TUFF_PLUGIN_LOADER
+  if (!wasLoaded) {
+    plugin::Action installed(*this, nullptr, TP_CHUNK_LOAD);
+    installed.pos = {x, 0, z};
+    installed.finish(true);
+  }
+#endif
 }
 
 void World::unloadChunk(int x, int z) {
@@ -1565,6 +1581,13 @@ void World::unloadChunk(int x, int z) {
     if (wasLoaded && observers_->lightChunkLifecycleObserver)
       observers_->lightChunkLifecycleObserver(x, z, false);
   }
+#ifdef TUFF_PLUGIN_LOADER
+  if (wasLoaded) {
+    plugin::Action unloaded(*this, nullptr, TP_CHUNK_UNLOAD);
+    unloaded.pos = {x, 0, z};
+    unloaded.finish(true);
+  }
+#endif
 }
 
 std::unique_ptr<LightChunkInput> World::makeLightChunkInput(int x, int z) const {

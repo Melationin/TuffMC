@@ -106,7 +106,7 @@ struct EffectiveConfig {
   Setting<int> threadsWorldgen{0, ConfigSource::BuiltinDefault, "builtin:26.1"};
   Setting<int> threadsLight{1, ConfigSource::BuiltinDefault, "builtin:26.1"};
   Setting<int> threadsChunkIo{1, ConfigSource::BuiltinDefault, "builtin:26.1"};
-  Setting<int> threadsNetwork{1, ConfigSource::BuiltinDefault, "builtin:26.1"};
+  Setting<int> threadsNetwork{0, ConfigSource::BuiltinDefault, "builtin:26.1"};
   Setting<std::string> memoryAllocator{"jemalloc", ConfigSource::BuiltinDefault,
                                        "builtin:26.1"};
   Setting<std::string> storageRegionCompression{

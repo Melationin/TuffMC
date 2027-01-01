@@ -59,19 +59,7 @@ inline int spawn(const Context &ctx, Source &src, const Args &args) {
                      : src.permissionLevel >= 2 ? GameMode::Creative : GameMode::Survival;
   if (args.has("mode"))
     mode = args.getGameMode("mode");
-  player->creative = mode == GameMode::Creative;
-  player->adventure = mode == GameMode::Adventure;
-  player->setSpectator(mode == GameMode::Spectator);
-  player->noPhysics = player->isSpectator();
-  player->mayBuild = player->creative || mode == GameMode::Survival;
-  // The base constructor starts in creative. Actions run before the first
-  // ServerPlayer::tick, so survival must lose both reach bonuses immediately.
-  if (!player->creative) {
-    player->attributes().ensure(AttributeId::BlockInteractionRange)
-        .removeModifier("minecraft:creative_mode_block_range");
-    player->attributes().ensure(AttributeId::EntityInteractionRange)
-        .removeModifier("minecraft:creative_mode_entity_range");
-  }
+  player->applyGameMode(static_cast<int>(mode));
   player->flying = player->isSpectator() || (player->creative && sender && sender->flying);
   syncPhysics(*player);
   auto [yaw, pitch] = args.has("direction") ? args.getRotation("direction").resolve(src)

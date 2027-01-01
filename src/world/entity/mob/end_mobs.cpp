@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
 #include "tuff/world/level/player_data_storage.hpp"
 #include "tuff/world/level/world_border.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
@@ -545,6 +548,17 @@ bool Shulker::teleportSomewhere(World &world) {
                          static_cast<double>(target.z + 1)};
       if (world.noCollision(this, unitBox.deflate(1.0e-6))) {
         if (const auto attachDir = findAttachableSurface(world, target)) {
+#ifdef TUFF_PLUGIN_LOADER
+          plugin::Action teleport(world, this, TP_TELEPORT);
+          if (teleport) {
+            teleport.text = "shulker";
+            teleport.pos = target;
+            teleport.destination = {target.x + 0.5, static_cast<double>(target.y),
+                                    target.z + 0.5};
+            if (!teleport.allow())
+              return false;
+          }
+#endif
           unRide();
           setAttachFace(*attachDir);
           const Vec3 prevPos = position;
@@ -560,6 +574,9 @@ bool Shulker::teleportSomewhere(World &world) {
                           GameEventContext::of(this));
           entityData_.set(kDataPeekId, std::int8_t{0});
           setTarget(nullptr);
+#ifdef TUFF_PLUGIN_LOADER
+          teleport.finish(true);
+#endif
           return true;
         }
       }

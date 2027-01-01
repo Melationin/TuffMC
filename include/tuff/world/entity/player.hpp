@@ -1,6 +1,6 @@
 #pragma once
 /// @file player.hpp
-/// @brief 定义服务端玩家实体 `ServerPlayer`、饥饿饱食度状态 `PlayerFoodData`、物品冷却器 `ItemCooldowns` 与全员睡眠判定。
+/// @brief 定义玩家继承链 Avatar → Player → `ServerPlayer`、饥饿饱食度状态 `PlayerFoodData`、物品冷却器 `ItemCooldowns` 与全员睡眠判定。
 ///
 /// 玩家实体虽不依赖服务端 AI，但需要处理客户端权威移动包（`applyClientMovement`）、
 /// 物品/经验球拾取、旁观者空间桶位同步与床铺睡眠进度等原版 26.1 服务端玩家逻辑。
@@ -12,6 +12,7 @@
 #include <array>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -21,6 +22,9 @@
 
 namespace tuff {
 class ServerPlayer;
+class ServerPlayerGameMode;
+struct PlayerProgression;
+struct PlayerMenuState;
 
 struct ProfileProperty {
   std::string name;
@@ -97,13 +101,29 @@ struct WardenSpawnTracker {
                          const WardenSpawnTracker &) = default;
 };
 
-/// 服务端权威玩家实体（`minecraft:player`），在构造时将 `isPlayer_` 置为 `true` 以便引擎快速识别玩家。
-class ServerPlayer : public LivingEntity {
+/// Avatar.java: 主手、模型部件与各姿态尺寸。
+class Avatar : public LivingEntity {
 public:
-  ~ServerPlayer() override;
-
+  ~Avatar() override = 0;
   static constexpr std::uint8_t kDataPlayerMainHandId = 15;
   static constexpr std::uint8_t kDataPlayerModeCustomisationId = 16;
+  EntityDimensions getDimensions(Pose pose) const override;
+
+  int getMainArm() const { return entityData_.get<int>(kDataPlayerMainHandId); }
+  void setMainArm(int arm) { entityData_.set(kDataPlayerMainHandId, arm); }
+  bool isModelPartShown(std::uint8_t mask) const {
+    const auto parts = static_cast<std::uint8_t>(
+        entityData_.get<std::int8_t>(kDataPlayerModeCustomisationId));
+    return (parts & mask) == mask;
+  }
+
+protected:
+  explicit Avatar(std::string_view typeId);
+};
+
+/// Player.java: 玩家状态、装备与背包映射、移动和共用刻。
+class Player : public Avatar {
+public:
   static constexpr std::uint8_t kDataPlayerAbsorptionId = 17;
   static constexpr std::uint8_t kDataScoreId = 18;
   static constexpr std::uint8_t kDataShoulderParrotLeftId = 19;
@@ -111,16 +131,7 @@ public:
 
   static constexpr int kSleepDurationTicks = 100;
 
-  explicit ServerPlayer(World &world, Vec3 pos = {}, std::string name = "Player");
-
   bool isSpectator() const override { return spectator; }
-  /// 切换旁观者模式并立即同步空间桶的 `Pushable` 位平面，确保其他生物推挤遍历立即忽略旁观者。
-  void setSpectator(bool value) {
-    if (value && !spectator && isRegisteredInWorld() && lastWorldPtr())
-      removeEntitiesOnShoulder(*lastWorldPtr());
-    spectator = value;
-    syncSectionPushable();
-  }
   bool isSteppingCarefully() const { return isShiftKeyDown(); }
   MovementEmission getMovementEmission() const override {
     return (flying || (onGround && (isDiscrete() || isSteppingCarefully())))
@@ -133,7 +144,6 @@ public:
   }
   bool isPickable() const override { return !isRemoved() && !spectator; }
   bool isPushable() const override { return isAlive() && !spectator; }
-  bool isClientAuthoritative() const override { return true; }
   void updateSwimming(World &world) override;
   bool isPushedByFluid() const override { return !flying; }
   bool isAffectedByFluids() const override { return !flying; }
@@ -146,13 +156,7 @@ public:
   int dimensionChangingDelay() const override { return 10; }
   // 26.1 NetherPortalBlock.getPortalTransitionTime (NetherPortalBlock.java:121-129)
   int portalTransitionTime(const World &world) const override;
-  // 26.1 ServerPlayer.processPortalCooldown (ServerPlayer.java:1918-1922)
-  void processPortalCooldown() override;
-  bool isChangingDimension() const noexcept { return changingDimension_; }
-  void setChangingDimension(bool value) noexcept { changingDimension_ = value; }
-  void hasChangedDimension() noexcept { changingDimension_ = false; }
 
-  EntityDimensions getDimensions(Pose pose) const override;
   void syncDataFields() override;
   void setSprinting(bool value) override;
   void setItemSlot(EquipmentSlot slot, ItemStack stack) override;
@@ -168,15 +172,12 @@ public:
   const std::array<ItemStack, 27> &enderChestInventory() const noexcept {
     return enderChest;
   }
+  void refreshInventoryEquipment();
+  // 批量恢复背包及装备，不触发逐槽回调。登录和存档解码共用。
   void syncInventoryFromSession(const std::array<ItemStack, 41> &inv,
                                 int selected);
   void tick(World &world) override;
   void travel(World &world, Vec3 input) override;
-  void jumpFromGround(World &world) override;
-  void onExplosionHit(World &world, const Entity *directSource) override;
-  bool hurtServer(World &world, const DamageSource &source,
-                  float amount) override;
-  bool canHarmPlayer(const World &world, const ServerPlayer &attacker) const noexcept;
   void hurtArmor(const DamageSource &source, float damage) override;
   void hurtHelmet(const DamageSource &source, float damage) override;
   bool causeFallDamage(World &world, double distance, float damageMultiplier,
@@ -184,15 +185,8 @@ public:
   bool shouldDropLoot(const World &) const override { return false; }
   bool isAlwaysExperienceDropper() const override { return true; }
   int getBaseExperienceReward(World &world) const override;
-  void die(World &world, const DamageSource &source) override;
-  void completeUsingItem(World &world) override;
   void stopSleeping(World &world) override;
   void stopSleeping() override;
-  bool setEntityOnShoulder(World &world, nbt::Tag tag);
-  void removeEntitiesOnShoulder(World &world);
-  void startAutoSpinAttack(int ticks, float dmg, ItemStack weapon);
-  const nbt::Tag &getShoulderEntityLeft() const { return shoulders_[0]; }
-  const nbt::Tag &getShoulderEntityRight() const { return shoulders_[1]; }
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
 
@@ -216,44 +210,18 @@ public:
                                       double buffer = 0.0) const;
   bool isWithinEntityInteractionRange(const Aabb &box,
                                       double buffer = 0.0) const;
-  bool attack(World &world, Entity &target);
-  bool stabAttack(World &world, EquipmentSlot slot, Entity &target,
-                  float baseDamage, bool dealsDamage = true,
-                  bool dealsKnockback = true, bool dismounts = false) override;
-  bool performPiercingAttack(World &world,
-                             EquipmentSlot slot = EquipmentSlot::MainHand);
-  void postPiercingAttack(
-      World &world, EquipmentSlot slot = EquipmentSlot::MainHand) override;
-  Vec3 knownSpeed() const override;
-  Vec3 knownMovement() const;
-  bool canUseGameMasterBlocks() const noexcept {
-    return creative && permissionLevel >= 2;
-  }
   void updatePlayerPose(World &world);
   Pose getDesiredPose() const;
   bool canPlayerFitWithinBlocksAndEntitiesWhen(World &world, Pose pose) const;
   bool canGlideWithChest() const;
   bool tryToStartFallFlying(World &world);
   void stopFallFlying(World &world) override;
-  void resetForRespawn(Vec3 spawnPos, float newYaw, float newPitch);
   void causeFoodExhaustion(float amount);
-  void checkMovementStatistics(World &world, double dx, double dy, double dz);
 
   int getXpNeededForNextLevel() const noexcept;
   void giveExperiencePoints(int points);
   void giveExperienceLevels(int levels);
   void onEnchantmentPerformed(World &world, int levelCost);
-
-  /// 根据客户端权威移动数据包更新位置与朝向，并沿移动轨迹执行踩踏方块、方块内效果与实体拾取检查。
-  void applyClientMovement(World &world, Vec3 pos, float newYaw, float newPitch,
-                           bool onGroundNow,
-                           std::optional<Vec3> resolvedMovement = std::nullopt);
-
-  /// 以只读方式按玩家碰撞箱与当前位置计算位移 `delta` 的碰撞解析结果，不修改实体位置或速度。
-  Vec3 resolveMoveCollision(World &world, Vec3 delta);
-
-  /// 触碰玩家拾取包围盒内的附近掉落物与经验球。
-  void touchNearbyEntities(World &world);
 
   /// 尝试在 `bedPos` 处的床方块上开始入睡，成功返回 `true`。
   bool sleepInBedAt(World &world, Pos bedPos);
@@ -272,19 +240,8 @@ public:
   }
   bool flying = false;
   bool mayBuild = true;
-  bool textFilteringEnabled = false;
-  bool isTextFilteringEnabled() const noexcept { return textFilteringEnabled; }
-  void setTextFilteringEnabled(bool enabled) noexcept { textFilteringEnabled = enabled; }
-  int permissionLevel = 2;
   int attackStrengthTicker = 0;
   int fallFlyTicks = 0;
-  std::optional<Pos> respawnPos;
-  std::string respawnDimensionId = "minecraft:overworld";
-  float respawnYaw = 0.0f;
-  float respawnPitch = 0.0f;
-  bool respawnForced = false;
-  bool seenCredits = false;
-  bool wonGame = false;
   int sleepCounter = 0;
   // S-5：TIME_SINCE_REST 统计的受限替代（本仓库没有 stats 系统）。
   // 语义对照 ServerPlayer.tick 的 awardStat(Stats.TIME_SINCE_REST)：
@@ -300,11 +257,118 @@ public:
   bool isItemOnCooldown(const ItemStack &stack) const {
     return cooldowns.isOnCooldown(stack);
   }
-  WardenSpawnTracker wardenSpawnTracker;
   std::optional<int> fishingHookId;
   std::array<ItemStack, 41> inventory{};
+  // Shared inventory menu and current container, allocated on first attach.
+  std::shared_ptr<PlayerMenuState> menus;
   int selectedSlot = 0;
   std::array<ItemStack, 27> enderChest{};
+
+  /// 41 格玩家背包任意槽位被世界系统或指令修改时通知会话层同步。
+  std::function<void(int, const ItemStack &)> onInventorySlotChanged;
+  /// 装备/手持槽位被世界系统修改（如 Mending 修补、Thorns 耗耐久、/enchant）时通知会话层同步背包。
+  std::function<void(EquipmentSlot, const ItemStack &)> onEquipmentChanged;
+  std::function<void()> onExperienceChanged;
+  std::function<void()> onStopSleeping;
+
+protected:
+  Player(World &world, Vec3 pos, std::string name);
+  void actuallyHurt(World &world, const DamageSource &source,
+                    float damage) override;
+
+  virtual void tickCooldowns();
+  virtual void tickRegeneration(World &world) = 0;
+  virtual void finishPlayerTick(World &world);
+  virtual void touchNearbyEntities(World &world) = 0;
+  virtual void handleShoulderEntities(World &world) = 0;
+  ItemStack lastItemInMainHand_;
+
+private:
+  void tickGliding(World &world);
+  void tickSleep(World &world);
+  void aiStep(World &world) override;
+  void tickMovement(World &world);
+  void applyEquipmentSlotInternal(EquipmentSlot slot, const ItemStack &stack);
+};
+
+/// ServerPlayer.java: 世界中注册的玩家，包括服务端模拟的玩家。
+class ServerPlayer : public Player {
+public:
+  std::shared_ptr<PlayerProgression> progression;
+  explicit ServerPlayer(World &world, Vec3 pos = {}, std::string name = "Player");
+  ~ServerPlayer() override;
+
+  ServerPlayerGameMode &gameModeController(World &world);
+  void onRemovedFromWorld(World &world) override;
+  void tick(World &world) override;
+  bool isClientAuthoritative() const override { return true; }
+  /// 切换旁观者模式并立即同步空间桶的 `Pushable` 位平面，确保其他生物推挤遍历立即忽略旁观者。
+  void applyGameMode(int mode);
+  void setSpectator(bool value) {
+    if (value && !spectator && isRegisteredInWorld() && lastWorldPtr())
+      removeEntitiesOnShoulder(*lastWorldPtr());
+    spectator = value;
+    syncSectionPushable();
+  }
+  // 26.1 ServerPlayer.processPortalCooldown (ServerPlayer.java:1918-1922)
+  void processPortalCooldown() override;
+  bool isChangingDimension() const noexcept { return changingDimension_; }
+  void setChangingDimension(bool value) noexcept { changingDimension_ = value; }
+  void hasChangedDimension() noexcept { changingDimension_ = false; }
+
+  void jumpFromGround(World &world) override;
+  void onExplosionHit(World &world, const Entity *directSource) override;
+  bool hurtServer(World &world, const DamageSource &source,
+                  float amount) override;
+  bool canHarmPlayer(const World &world, const ServerPlayer &attacker) const noexcept;
+  void die(World &world, const DamageSource &source) override;
+  void completeUsingItem(World &world) override;
+  bool setEntityOnShoulder(World &world, nbt::Tag tag);
+  void removeEntitiesOnShoulder(World &world);
+  void startAutoSpinAttack(int ticks, float dmg, ItemStack weapon);
+  const nbt::Tag &getShoulderEntityLeft() const { return shoulders_[0]; }
+  const nbt::Tag &getShoulderEntityRight() const { return shoulders_[1]; }
+  void addAdditionalSaveData(nbt::Tag &compound) const override;
+  void readAdditionalSaveData(const nbt::Tag &compound) override;
+  bool attack(World &world, Entity &target);
+  bool stabAttack(World &world, EquipmentSlot slot, Entity &target,
+                  float baseDamage, bool dealsDamage = true,
+                  bool dealsKnockback = true, bool dismounts = false) override;
+  bool performPiercingAttack(World &world,
+                             EquipmentSlot slot = EquipmentSlot::MainHand);
+  void postPiercingAttack(
+      World &world, EquipmentSlot slot = EquipmentSlot::MainHand) override;
+  Vec3 knownSpeed() const override;
+  Vec3 knownMovement() const;
+  bool canUseGameMasterBlocks() const noexcept {
+    return creative && permissionLevel >= 2;
+  }
+  void resetForRespawn(Vec3 spawnPos, float newYaw, float newPitch);
+  void checkMovementStatistics(World &world, double dx, double dy, double dz);
+
+  /// 根据客户端权威移动数据包更新位置与朝向，并沿移动轨迹执行踩踏方块、方块内效果与实体拾取检查。
+  void applyClientMovement(World &world, Vec3 pos, float newYaw, float newPitch,
+                           bool onGroundNow,
+                           std::optional<Vec3> resolvedMovement = std::nullopt);
+
+  /// 以只读方式按玩家碰撞箱与当前位置计算位移 `delta` 的碰撞解析结果，不修改实体位置或速度。
+  Vec3 resolveMoveCollision(World &world, Vec3 delta);
+
+  /// 触碰玩家拾取包围盒内的附近掉落物与经验球。
+  void touchNearbyEntities(World &world) override;
+
+  bool textFilteringEnabled = false;
+  bool isTextFilteringEnabled() const noexcept { return textFilteringEnabled; }
+  void setTextFilteringEnabled(bool enabled) noexcept { textFilteringEnabled = enabled; }
+  int permissionLevel = 2;
+  std::optional<Pos> respawnPos;
+  std::string respawnDimensionId = "minecraft:overworld";
+  float respawnYaw = 0.0f;
+  float respawnPitch = 0.0f;
+  bool respawnForced = false;
+  bool seenCredits = false;
+  bool wonGame = false;
+  WardenSpawnTracker wardenSpawnTracker;
   std::map<std::string, AdvancementProgress> advancements;
   /// 物品拾取回调钩子：之所以通过回调解耦，是因为实体核心库不直接持有协议玩家背包，由服务端会话层注入并返还实际收进背包的物品数量。
   std::function<int(const ItemStack &)> onItemPickup;
@@ -318,13 +382,7 @@ public:
   std::function<void()> onFishCaught;
   std::function<void(const ItemStack &, const Entity &)> onThrownItemPickedUpByEntity;
   std::function<void(const ItemStack &, const Entity &)> onThrownItemPickedUpByPlayer;
-  /// 41 格玩家背包任意槽位被世界系统或指令修改时通知会话层同步。
-  std::function<void(int, const ItemStack &)> onInventorySlotChanged;
-  /// 装备/手持槽位被世界系统修改（如 Mending 修补、Thorns 耗耐久、/enchant）时通知会话层同步背包。
-  std::function<void(EquipmentSlot, const ItemStack &)> onEquipmentChanged;
-  std::function<void()> onExperienceChanged;
   std::function<void(const DamageSource &)> onDied;
-  std::function<void()> onStopSleeping;
   // Same-level teleport with unchanged rotation and velocity.
   std::function<void(Vec3)> onPositionTeleport;
   std::function<void(int)> onConstructBeacon;
@@ -337,13 +395,14 @@ public:
 
 protected:
   void tickDeath(World &world) override;
-  void actuallyHurt(World &world, const DamageSource &source,
-                    float damage) override;
 
 private:
-  void applyEquipmentSlotInternal(EquipmentSlot slot, const ItemStack &stack);
+  void tickCooldowns() override;
+  void tickRegeneration(World &world) override;
+  void finishPlayerTick(World &world) override;
+  void handleShoulderEntities(World &world) override;
   void setShoulderEntity(int slot, nbt::Tag tag);
-  void handleShoulderEntities(World &world);
+  std::unique_ptr<ServerPlayerGameMode> gameModeController_;
   std::array<nbt::Tag, 2> shoulders_{nbt::Tag::makeCompound(),
                                      nbt::Tag::makeCompound()};
   std::int64_t timeEntitySatOnShoulder_ = 0;
@@ -351,7 +410,6 @@ private:
   std::optional<Pos> raidOmenPosition_;
   Vec3 lastClientMovement_{};
   bool clientMovedThisTick_ = false;
-  ItemStack lastItemInMainHand_;
 };
 
 /// 按 `world.rules.playersSleepingPercentage` 判断当前维度中已有足够数量的存活非旁观者玩家入睡且达到 `ServerPlayer::kSleepDurationTicks`（至少 1 名）。

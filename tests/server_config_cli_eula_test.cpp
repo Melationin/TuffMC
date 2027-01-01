@@ -257,6 +257,17 @@ void testTomlLiteAndValidation(const std::filesystem::path &dir) {
               *customRes.config.shutdownTimeoutS->asInt() == 90,
           "shutdown.timeout_s parsed");
 
+  for (int n : {-1, 0, 1, 6, 64, 65}) {
+    const auto parsed = parseTuffToml(
+        "config_version = 1\n[threads]\nnetwork = " + std::to_string(n) + "\n",
+        "tuff.toml");
+    require(parsed.ok == (n >= 0 && n <= 64), "network thread range");
+    if (parsed.ok)
+      require(parsed.config.threadsNetwork &&
+                  *parsed.config.threadsNetwork->asInt() == n,
+              "network worker count preserved");
+  }
+
   // 3. Reject vanilla server.properties keys anywhere in tuff.toml
   const std::string vanillaLeak1 =
       "config_version = 1\n"
@@ -341,6 +352,7 @@ void testEffectiveConfigPrecedence() {
       {"TUFF_LEVEL_NAME", "env_world"},
       {"TUFF_MOTD", "FromEnv"},
       {"TUFF_THREADS_WORLDGEN", "6"},
+      {"TUFF_THREADS_NETWORK", "4"},
       {"TUFF_ASSETS_DIR", "/env/assets"},
       {"TUFF_EULA", "true"},
   };
@@ -383,6 +395,9 @@ void testEffectiveConfigPrecedence() {
   require(cfg.motd.value == "FromEnv" && cfg.motd.source == ConfigSource::Env &&
               cfg.motd.origin == "TUFF_MOTD",
           "motd resolved from TUFF_MOTD");
+  require(cfg.threadsNetwork.value == 4 &&
+              cfg.threadsNetwork.source == ConfigSource::Env,
+          "network pool size from TUFF_THREADS_NETWORK");
   require(cfg.threadsWorldgen.value == 6 &&
               cfg.threadsWorldgen.source == ConfigSource::Env &&
               cfg.threadsWorldgen.origin == "TUFF_THREADS_WORLDGEN",

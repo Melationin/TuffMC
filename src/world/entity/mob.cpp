@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
 #include "tuff/world/entity/decoration/armor_stand.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
@@ -623,6 +626,17 @@ ItemStack Mob::equipItemIfPossibleDefault(World &world,
 
 void Mob::pickUpItem(World &world, ItemEntity &itemEntity) {
   // Matches Mob.pickUpItem (Mob.java:527-538).
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action pickup(world, this, TP_PICKUP);
+  if (pickup) {
+    pickup.pos = itemEntity.blockPosition();
+    pickup.text = itemEntity.item.id();
+    pickup.data = typeName();
+    pickup.value = itemEntity.item.count;
+    if (!pickup.allow())
+      return;
+  }
+#endif
   const ItemStack equipped = equipItemIfPossibleDefault(world, itemEntity.item);
   if (!equipped.empty()) {
     itemEntity.notifyPickup(world, *this);
@@ -634,6 +648,13 @@ void Mob::pickUpItem(World &world, ItemEntity &itemEntity) {
     else
       itemEntity.syncDataFields();
   }
+#ifdef TUFF_PLUGIN_LOADER
+  if (pickup) {
+    pickup.flags = itemEntity.isRemoved() ? 0u : static_cast<uint32_t>(itemEntity.item.count);
+    pickup.value -= pickup.flags;
+    pickup.finish(pickup.value > 0);
+  }
+#endif
 }
 
 void Mob::aiStep(World &world) {

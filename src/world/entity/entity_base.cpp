@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/combust.hpp"
+#endif
 #ifdef TUFF_CARPET
 #include "mods/carpet/player_rules.hpp"
 #endif
@@ -470,6 +473,37 @@ void Entity::push(Entity &entity) {
   }
 }
 void Entity::igniteForTicks(int ticks) {
+#ifdef TUFF_PLUGIN_LOADER
+  if (auto *c = plugin::FireContact::current; c && &c->player == this)
+    ticks = std::max(ticks, remainingFireTicks + c->increment);
+  // LivingEntity has already applied burning_time. Never shorten an existing
+  // burn, even if a listener lowers the proposed duration below it.
+  if (ticks > remainingFireTicks && ticks > 0 && lastWorld_) {
+    plugin::Action combust(*lastWorld_, this, TP_COMBUST);
+    if (combust) {
+      combust.data = typeName();
+      combust.mutableFields = TP_EDIT_VALUE;
+      combust.value = ticks;
+      combust.minValue = 0;
+      combust.maxValue = 32767;
+      if (!combust.allow())
+        return;
+      if (combust.value != ticks) {
+        if (!(combust.value >= 0 && combust.value <= combust.maxValue) ||
+            std::floor(combust.value) != combust.value) {
+          combust.finish(false);
+          return;
+        }
+        ticks = static_cast<int>(combust.value);
+      }
+      const bool extend = ticks > 0 && ticks > remainingFireTicks;
+      if (extend) remainingFireTicks = ticks;
+      if (ticks > 0) clearFreeze();
+      combust.finish(extend);
+      return;
+    }
+  }
+#endif
   if (remainingFireTicks < ticks)
     remainingFireTicks = ticks;
   clearFreeze();
@@ -560,9 +594,24 @@ void Entity::handlePortal(World &world) {
     ready = allowed && portalProcess_.portalTime++ >= transitionTime;
   }
   if (ready) {
+#ifdef TUFF_PLUGIN_LOADER
+    // This action reports admission to the portal path, not arrival.
+    const bool registered = id > 0;
+    plugin::Action portal(world, this, TP_TELEPORT);
+    if (portal) {
+      portal.pos = portalProcess_.entryPosition;
+      portal.text = "portal_request";
+      portal.value = static_cast<int>(portalProcess_.kind);
+      if (!portal.allow())
+        return;
+    }
+#endif
     setPortalCooldown();
     world.queuePortalTransfer(*this, portalProcess_.entryPosition,
                               portalProcess_.kind);
+#ifdef TUFF_PLUGIN_LOADER
+    portal.finish(registered);
+#endif
   } else if (!portalProcess_.insidePortalThisTick &&
              portalProcess_.portalTime <= 0) {
     portalProcess_ = {};
@@ -1264,15 +1313,57 @@ Vec3 Entity::getPassengerRidingPosition(const Entity &passenger) const {
 void Entity::positionRider(Entity &passenger) {
   sim::positionRider(*this, passenger);
 }
+#ifdef TUFF_PLUGIN_LOADER
+namespace plugin {
+namespace {
+// Only explicit SDK requests may veto a detach. Native cleanup, ejection
+// and mountVehicle's implicit detach must always leave both links consistent.
+thread_local Entity *requestedDismount = nullptr;
+void describeRide(Action &a, Entity &vehicle) {
+  a.text = vehicle.typeName();
+  a.value = vehicle.id; // world-local id, look up with entity.by_id
+  a.destination = {vehicle.position.x, vehicle.position.y, vehicle.position.z};
+}
+} // namespace
+
+bool requestDismount(Entity &rider) {
+  struct Restore {
+    Entity *saved = requestedDismount;
+    ~Restore() { requestedDismount = saved; }
+  } restore;
+  requestedDismount = &rider;
+  rider.stopRiding();
+  return !rider.isPassenger();
+}
+} // namespace plugin
+#endif
+
 bool Entity::startRiding(Entity &vehicle, bool force, bool sendEvent) {
+#ifdef TUFF_PLUGIN_LOADER
+  std::optional<plugin::Action> mount;
+  // Silent mounts include saved passenger-tree reconstruction. Refusing
+  // one there would discard a passenger during load.
+  if (auto *w = lastWorld_ ? lastWorld_ : vehicle.lastWorldPtr(); sendEvent && w) {
+    mount.emplace(*w, this, TP_MOUNT);
+    if (*mount) {
+      plugin::describeRide(*mount, vehicle);
+      mount->flags = force ? 1u : 0u;
+      if (!mount->allow()) return false;
+    }
+  }
+#endif
   if (!mountVehicle(
           vehicle, force,
           [](const Entity &e) {
             return e.couldAcceptPassenger() && e.type().canSerialize;
           },
           [&] { setPose(Pose::Standing); },
-          [](Entity &e) { e.syncSectionPushState(); }))
+          [](Entity &e) { e.syncSectionPushState(); })) {
+#ifdef TUFF_PLUGIN_LOADER
+    if (mount) mount->finish(false);
+#endif
     return false;
+  }
   if (sendEvent) {
     if (World *w = lastWorld_ ? lastWorld_ : vehicle.lastWorldPtr()) {
       w->gameEvent(GameEventId::EntityMount, vehicle.position,
@@ -1289,14 +1380,33 @@ bool Entity::startRiding(Entity &vehicle, bool force, bool sendEvent) {
       mob->setLeashed(false);
     }
   }
+#ifdef TUFF_PLUGIN_LOADER
+  if (mount) mount->finish(true);
+#endif
   return true;
 }
 void Entity::removeVehicle() {
+#ifdef TUFF_PLUGIN_LOADER
+  std::optional<plugin::Action> dismount;
+  if (auto parent = getVehicle(); parent && lastWorld_) {
+    dismount.emplace(*lastWorld_, this, TP_DISMOUNT);
+    if (*dismount) {
+      plugin::describeRide(*dismount, *parent);
+      if (plugin::requestedDismount == this) {
+        dismount->flags = 1;
+        if (!dismount->allow()) return;
+      }
+    }
+  }
+#endif
   auto old = detachVehicle([](Entity &e) { e.syncSectionPushState(); });
   if (old && !unloading_ && lastWorld_ != nullptr) {
     lastWorld_->gameEvent(GameEventId::EntityDismount, old->position,
                           GameEventContext::of(this));
   }
+#ifdef TUFF_PLUGIN_LOADER
+  if (dismount) dismount->finish(bool(old));
+#endif
 }
 void Entity::stopRiding() { removeVehicle(); }
 Vec3 Entity::getDismountLocationForPassenger(

@@ -433,9 +433,9 @@ inline int sourceNeighborCount(W &world, const Fluid &self, Pos pos) {
 }
 
 template <class W>
-inline void spreadTo(W &world, Pos pos, const BlockState &state,
-                     Direction direction, const FluidState &target,
-                     const Fluid &self) {
+inline bool applySpreadTo(W &world, Pos pos, const BlockState &state,
+                          Direction direction, const FluidState &target,
+                          const Fluid &self) {
   if (direction == Direction::Down && fluidHasTag(self, FluidTag::Lava) &&
       fluidHasTag(fluidStateOf(world.getBlock(pos)).getType(),
                   FluidTag::Water)) {
@@ -445,15 +445,15 @@ inline void spreadTo(W &world, Pos pos, const BlockState &state,
 #else
       const Block &rock = Blocks::STONE;
 #endif
-      world.setBlock(pos, rock.defaultState(), 3);
+      const bool changed = world.setBlock(pos, rock.defaultState(), 3);
+      FluidWorldTraits<W>::levelEvent(world, kLevelEventLavaFizz, pos, 0);
+      return changed;
     }
     FluidWorldTraits<W>::levelEvent(world, kLevelEventLavaFizz, pos, 0);
-    return;
+    return false;
   }
-  if (state.block().isLiquidContainer()) {
-    placeLiquidT(world, pos, state, target);
-    return;
-  }
+  if (state.block().isLiquidContainer())
+    return placeLiquidT(world, pos, state, target);
   if (!state.isAir()) {
     if (self.isSame(Fluids::water())) {
       FluidWorldTraits<W>::dropBlockLoot(world, pos, state);
@@ -461,7 +461,18 @@ inline void spreadTo(W &world, Pos pos, const BlockState &state,
       FluidWorldTraits<W>::levelEvent(world, kLevelEventLavaFizz, pos, 0);
     }
   }
-  world.setBlock(pos, target.getType().createLegacyBlock(target), 3);
+  return world.setBlock(pos, target.getType().createLegacyBlock(target), 3);
+}
+
+template <class W>
+inline void spreadTo(W &world, Pos pos, const BlockState &state,
+                     Direction direction, const FluidState &target,
+                     const Fluid &self) {
+  if constexpr (requires { FluidWorldTraits<W>::spreadTo(
+                    world, pos, state, direction, target, self); })
+    FluidWorldTraits<W>::spreadTo(world, pos, state, direction, target, self);
+  else
+    applySpreadTo(world, pos, state, direction, target, self);
 }
 
 template <class W>

@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #ifdef TUFF_CARPET
@@ -989,6 +992,17 @@ void Villager::aiStep(World &world) {
     if (itemEnt->item.empty() || itemEnt->pickupDelay != 0)
       continue;
     if (wantsToPickUp(world, itemEnt->item)) {
+#ifdef TUFF_PLUGIN_LOADER
+      plugin::Action pickup(world, this, TP_PICKUP);
+      if (pickup) {
+        pickup.pos = itemEnt->blockPosition();
+        pickup.text = itemEnt->item.id();
+        pickup.data = typeName();
+        pickup.value = itemEnt->item.count;
+        if (!pickup.allow())
+          continue;
+      }
+#endif
       ItemStack leftover = addToInventory(itemEnt->item);
       if (leftover.count < itemEnt->item.count)
         itemEnt->notifyPickup(world, *this);
@@ -998,6 +1012,13 @@ void Villager::aiStep(World &world) {
         itemEnt->item = std::move(leftover);
         itemEnt->syncDataFields();
       }
+#ifdef TUFF_PLUGIN_LOADER
+      if (pickup) {
+        pickup.flags = itemEnt->isRemoved() ? 0u : static_cast<uint32_t>(itemEnt->item.count);
+        pickup.value -= pickup.flags;
+        pickup.finish(pickup.value > 0);
+      }
+#endif
     }
   }
   if (hungry() && countFoodPointsInInventory() > 0) {

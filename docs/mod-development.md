@@ -114,7 +114,18 @@ cmake --build build-mods --target tuff_server -j6
 
 `requires` 按 ID 要求依赖存在并先执行。`before`、`after` 只约束实际参与构建的包。同级按 Mod ID、注入 ID 确定顺序。在同一调用点，先执行前置观察，包装器按顺序从外向内调用，正常返回后的观察按逆序执行。不同位置仍按实际控制流执行。
 
-## 5. 复核构建
+## 5. 增量扫描与复核构建
+
+默认最多并行运行 6 个 Clang 子进程。内存紧张时可降低并行度。以下两条命令分别限制并行度和绕过扫描缓存，构建目录请替换为实际路径。
+
+```bash
+TUFF_MIXIN_JOBS=2 cmake --build build-apple --target tuff_server
+TUFF_MIXIN_CACHE=0 TUFF_MIXIN_JOBS=1 cmake --build build-apple --target tuff_server
+```
+
+直接运行 `plan.py` 时使用 `--jobs N` 和 `--no-cache`。缓存位于构建目录的 `tuff-mixin/<target>/scan-cache/`，可在停建后删除。每次仍解析清单、检查顺序及冲突。每份声明、目标和变换结果都经同一 Clang 前端预处理，依据预处理结果、源字节、参数和扫描器身份复用成功的 AST 扫描记录。缓存损坏会重新扫描。编译期间不要编辑输入文件。仅使用可信的本地构建目录，校验和无法认证外部缓存。
+
+CMake 构建输出的 `Mixin scan cache` 统计三类扫描的合计命中。即使全部命中也有预处理开销。并行任务按声明和文件顺序归并，全部复验通过后才发布生成源码。
 
 - 先用[只读规划命令](mixin-plan.md#快速开始)检查定位与组合。生成时，Clang 会复验直接调用绑定、处理器和参数引用。原始源码不会被覆盖。改写产物和 `report.json` 在 `build-mods/tuff-mixin/<目标库>/`。报告中的 `matches` 是匹配统计，`sites` 是按原始位置合并的计划，`warnings` 提示取消等风险。
 - 对准备部署的实际文件执行 `--list-mods --json`。它查询链接进二进制的静态清单，输出契约见[元信息说明](mod-metadata.md)。旧进程不会因磁盘上的文件变化自动更新。清单摘要只标识公开元信息，发布时另记二进制 SHA-256。

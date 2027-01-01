@@ -1,3 +1,7 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#include "mods/plugin_loader/bridge/combat.hpp"
+#endif
 #ifdef TUFF_CARPET
 #include "mods/carpet/player_rules.hpp"
 #include <iostream>
@@ -112,6 +116,17 @@ bool checkTotemDeathProtection(LivingEntity &self, World &world,
   for (EquipmentSlot slot : {EquipmentSlot::MainHand, EquipmentSlot::OffHand}) {
     const ItemStack &held = self.getItemBySlot(slot);
     if (!held.empty() && held.is(Items::TOTEM_OF_UNDYING)) {
+#ifdef TUFF_PLUGIN_LOADER
+      plugin::Action resurrect(world, &self, TP_RESURRECT);
+      if (resurrect) {
+        resurrect.text = source.typePath();
+        resurrect.data = self.typeName();
+        resurrect.flags = slot == EquipmentSlot::OffHand ? 1u : 0u;
+        // Veto the protection itself, not just this hand or the lethal damage.
+        if (!resurrect.allow())
+          return false;
+      }
+#endif
       ItemStack updated = held;
       --updated.count;
       self.setItemSlot(slot,
@@ -125,6 +140,9 @@ bool checkTotemDeathProtection(LivingEntity &self, World &world,
       self.addEffect(MobEffectInstance{MobEffectId::FireResistance, 800, 0},
                      &self);
       world.broadcastEntityEvent(self, EntityEvent::ProtectedFromDeath);
+#ifdef TUFF_PLUGIN_LOADER
+      resurrect.finish(true);
+#endif
       return true;
     }
   }
@@ -1034,8 +1052,33 @@ void LivingEntity::setHealth(float value) {
 
 void LivingEntity::heal(float amount) {
   const float current = health();
-  if (current > 0.0f && amount > 0.0f)
-    setHealth(current + amount);
+  if (!(current > 0.0f && amount > 0.0f))
+    return;
+#ifdef TUFF_PLUGIN_LOADER
+  if (lastWorld_) {
+    plugin::Action healAction(*lastWorld_, this, TP_HEAL);
+    if (healAction) {
+      healAction.data = typeName();
+      healAction.mutableFields = TP_EDIT_VALUE;
+      healAction.value = amount;
+      healAction.minValue = 0;
+      healAction.maxValue = 1000000;
+      if (!healAction.allow())
+        return;
+      if (healAction.value != amount) {
+        if (!(healAction.value >= 0 && healAction.value <= healAction.maxValue)) {
+          healAction.finish(false);
+          return;
+        }
+        amount = static_cast<float>(healAction.value);
+      }
+      setHealth(current + amount);
+      healAction.finish(health() > current);
+      return;
+    }
+  }
+#endif
+  setHealth(current + amount);
 }
 
 void LivingEntity::setAbsorptionAmount(float amount) {
@@ -1186,6 +1229,14 @@ bool LivingEntity::randomTeleport(World &world, double xx, double yy, double zz,
   bool ok = false;
   Pos pos{static_cast<int>(std::floor(xx)), static_cast<int>(std::floor(yy)),
           static_cast<int>(std::floor(zz))};
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action teleport(world, this, TP_TELEPORT);
+  if (teleport) {
+    teleport.text = "random";
+    teleport.pos = pos;
+    teleport.destination = {xx, yy, zz};
+  }
+#endif
   if (world.isLoaded(pos)) {
     bool landed = false;
     while (!landed && pos.y > world.minY()) {
@@ -1200,6 +1251,15 @@ bool LivingEntity::randomTeleport(World &world, double xx, double yy, double zz,
       }
     }
     if (landed) {
+#ifdef TUFF_PLUGIN_LOADER
+      // Authorize the descended target before even a temporary setPos.
+      if (teleport) {
+        teleport.pos = pos;
+        teleport.destination = {xx, y, zz};
+        if (!teleport.allow())
+          return false;
+      }
+#endif
       setPos(xx, y, zz);
       if (world.noCollision(this, boundingBox()) &&
           !world.containsAnyLiquid(boundingBox())) {
@@ -1209,6 +1269,9 @@ bool LivingEntity::randomTeleport(World &world, double xx, double yy, double zz,
   }
   if (!ok) {
     setPos(prev);
+#ifdef TUFF_PLUGIN_LOADER
+    teleport.finish(false);
+#endif
     return false;
   }
   if (showParticles) {
@@ -1218,6 +1281,9 @@ bool LivingEntity::randomTeleport(World &world, double xx, double yy, double zz,
   if (auto *mob = dynamic_cast<Mob *>(this); mob && mob->isAiInitialized()) {
     mob->navigation().stop();
   }
+#ifdef TUFF_PLUGIN_LOADER
+  teleport.finish(true);
+#endif
   return true;
 }
 
@@ -2043,7 +2109,11 @@ void LivingEntity::triggerOnDeathMobEffects(World &world) {
         slime->pitch = 0.0f;
         slime->setYHeadRot(slime->yaw);
         slime->setOldPosAndRot();
+#ifdef TUFF_PLUGIN_LOADER
+        plugin::spawnFresh(world, spawned, "oozing");
+#else
         world.addEntity(std::move(spawned));
+#endif
       }
     }
   }
@@ -2207,6 +2277,18 @@ ItemEntity *LivingEntity::drop(World &world, const ItemStack &stack,
   ItemEntity *raw = entity.get();
   if (!world.addEntity(std::move(entity)))
     return nullptr;
+#ifdef TUFF_PLUGIN_LOADER
+  // Session and menu callers can already have debited the source stack.
+  plugin::Action dropped(world, this, TP_DROP);
+  if (dropped) {
+    dropped.pos = raw->blockPosition();
+    dropped.text = raw->item.id();
+    dropped.data = typeName();
+    dropped.value = raw->item.count;
+    dropped.flags = (thrownFromHand ? 1u : 0u) | (randomly ? 2u : 0u);
+    dropped.finish(true);
+  }
+#endif
   if (thrownFromHand) {
     if (auto *player = dynamic_cast<ServerPlayer *>(this);
         player && player->onHandDrop)
@@ -2218,6 +2300,10 @@ ItemEntity *LivingEntity::drop(World &world, const ItemStack &stack,
 void LivingEntity::dropAllDeathLoot(World &world, const DamageSource &source) {
   const bool playerKilled = lastHurtByPlayerMemoryTime_ > 0;
   if (shouldDropLoot(world)) {
+#ifdef TUFF_PLUGIN_LOADER
+    plugin::DeathLoot loot{world, *this};
+    plugin::DeathLoot::Scope lootScope(&loot);
+#endif
     dropFromLootTable(world, source, playerKilled);
     dropCustomDeathLoot(world, source, playerKilled);
   }
@@ -2330,6 +2416,14 @@ void LivingEntity::die(World &world, const DamageSource &source) {
     stopSleeping(world);
   stopUsingItem();
   dead_ = true;
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action death(world, this, TP_DEATH);
+  if (death) {
+    death.text = source.typePath();
+    death.data = typeName();
+    death.finish(true);
+  }
+#endif
 #ifdef TUFF_CARPET
   // LivingEntity_cleanLogsMixin gates the named mob log on the positive flag.
   if (carpet::cleanLogs && world.rules.showDeathMessages && customName()) {
@@ -3012,6 +3106,16 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
     return false;
   if (source.isFire && hasEffect(MobEffectId::FireResistance))
     return false;
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action hit(world, this, TP_DAMAGE);
+  if (hit) {
+    hit.text = source.typePath();
+    hit.data = typeName();
+    if (!plugin::allowDamage(hit, damage))
+      return false;
+  }
+  const auto healthBefore = health();
+#endif
 
   if (isSleeping())
     stopSleeping(world);
@@ -3150,8 +3254,13 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
 
   bool tookFullDamage = true;
   if (static_cast<float>(invulnerableTime) > 10.0f && !source.bypassesCooldown) {
-    if (damage <= lastHurt)
+    if (damage <= lastHurt) {
+#ifdef TUFF_PLUGIN_LOADER
+      hit.value = 0;
+      hit.finish(false);
+#endif
       return false;
+    }
     actuallyHurt(world, source, damage - lastHurt);
     lastHurt = damage;
     tookFullDamage = false;
@@ -3163,6 +3272,13 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
     hurtTime = hurtDuration;
   }
 
+#ifdef TUFF_PLUGIN_LOADER
+  // Snapshot health loss before post-attack effects, totem and death.
+  if (hit) {
+    hit.value = healthBefore - health();
+    hit.finish(!wasBlocked || damage > 0.0f);
+  }
+#endif
   if (source.causingEntity) {
     // LivingEntity.resolvePlayerResponsibleForDamage. A tamed wolf gives
     // its owner kill credit even if that player cannot currently be resolved.
@@ -3271,7 +3387,11 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
           sf->setYHeadRot(sf->yaw);
           sf->setOldPosAndRot();
           sf->setDeltaMovement({bx * ca + bz * sa, by, -bx * sa + bz * ca});
+#ifdef TUFF_PLUGIN_LOADER
+          plugin::spawnFresh(world, sf, "infested");
+#else
           world.addEntity(std::move(sf));
+#endif
         }
       }
     }

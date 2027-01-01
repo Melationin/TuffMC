@@ -1,3 +1,7 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#include "mods/plugin_loader/bridge/combat.hpp"
+#endif
 #ifdef TUFF_CARPET
 #include "mods/carpet/gameplay.hpp"
 #endif
@@ -253,13 +257,32 @@ bool ItemEntity::hurtServer(World &world, const DamageSource &source,
   }
   if (!itemStackCanBeHurtBy(item, source))
     return false;
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action hit(world, this, TP_DAMAGE);
+  if (hit) {
+    hit.text = source.typePath();
+    hit.data = typeName();
+    if (!plugin::allowDamage(hit, damage))
+      return false;
+  }
+  const auto healthBefore = health;
+#endif
   hurtMarked = true;
   health = sim::itemHealthAfterDamage(health, damage);
+#ifdef TUFF_PLUGIN_LOADER
+  hit.value = healthBefore - health;
+  hit.finish(true);
+#endif
   world.gameEvent(GameEventId::EntityDamage, position,
                   GameEventContext::of(source.causingEntity));
   if (health <= 0) {
     sim::spillDestroyedItem(item, [&](const ItemStack &inner) {
+#ifdef TUFF_PLUGIN_LOADER
+      plugin::spawnFresh(world, std::make_shared<ItemEntity>(world, position, inner),
+                         "destroyed_item");
+#else
       world.addEntity(std::make_shared<ItemEntity>(world, position, inner));
+#endif
     });
     discard();
   }
@@ -343,16 +366,39 @@ void ItemEntity::playerTouch(World &world, ServerPlayer &player) {
   if (owner.has_value() && *owner != player.uuid)
     return;
   const int originalCount = item.count;
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action pickup(world, &player, TP_PICKUP);
+  if (pickup) {
+    pickup.pos = blockPosition();
+    pickup.text = item.id();
+    pickup.data = player.typeName();
+    pickup.value = originalCount;
+    if (!pickup.allow())
+      return;
+  }
+#endif
   int accepted = originalCount;
   if (player.onItemPickup)
     accepted = std::clamp(player.onItemPickup(item), 0, originalCount);
-  if (accepted <= 0)
+#ifdef TUFF_PLUGIN_LOADER
+  // AFTER carries the accepted count and the remaining stack size.
+  pickup.value = accepted;
+  pickup.flags = static_cast<uint32_t>(originalCount - accepted);
+#endif
+  if (accepted <= 0) {
+#ifdef TUFF_PLUGIN_LOADER
+    pickup.finish(false);
+#endif
     return;
+  }
   // Inventory.add loops until no progress. A survival partial insertion
   // changes the stack, but the final failed iteration returns false.
   if (accepted < originalCount) {
     item.count -= accepted;
     syncDataFields();
+#ifdef TUFF_PLUGIN_LOADER
+    pickup.finish(true);
+#endif
     return;
   }
   if (world.observers().entityTakenObserver)
@@ -362,6 +408,9 @@ void ItemEntity::playerTouch(World &world, ServerPlayer &player) {
   if (player.onItemCollected)
     player.onItemCollected(item, originalCount);
   notifyPickup(world, player);
+#ifdef TUFF_PLUGIN_LOADER
+  pickup.finish(true);
+#endif
 }
 
 void ItemEntity::tick(World &world) {

@@ -1,0 +1,10 @@
+[plugin]
+schema = 1
+id = "demo.empty"
+version = "1.0.0"
+abi_major = 1
+min_abi_minor = 4
+requires = []
+
+[library]
+linux_x86_64 = "empty.so"
