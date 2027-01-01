@@ -1,7 +1,0 @@
-cmake_minimum_required(VERSION 3.20)
-project(hello LANGUAGES CXX)
-find_package(TuffPlugin 1.4 CONFIG REQUIRED)
-tuff_add_plugin(hello hello.cpp)
-configure_file(plugin.toml plugin.toml COPYONLY)
-install(TARGETS hello LIBRARY DESTINATION .)
-install(FILES plugin.toml DESTINATION .)

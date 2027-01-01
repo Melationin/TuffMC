@@ -1,4 +1,0 @@
-{
-  global: tuff_plugin_query_v1;
-  local: *;
-};

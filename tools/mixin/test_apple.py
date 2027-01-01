@@ -177,6 +177,10 @@ def exercise(cmd, port, apple, expected, protect_diamond, carpet):
         # survival, where a full inventory actually rejects the reward.
         cmd("gamemode survival Miner")
         cmd("setblock 6 64 5 dirt")
+        # The arena has a solid floor. This client never sends movement, so
+        # report ground contact before this short mining window. Otherwise
+        # airborne mining takes five times as long (775 move_player_status_only).
+        miner.send(33, b"\x01")
         require(miner.action(9) not in (0, None), "full survival start")
         miner.pump(1.5)
         require(miner.action(10, 2) == 0 and not miner.apples(), "full survival break")

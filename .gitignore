@@ -35,3 +35,6 @@ __pycache__/
 /fabric-bench/
 /ref/
 *:Zone.Identifier
+
+# Optional external Mod checkouts
+/mods/

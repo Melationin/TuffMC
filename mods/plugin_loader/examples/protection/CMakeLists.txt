@@ -1,7 +1,0 @@
-cmake_minimum_required(VERSION 3.20)
-project(protection LANGUAGES CXX)
-find_package(TuffPlugin 1.4 CONFIG REQUIRED)
-tuff_add_plugin(protection protection.cpp)
-configure_file(plugin.toml plugin.toml COPYONLY)
-install(TARGETS protection LIBRARY DESTINATION .)
-install(FILES plugin.toml DESTINATION .)

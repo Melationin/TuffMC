@@ -19,4 +19,4 @@ cmake --build build --target tuff_cli tuff_server -j 6
 
 开服前请按[服务端指南](docs/guide.md#可选的服务端)提取 26.1 资源并配置 EULA，然后运行 `./build/tuff_server --nogui`。
 
-[使用、设计目标与限制](docs/guide.md) · [优化控制宏](docs/optimization-controls.md) · [Mod 开发指南](docs/mod-development.md) · [性能基准与 Fabric + Lithium 对比](docs/benchmark.md)
+[使用、设计目标与限制](docs/guide.md) · [优化控制宏](docs/optimization-controls.md) · [Mod 开发指南](docs/mod-development.md) · [Carpet 与 Servux](https://github.com/Tuff-MC/mods) · [插件加载器与 SDK](https://github.com/Tuff-MC/plugin-loader) · [性能基准与 Fabric + Lithium 对比](docs/benchmark.md)
