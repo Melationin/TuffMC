@@ -2063,3 +2063,12 @@ TickPacingClock 按 26.1 MinecraftServer.runServer 初始化上次过载警告�
 - feat/plugins-and-mods，基线 4d9588d3d0b26889c2440a0b19d3e19c4753b7a4 加既有工作区改动。未提交、未推送。只用临时存档。先修 src/world/level/chunk_manager/lifecycle.cpp 的停服卸载阶段光照重标脏，再处理 residency_persistence.cpp 的关箱事件等待。tests/world_chunk_manager_tests.cpp 验证光照持久化、箱盖事件、关服不加刻与重载。原版 26.1 已有模拟入口与 TUFF 自身存储生命周期为依据，未执行 Java/Paper 差分。
 - mods/plugin_loader 的 sdk、host、bridge、runtime、examples、tests、build.cmake，src/network 的服务端和会话，src/world 的天气、实体和物品路径增加按坐标访问容器、Boss 血条、经验、治疗、复活、点火、投射物、天气、聊天及指令改写。修正点火解冻，订阅位图扩展至 65 种事件。
 - WSL2 Linux x86-64，GCC 13 Release。最终完整 CTest 204/204，加载器专用测试通过，单加载器 21 组、五 Mod 12 组集成通过。最终停服并发 27 组通过，含 9 次容器重开核对。关闭加载器宏的 32 个编译单元语法检查通过。详见 [原始故障、测试条件和未覆盖路径](../docs/plugin-1.4.md) 和 [部分事件映射](../docs/bukkit-events-1.4.csv)。未验证 95% 目标。
+
+## 2027-01-02 独立 Mod 仓库与主线合并
+
+- 宿主以 e803252 为拆分基线。f5985e7 只保留 tools/mixin 的编译期加载器与 example.apple，迁出 253 个文件。Carpet、Servux 和其余六个示例见 [mods d2233b3](https://github.com/Tuff-MC/mods/tree/d2233b30a16c18a43e9a3f2e14fb4012d3add04f)，动态插件加载器、SDK、示例和文档见 [plugin-loader 4ed51a5](https://github.com/Tuff-MC/plugin-loader/tree/4ed51a57b8d678c9a6b14ea75b14832206f1dfcb)。迁移时逐个比较非 Markdown 文件的 Git 对象。原有条件编译的宿主接入点保留。
+- CMakeLists.txt 仅为显式选择的目录执行可选 configure.cmake 和 build.cmake。Carpet 的全局定义移到外部仓库。WSL2 / GCC 13 做无 Mod 配置检查，未引入外部源文件与扫描器。缺失清单、重复选择均在配置时拒绝。安装与信任边界见 docs/mod-development.md。
+- 独立苹果示例 Release O2 构建，CTest 204/204，通过编译清单和规划器测试。tools/mixin/test_apple.py 双客户端临时世界两次通过。旧客户端没有报告着地，满背包挖泥土在 1.5 秒时失败。单独延至 4 秒或发送协议 775 的 33 号着地包都通过。保留 1.5 秒并补发着地包，依据 src/network/session.cpp 和 src/world/entity/player_game_mode.cpp 的空中挖掘倍率。未修改挖掘行为。
+- 从远程重新克隆两个仓库。三个外部 Mod 在标准目录通过 Mixin 生成，苹果与 mods/examples/protect_diamond 另验 7 个注入位置。五 Mod Release O3 增量构建在隔离副本复用原有构建目录布局，额外将外部钻石块保护示例复制到旧示例路径。五项内嵌清单正确，动态库 SDK 独立测试和容器 TCP 测试通过。2aa4922 按 mods 的 carpet/fake_player.hpp 中 stop 与 attackTarget 保留的五次冷却，调整可选联机测试。两次实测假人挖钻石块失败、挖石头成功、回收一枚苹果。
+- 组合构建中 Servux 编解码与任务、服务端清单、Mixin 规划器四项 CTest 和 Carpet 菜单、玩家、持久化三项单独测试通过。
+- 本轮验证 Linux 生产入口及测试客户端。未做 Windows 构建、官方服务端差分或吞吐量复测。
