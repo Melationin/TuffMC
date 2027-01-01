@@ -46,7 +46,7 @@ TUFF 是面向 Minecraft Java 版 26.1 的 C++20 游戏逻辑模拟器。你可�
 在 Linux 或 WSL 中，准备支持 C++20 的编译器、CMake 3.24+、Ninja、zlib 和 jemalloc 开发包。下面只构建离线工具。首次配置时可能看到缺少官方资源的警告，内置示例可直接运行。
 
 ```bash
-git clone https://github.com/Melationin/TuffMC.git
+git clone https://github.com/Tuff-MC/TuffMC.git
 cd TuffMC
 cmake -S . -B build-sim -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DTUFF_BUILD_VANILLA_SERVER=OFF -DTUFF_BUILD_TOOLS=ON \

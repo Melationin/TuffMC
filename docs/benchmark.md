@@ -6,7 +6,7 @@ TickLab 通过专用服务端入口，运行红石机器、收集系统和密集
 
 **[F8 六层猪人塔](#六层猪人塔)** 使用一名远距玩家，四端各测一轮。版本、计时窗口和终态检查单独列出，结果不计入上述 33 项。
 
-> 常规测试和世吞使用 [TUFF 主分支 `69beb74`](https://github.com/Melationin/TuffMC/commit/69beb74d49738bedf3f24f252632d2aaf6e3a55a) 和 Fabric Loader 0.20.1 + [Lithium 0.24.7](https://modrinth.com/mod/lithium/version/Oqq8TOAV)。Fabric + Lithium 有 21 项的后两轮均值低于本次首轮。组内顺序和系统负载也会影响耗时，两轮均值不能证明 JVM 已进入稳态。这组数据不能预测长期运行或多人联机表现。
+> 常规测试和世吞使用 [TUFF 主分支 `69beb74`](https://github.com/Tuff-MC/TuffMC/commit/69beb74d49738bedf3f24f252632d2aaf6e3a55a) 和 Fabric Loader 0.20.1 + [Lithium 0.24.7](https://modrinth.com/mod/lithium/version/Oqq8TOAV)。Fabric + Lithium 有 21 项的后两轮均值低于本次首轮。组内顺序和系统负载也会影响耗时，两轮均值不能证明 JVM 已进入稳态。这组数据不能预测长期运行或多人联机表现。
 
 每张图从零起算，横轴是 **平均 MSPT**（毫秒/刻），柱越短越好。各图量程不同。除 F8 外，每行上方为 TUFF，下方为 Fabric + Lithium。后缀 `s` 表示把同一批装置分成 8 个相位错峰激活。
 
