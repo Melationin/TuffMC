@@ -30,7 +30,7 @@ void run(World &w, int n) {
   while (n--)
     w.tick();
 }
-void carpet() {
+void woolCarpetPush() {
   World w;
   setup(w);
   put(w, {1, 0, 0}, block("red_carpet"));
@@ -774,7 +774,7 @@ void pairedBlocksAndIgnoreReaction() {
 }
 int main() {
   try {
-    carpet();
+    woolCarpetPush();
     carpetDuplicator();
     mossAndStoneBricks();
     slimePistonBounce();

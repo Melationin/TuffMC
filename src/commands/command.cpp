@@ -1,4 +1,9 @@
 #include "tuff/commands/command.hpp"
+#ifdef TUFF_CARPET
+#include "mods/carpet/extra_rules.hpp"
+#include "tuff/world/entity/mob/equine.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
+#endif
 #include "tuff/commands/builtin_commands.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/chunk/storage.hpp"
@@ -910,6 +915,23 @@ int summonAt(const Context &context, Source &source,
     return 0;
   }
 
+#ifdef TUFF_CARPET
+  auto trap = [&](const Entity &entity) {
+    if (!carpet::summonNaturalLightning || !dynamic_cast<const LightningBolt *>(&entity))
+      return;
+    const auto at = entity.blockPosition();
+    const auto difficulty = targetWorld->currentDifficultyAt(at);
+    if (targetWorld->rules.spawnMobs &&
+        targetWorld->random.nextDouble() < double(difficulty.getEffectiveDifficulty()) * .01) {
+      auto horse = std::make_shared<SkeletonHorse>();
+      horse->setTrap(true);
+      horse->setAge(0);
+      horse->setPos(at.x, at.y, at.z);
+      horse->oldPosition = horse->position;
+      targetWorld->addEntity(std::move(horse));
+    }
+  };
+#endif
   if (customNbt) {
     nbt::Tag tag = *customNbt;
     if (!tag.isCompound())
@@ -941,6 +963,9 @@ int summonAt(const Context &context, Source &source,
 
     decoded.entity->setPos(pos);
     decoded.entity->oldPosition = pos;
+#ifdef TUFF_CARPET
+    trap(*decoded.entity);
+#endif
     entity_codec::addEntityTreeToWorld(*targetWorld, decoded.entity);
     source.success("commands.summon.success", {entityId}, true);
     return 1;
@@ -957,6 +982,9 @@ int summonAt(const Context &context, Source &source,
     mob->finalizeSpawn(*targetWorld, SpawnGroupData{},
                        EntitySpawnReason::Command);
   }
+#ifdef TUFF_CARPET
+  trap(*entity);
+#endif
   targetWorld->addEntity(entity);
   source.success("commands.summon.success", {entityId}, true);
   return 1;

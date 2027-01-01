@@ -4,11 +4,30 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Only explicitly selected, trusted Mods participate in configuration.
+set(_tuff_mod_dirs)
+foreach(_mod IN LISTS TUFF_MIXIN_MODS)
+  get_filename_component(_mod_dir "${_mod}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+  if(NOT EXISTS "${_mod_dir}/mod.toml")
+    message(FATAL_ERROR "Missing Mod manifest: ${_mod_dir}/mod.toml. See docs/mod-development.md")
+  endif()
+  if(_mod_dir IN_LIST _tuff_mod_dirs)
+    message(FATAL_ERROR "Mod selected twice: ${_mod_dir}")
+  endif()
+  list(APPEND _tuff_mod_dirs "${_mod_dir}")
+  include("${_mod_dir}/configure.cmake" OPTIONAL)
+endforeach()
+# Global Mod flags apply equally to test drivers and PCH anchors.
+get_directory_property(_tuff_shared_includes INCLUDE_DIRECTORIES)
+get_directory_property(_tuff_shared_defines COMPILE_DEFINITIONS)
+
 option(TUFF_SIMULATION_ONLY "Build only the standalone simulation libraries and their tests" OFF)
 option(TUFF_KERNELS_ONLY "Build the simulation kernels and tests without either world host" OFF)
 if(TUFF_KERNELS_ONLY)
   set(TUFF_SIMULATION_ONLY ON)
 endif()
+# Simulation optimization controls. See docs/optimization-controls.md.
+option(TUFF_OPT_ITEM_MERGE_INDEX "Index item merge candidates in dense world sections" OFF)
 option(TUFF_USE_PCH "Use precompiled headers to accelerate compilation" ON)
 option(TUFF_FAST_TEST_COMPILE "Compile test driver TUs with -O0 (MSVC /Od) in non-Debug builds while keeping libraries optimized" ON)
 option(TUFF_UNITY_BUILD "Enable CMake Unity Build for core libraries to speed up cold/CI builds" OFF)
@@ -422,6 +441,8 @@ add_library(tuff_core
   src/world/entity/ai/sensing/sensing.cpp
   src/world/entity/ai/brain/brain.cpp
   src/world/entity/player.cpp
+  src/world/entity/player_game_mode.cpp
+  src/world/entity/player_block_interaction.cpp
   src/world/entity/entity_codec_general.cpp
   src/world/entity/entity_section_manager.cpp
   src/world/entity/player_spatial_grid.cpp
@@ -543,7 +564,12 @@ set_source_files_properties(
   PROPERTIES COMPILE_OPTIONS "$<IF:$<C_COMPILER_ID:MSVC>,/W0,-w>")
 set_source_files_properties(src/core/tag_registry.cpp PROPERTIES
   OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/generated/vanilla_tags_data.inc")
-target_include_directories(tuff_core PUBLIC include PRIVATE src)
+# Public headers depend on these flags. Keep the generated header local to
+# this build tree and only rebuild translation units which include it.
+configure_file(cmake/optimization_controls.hpp.in
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/tuff/optimization_controls.hpp" @ONLY)
+target_include_directories(tuff_core PUBLIC include
+  "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>" PRIVATE src)
 target_include_directories(tuff_core SYSTEM PUBLIC vendor vendor/lz4)
 target_compile_definitions(tuff_core
   PUBLIC TUFF_MAX_WORLD_HEIGHT=${TUFF_MAX_WORLD_HEIGHT}
@@ -895,8 +921,10 @@ if(TUFF_BUILD_VANILLA_SERVER)
     src/network/crypto.cpp
     src/network/wire.cpp
     src/network/session.cpp
+    src/network/inbound.cpp
     src/network/session_gameplay_and_peers.cpp
     src/network/session_world_interaction.cpp
+    src/network/container_menu/menu_controller.cpp
     src/network/container_menu/container_menu.cpp
     src/network/container_menu/crafting_menu.cpp
     src/network/container_menu/station_menu.cpp
@@ -1024,11 +1052,26 @@ if(TUFF_UNITY_BUILD)
   endif()
 endif()
 
-  add_executable(tuff_server src/network/server_main.cpp)
+  # Standalone Asio is private to the server. Offline builds may supply
+  # -DTUFF_ASIO_INCLUDE_DIR=/path/to/asio/include (containing asio.hpp).
+  set(TUFF_ASIO_INCLUDE_DIR "" CACHE PATH "Standalone Asio headers (1.36)")
+  if(NOT TUFF_ASIO_INCLUDE_DIR)
+    include(FetchContent)
+    FetchContent_Declare(tuff_asio
+      URL https://codeload.github.com/chriskohlhoff/asio/tar.gz/refs/tags/asio-1-36-0
+      URL_HASH SHA256=0310a76b27e1854f09f696b30de57dc490b5e1b17faed1eb8c9a2891f956e52b
+      DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    FetchContent_MakeAvailable(tuff_asio)
+    set(TUFF_ASIO_INCLUDE_DIR "${tuff_asio_SOURCE_DIR}/asio/include")
+  endif()
+  add_executable(tuff_server src/network/server_main.cpp src/network/network_pool.cpp)
+  target_include_directories(tuff_server SYSTEM PRIVATE "${TUFF_ASIO_INCLUDE_DIR}")
+  target_compile_definitions(tuff_server PRIVATE ASIO_STANDALONE)
   target_link_libraries(tuff_server PRIVATE tuff_protocol tuff_allocator)
   target_compile_definitions(tuff_server PRIVATE TUFF_PROTOCOL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/protocol775" TUFF_ALLOCATOR_NAME="${TUFF_ALLOCATOR}")
   if(WIN32)
-    target_link_libraries(tuff_server PRIVATE ws2_32)
+    target_link_libraries(tuff_server PRIVATE ws2_32 mswsock)
+    target_compile_definitions(tuff_server PRIVATE _WIN32_WINNT=0x0A00)
   endif()
   if(MSVC)
     target_compile_options(tuff_server PRIVATE /W4 /utf-8)
@@ -1036,7 +1079,7 @@ endif()
     target_link_options(tuff_server PRIVATE -municode)
   endif()
   if(BUILD_TESTING)
-    foreach(name wire protocol protocol_auth_compression_hash outbox light_protocol world_clock_protocol player_protocol player_physics_and_sleep vanilla_parity_stage_d station_menus_stage1 station_menus_stage2 block_entities_beacon block_entities_command_block block_entities_structure_block block_entities_jigsaw block_entities_test_blocks audit_fixes_net blocks_clear_be_completion todo_final_16_blocks)
+    foreach(name player_progression_lifecycle wire protocol protocol_auth_compression_hash outbox light_protocol world_clock_protocol player_protocol player_physics_and_sleep vanilla_parity_stage_d station_menus_stage1 station_menus_stage2 block_entities_beacon block_entities_command_block block_entities_structure_block block_entities_jigsaw block_entities_test_blocks audit_fixes_net blocks_clear_be_completion todo_final_16_blocks)
       add_executable(${name}_tests tests/${name}_tests.cpp)
       target_link_libraries(${name}_tests PRIVATE tuff_protocol tuff_allocator)
       if(MSVC)
@@ -1797,6 +1840,12 @@ if(BUILD_TESTING)
     if(NOT _tincs)
       set(_tincs "")
     endif()
+    if(_tuff_shared_includes)
+      list(REMOVE_ITEM _tincs ${_tuff_shared_includes})
+    endif()
+    if(_tuff_shared_defines)
+      list(REMOVE_ITEM _tdefs ${_tuff_shared_defines})
+    endif()
     # Skip targets with custom include dirs (e.g. PRIVATE src) so PCH flags stay exact.
     if(_tincs)
       continue()
@@ -1829,4 +1878,22 @@ if(BUILD_TESTING)
       endif()
     endif()
   endforeach()
+endif()
+
+if(TUFF_MIXIN_MODS)
+  include(tools/mixin/enable.cmake)
+  foreach(_mod_dir IN LISTS _tuff_mod_dirs)
+    include("${_mod_dir}/build.cmake" OPTIONAL)
+  endforeach()
+endif()
+if(TARGET tuff_server)
+  if(NOT _mx_server_manifest)
+    set(_mx_server_manifest src/server/compiled_mods.cpp)
+  endif()
+  target_sources(tuff_server PRIVATE "${_mx_server_manifest}")
+  if(BUILD_TESTING AND TUFF_BUILD_TESTS AND Python3_Interpreter_FOUND)
+    add_test(NAME server_compiled_mods COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tools/mixin/test_list_mods.py"
+      "$<TARGET_FILE:tuff_server>" ${_mx_server_report})
+  endif()
 endif()

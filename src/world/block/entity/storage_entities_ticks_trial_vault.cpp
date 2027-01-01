@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/item/falling_block.hpp"
 #include "tuff/world/entity/mob/creaking.hpp"
 #include "tuff/world/entity/mob/golems.hpp"
@@ -473,15 +474,16 @@ void bellForEachNearbyLiving(World &world, const BellBlockEntity &bell,
                              Fn &&fn) {
   if (bell.nearbyEntityIds.empty())
     return;
-  for (const auto &entity : world.entities) {
-    if (!entity || !entity->isLiving())
-      continue;
-    if (std::find(bell.nearbyEntityIds.begin(), bell.nearbyEntityIds.end(),
-                  entity->id) == bell.nearbyEntityIds.end()) {
-      continue;
-    }
-    fn(static_cast<LivingEntity &>(*entity));
+  const auto &index = world.entitySectionManager();
+  std::vector<std::shared_ptr<Entity>> nearby;
+  nearby.reserve(bell.nearbyEntityIds.size());
+  for (int id : bell.nearbyEntityIds) {
+    if (auto entity = index.findById(id); entity && entity->isLiving())
+      nearby.push_back(std::move(entity));
   }
+  index.sortByRegistration(nearby);
+  for (const auto &entity : nearby)
+    fn(static_cast<LivingEntity &>(*entity));
 }
 
 bool isBellRaiderEntity(const World &world, const LivingEntity &living) {
@@ -881,8 +883,7 @@ bool tryAddFreshEntityWithPassengers(World &world,
   constexpr std::array<std::int32_t, 4> kZeroUuid{};
   std::set<std::array<std::int32_t, 4>> seenUuids;
   for (const auto &node : tree) {
-    if (std::find(world.entities.begin(), world.entities.end(), node) !=
-        world.entities.end()) {
+    if (world.entitySectionManager().findById(node->id) == node) {
       return false;
     }
     if (node->uuid != kZeroUuid) {
@@ -1087,11 +1088,7 @@ TrialSpawnerBlockEntity *asTrialSpawner(BlockEntity &be) {
 }
 
 Entity *findEntityByUuid(World &world, const std::array<std::int32_t, 4> &uuid) {
-  for (const auto &entity : world.entities) {
-    if (entity && !entity->isRemoved() && entity->uuid == uuid)
-      return entity.get();
-  }
-  return nullptr;
+  return world.entitySectionManager().findByUuid(uuid).get();
 }
 
 } // namespace
@@ -2462,13 +2459,7 @@ namespace {
 
 Creaking *resolveBoundCreaking(
     World &world, const std::array<std::int32_t, 4> &uuid) {
-  for (const auto &entity : world.entities) {
-    if (!entity || entity->isRemoved() || entity->uuid != uuid)
-      continue;
-    if (auto *creaking = dynamic_cast<Creaking *>(entity.get()))
-      return creaking;
-  }
-  return nullptr;
+  return dynamic_cast<Creaking *>(world.entitySectionManager().findByUuid(uuid).get());
 }
 
 // 对应 `SpawnUtil.moveToPossibleSpawnPosition` + `ON_TOP_OF_COLLIDER_NO_LEAVES`
@@ -2765,17 +2756,16 @@ void creakingHeartTickServer(World &world, Pos pos, const BlockState &state,
     const double maxDistSqr =
         static_cast<double>(CreakingHeartBlockEntity::kPlayerDetectionRange) *
         static_cast<double>(CreakingHeartBlockEntity::kPlayerDetectionRange);
-    for (const auto &entity : world.entities) {
-      if (!entity || entity->isRemoved() || entity->isSpectator())
-        continue;
-      const auto *player = dynamic_cast<ServerPlayer *>(entity.get());
-      if (!player)
-        continue;
-      if (player->distanceToSqr(heartOrigin) < maxDistSqr) {
-        playerNearby = true;
-        break;
-      }
-    }
+    world.playerGrid().forEachNonSpectatorPlayerInRadius(
+        heartOrigin, CreakingHeartBlockEntity::kPlayerDetectionRange,
+        [&](Entity &entity) {
+          if (dynamic_cast<ServerPlayer *>(&entity) &&
+              entity.distanceToSqr(heartOrigin) < maxDistSqr) {
+            playerNearby = true;
+            return false;
+          }
+          return true;
+        });
     if (!playerNearby)
       return;
     if (auto *creaking = spawnProtector(world, pos)) {
@@ -3335,11 +3325,7 @@ void conduitApplyEffects(World &world, Pos worldPosition,
 
 LivingEntity *conduitFindByUuid(World &world,
                                const std::array<std::int32_t, 4> &uuid) {
-  for (const auto &entity : world.entities) {
-    if (entity && entity->uuid == uuid)
-      return dynamic_cast<LivingEntity *>(entity.get());
-  }
-  return nullptr;
+  return dynamic_cast<LivingEntity *>(world.entitySectionManager().findByUuid(uuid).get());
 }
 
 // Matches Java `input instanceof Enemy` (ConduitBlockEntity.java:215):

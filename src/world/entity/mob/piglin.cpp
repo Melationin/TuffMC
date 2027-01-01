@@ -1,8 +1,13 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/mob/piglin.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
+#include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/level/world.hpp"
@@ -47,12 +52,10 @@ std::shared_ptr<LivingEntity> resolveLivingAttacker(World &world,
           causingEntity->weak_from_this().lock())) {
     return locked;
   }
-  for (const auto &e : world.entities) {
-    if (e && e.get() == causingEntity && !e->isRemoved() && e->isLiving()) {
-      return std::dynamic_pointer_cast<LivingEntity>(e);
-    }
-  }
-  return nullptr;
+  auto entity = world.entitySectionManager().findById(causingEntity->id);
+  return entity.get() == causingEntity
+             ? std::dynamic_pointer_cast<LivingEntity>(entity)
+             : nullptr;
 }
 
 void dropItemWithComponents(World &world, const Vec3 &pos,
@@ -277,6 +280,9 @@ bool Piglin::canReplaceCurrentItem(const ItemStack &newItem,
     return false;
   if (currentItem.empty())
     return true;
+  // Piglin.canReplaceCurrentItem checks PREVENT_ARMOR_CHANGE before preferences.
+  if (EnchantmentHelper::hasBindingCurse(currentItem))
+    return false;
   const bool newPreferred =
       PiglinAi::isLovedItem(newItem) ||
       itemHasTag(newItem.id(), "minecraft:piglin_preferred_weapons")
@@ -324,14 +330,23 @@ ItemStack Piglin::equipItemIfPossible(World &world, const ItemStack &stack) {
       !isPiglinWeaponItem(*item)) {
     return {};
   }
-  const ItemStack current = getItemBySlot(slot);
-  if (!canReplaceCurrentItem(stack, current, slot))
+  // Mob.equipItemIfPossible uses the final slot for both drop chances.
+  ItemStack current = getItemBySlot(slot);
+  bool canReplace = canReplaceCurrentItem(stack, current, slot);
+  if (isArmorSlot(slot) && !canReplace) {
+    slot = EquipmentSlot::MainHand;
+    current = getItemBySlot(slot);
+    canReplace = current.empty();
+  }
+  if (!canReplace || !canHoldItem(stack))
     return {};
-  if (!current.empty())
-    dropItemWithComponents(world, position, current);
+  if (!current.empty() &&
+      std::max(getRandom().nextFloat() - 0.1f, 0.0f) < dropChance(slot))
+    spawnAtLocation(world, current);
   ItemStack toEquip = stack;
-  toEquip.count = 1;
-  setItemSlot(slot, toEquip);
+  if (isArmorSlot(slot))
+    toEquip.count = 1;
+  setItemSlotAndDropWhenKilled(slot, toEquip);
   return toEquip;
 }
 
@@ -429,15 +444,6 @@ bool Piglin::hurtServer(World &world, const DamageSource &source,
     }
   }
   return wasHurt;
-}
-
-void Piglin::die(World &world, const DamageSource &source) {
-  const ItemStack offHand = getItemBySlot(EquipmentSlot::OffHand);
-  if (!offHand.empty()) {
-    dropItemWithComponents(world, position, offHand);
-    setItemSlot(EquipmentSlot::OffHand, ItemStack{});
-  }
-  AbstractPiglin::die(world, source);
 }
 
 void Piglin::dropCustomDeathLoot(World &world, const DamageSource &source,
@@ -592,14 +598,33 @@ void PiglinBrute::aiStep(World &world) {
     if (itemEnt->item.empty() || itemEnt->pickupDelay != 0)
       continue;
     if (wantsToPickUp(world, itemEnt->item)) {
+#ifdef TUFF_PLUGIN_LOADER
+      plugin::Action pickup(world, this, TP_PICKUP);
+      if (pickup) {
+        pickup.pos = itemEnt->blockPosition();
+        pickup.text = itemEnt->item.id();
+        pickup.data = typeName();
+        pickup.value = itemEnt->item.count;
+        if (!pickup.allow())
+          continue;
+      }
+#endif
       ItemStack taken = itemEnt->item;
       taken.count = 1;
       setItemSlot(EquipmentSlot::MainHand, taken);
+      itemEnt->notifyPickup(world, *this);
       --itemEnt->item.count;
       if (itemEnt->item.count <= 0)
         itemEnt->discard();
       else
         itemEnt->syncDataFields();
+#ifdef TUFF_PLUGIN_LOADER
+      if (pickup) {
+        pickup.flags = itemEnt->isRemoved() ? 0u : static_cast<uint32_t>(itemEnt->item.count);
+        pickup.value -= pickup.flags;
+        pickup.finish(pickup.value > 0);
+      }
+#endif
       break;
     }
   }

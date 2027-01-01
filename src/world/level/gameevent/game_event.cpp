@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/extra_rules.hpp"
+#endif
 #include "tuff/world/level/gameevent/game_event.hpp"
 
 #include "tuff/world/level/world.hpp"
@@ -333,7 +336,11 @@ void GameEventDispatcher::post(World &world, GameEventId event, Vec3 pos,
 
           const double distSqr =
               blockDistSqr(blockPosContaining(*listenerPos), center);
-          const double maxR = static_cast<double>(entry.listener.radius);
+          double maxR = static_cast<double>(entry.listener.radius);
+#ifdef TUFF_CARPET
+          if (entry.listener.radius == -1)
+            maxR = carpet::sculkSensorRange;
+#endif
           if (distSqr > maxR * maxR)
             continue;
 

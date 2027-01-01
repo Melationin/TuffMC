@@ -1,4 +1,8 @@
 #include "tuff/world/level/spawning/spawn_placement.hpp"
+#ifdef TUFF_CARPET
+#include "mods/carpet/extra_rules.hpp"
+#include "tuff/world/level/spawning/mobs_at.hpp"
+#endif
 
 #include "tuff/core/tag_registry.hpp"
 #include "tuff/world/chunk/local_section_cache.hpp"
@@ -121,7 +125,12 @@ bool checkSurfaceMonstersSpawnRulesImpl(
     Pos pos, Random &random, const LocalSectionCache<3, 2, 3> *cache) {
   return checkMonsterSpawnRulesImpl(type, world, registries, reason, pos,
                                     random, cache) &&
-         (isSpawnerReason(reason) || canSeeSky(world, pos));
+         (isSpawnerReason(reason) || canSeeSky(world, pos)
+#ifdef TUFF_CARPET
+          || (carpet::huskSpawningInTemples && type.name == "minecraft:husk" &&
+              structureAt(world, pos, "minecraft:desert_pyramid").has_value())
+#endif
+          );
 }
 
 template <auto CachedFn>

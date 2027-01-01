@@ -5,6 +5,8 @@
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/projectile/projectile.hpp"
+#include "tuff/world/entity/mob/piglin_bartering.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
 #include "tuff/world/level/world.hpp"
@@ -16,9 +18,12 @@
 #include <iterator>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <set>
 #include <sstream>
+
+#ifdef TUFF_SERVUX
+#include <tuff/world/item/recipe_json.hpp>
+#endif
 
 namespace tuff::net {
 namespace {
@@ -32,19 +37,6 @@ std::string normalizeId(std::string_view raw) {
   out.reserve(10 + raw.size());
   out.append("minecraft:");
   out.append(raw);
-  return out;
-}
-
-std::string sanitizeUuidFilename(std::string_view uuid) {
-  std::string out;
-  out.reserve(uuid.size());
-  for (char c : uuid) {
-    if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
-        (c >= 'A' && c <= 'F') || c == '-') {
-      out.push_back(static_cast<char>(
-          (c >= 'A' && c <= 'F') ? (c - 'A' + 'a') : c));
-    }
-  }
   return out;
 }
 
@@ -271,116 +263,22 @@ ItemStack returnStackToInventory(std::array<ItemStack, 41> &inv,
   return stack;
 }
 
-struct TrackedPlayerContext {
-  std::string dimension = "minecraft:overworld";
-  double x = 0.0;
-  double y = 0.0;
-  double z = 0.0;
-  std::vector<std::string> activeEffects;
-};
-
-struct TrackedPlayerContextTable {
-  std::mutex mutex;
-  phmap::flat_hash_map<const SessionProgression *,
-                       std::shared_ptr<TrackedPlayerContext>>
-      entries;
-};
-
-TrackedPlayerContextTable &trackedPlayerContexts() {
-  static TrackedPlayerContextTable *table = new TrackedPlayerContextTable();
-  return *table;
-}
-
-struct TrackedPlayerContextGuard {
-  const SessionProgression *owner = nullptr;
-  std::shared_ptr<TrackedPlayerContext> state;
-  ~TrackedPlayerContextGuard() {
-    if (!owner || !state)
-      return;
-    auto &table = trackedPlayerContexts();
-    std::lock_guard<std::mutex> lock(table.mutex);
-    auto it = table.entries.find(owner);
-    if (it != table.entries.end() && it->second == state)
-      table.entries.erase(it);
-  }
-};
-
-std::shared_ptr<TrackedPlayerContextGuard>
-ensureTrackedContextGuard(const SessionProgression *owner, bool resetValues) {
-  auto &table = trackedPlayerContexts();
-  std::shared_ptr<TrackedPlayerContext> state;
-  {
-    std::lock_guard<std::mutex> lock(table.mutex);
-    auto it = table.entries.find(owner);
-    if (resetValues || it == table.entries.end() || !it->second) {
-      state = std::make_shared<TrackedPlayerContext>();
-      table.entries[owner] = state;
-    } else {
-      state = it->second;
-    }
-  }
-  return std::make_shared<TrackedPlayerContextGuard>(
-      TrackedPlayerContextGuard{owner, std::move(state)});
-}
-
-void updateTrackedDimension(const SessionProgression *owner,
-                            std::string_view dim) {
-  if (dim.empty())
-    return;
-  const std::string norm = normalizeId(dim);
-  if (norm.empty())
-    return;
-  auto &table = trackedPlayerContexts();
-  std::lock_guard<std::mutex> lock(table.mutex);
-  auto &slot = table.entries[owner];
-  if (!slot)
-    slot = std::make_shared<TrackedPlayerContext>();
-  slot->dimension = norm;
-}
-
-void updateTrackedPosition(const SessionProgression *owner, double x, double y,
-                           double z) {
-  auto &table = trackedPlayerContexts();
-  std::lock_guard<std::mutex> lock(table.mutex);
-  auto &slot = table.entries[owner];
-  if (!slot)
-    slot = std::make_shared<TrackedPlayerContext>();
-  slot->x = x;
-  slot->y = y;
-  slot->z = z;
-}
-
-void updateTrackedFromPlayer(const SessionProgression *owner,
+void updateTrackedFromPlayer(PlayerProgression::Context &state,
                              const ServerPlayer &player,
                              const World *world = nullptr) {
-  std::vector<std::string> effects;
-  effects.reserve(player.activeEffects().size());
-  for (const auto &[id, _] : player.activeEffects()) {
-    effects.emplace_back(mobEffectDef(id).name);
-  }
-  std::string dim;
-  if (world != nullptr && !world->dimensionId().empty())
-    dim = normalizeId(world->dimensionId());
-  auto &table = trackedPlayerContexts();
-  std::lock_guard<std::mutex> lock(table.mutex);
-  auto &slot = table.entries[owner];
-  if (!slot)
-    slot = std::make_shared<TrackedPlayerContext>();
-  slot->x = player.position.x;
-  slot->y = player.position.y;
-  slot->z = player.position.z;
-  slot->activeEffects = std::move(effects);
-  if (!dim.empty())
-    slot->dimension = std::move(dim);
+  state.x = player.position.x;
+  state.y = player.position.y;
+  state.z = player.position.z;
+  state.activeEffects.clear();
+  state.activeEffects.reserve(player.activeEffects().size());
+  for (const auto &[id, _] : player.activeEffects())
+    state.activeEffects.emplace_back(mobEffectDef(id).name);
+  if (world && !world->dimensionId().empty())
+    state.dimension = normalizeId(world->dimensionId());
 }
 
-void applyTrackedContext(const SessionProgression *owner, TriggerContext &ctx) {
-  auto &table = trackedPlayerContexts();
-  std::lock_guard<std::mutex> lock(table.mutex);
-  auto it = table.entries.find(owner);
-  if (it == table.entries.end() || !it->second)
-    return;
-  const TrackedPlayerContext &state = *it->second;
+void applyTrackedContext(const PlayerProgression::Context &state,
+                         TriggerContext &ctx) {
   ctx.dimension = state.dimension;
   ctx.x = state.x;
   ctx.y = state.y;
@@ -705,6 +603,10 @@ bool RecipeDisplayCatalog::loadSingleJson(std::string_view recipeId,
     disp.craftingStation = SlotDisplay::item("minecraft:crafting_table");
   }
 
+#ifdef TUFF_SERVUX
+  if (auto tag = recipeJsonToNbt(obj))
+    entry.servuxRecipe = std::move(*tag);
+#endif
   addCustomEntry(std::move(entry));
   return true;
 }
@@ -882,92 +784,82 @@ const RecipeDisplayCatalog &RecipeDisplayCatalog::defaultCatalog() {
 // SessionProgression
 // ---------------------------------------------------------------------------
 
-SessionProgression::SessionProgression()
-    : recipeCatalog_(&RecipeDisplayCatalog::defaultCatalog()) {
-  (void)ensureTrackedContextGuard(this, /*resetValues=*/true);
-  bindCallbacks();
-}
+SessionProgression::SessionProgression() : SessionProgression(nullptr) {}
 
 SessionProgression::SessionProgression(const AdvancementRegistry &registry,
                                        const RecipeDisplayCatalog *recipes)
-    : advancementRegistry_(&registry),
-      recipeCatalog_(recipes ? recipes
-                             : &RecipeDisplayCatalog::defaultCatalog()) {
-  (void)ensureTrackedContextGuard(this, /*resetValues=*/true);
-  bindCallbacks();
-}
+    : SessionProgression(&registry, recipes) {}
 
 SessionProgression::SessionProgression(const AdvancementRegistry *registry,
                                        const RecipeDisplayCatalog *recipes)
     : advancementRegistry_(registry),
       recipeCatalog_(recipes ? recipes
                              : &RecipeDisplayCatalog::defaultCatalog()) {
-  (void)ensureTrackedContextGuard(this, /*resetValues=*/true);
+  bindCallbacks();
+}
+
+void SessionProgression::bindPlayer(ServerPlayer &player) {
+  // A replacement player carries its old handle explicitly. An unrelated
+  // player must never inherit the previous player's data.
+  if (!player.progression)
+    player.progression = bound_ ? std::make_shared<PlayerProgression>() : state_;
+  if (state_ != player.progression) {
+    state_ = player.progression;
+    resetSyncState();
+  }
+  bound_ = true;
+  updateTrackedFromPlayer(state_->context, player, player.lastWorldPtr());
   bindCallbacks();
 }
 
 void SessionProgression::bindCallbacks() {
-  auto lifetimeGuard = ensureTrackedContextGuard(this, /*resetValues=*/false);
-  advancements_.setRewardCallback(
-      [this, lifetimeGuard = std::move(lifetimeGuard)](
-          const tuff::adv::AdvancementDefinition &def) {
+  // Detached players and save snapshots can outlive the adapter. Expire old
+  // callbacks on rebind without clearing a replacement adapter's callbacks.
+  binding_ = std::make_shared<Binding>(Binding{*this});
+  const std::weak_ptr<Binding> weak = binding_;
+  advancements().setRewardCallback(
+      [weak](const tuff::adv::AdvancementDefinition &def) {
+        const auto binding = weak.lock();
+        if (!binding)
+          return;
+        auto &adapter = binding->adapter;
+        auto &state = *adapter.state_;
         if (def.rewards.experience > 0)
-          pendingRewardXp_ += def.rewards.experience;
-        if (!def.rewards.recipes.empty()) {
-          (void)awardRecipes(def.rewards.recipes, /*queueForDirtyFlush=*/true);
-        }
-        if (!def.rewards.loot.empty()) {
-          for (const auto &lt : def.rewards.loot)
-            pendingRewardLoot_.push_back(lt);
-        }
+          state.pendingRewardXp += def.rewards.experience;
+        if (!def.rewards.recipes.empty())
+          (void)adapter.awardRecipes(def.rewards.recipes, true);
+        for (const auto &lt : def.rewards.loot)
+          state.pendingRewardLoot.push_back(lt);
         if (def.rewards.function && !def.rewards.function->empty())
-          pendingRewardFunctions_.push_back(*def.rewards.function);
+          state.pendingRewardFunctions.push_back(*def.rewards.function);
       });
-  advancements_.setAnnounceCallback(
-      [this](const tuff::adv::AdvancementDefinition &def) {
-        pendingAnnouncements_.push_back(def);
+  advancements().setAnnounceCallback(
+      [weak](const tuff::adv::AdvancementDefinition &def) {
+        if (const auto binding = weak.lock())
+          binding->adapter.state_->pendingAnnouncements.push_back(def);
       });
 }
 
-void SessionProgression::resetForSession() {
-  advancements_.reset();
-  stats_.clear();
-  recipeBook_.clear();
-  selectedAdvancementTab_.reset();
+void SessionProgression::resetSyncState() {
   tabDirty_ = false;
   pendingAddedRecipes_.clear();
   pendingRemovedDisplayIds_.clear();
-  pendingRewardXp_ = 0;
-  pendingRewardFunctions_.clear();
-  pendingRewardLoot_.clear();
-  pendingAnnouncements_.clear();
   lastPlacedGrid_.fill(ItemStack{});
   lastPlacedOutput_ = ItemStack{};
   lastPlacedGridWidth_ = 0;
   lastPlacedGridHeight_ = 0;
-  tickCounter_ = 0;
-  (void)ensureTrackedContextGuard(this, /*resetValues=*/true);
+}
+
+void SessionProgression::resetForSession() {
+  state_->reset();
+  resetSyncState();
   bindCallbacks();
 }
 
 void SessionProgression::loadForPlayer(const std::filesystem::path &worldDir,
                                        std::string_view uuidStr,
                                        const nbt::Tag *playerDataRoot) {
-  resetForSession();
-  const std::string cleanUuid = sanitizeUuidFilename(uuidStr);
-
-  if (!worldDir.empty() && !cleanUuid.empty()) {
-    if (advancementRegistry_ != nullptr) {
-      const auto advPath =
-          PlayerAdvancements::advancementFilePath(worldDir, cleanUuid);
-      (void)advancements_.loadFromFile(advPath, *advancementRegistry_);
-      advancements_.markAllDirty(*advancementRegistry_);
-    }
-    const auto statsPath =
-        ServerStatsCounter::statsFilePath(worldDir, cleanUuid);
-    (void)stats_.loadFromFile(statsPath);
-  }
-
+  resetSyncState();
   const auto &catalog = recipeCatalog();
   const ServerRecipeBook::RecipeValidator validator =
       catalog.empty() ? ServerRecipeBook::RecipeValidator{}
@@ -977,10 +869,11 @@ void SessionProgression::loadForPlayer(const std::filesystem::path &worldDir,
                               return entry != nullptr && !entry->isSpecial;
                             }};
 
+  state_->load(worldDir, uuidStr, advancementRegistry_, playerDataRoot, validator);
   if (playerDataRoot && playerDataRoot->isCompound()) {
     if (const nbt::Tag *dimTag = playerDataRoot->get("Dimension");
         dimTag && dimTag->isString() && !dimTag->asStringView().empty()) {
-      updateTrackedDimension(this, dimTag->asStringView());
+      state_->context.dimension = normalizeId(dimTag->asStringView());
     }
     if (const nbt::Tag *posTag = playerDataRoot->get("Pos");
         posTag && posTag->isList() && posTag->asList().size() >= 3) {
@@ -989,46 +882,22 @@ void SessionProgression::loadForPlayer(const std::filesystem::path &worldDir,
         auto toDouble = [](const nbt::Tag &t) noexcept {
           return t.isInteger() ? static_cast<double>(t.asNumber()) : t.asReal();
         };
-        updateTrackedPosition(this, toDouble(pl[0]), toDouble(pl[1]),
-                              toDouble(pl[2]));
+        state_->context.x = toDouble(pl[0]);
+        state_->context.y = toDouble(pl[1]);
+        state_->context.z = toDouble(pl[2]);
       }
     }
-    if (const nbt::Tag *rb =
-            playerDataRoot->get(ServerRecipeBook::kPlayerDataTag);
-        rb && rb->isCompound()) {
-      recipeBook_.loadNbt(*rb, validator);
-    } else if (playerDataRoot->get("recipes") != nullptr ||
-               playerDataRoot->get("isGuiOpen") != nullptr) {
-      recipeBook_.loadNbt(*playerDataRoot, validator);
-    }
   }
-
-  // Re-bind callbacks after loadFromFile (loadJson does not clear callbacks,
-  // but re-binding ensures deterministic state without triggering rewards on load).
-  pendingAddedRecipes_.clear();
-  pendingRemovedDisplayIds_.clear();
-  pendingRewardXp_ = 0;
-  pendingRewardFunctions_.clear();
-  pendingRewardLoot_.clear();
-  pendingAnnouncements_.clear();
   bindCallbacks();
 }
 
 void SessionProgression::saveForPlayer(const std::filesystem::path &worldDir,
                                        std::string_view uuidStr) const {
-  if (worldDir.empty())
-    return;
-  const std::string cleanUuid = sanitizeUuidFilename(uuidStr);
-  if (cleanUuid.empty())
-    return;
-  advancements_.saveToFile(
-      PlayerAdvancements::advancementFilePath(worldDir, cleanUuid));
-  stats_.saveToFile(
-      ServerStatsCounter::statsFilePath(worldDir, cleanUuid));
+  state_->save(worldDir, uuidStr);
 }
 
 nbt::Tag SessionProgression::saveRecipeBookNbt() const {
-  return recipeBook_.saveNbt();
+  return recipeBook().saveNbt();
 }
 
 std::vector<Bytes>
@@ -1037,26 +906,26 @@ SessionProgression::buildInitialSyncFrames(const ProtocolData &protocol,
   std::vector<Bytes> frames;
 
   if (advancementRegistry_ != nullptr) {
-    advancements_.markAllDirty(*advancementRegistry_);
+    advancements().markAllDirty(*advancementRegistry_);
     const AdvancementSyncUpdate update =
-        advancements_.consumeDirtyUpdate(*advancementRegistry_);
+        advancements().consumeDirtyUpdate(*advancementRegistry_);
     frames.push_back(encodeUpdateAdvancements(protocol, update,
                                               *advancementRegistry_,
                                               showAdvancements));
   }
 
-  frames.push_back(encodeRecipeBookSettings(protocol, recipeBook_));
+  frames.push_back(encodeRecipeBookSettings(protocol, recipeBook()));
 
   const auto &catalog = recipeCatalog();
   std::vector<RecipeDisplayEntry> knownEntries;
-  knownEntries.reserve(recipeBook_.knownRecipes().size());
-  for (const auto &recipeId : recipeBook_.knownRecipes()) {
+  knownEntries.reserve(recipeBook().knownRecipes().size());
+  for (const auto &recipeId : recipeBook().knownRecipes()) {
     if (const auto *catEntry = catalog.findById(recipeId)) {
       if (catEntry->isSpecial)
         continue;
       RecipeDisplayEntry wireEntry = catEntry->displayEntry;
       wireEntry.notification = false;
-      wireEntry.highlight = recipeBook_.isHighlighted(recipeId);
+      wireEntry.highlight = recipeBook().isHighlighted(recipeId);
       knownEntries.push_back(std::move(wireEntry));
     }
   }
@@ -1073,7 +942,7 @@ SessionProgression::flushDirtyFrames(const ProtocolData &protocol,
 
   if (advancementRegistry_ != nullptr) {
     const AdvancementSyncUpdate update =
-        advancements_.consumeDirtyUpdate(*advancementRegistry_);
+        advancements().consumeDirtyUpdate(*advancementRegistry_);
     if (!update.empty()) {
       frames.push_back(encodeUpdateAdvancements(protocol, update,
                                                 *advancementRegistry_,
@@ -1083,7 +952,7 @@ SessionProgression::flushDirtyFrames(const ProtocolData &protocol,
 
   if (tabDirty_) {
     frames.push_back(
-        encodeSelectAdvancementsTab(protocol, selectedAdvancementTab_));
+        encodeSelectAdvancementsTab(protocol, state_->selectedAdvancementTab));
     tabDirty_ = false;
   }
 
@@ -1096,7 +965,7 @@ SessionProgression::flushDirtyFrames(const ProtocolData &protocol,
           continue;
         RecipeDisplayEntry wireEntry = catEntry->displayEntry;
         wireEntry.notification = catEntry->showNotification;
-        wireEntry.highlight = recipeBook_.isHighlighted(rid);
+        wireEntry.highlight = recipeBook().isHighlighted(rid);
         entries.push_back(std::move(wireEntry));
       }
     }
@@ -1116,25 +985,31 @@ SessionProgression::flushDirtyFrames(const ProtocolData &protocol,
 
 Bytes SessionProgression::buildStatsResponseFrame(
     const ProtocolData &protocol) {
-  const auto all = stats_.allStats();
+  const auto all = stats().allStats();
   std::vector<StatEntry> encodable;
   encodable.reserve(all.size());
   for (const auto &entry : all) {
     if (canEncodeStatEntry(protocol, entry))
       encodable.push_back(entry);
   }
-  stats_.clearDirty();
+  stats().clearDirty();
   return encodeAwardStats(protocol, encodable);
 }
 
 std::vector<Bytes>
 SessionProgression::handleRecipeBookChangeSettings(const ProtocolData &protocol,
                                                    Reader &in) {
-  (void)protocol;
   const RecipeBookChangeSettingsPacket pkt = decodeRecipeBookChangeSettings(in);
   if (!in.empty())
     throw ProtocolError("trailing bytes in recipe_book_change_settings");
-  recipeBook_.setBookSetting(pkt.bookType, pkt.open, pkt.filtering);
+  return handleRecipeBookChangeSettings(protocol, pkt);
+}
+
+std::vector<Bytes>
+SessionProgression::handleRecipeBookChangeSettings(const ProtocolData &protocol,
+                                                   const RecipeBookChangeSettingsPacket &pkt) {
+  (void)protocol;
+  recipeBook().setBookSetting(pkt.bookType, pkt.open, pkt.filtering);
   return {};
 }
 
@@ -1142,8 +1017,12 @@ void SessionProgression::handleRecipeBookSeenRecipe(Reader &in) {
   const RecipeBookSeenRecipePacket pkt = decodeRecipeBookSeenRecipe(in);
   if (!in.empty())
     throw ProtocolError("trailing bytes in recipe_book_seen_recipe");
+  handleRecipeBookSeenRecipe(pkt);
+}
+
+void SessionProgression::handleRecipeBookSeenRecipe(const RecipeBookSeenRecipePacket &pkt) {
   if (const auto *catEntry = recipeCatalog().findByDisplayId(pkt.displayId)) {
-    (void)recipeBook_.removeHighlight(catEntry->recipeId);
+    (void)recipeBook().removeHighlight(catEntry->recipeId);
   }
 }
 
@@ -1151,6 +1030,10 @@ void SessionProgression::handleSeenAdvancements(Reader &in) {
   const SeenAdvancementsPacket pkt = decodeSeenAdvancements(in);
   if (!in.empty())
     throw ProtocolError("trailing bytes in seen_advancements");
+  handleSeenAdvancements(pkt);
+}
+
+void SessionProgression::handleSeenAdvancements(const SeenAdvancementsPacket &pkt) {
   if (pkt.action == SeenAdvancementsAction::OpenedTab && pkt.tab) {
     const std::string tabId = normalizeId(*pkt.tab);
     const tuff::adv::AdvancementDefinition *def =
@@ -1160,8 +1043,8 @@ void SessionProgression::handleSeenAdvancements(Reader &in) {
       nextTab = def->id;
     else if (advancementRegistry_ == nullptr)
       nextTab = tabId;
-    if (nextTab != selectedAdvancementTab_) {
-      selectedAdvancementTab_ = std::move(nextTab);
+    if (nextTab != state_->selectedAdvancementTab) {
+      state_->selectedAdvancementTab = std::move(nextTab);
       tabDirty_ = true;
     }
   }
@@ -1186,7 +1069,7 @@ SessionProgression::placeRecipeIntoGrid(const PlaceRecipePacket &pkt,
   // requires the recipe to be unlocked in the player's recipe book regardless
   // of doLimitedCrafting.
   (void)limitedCrafting;
-  if (!recipeBook_.contains(catEntry->recipeId))
+  if (!recipeBook().contains(catEntry->recipeId))
     return outcome;
 
   const std::size_t gridLen =
@@ -1518,7 +1401,7 @@ void SessionProgression::onBlockMined(std::string_view blockId,
                                       const WorldTagBundle *tags) {
   (void)tags;
   if (!blockId.empty())
-    stats_.increment(StatCategory::Mined, blockId, 1);
+    stats().increment(StatCategory::Mined, blockId, 1);
 }
 
 void SessionProgression::onBlockMined(const Block &block,
@@ -1531,7 +1414,7 @@ void SessionProgression::onItemCrafted(std::string_view itemId, int count,
                                        const WorldTagBundle *tags) {
   const int n = std::max(1, count);
   if (!itemId.empty())
-    stats_.increment(StatCategory::Crafted, itemId, n);
+    stats().increment(StatCategory::Crafted, itemId, n);
   if (advancementRegistry_ == nullptr)
     return;
   if (player != nullptr) {
@@ -1543,13 +1426,13 @@ void SessionProgression::onItemCrafted(std::string_view itemId, int count,
   } else if (!itemId.empty() && itemByName(normalizeId(itemId)) != nullptr) {
     const ItemStack crafted = itemStack(normalizeId(itemId), n);
     TriggerContext ctx;
-    applyTrackedContext(this, ctx);
+    applyTrackedContext(state_->context, ctx);
     ctx.inventoryItems.push_back(crafted);
     ctx.changedStack = crafted;
     ctx.occupiedSlots = 1;
     ctx.emptySlots = 40;
     CriteriaTriggerEngine::onInventoryChanged(*advancementRegistry_,
-                                              advancements_, ctx, tags);
+                                              advancements(), ctx, tags);
   }
 }
 
@@ -1563,7 +1446,7 @@ void SessionProgression::onItemUsed(std::string_view itemId, int count,
                                     const WorldTagBundle *tags) {
   (void)tags;
   if (!itemId.empty())
-    stats_.increment(StatCategory::Used, itemId, std::max(1, count));
+    stats().increment(StatCategory::Used, itemId, std::max(1, count));
 }
 
 void SessionProgression::onItemUsed(const Item &item, int count,
@@ -1577,45 +1460,45 @@ void SessionProgression::onEntityKilled(
     const WorldTagBundle *tags) {
   if (!entityTypeId.empty()) {
     const std::string norm = normalizeId(entityTypeId);
-    stats_.increment(StatCategory::Killed, norm, 1);
+    stats().increment(StatCategory::Killed, norm, 1);
     if (norm == "minecraft:player")
-      stats_.increment(StatCategory::Custom, "minecraft:player_kills", 1);
+      stats().increment(StatCategory::Custom, "minecraft:player_kills", 1);
     else
-      stats_.increment(StatCategory::Custom, "minecraft:mob_kills", 1);
+      stats().increment(StatCategory::Custom, "minecraft:mob_kills", 1);
   }
   if (advancementRegistry_ == nullptr)
     return;
   TriggerContext ctx;
-  applyTrackedContext(this, ctx);
+  applyTrackedContext(state_->context, ctx);
   ctx.entityType = normalizeId(entityTypeId);
   ctx.damageTags = damageTags;
   ctx.directDamageEntityType = normalizeId(directEntity);
   ctx.sourceDamageEntityType = normalizeId(sourceEntity);
   CriteriaTriggerEngine::onPlayerKilledEntity(*advancementRegistry_,
-                                              advancements_, ctx, tags);
+                                              advancements(), ctx, tags);
 }
 
 void SessionProgression::onPlayerKilledBy(std::string_view entityTypeId,
                                           const WorldTagBundle *tags) {
-  stats_.increment(StatCategory::Custom, "minecraft:deaths", 1);
+  stats().increment(StatCategory::Custom, "minecraft:deaths", 1);
   if (!entityTypeId.empty())
-    stats_.increment(StatCategory::KilledBy, entityTypeId, 1);
+    stats().increment(StatCategory::KilledBy, entityTypeId, 1);
   if (advancementRegistry_ == nullptr)
     return;
   TriggerContext ctx;
-  applyTrackedContext(this, ctx);
+  applyTrackedContext(state_->context, ctx);
   ctx.entityType = normalizeId(entityTypeId);
   CriteriaTriggerEngine::onEntityKilledPlayer(*advancementRegistry_,
-                                              advancements_, ctx, tags);
+                                              advancements(), ctx, tags);
 }
 
 void SessionProgression::onInventoryChanged(const ServerPlayer &player,
                                             const WorldTagBundle *tags) {
-  updateTrackedFromPlayer(this, player);
+  updateTrackedFromPlayer(state_->context, player);
   if (advancementRegistry_ == nullptr)
     return;
   TriggerContext ctx;
-  applyTrackedContext(this, ctx);
+  applyTrackedContext(state_->context, ctx);
   ctx.x = player.position.x;
   ctx.y = player.position.y;
   ctx.z = player.position.z;
@@ -1630,17 +1513,17 @@ void SessionProgression::onInventoryChanged(const ServerPlayer &player,
     }
   }
   CriteriaTriggerEngine::onInventoryChanged(*advancementRegistry_,
-                                            advancements_, ctx, tags);
+                                            advancements(), ctx, tags);
 }
 
 void SessionProgression::onInventoryChanged(const ServerPlayer &player,
                                             const ItemStack &changedStack,
                                             const WorldTagBundle *tags) {
-  updateTrackedFromPlayer(this, player);
+  updateTrackedFromPlayer(state_->context, player);
   if (advancementRegistry_ == nullptr)
     return;
   TriggerContext ctx;
-  applyTrackedContext(this, ctx);
+  applyTrackedContext(state_->context, ctx);
   ctx.x = player.position.x;
   ctx.y = player.position.y;
   ctx.z = player.position.z;
@@ -1656,67 +1539,117 @@ void SessionProgression::onInventoryChanged(const ServerPlayer &player,
     }
   }
   CriteriaTriggerEngine::onInventoryChanged(*advancementRegistry_,
-                                            advancements_, ctx, tags);
+                                            advancements(), ctx, tags);
 }
 
 void SessionProgression::onDimensionChanged(std::string_view from,
                                             std::string_view to,
                                             const WorldTagBundle *tags) {
-  updateTrackedDimension(this, to);
+  if (!to.empty())
+    state_->context.dimension = normalizeId(to);
   if (advancementRegistry_ == nullptr)
     return;
   TriggerContext ctx;
-  applyTrackedContext(this, ctx);
+  applyTrackedContext(state_->context, ctx);
   ctx.fromDimension = normalizeId(from);
   ctx.toDimension = normalizeId(to);
   ctx.dimension = ctx.toDimension;
   CriteriaTriggerEngine::onChangedDimension(*advancementRegistry_,
-                                            advancements_, ctx, tags);
+                                            advancements(), ctx, tags);
+}
+
+void SessionProgression::onDimensionChanged(std::string_view from,
+                                            std::string_view to,
+                                            const ServerPlayer &player,
+                                            const WorldTagBundle *tags) {
+  updateTrackedFromPlayer(state_->context, player);
+  onDimensionChanged(from, to, tags);
+}
+
+void SessionProgression::onFishingRodHooked(const ItemStack &rod,
+                                            const Entity &target,
+                                            std::span<const ItemStack> loot,
+                                            const WorldTagBundle *tags) {
+  if (!advancementRegistry_)
+    return;
+  TriggerContext ctx;
+  applyTrackedContext(state_->context, ctx);
+  ctx.item = rod;
+  ctx.entityType = normalizeId(target.typeName());
+  if (const auto *living = dynamic_cast<const LivingEntity *>(&target))
+    ctx.pickupEntityBaby = living->isBaby();
+  if (const auto *hook = dynamic_cast<const FishingHook *>(&target))
+    ctx.fishingOpenWater = hook->isOpenWaterFishing();
+  if (const auto *drop = dynamic_cast<const ItemEntity *>(&target))
+    ctx.fishingItems = std::span<const ItemStack>(&drop->item, 1);
+  else
+    ctx.fishingItems = loot;
+  CriteriaTriggerEngine::dispatch(CriteriaTriggerId::FishingRodHooked,
+                                  *advancementRegistry_, advancements(), ctx, tags);
+}
+
+void SessionProgression::onThrownItemPickup(CriteriaTriggerId trigger,
+                                             const ItemStack &stack,
+                                             const ServerPlayer &player,
+                                             const Entity &other,
+                                             const WorldTagBundle *tags) {
+  if (!advancementRegistry_)
+    return;
+  TriggerContext ctx;
+  applyTrackedContext(state_->context, ctx);
+  ctx.item = stack;
+  ctx.entityType = normalizeId(other.typeName());
+  if (const auto *living = dynamic_cast<const LivingEntity *>(&other))
+    ctx.pickupEntityBaby = living->isBaby();
+  if (trigger == CriteriaTriggerId::ThrownItemPickedUpByEntity)
+    ctx.wearingPiglinSafeArmor = isWearingGold(player);
+  CriteriaTriggerEngine::dispatch(trigger, *advancementRegistry_, advancements(),
+                                  ctx, tags);
 }
 
 void SessionProgression::onConsumeItem(const ItemStack &stack,
                                        const WorldTagBundle *tags) {
   if (!stack.empty())
-    stats_.increment(StatCategory::Used, stack.id(), 1);
+    stats().increment(StatCategory::Used, stack.id(), 1);
   if (advancementRegistry_ == nullptr)
     return;
   TriggerContext ctx;
-  applyTrackedContext(this, ctx);
+  applyTrackedContext(state_->context, ctx);
   ctx.item = stack;
-  CriteriaTriggerEngine::onConsumeItem(*advancementRegistry_, advancements_, ctx,
+  CriteriaTriggerEngine::onConsumeItem(*advancementRegistry_, advancements(), ctx,
                                        tags);
 }
 
 void SessionProgression::onBlockPlaced(std::string_view blockId,
                                        const WorldTagBundle *tags) {
   if (!blockId.empty())
-    stats_.increment(StatCategory::Used, blockId, 1);
+    stats().increment(StatCategory::Used, blockId, 1);
   if (advancementRegistry_ == nullptr)
     return;
   TriggerContext ctx;
-  applyTrackedContext(this, ctx);
+  applyTrackedContext(state_->context, ctx);
   ctx.blockId = normalizeId(blockId);
-  CriteriaTriggerEngine::onPlacedBlock(*advancementRegistry_, advancements_, ctx,
+  CriteriaTriggerEngine::onPlacedBlock(*advancementRegistry_, advancements(), ctx,
                                        tags);
 }
 
 void SessionProgression::onBlockPlaced(const BlockState &state,
                                        const ServerPlayer &player,
                                        const WorldTagBundle *tags) {
-  updateTrackedFromPlayer(this, player);
+  updateTrackedFromPlayer(state_->context, player);
   const std::string blockId = state.name();
   if (!blockId.empty())
-    stats_.increment(StatCategory::Used, blockId, 1);
+    stats().increment(StatCategory::Used, blockId, 1);
   if (advancementRegistry_ == nullptr)
     return;
   TriggerContext ctx;
-  applyTrackedContext(this, ctx);
+  applyTrackedContext(state_->context, ctx);
   ctx.blockId = blockId;
   ctx.blockStateProperties = state.properties();
   ctx.x = player.position.x;
   ctx.y = player.position.y;
   ctx.z = player.position.z;
-  CriteriaTriggerEngine::onPlacedBlock(*advancementRegistry_, advancements_, ctx,
+  CriteriaTriggerEngine::onPlacedBlock(*advancementRegistry_, advancements(), ctx,
                                        tags);
 }
 
@@ -1725,9 +1658,9 @@ void SessionProgression::onSummonedEntity(std::string_view entityTypeId,
   if (advancementRegistry_ == nullptr)
     return;
   TriggerContext ctx;
-  applyTrackedContext(this, ctx);
+  applyTrackedContext(state_->context, ctx);
   ctx.entityType = normalizeId(entityTypeId);
-  CriteriaTriggerEngine::onSummonedEntity(*advancementRegistry_, advancements_,
+  CriteriaTriggerEngine::onSummonedEntity(*advancementRegistry_, advancements(),
                                           ctx, tags);
 }
 
@@ -1737,7 +1670,7 @@ void SessionProgression::onCuredZombieVillager(std::string_view zombieTypeId,
   if (advancementRegistry_ == nullptr)
     return;
   TriggerContext ctx;
-  applyTrackedContext(this, ctx);
+  applyTrackedContext(state_->context, ctx);
   ctx.zombieEntityType =
       zombieTypeId.empty() ? std::string("minecraft:zombie_villager")
                            : normalizeId(zombieTypeId);
@@ -1745,7 +1678,7 @@ void SessionProgression::onCuredZombieVillager(std::string_view zombieTypeId,
       villagerTypeId.empty() ? std::string("minecraft:villager")
                              : normalizeId(villagerTypeId);
   CriteriaTriggerEngine::onCuredZombieVillager(*advancementRegistry_,
-                                               advancements_, ctx, tags);
+                                               advancements(), ctx, tags);
 }
 
 void SessionProgression::onTick(const ServerPlayer &player, const World *world) {
@@ -1753,38 +1686,37 @@ void SessionProgression::onTick(const ServerPlayer &player, const World *world) 
   // (ServerGamePacketListenerImpl.java:319-327, ServerPlayer.java:651-674):
   // advance player time stats once per server tick even while /tick freeze holds
   // world.gameTime() constant, and skip TIME_SINCE_REST while sleeping.
-  ++tickCounter_;
-  stats_.increment(StatCategory::Custom, "minecraft:play_time", 1);
-  stats_.increment(StatCategory::Custom, "minecraft:total_world_time", 1);
+  stats().increment(StatCategory::Custom, "minecraft:play_time", 1);
+  stats().increment(StatCategory::Custom, "minecraft:total_world_time", 1);
   if (player.isAlive())
-    stats_.increment(StatCategory::Custom, "minecraft:time_since_death", 1);
+    stats().increment(StatCategory::Custom, "minecraft:time_since_death", 1);
   if (!player.isSleeping())
-    stats_.increment(StatCategory::Custom, "minecraft:time_since_rest", 1);
+    stats().increment(StatCategory::Custom, "minecraft:time_since_rest", 1);
   if (player.isShiftKeyDown())
-    stats_.increment(StatCategory::Custom, "minecraft:sneak_time", 1);
+    stats().increment(StatCategory::Custom, "minecraft:sneak_time", 1);
 
-  updateTrackedFromPlayer(this, player, world);
+  updateTrackedFromPlayer(state_->context, player, world);
   if (advancementRegistry_ != nullptr) {
     TriggerContext ctx;
-    applyTrackedContext(this, ctx);
+    applyTrackedContext(state_->context, ctx);
     ctx.x = player.position.x;
     ctx.y = player.position.y;
     ctx.z = player.position.z;
     if (world != nullptr && !world->dimensionId().empty())
       ctx.dimension = normalizeId(world->dimensionId());
     const WorldTagBundle *tags = world ? &world->tagBundle() : nullptr;
-    CriteriaTriggerEngine::onTick(*advancementRegistry_, advancements_, ctx,
+    CriteriaTriggerEngine::onTick(*advancementRegistry_, advancements(), ctx,
                                   tags);
-    CriteriaTriggerEngine::onLocation(*advancementRegistry_, advancements_, ctx,
+    CriteriaTriggerEngine::onLocation(*advancementRegistry_, advancements(), ctx,
                                       tags);
   }
 
   // Matches 26.1 AdvancementRewards.grant (AdvancementRewards.java:37-73):
   // roll queued reward loot tables, insert into player inventory [0..35], and
   // drop any overflow as an ItemEntity owned by the player with 0 pickup delay.
-  if (world != nullptr && !pendingRewardLoot_.empty()) {
+  if (world != nullptr && !state_->pendingRewardLoot.empty()) {
     std::vector<std::string> lootIds;
-    lootIds.swap(pendingRewardLoot_);
+    lootIds.swap(state_->pendingRewardLoot);
     World &mutWorld = const_cast<World &>(*world);
     ServerPlayer &mutPlayer = const_cast<ServerPlayer &>(player);
     LootParams params;
@@ -1861,7 +1793,7 @@ std::vector<std::string> SessionProgression::expandRecipeTargets(
   for (const auto &raw : ids) {
     if (raw == "*") {
       if (onlyKnown) {
-        for (const auto &knownId : recipeBook_.knownRecipes())
+        for (const auto &knownId : recipeBook().knownRecipes())
           expanded.push_back(knownId);
       } else {
         for (const auto &rid : catalog.allUnlockableRecipeIds())
@@ -1886,7 +1818,7 @@ SessionProgression::awardRecipes(std::span<const std::string> ids,
         return entry != nullptr && !entry->isSpecial;
       };
   const std::vector<std::string> newlyAdded =
-      recipeBook_.addRecipes(ids, /*markHighlight=*/true, validator);
+      recipeBook().addRecipes(ids, /*markHighlight=*/true, validator);
   if (newlyAdded.empty())
     return {};
 
@@ -1897,10 +1829,10 @@ SessionProgression::awardRecipes(std::span<const std::string> ids,
   if (advancementRegistry_ != nullptr) {
     for (const auto &rid : newlyAdded) {
       TriggerContext ctx;
-      applyTrackedContext(this, ctx);
+      applyTrackedContext(state_->context, ctx);
       ctx.recipeId = rid;
       CriteriaTriggerEngine::onRecipeUnlocked(*advancementRegistry_,
-                                              advancements_, ctx);
+                                              advancements(), ctx);
     }
   }
   return newlyAdded;
@@ -1938,7 +1870,7 @@ int SessionProgression::revokeRecipes(const std::vector<std::string> &ids,
                                       std::vector<Bytes> &outFrames) {
   const auto &catalog = recipeCatalog();
   const std::vector<std::string> candidates = expandRecipeTargets(ids, true);
-  const std::vector<std::string> removed = recipeBook_.removeRecipes(candidates);
+  const std::vector<std::string> removed = recipeBook().removeRecipes(candidates);
   if (removed.empty())
     return 0;
 
@@ -1956,21 +1888,21 @@ int SessionProgression::revokeRecipes(const std::vector<std::string> &ids,
 }
 
 int SessionProgression::takePendingRewardExperience() noexcept {
-  const int xp = pendingRewardXp_;
-  pendingRewardXp_ = 0;
+  const int xp = state_->pendingRewardXp;
+  state_->pendingRewardXp = 0;
   return xp;
 }
 
 std::vector<std::string> SessionProgression::takePendingRewardFunctions() {
   std::vector<std::string> out;
-  out.swap(pendingRewardFunctions_);
+  out.swap(state_->pendingRewardFunctions);
   return out;
 }
 
 std::vector<tuff::adv::AdvancementDefinition>
 SessionProgression::takePendingAnnouncements() {
   std::vector<tuff::adv::AdvancementDefinition> out;
-  out.swap(pendingAnnouncements_);
+  out.swap(state_->pendingAnnouncements);
   return out;
 }
 

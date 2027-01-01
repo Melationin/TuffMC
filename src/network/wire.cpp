@@ -26,20 +26,45 @@ void Writer::i32(std::int32_t v) {
   for (int s = 24; s >= 0; s -= 8)
     u8((n >> s) & 255);
 }
+namespace {
+void putI64(std::uint8_t *dst, std::int64_t value) {
+  auto bits = std::bit_cast<std::uint64_t>(value);
+  for (int shift = 56; shift >= 0; shift -= 8)
+    *dst++ = static_cast<std::uint8_t>(bits >> shift);
+}
+
+template<class Emit> void putVarInt(std::int32_t value, Emit emit) {
+  auto n = std::bit_cast<std::uint32_t>(value);
+  do {
+    auto b = n & 127;
+    n >>= 7;
+    emit(static_cast<std::uint8_t>(b | (n ? 128 : 0)));
+  } while (n);
+}
+} // namespace
+
+ScalarPayload ScalarPayload::i64(std::int64_t value) {
+  ScalarPayload result;
+  putI64(result.bytes_.data(), value);
+  result.size_ = 8;
+  return result;
+}
+
+ScalarPayload ScalarPayload::varInt(std::int32_t value) {
+  ScalarPayload result;
+  putVarInt(value, [&](std::uint8_t byte) { result.bytes_[result.size_++] = byte; });
+  return result;
+}
+
 void Writer::i64(std::int64_t v) {
-  auto n = std::bit_cast<std::uint64_t>(v);
-  for (int s = 56; s >= 0; s -= 8)
-    u8((n >> s) & 255);
+  const auto start = data.size();
+  data.resize(start + 8);
+  putI64(data.data() + start, v);
 }
 void Writer::f32(float v) { i32(std::bit_cast<std::int32_t>(v)); }
 void Writer::f64(double v) { i64(std::bit_cast<std::int64_t>(v)); }
 void Writer::varInt(std::int32_t v) {
-  auto n = std::bit_cast<std::uint32_t>(v);
-  do {
-    auto b = n & 127;
-    n >>= 7;
-    u8(static_cast<std::uint8_t>(b | (n ? 128 : 0)));
-  } while (n);
+  putVarInt(v, [&](std::uint8_t byte) { data.push_back(byte); });
 }
 void Writer::varLong(std::int64_t v) {
   auto n = std::bit_cast<std::uint64_t>(v);

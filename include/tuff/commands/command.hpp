@@ -21,6 +21,7 @@
 namespace tuff {
 namespace adv {
 class AdvancementRegistry;
+class PlayerAdvancements;
 }
 struct DataPackState;
 class Entity;
@@ -29,6 +30,7 @@ class ServerPlayer;
 class ServerWorldSet;
 struct TriggerStore;
 class World;
+class LocalPlayerMenu;
 class WorldChunkManager;
 class WorldClocks;
 struct WorldGameRules;
@@ -92,6 +94,8 @@ struct Message {
   // 对应 CommandSourceStack.sendSuccess(message, broadcast)：true 表示广播给所有有权限
   // 查看指令的玩家，false 表示仅发送给指令发起者。
   bool broadcast = false;
+  // Optional rich player feedback. Console and command storage keep the text fallback.
+  std::shared_ptr<const nbt::Tag> component{};
 };
 
 // 供内置指令访问与修改的服务端状态；由调用方在每个 tick 刷新耗时统计并注入跨维度/会话回调。
@@ -117,7 +121,9 @@ struct Context {
   ServerWorldSet *worlds = nullptr;
   std::function<WorldChunkManager *(World *)> chunkManagerForWorld;
   std::int64_t worldSeed = 0;
-  std::function<void(Entity &, World &, Vec3, float, float)> teleportEntity;
+  // The destination is resolved; the mask preserves velocity on relative axes.
+  std::function<void(Entity &, World &, Vec3, float, float, SwizzleMask)>
+      teleportEntity;
   std::function<void(std::string_view message)> broadcastChat;
   std::function<void(int)> setDefaultGameMode;
   std::function<int()> getDefaultGameMode;
@@ -127,6 +133,7 @@ struct Context {
                      float pitch)>
       setWorldSpawnEx;
   const adv::AdvancementRegistry *advancementRegistry = nullptr;
+  std::function<adv::PlayerAdvancements *(const ServerPlayer &)> playerAdvancements;
   DataPackState *dataPacks = nullptr;
   TriggerStore *triggers = nullptr;
   std::function<bool(const std::vector<std::string> &enabledPacks,
@@ -172,6 +179,9 @@ struct Context {
       std::make_shared<WaypointIconMap>();
   std::function<void(Entity &waypointEntity, const WaypointIcon &icon)>
       waypointChanged;
+  // Server policy for non-operator local players created by commands.
+  std::function<bool(const World &, Pos)> spawnProtected;
+  std::unique_ptr<LocalPlayerMenu> (*createLocalMenu)(World &, ServerPlayer &) = nullptr;
 };
 
 // 指令执行源（对应 CommandSourceStack 的权限、位置/朝向/锚点与输出收集）。

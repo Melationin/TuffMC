@@ -4,6 +4,26 @@
 
 规则：按本文件的顺序实现「第一个尚未完成的任务」，每个任务一次**主提交**；把 commit hash 与结果写回 `task/TASKS.md` 的记录提交不计入「一次提交」限制。
 
+## 专项设计讨论
+
+- **MOD-Carpet 创造飞行与八项规则**　对照 26.1 客户端和服务端的穿墙条件，检查飞行、放置、推挤和传送门。接入距离、放置朝向、日志、反作弊、链条、更新抑制及珊瑚，对照开关两侧并保留无 Mod 路径。
+
+- **MOD-Carpet 非脚本行为**　按 Fabric Carpet 26.1 分批对照专用服命令、规则、客户端握手、日志与 HUD、假人和模拟行为。用 Mod 独立测试、真实协议连接和引擎回归验证，单独记录仅客户端生效的选项和未覆盖的分支。
+
+- **MOD-Carpet 交互菜单**　按 Fabric Carpet 26.1 的首页、分类、规则详情及改值交互组织现有规则。验证原版聊天组件、点击与悬停、权限、启动配置和控制台回退，测试归 Mod 独立运行。
+
+- **MOD-Carpet 独立测试**　由 Mod 目录维护测试及执行入口，关闭引擎测试时仍能单独运行，默认构建和 CTest 不收集 Carpet 专项测试。
+
+- **MOD-PlayerMenus 共享菜单与假人背包**　从网络会话提取菜单行为，假人直接操作工作站和交易界面。用命令、回归测试及临时服重启验证结果槽、支付、关窗和库存恢复，隔离真人存档。
+
+- **MOD-PlayerActions 共享玩家操作**　把挖掘、使用、实体交互及普通容器操作从网络会话提取到核心。用协议客户端和 Carpet 假人验证同一入口、注入取消和奖励，保留无 Mod 构建。
+
+- **MOD-Carpet 原生生电工具**　对照 Fabric Carpet v26.1，编译期选择假人、命令与规则，保留不加载 Mod 的构建路径。验收覆盖假人真实玩家列表与实体生命周期、规则切换与持久化、计数和诊断命令、服务端控制台和完整 CTest。Scarpet 和客户端协议不在范围内。具体边界见 [Carpet 手册](https://github.com/Tuff-MC/mods/blob/main/carpet/README.md)。
+
+- **PL-001～096 动态插件（分期）**　一个可选 TUFF Mod 提供插件 API 与加载器，具体 C++ 插件动态加载。先验证 PL-001～008，再交付在线加载与挖掘保护。见[设计与接入依据](https://github.com/Tuff-MC/plugin-loader/blob/main/docs/plugin-api.md)和[分阶段任务及验收](https://github.com/Tuff-MC/plugin-loader/blob/main/docs/plugin-roadmap.md)。
+
+[插件与 Mod 开发计划](https://github.com/Tuff-MC/plugin-loader/blob/main/docs/plugins-and-mods-plan.md)列出两类扩展的边界。编译期 Mod 参见 [Mixin 语法](docs/mixin-syntax.md)与 [AST 实施路线](docs/mixin-implementation.md)。[规划与源码生成](docs/mixin-plan.md)已接入可选 CMake 构建，内置苹果奖励示例，其他示例见 [mods](https://github.com/Tuff-MC/mods/tree/main/examples)。
+
 ## 阶段 0 — 文档与流程对齐
 
 - **M0-1 技术形态对齐与协作流程落地**

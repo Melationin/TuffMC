@@ -1,3 +1,4 @@
+#include "network/inbound.hpp"
 #include "network/container_menu/menu_internal.hpp"
 #include "tuff/world/item/bundle.hpp"
 #include "tuff/world/item/item_wire_codec.hpp"
@@ -76,9 +77,8 @@ std::string stripMinecraftFormatting(std::string_view input) {
   return out;
 }
 
-ItemStack &enderSlotRef(Session *self, ServerPlayer *player,
+ItemStack &enderSlotRef(ServerPlayer *player,
                         std::array<ItemStack, 27> &fallback, int idx) {
-  (void)self;
   if (player)
     return player->enderChest[static_cast<std::size_t>(idx)];
   return fallback[static_cast<std::size_t>(idx)];
@@ -94,7 +94,7 @@ const ItemStack &enderSlotConstRef(const ServerPlayer *player,
 
 } // namespace
 
-void Session::openEnderChestScreen(Pos pos) {
+void MenuController::openEnderChestScreen(Pos pos) {
   if (phase_ != Phase::Play || !world_ || !world_->isLoaded(pos))
     return;
   const BlockState state = world_->getBlock(pos);
@@ -132,7 +132,7 @@ void Session::openEnderChestScreen(Pos pos) {
   sendEnderOrLecternContent();
 }
 
-void Session::openLecternScreen(Pos pos) {
+void MenuController::openLecternScreen(Pos pos) {
   if (phase_ != Phase::Play || !world_ || !world_->isLoaded(pos))
     return;
   const BlockState state = world_->getBlock(pos);
@@ -168,7 +168,7 @@ void Session::openLecternScreen(Pos pos) {
   sendLecternMenuData(true);
 }
 
-void Session::closeAnyOpenContainer(bool sendPacket) {
+void MenuController::closeAnyOpenContainer(bool sendPacket) {
   if (!openContainer_)
     return;
   if (openContainer_->isEnderChestMenu || openContainer_->isLecternMenu) {
@@ -178,7 +178,7 @@ void Session::closeAnyOpenContainer(bool sendPacket) {
   }
 }
 
-void Session::syncAnyOpenContainer() {
+void MenuController::syncAnyOpenContainer() {
   if (!openContainer_)
     return;
   if (openContainer_->isEnderChestMenu || openContainer_->isLecternMenu) {
@@ -188,7 +188,7 @@ void Session::syncAnyOpenContainer() {
   }
 }
 
-void Session::closeEnderOrLecternContainer(bool sendPacket) {
+void MenuController::closeEnderOrLecternContainer(bool sendPacket) {
   if (!openContainer_ ||
       (!openContainer_->isEnderChestMenu && !openContainer_->isLecternMenu)) {
     return;
@@ -208,20 +208,18 @@ void Session::closeEnderOrLecternContainer(bool sendPacket) {
   bundleSelectedItems_.clear();
 
   if (!carriedItem_.empty()) {
-    if (!playerEntity_ || (!playerEntity_->isAlive() && !world_->rules.keepInventory)) {
+    if (!playerEntity_ || (playerEntity_->isDeadOrDying() && !world_->rules.keepInventory)) {
       if (!EnchantmentHelper::shouldVanishOnDeath(carriedItem_) && world_ &&
-          world_->isChunkLoaded(chunkCoord(position_.x), chunkCoord(position_.z))) {
+          world_->isChunkLoaded(chunkCoord(playerPos().x), chunkCoord(playerPos().z))) {
         if (playerEntity_)
           playerEntity_->drop(*world_, carriedItem_, true, false);
         else
-          world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, carriedItem_);
+          world_->spawnItemAt(playerPos() + Vec3{0, 1.3, 0}, carriedItem_);
       }
       carriedItem_ = {};
     } else {
-      returnItemToInventory(std::move(carriedItem_));
-      carriedItem_ = {};
-      if (playerEntity_)
-        playerEntity_->syncInventoryFromSession(inventory_, selectedSlot_);
+      carriedItem_ = returnItemToInventory(std::move(carriedItem_));
+      syncHeldEquipment();
     }
   }
 
@@ -233,10 +231,12 @@ void Session::closeEnderOrLecternContainer(bool sendPacket) {
   }
 }
 
-void Session::sendEnderOrLecternContent() {
+void MenuController::sendEnderOrLecternContent() {
   if (!openContainer_ || phase_ != Phase::Play || !world_)
     return;
   if (openContainer_->isEnderChestMenu) {
+    if (!client())
+      return;
     Writer out;
     out.varInt(openContainer_->containerId);
     out.varInt(openContainer_->stateId);
@@ -245,9 +245,9 @@ void Session::sendEnderOrLecternContent() {
       stack(out, enderSlotConstRef(playerEntity_.get(), enderChestFallback_, i));
     }
     for (int i = 9; i <= 35; ++i)
-      stack(out, inventory_[static_cast<std::size_t>(i)]);
+      stack(out, playerInventory()[static_cast<std::size_t>(i)]);
     for (int i = 0; i <= 8; ++i)
-      stack(out, inventory_[static_cast<std::size_t>(i)]);
+      stack(out, playerInventory()[static_cast<std::size_t>(i)]);
     stack(out, carriedItem_);
     send("container_set_content", std::move(out));
     return;
@@ -258,6 +258,8 @@ void Session::sendEnderOrLecternContent() {
       closeEnderOrLecternContainer(true);
       return;
     }
+    if (!client())
+      return;
     Writer out;
     out.varInt(openContainer_->containerId);
     out.varInt(openContainer_->stateId);
@@ -268,7 +270,7 @@ void Session::sendEnderOrLecternContent() {
   }
 }
 
-void Session::sendLecternMenuData(bool force) {
+void MenuController::sendLecternMenuData(bool force) {
   if (!openContainer_ || !openContainer_->isLecternMenu ||
       phase_ != Phase::Play || !world_) {
     return;
@@ -286,7 +288,7 @@ void Session::sendLecternMenuData(bool force) {
   }
 }
 
-void Session::syncEnderOrLecternContainer() {
+void MenuController::syncEnderOrLecternContainer() {
   if (!openContainer_ || phase_ != Phase::Play || !world_)
     return;
   if (!world_->isLoaded(openContainer_->pos) || !hasChunk(openContainer_->pos) ||
@@ -314,7 +316,7 @@ void Session::syncEnderOrLecternContainer() {
   }
 }
 
-void Session::handleLecternButtonClick(int buttonId) {
+void MenuController::handleLecternButtonClick(int buttonId) {
   if (!openContainer_ || !openContainer_->isLecternMenu ||
       phase_ != Phase::Play || !world_) {
     return;
@@ -348,7 +350,7 @@ void Session::handleLecternButtonClick(int buttonId) {
     return;
   case 3: {
     const bool mayBuild =
-        playerEntity_ ? playerEntity_->mayBuild : (gameMode_ == 0 || gameMode_ == 1);
+        playerEntity_ ? playerEntity_->mayBuild : (playerMode() == 0 || playerMode() == 1);
     if (!mayBuild)
       return;
     ItemStack book = std::move(lectern->book);
@@ -358,8 +360,7 @@ void Session::handleLecternButtonClick(int buttonId) {
     storageSetChanged(*world_, pos, BlockEntityType::Lectern);
     if (!book.empty()) {
       returnItemToInventory(std::move(book));
-      if (playerEntity_)
-        playerEntity_->syncInventoryFromSession(inventory_, selectedSlot_);
+      syncHeldEquipment();
     }
     closeEnderOrLecternContainer(true);
     return;
@@ -369,32 +370,14 @@ void Session::handleLecternButtonClick(int buttonId) {
   }
 }
 
-void Session::handleEnderOrLecternContainerClose(Reader &in) {
-  const int cid = in.varInt();
-  if (!in.empty())
-    throw ProtocolError("invalid container close");
+void Session::handleEnderOrLecternContainerClose(const InboundPacket &in) {
+  const int cid = in.get<int>();
   if (openContainer_ && cid == openContainer_->containerId)
     closeEnderOrLecternContainer(false);
 }
 
-void Session::handleEnderOrLecternContainerClick(Reader &in) {
-  const int cid = in.varInt();
-  const int clientStateId = in.varInt();
-  const int slotNum = in.i16();
-  const int buttonNum = static_cast<int>(static_cast<std::int8_t>(in.u8()));
-  const int input = in.varInt();
-  const int changedCount = in.varInt();
-  if (changedCount < 0 || changedCount > 128)
-    throw ProtocolError("invalid container_click slot count");
-  std::vector<std::pair<int, HashedStack>> changedSlots;
-  changedSlots.reserve(static_cast<std::size_t>(changedCount));
-  for (int i = 0; i < changedCount; ++i) {
-    const int changedSlot = in.i16();
-    changedSlots.emplace_back(changedSlot, readHashedStack(in));
-  }
-  const HashedStack clientCarried = readHashedStack(in);
-  if (!in.empty())
-    throw ProtocolError("trailing container_click data");
+void MenuController::clickEnderOrLectern(const MenuClick &click) {
+  const auto &[cid, clientStateId, slotNum, buttonNum, input, changedSlots, clientCarried] = click;
 
   if (!openContainer_ || cid != openContainer_->containerId ||
       (!openContainer_->isEnderChestMenu && !openContainer_->isLecternMenu)) {
@@ -416,16 +399,18 @@ void Session::handleEnderOrLecternContainerClick(Reader &in) {
     }
     const bool hasClientHashes =
         !changedSlots.empty() || clientCarried.present;
+    if (!client())
+      return;
     bool hashMismatch = (clientStateId != openContainer_->stateId);
     for (const auto &[changedSlotIdx, hashed] : changedSlots) {
       if (changedSlotIdx != 0 ||
-          !hashedStackMatches(data_.registry, hashed, lectern->book)) {
+          !hashedStackMatches(client()->data_.registry, hashed, lectern->book)) {
         hashMismatch = true;
         break;
       }
     }
     if (!hashMismatch &&
-        !hashedStackMatches(data_.registry, clientCarried, carriedItem_)) {
+        !hashedStackMatches(client()->data_.registry, clientCarried, carriedItem_)) {
       hashMismatch = true;
     }
     if (!hasClientHashes || hashMismatch) {
@@ -445,7 +430,7 @@ void Session::handleEnderOrLecternContainerClick(Reader &in) {
   constexpr int kExternalCount = 27;
   constexpr int kTotalSlots = 63;
   const bool creativeMode =
-      playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
+      playerEntity_ ? playerEntity_->creative : (playerMode() == 1);
 
   auto getSlot = [&](int menuSlot) -> ItemStack {
     if (menuSlot >= 0 && menuSlot < kExternalCount) {
@@ -453,18 +438,18 @@ void Session::handleEnderOrLecternContainerClick(Reader &in) {
                                menuSlot);
     }
     if (menuSlot >= kExternalCount && menuSlot < kExternalCount + 27)
-      return inventory_[static_cast<std::size_t>(9 + (menuSlot - kExternalCount))];
+      return playerInventory()[static_cast<std::size_t>(9 + (menuSlot - kExternalCount))];
     if (menuSlot >= kExternalCount + 27 && menuSlot < kTotalSlots)
-      return inventory_[static_cast<std::size_t>(menuSlot - (kExternalCount + 27))];
+      return playerInventory()[static_cast<std::size_t>(menuSlot - (kExternalCount + 27))];
     return {};
   };
   auto setSlotVal = [&](int menuSlot, const ItemStack &val) {
     if (menuSlot >= 0 && menuSlot < kExternalCount) {
-      enderSlotRef(this, playerEntity_.get(), enderChestFallback_, menuSlot) = val;
+      enderSlotRef(playerEntity_.get(), enderChestFallback_, menuSlot) = val;
     } else if (menuSlot >= kExternalCount && menuSlot < kExternalCount + 27) {
-      inventory_[static_cast<std::size_t>(9 + (menuSlot - kExternalCount))] = val;
+      playerInventory()[static_cast<std::size_t>(9 + (menuSlot - kExternalCount))] = val;
     } else if (menuSlot >= kExternalCount + 27 && menuSlot < kTotalSlots) {
-      inventory_[static_cast<std::size_t>(menuSlot - (kExternalCount + 27))] = val;
+      playerInventory()[static_cast<std::size_t>(menuSlot - (kExternalCount + 27))] = val;
     }
   };
   auto insertRange = [&](ItemStack &moving, int startSlot, int endExclusive,
@@ -513,11 +498,11 @@ void Session::handleEnderOrLecternContainerClick(Reader &in) {
 
   auto doPickup = [&](int pickupSlot, int pickupButton) {
     if (pickupSlot == -999 && !carriedItem_.empty() &&
-        world_->isChunkLoaded(chunkCoord(position_.x), chunkCoord(position_.z))) {
+        world_->isChunkLoaded(chunkCoord(playerPos().x), chunkCoord(playerPos().z))) {
       const int dropCount = (pickupButton == 0) ? carriedItem_.count : 1;
       ItemStack drop = carriedItem_;
       drop.count = dropCount;
-      world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
+      dropFromHand(drop);
       carriedItem_.count -= dropCount;
       if (carriedItem_.count <= 0)
         carriedItem_ = {};
@@ -615,7 +600,7 @@ void Session::handleEnderOrLecternContainerClick(Reader &in) {
     const int hotbarMenuSlot = (invIdx <= 8) ? (kExternalCount + 27 + invIdx) : -1;
     if (hotbarMenuSlot != slotNum) {
       ItemStack a = getSlot(slotNum);
-      ItemStack b = inventory_[static_cast<std::size_t>(invIdx)];
+      ItemStack b = playerInventory()[static_cast<std::size_t>(invIdx)];
       setSlot(invIdx, a);
       setSlotVal(slotNum, b);
     }
@@ -638,11 +623,11 @@ void Session::handleEnderOrLecternContainerClick(Reader &in) {
       break;
     ItemStack s = getSlot(slotNum);
     if (!s.empty() &&
-        world_->isChunkLoaded(chunkCoord(position_.x), chunkCoord(position_.z))) {
+        world_->isChunkLoaded(chunkCoord(playerPos().x), chunkCoord(playerPos().z))) {
       const int dropCount = (buttonNum == 1) ? s.count : 1;
       ItemStack drop = s;
       drop.count = dropCount;
-      world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
+      dropFromHand(drop);
       s.count -= dropCount;
       setSlotVal(slotNum, s.count > 0 ? s : ItemStack{});
     }
@@ -769,17 +754,19 @@ void Session::handleEnderOrLecternContainerClick(Reader &in) {
 
   syncHeldEquipment();
 
+  if (!client())
+    return;
   const bool hasClientHashes = !changedSlots.empty() || clientCarried.present;
   bool hashMismatch = (clientStateId != openContainer_->stateId);
   for (const auto &[changedSlotIdx, hashed] : changedSlots) {
     if (changedSlotIdx < 0 || changedSlotIdx >= kTotalSlots ||
-        !hashedStackMatches(data_.registry, hashed, getSlot(changedSlotIdx))) {
+        !hashedStackMatches(client()->data_.registry, hashed, getSlot(changedSlotIdx))) {
       hashMismatch = true;
       break;
     }
   }
   if (!hashMismatch &&
-      !hashedStackMatches(data_.registry, clientCarried, carriedItem_)) {
+      !hashedStackMatches(client()->data_.registry, clientCarried, carriedItem_)) {
     hashMismatch = true;
   }
   if (!hasClientHashes || hashMismatch) {
@@ -807,11 +794,10 @@ void Session::tryOpenSignEditorAfterUse(Pos pos, const BlockState &state) {
   if (!sign || sign->isWaxed)
     return;
   const bool mayBuild =
-      playerEntity_ ? playerEntity_->mayBuild : (gameMode_ == 0 || gameMode_ == 1);
+      playerEntity_ ? playerEntity_->mayBuild : (playerMode() == 0 || playerMode() == 1);
   if (!mayBuild || !signCanPlayerEdit(*sign, playerEntity_.get()))
     return;
-  const Vec3 playerPos = playerEntity_ ? playerEntity_->position : position_;
-  const bool isFront = signIsFacingFront(pos, state, playerPos);
+  const bool isFront = signIsFacingFront(pos, state, playerPos());
   const bool filtered = playerEntity_ ? playerEntity_->isTextFilteringEnabled()
                                       : textFilteringEnabled_;
   if (signHasClickCommands(*sign, isFront, filtered))
@@ -823,17 +809,11 @@ void Session::tryOpenSignEditorAfterUse(Pos pos, const BlockState &state) {
   sendSignEditorPacket(pos, isFront);
 }
 
-void Session::handleSignUpdatePacket(Reader &in) {
-  const Pos pos = in.position();
-  const bool isFrontText = in.bool_();
-  std::array<std::string, SignTextData::kLines> rawLines;
-  for (std::size_t i = 0; i < SignTextData::kLines; ++i) {
-    rawLines[i] = in.string(kMaxSignLineCodeUnits);
-    if (countUtf16CodeUnits(rawLines[i]) > kMaxSignLineCodeUnits)
+void Session::handleSignUpdatePacket(const InboundPacket &in) {
+  const auto &[pos, isFrontText, rawLines] = in.get<inbound::Sign>();
+  for (const auto &line : rawLines)
+    if (countUtf16CodeUnits(line) > kMaxSignLineCodeUnits)
       throw ProtocolError("sign line too long");
-  }
-  if (!in.empty())
-    throw ProtocolError("invalid sign_update payload");
 
   if (phase_ != Phase::Play || !world_)
     return;
@@ -848,7 +828,7 @@ void Session::handleSignUpdatePacket(Reader &in) {
   if (sign->isWaxed)
     return;
   const bool mayBuild =
-      playerEntity_ ? playerEntity_->mayBuild : (gameMode_ == 0 || gameMode_ == 1);
+      playerEntity_ ? playerEntity_->mayBuild : (playerMode() == 0 || playerMode() == 1);
   if (!mayBuild || !sign->playerWhoMayEdit.has_value() ||
       !signCanPlayerEdit(*sign, playerEntity_.get()))
     return;

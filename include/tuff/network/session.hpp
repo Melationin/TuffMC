@@ -6,6 +6,8 @@
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/player_menu_state.hpp"
+#include "tuff/world/entity/player_game_mode.hpp"
 #include "tuff/network/crypto.hpp"
 #include "tuff/network/wire.hpp"
 #include <array>
@@ -23,22 +25,15 @@ struct MapItemSavedData;
 struct StonecutterRecipe;
 enum class BuiltinWorldClock : std::uint8_t;
 }
+#ifdef TUFF_SERVUX
+namespace tuff::servux { struct Job; struct LitematicaLink; }
+#endif
 namespace tuff::net {
 struct MenuClickContext;
+struct InboundPacket;
+class InboundStream;
 class SessionProgression;
-enum class StationMenuKind : std::uint8_t {
-  None = 0,
-  Crafting,
-  Enchantment,
-  Merchant,
-  Anvil,
-  Stonecutter,
-  Smithing,
-  Loom,
-  Cartography,
-  Grindstone,
-  Crafter,
-};
+using ::tuff::StationMenuKind;
 // 由固定版本的原版编解码器导出的不可变协议数据（对齐 26.1 / 协议 775）。
 // 所有网络注册表 ID 均严格来自该导出数据，绝不从本模拟器较小的内置注册表中推断。
 struct ProtocolData {
@@ -78,6 +73,13 @@ struct ProtocolData {
     int playerInfoUpdate = -1;
     int playerInfoRemove = -1;
     int keepAlive = -1;
+    int pongResponse = -1;
+    int blockChangedAck = -1;
+    int setHeldSlot = -1;
+    int setChunkCacheRadius = -1;
+    int playerAbilities = -1;
+    int moveVehicle = -1;
+    int commandSuggestions = -1;
     int setTime = -1;
     int setHealth = -1;
     int cooldown = -1;
@@ -106,6 +108,8 @@ struct ProtocolData {
   phmap::flat_hash_map<std::string, int> explosionEffectIds;
   phmap::flat_hash_map<std::string, int> dimensionTypeIds;
   PlayPacketIds playClientbound;
+  int statusPongResponse = -1, configurationKeepAlive = -1;
+  std::vector<std::string> playServerbound, configServerbound;
   int dimensionId = 0;
   int chatTypeChatId = 0;
   // 来自 registry_ids.tsv 的官方 26.1 world_clock 注册表 ID，顺序固定为 overworld、the_end；
@@ -226,306 +230,39 @@ struct ServerOptions {
 // 按 OutPacket 描述将包体编码/压缩并（按需在更新 txCipher 后）加密追加写入 dst。
 void appendEncodedOutPacket(Bytes &dst, OutPacket &packet,
                             std::optional<crypto::Aes128Cfb8> &txCipher);
-// 单条连接的确定性协议状态机，与底层 Socket I/O 完全解耦，便于独立单测与无锁主循环推进。
-// 所有成员调用以及 World::tick 均在服务端主线程上串行执行。
-class Session {
-public:
-  Session(World &, const ProtocolData &, ServerOptions);
-  ~Session();
-  void receive(std::span<const std::uint8_t> bytes);
-  void tick();
-  // 若当前世界尚无活跃的玩家实体，则按 options_.playerId 为本会话挂载一个权威 ServerPlayer 实体。
-  void attachPlayerEntity();
-  // 在主/世界线程上幂等、可重入地解除本会话与世界的所有绑定（关闭打开容器、移除玩家实体、作废区块生成令牌）。
-  void detachFromWorld();
-  bool isWorldDetached() const noexcept { return worldDetached_; }
-  std::thread::id worldThreadId() const noexcept { return worldThreadId_; }
-  std::shared_ptr<ServerPlayer> playerEntity() const noexcept {
-    return playerEntity_;
-  }
-  void sendTakeItemEntity(int collectorId, int targetId, int amount);
-  void sendEntityEvent(int entityId, std::uint8_t eventId,
-                       EntityEventScope scope = EntityEventScope::TrackingAndSelf);
-  void sendReducedDebugInfo(bool reduced);
-  void sendHurtAnimation(int entityId, float hurtDir);
-  void sendAnimate(int entityId, std::uint8_t action);
-  void sendCooldown(std::string_view itemId, int durationTicks);
-  void sendSetHealth();
-  void sendSetEntityLink(int leasheeId, int holderId);
-  void sendDirtyAttributes(const LivingEntity &entity);
-  void sendDamageEvent(int entityId, const DamageSource &source);
-  void sendDamageEvent(int entityId, int sourceTypeId, int sourceCauseId,
-                       int sourceDirectId, std::optional<Vec3> sourcePos);
-  void sendStopSound(std::optional<std::string_view> soundId,
-                     std::optional<std::uint8_t> source);
-  void sendBossEventRaw(const Bytes &framedPacket);
-  void sendSyncedPacket(const Bytes &framedPacket);
-  void sendSetCamera(int entityId);
-  void setLeaveHandler(std::function<void(Session &)> handler) {
-    options_.onSessionLeave = std::move(handler);
-  }
-  void setProgression(SessionProgression *progression) noexcept {
-    progression_ = progression;
-  }
-  SessionProgression *progression() const noexcept { return progression_; }
-  void sendMapItemData(int mapId, const MapItemSavedData &data);
-  // 仅用于受管加载票世界（ticketed-world）：该指针在 Session 生命周期内归服务端所有。
-  // 离线投影会话保持不设置，从而沿用旧版空的 set_time 映射语义。
-  void setWorldClockSource(const WorldClocks &, bool advanceTime);
-  // 对应 ServerClockManager.modifyClock：仅发送发生变更的那一条世界时钟记录。
-  void sendWorldClockUpdate(BuiltinWorldClock);
-  void sendWorldClockUpdate(std::string_view clockId);
-  // 发送完整时间同步包（`ClientboundSetTimePacket`），单世界无 WorldClocks 时仅同步 `gameTime`。
-  void sendSetTime();
-  // 在游戏阶段（Play）向客户端同步当前世界的方块标签快照。
-  void sendBlockTagUpdate();
-  // 在 World::tick 的区块与实体广播阶段调用，统一推送实体增量同步包。
-  void broadcastEntities();
-  void entityAdded(const Entity &);
-  void entityRemoved(int entityId);
-  // 在单刻计时完成后调用；发包耗时本身不计入该刻的挂钟持续时间统计。
-  void sendTickTime(double milliseconds, std::int64_t tick, std::size_t samples = 1);
-  void blockUpdate(Pos, const BlockState &);
-  void flushBlockUpdates();
-  void blockEvent(const BlockEvent &);
-  void levelEvent(const LevelEventBroadcast &event, bool sameDimension = true);
-  void playSound(const SoundBroadcast &event);
-  void playEntitySound(const EntitySoundBroadcast &event);
-  void sendParticles(const ParticleBroadcast &event);
-  void sendBlockEntityData(Pos pos, int typeId, const Bytes &networkNbt);
-  void blockEntityUpdated(const BlockEntity &be);
-  void explosion(Vec3 center, float radius, int blockCount);
-  void explosion(Vec3 center, float radius, int blockCount,
-                 std::optional<Vec3> playerKnockback);
-  void sendBlockDestruction(int breakerEntityId, Pos pos, int progress);
-  void fallingBlockLanded(int entityId, Pos, const BlockState &);
-  // 光照工作线程向主线程投递的快照发布回调：首次发送区块会等待协议就绪的光照快照；
-  // 后续更新则在本回调返回后由不可变快照异步编码，不阻塞主线程。
-  void lightPublished(std::shared_ptr<const LightChunkSnapshot> snapshot);
-  // 显式世界区块生命周期通知：区别于玩家视野边缘变化，可在服务端主线程回调中安全调用。
-  void lightChunkLifecycle(int chunkX, int chunkZ, bool loaded);
-  // 可选启用的受管世界区块驻留钩子（旧版会话从不安装）。
-  // 变为驻留的区块才对网络可见；真正的受管移除会立即作废待发送队列及区块代际令牌。
-  void setManagedResidencyProvider(
-      std::function<bool(int, int)>,
-      std::function<std::vector<std::pair<int, int>>()> ,
-      bool syncImmediately = true);
-  void managedChunkResidency(int chunkX, int chunkZ, bool resident);
-  bool hasManagedChunk(int chunkX, int chunkZ) const;
-  // 绑定指令树与运行时上下文：两者的宿主都在服务端主循环中，生命周期覆盖所有会话。
-  void attachCommands(const command::Dispatcher *, const command::Context *);
-  void sendCommands();
-  const std::string &currentDimensionId() const noexcept {
-    return currentDimensionId_;
-  }
-  const std::string &currentDimensionTypeId() const noexcept {
-    return currentDimensionTypeId_;
-  }
-  World &world() noexcept { return *world_; }
-  const World &world() const noexcept { return *world_; }
-  // 发送 ClientboundRespawnPacket 并将客户端区块、实体与光照跟踪状态重置到 targetWorld
-  //（保留玩家实体 ID，应用跨维位置/旋转/速度并同步难度与玩家能力）。
-  void switchDimension(World &targetWorld, const DimensionStem &stem,
-                       Vec3 spawnPos, float yaw = 0, float pitch = 0,
-                       Vec3 deltaMovement = {});
-  struct RespawnDimensionTarget {
-    World *world = nullptr;
-    const DimensionStem *stem = nullptr;
-    std::function<void(Vec3)> transferPlayerTicket;
-  };
-  void setRespawnDimensionResolver(
-      std::function<std::optional<RespawnDimensionTarget>(std::string_view)>
-          resolver) {
-    respawnDimensionResolver_ = std::move(resolver);
-  }
-  // 发送 ClientboundTickingStatePacket / ClientboundTickingStepPacket 同步服务端 tick 速率/步进状态。
-  void sendTickingState(const TickRateManager &);
-  void sendTickingStep(const TickRateManager &);
-  void sendDifficulty(Difficulty difficulty, bool locked = false);
-  void sendGameEvent(std::uint8_t event, float param);
-  void setGameMode(int mode);
-  int gameMode() const noexcept { return gameMode_; }
-  bool canUseGameMasterBlocks() const noexcept;
-  // 发送单条指令反馈消息（ClientboundSystemChatPacket）。
-  void sendCommandMessage(const command::Message &);
-  // 发送纯文本系统聊天消息（用于 /say 广播等）。
-  void sendSystemChat(std::string_view text);
-  // 发送玩家公屏聊天消息（ClientboundDisguisedChatPacket）。
-  void sendDisguisedChat(std::string_view senderName, std::string_view message);
-  // 发送富文本 NBT 组件聊天/actionbar 消息（用于 /tellraw、/title actionbar 等）。
-  void sendSystemComponent(const nbt::Tag &component, bool overlay = false);
-  // 发送标题控制数据包（clear/reset/title/subtitle/actionbar/times）。
-  void sendTitle(const TitleBroadcast &title);
-  // 服务端主动传送当前玩家到指定坐标与朝向并同步 player_position。
-  void teleportPlayer(Vec3 pos, float yaw, float pitch);
-  // 非阻塞轮询异步 Mojang 在线正版验证结果；已由 tick() 自动调用，亦可外部显式驱动。
-  void pollAsyncLogin();
-  // 主动断开会话并向客户端发送断连包。
-  void disconnect(const std::string &);
-  void setCommandPermissionLevel(int level);
-  int commandPermissionLevel() const noexcept {
-    return options_.commandPermissionLevel;
-  }
-  const Uuid &uuid() const noexcept { return uuid_; }
-  const std::vector<crypto::AuthProfileProperty> &
-  loginProperties() const noexcept {
-    return loginProperties_;
-  }
-  int latencyMs() const noexcept { return latencyMs_; }
-  int effectiveViewDistance() const noexcept { return effectiveViewDistance_; }
-  bool textFilteringEnabled() const noexcept { return textFilteringEnabled_; }
-  bool isTransfer() const noexcept { return isTransfer_; }
-  bool isCameraSelf() const noexcept {
-    return cameraEntityId_ == 0 || cameraEntityId_ == options_.playerId;
-  }
-  void sendPlayerInfoUpdateFor(const Session &target, std::uint8_t actions);
-  void sendPlayerInfoRemoveFor(const Uuid &targetUuid);
-  std::vector<Bytes> takeOutput();
-  // 排空尚未组帧的 OutPacket 工作项，交由网络写线程编码发送。
-  std::vector<OutPacket> takeOutputItems();
-  std::size_t pendingOutputCount() const noexcept { return output_.size(); }
-  bool hasPendingOutput() const noexcept { return !output_.empty(); }
-  Phase phase() const { return phase_; }
-  bool closed() const { return phase_ == Phase::Closed; }
-  bool closedByBackpressure() const noexcept { return backpressureClosed_; }
-  const std::string &error() const { return error_; }
-  Vec3 playerPosition() const { return position_; }
-  int playerId() const { return options_.playerId; }
-  const std::string &username() const { return username_; }
-  const std::array<ItemStack, 41> &inventory() const { return inventory_; }
-  int openContainerId() const {
-    return openContainer_ ? openContainer_->containerId : 0;
-  }
-  const ItemStack &carriedItem() const { return carriedItem_; }
-  const std::array<ItemStack, 4> &craftingGrid() const noexcept {
-    return craftingGrid_;
-  }
-  const ItemStack &craftingOutput() const noexcept { return craftingOutput_; }
-  const std::vector<ItemStack> &unreturnedOverflowItems() const noexcept {
-    return unreturnedOverflowItems_;
-  }
-  /// 返回因背包已满且当前区块未加载而未能归还/掉落的游标、2x2 合成格与临时菜单剩余物品。
-  std::vector<ItemStack> unreturnedMenuItems() const;
-  /// 在玩家重连且区块已加载后重新尝试归还/掉落上次未落盘掉落的临时菜单物品。
-  void restoreUnreturnedMenuItems(const std::vector<ItemStack> &items);
-  std::function<void(std::string_view)> diagnostic;
-  std::function<void(std::string_view senderName,
-                     const command::Message &message)>
-      onCommandBroadcast;
-
-private:
-  // 对应原版 ServerEntity 跟踪状态：保存 VecDeltaCodec 坐标基准、量化旋转角以及更新/传送计时器；
-  // 本会话当前可见的每个实体对应一条记录。
-  struct TrackedEntity {
-    Vec3 base;
-    Vec3 lastMovement;
-    std::uint64_t lastMotionRevision = 0;
-    std::uint64_t lastDataRevision = 0;
-    std::uint8_t yRot = 0, xRot = 0;
-    /// `ServerEntity.lastSentYHeadRot`：单独跟踪头部朝向，
-    /// 只有量化后的角度变化 >= 1 才发送 `rotate_head`。
-    std::uint8_t yHeadRot = 0;
-    std::vector<int> lastPassengerIds;
-    std::array<ItemStack, static_cast<std::size_t>(EquipmentSlot::Count)>
-        lastEquipment{};
-    int tickCount = 0;
-    int teleportDelay = 0;
-    std::uint64_t lastSeenGeneration = 0;
-    bool wasOnGround = false;
-  };
-  void handle(Reader &);
-  void handleLoginKey(Reader &);
-  void finishOnlineLogin(const std::optional<crypto::AuthProfile> &profile);
-  void completeLogin();
-  void handleClientInformation(Reader &);
-  bool keepConnectionAlive();
-  void handleKeepAlive(Reader &);
-  void resetMovePosition();
-  bool updateAwaitingTeleport();
-  bool isEntityVisibleToViewer(const Entity &e) const;
-  void handleChatPacket(Reader &);
-  void handleSignedChatCommandPacket(Reader &);
-  void handleChatAckPacket(Reader &);
-  bool shouldTrackPeers() const noexcept;
-  std::vector<Session *> collectPeerSessions() const;
-  Session *findPeerByEntityId(int entityId) const;
-  void registerPeerSession();
-  void unregisterPeerSession();
-  void broadcastPeerJoin();
-  void broadcastPeerLeave();
-  void broadcastPeerPlayerInfoUpdate(std::uint8_t actions);
-  int activeCompressionThreshold() const noexcept {
-    return txCompressionActive_ ? options_.compressionThreshold : -1;
-  }
-  void play(int, Reader &);
-  void join();
-  void finishJoin();
-  void finishRespawn();
-  void resetDimensionViewState();
-  void writeCommonPlayerSpawnInfo(Writer &, const std::string &dimId,
-                                    int dimTypeRegistryId,
-                                    std::int64_t hashedSeed, bool isFlat,
-                                    int seaLevel) const;
-  void writeWorldClock(Writer &, BuiltinWorldClock) const;
-  void writeWorldClock(Writer &, int holderId,
-                       const WorldClockState &state) const;
-  void send(std::string_view name, const Writer &payload = {});
-  void send(std::string_view name, Writer &&payload);
-  void packet(int id, const Writer &payload = {});
-  void packet(int id, Writer &&payload);
-  void enqueue(OutPacket packet);
-  void queue(Bytes bytes);
-  void queueDeferred(std::function<Bytes()> producer,
-                     std::size_t retainedBytes,
-                     std::function<bool()> stillValid = {});
-  void acknowledge(int sequence);
-  void sendBlockUpdate(Pos);
-  void setSlot(int slot, ItemStack stack);
+// Shared menu state and authoritative actions. A local menu has no Session,
+// socket, registry or simulated packet stream. Session owns the wire adapter.
+std::unique_ptr<LocalPlayerMenu> createLocalMenu(World &, ServerPlayer &);
+struct MenuClick;
+class MenuController {
+protected:
+  MenuController(World &world, Session *client, Vec3 position,
+                 std::shared_ptr<PlayerMenuState> menus = {})
+      : menuState_(menus ? std::move(menus) : std::make_shared<PlayerMenuState>()),
+        world_(&world), lastReportedPos_(position), client_(client) {}
+  Session *client() const noexcept { return client_; }
+  bool closed() const noexcept { return phase_ == Phase::Closed; }
+  bool hasChunk(Pos) const;
+  bool isWithinBlockInteractionRange(Pos, double) const;
+  ServerPlayerGameMode &actions();
+  void send(std::string_view, Writer &&);
+  void stack(Writer &, const ItemStack &) const;
+  void writeExactComponents(Writer &, const ItemStack &) const;
+  void sendExperience();
+  void sendSyncedPacket(const Bytes &);
+  void setSlot(int, ItemStack);
+  void dropFromHand(const ItemStack &stack);
+  void applyClick(const MenuClick &);
+  void clickContainer(const MenuClick &);
+  void clickEnderOrLectern(const MenuClick &);
+  void clickVehicle(const MenuClick &);
+  void pressButton(int cid, int buttonId);
+  void setCrafterSlot(int slot, int cid, bool enabled);
+  void renameAnvil(const std::string &rawName);
+  void configureBeacon(std::optional<int>, std::optional<int>);
   void syncHeldEquipment();
   ItemStack returnItemToInventory(ItemStack stack);
   void sendPlayerInventoryContent();
-  std::optional<ItemStack> findOrConsumeArrow(bool consume);
-  void encodeItemComponents(
-      const ItemStack &, std::vector<std::pair<int, Writer>> &encoded) const;
-  void writeExactComponents(Writer &, const ItemStack &) const;
-  void writeComponentPatch(Writer &, const ItemStack &) const;
-  void stack(Writer &, const ItemStack &) const;
-  void syncEntities();
-  void sendEntitySpawn(const Entity &, TrackedEntity &);
-  void sendEntityChanges(const Entity &, TrackedEntity &);
-  void sendEntityDataValues(int entityId,
-                            std::span<const EntityDataEntry> entries);
-  void sendEntityEquipment(const LivingEntity &, TrackedEntity &,
-                           bool initial);
-  void sendPassengers(const Entity &, TrackedEntity &);
-  // 仅刷新可用区块集合；Play 阶段的视野数据包必须由 join() 在强制登录包之后发送，
-  // 绝不能在配置完成阶段提前触发。
-  void syncManagedResidency();
-  void refreshChunkView(bool force = false);
-  void sendChunkBatch();
-  bool chunkVisible(std::pair<int, int>) const;
-  bool isChunkOnTrackedBorder(int chunkX, int chunkZ) const;
-  void queuePendingChunk(std::pair<int, int>);
-  void expireChunk(std::pair<int, int>);
-  bool hasChunk(Pos) const;
-  void positionPacket(Writer &, Vec3 pos, Vec3 motion, float yaw, float pitch,
-                      int relativeFlags = 0);
-  void sendTeleportPosition(int relativeFlags);
-  bool canInteract(Pos) const;
-  bool isUnderSpawnProtection(Pos pos) const;
-  void sendSpawnProtectionMessage(Pos pos);
-  bool isWithinBlockInteractionRange(Pos pos, double buffer) const;
-  int breakerEntityId() const noexcept;
-  float blockDestroyProgress(const BlockState &state,
-                             const ItemStack &held) const;
-  void broadcastBlockDestruction(int breakerEntityId, Pos pos, int progress);
-  void clearBlockDestructionProgress();
-  bool tryDestroyBlock(Pos targetPos);
-  void useItemOn(Reader &);
-  void useItem(Reader &);
-  void playerInteract(Reader &);
-  void playerAction(Reader &);
-  void creativeSlot(Reader &);
   void openContainerScreen(Pos, const BlockState &);
   void openEnderChestScreen(Pos pos);
   void openLecternScreen(Pos pos);
@@ -539,40 +276,9 @@ private:
   void sendEnderOrLecternContent();
   void sendLecternMenuData(bool force = false);
   void handleLecternButtonClick(int buttonId);
-  void handleEnderOrLecternContainerClick(Reader &in);
-  void handleEnderOrLecternContainerClose(Reader &in);
-  void handleSignUpdatePacket(Reader &in);
-  void tryOpenSignEditorAfterUse(Pos pos, const BlockState &state);
-  void sendSignEditorPacket(Pos pos, bool isFrontText);
-  void sendExperience();
-  void sendMobEffectUpdate(int entityId, const MobEffectInstance &effect,
-                           bool blend = false);
-  void sendMobEffectRemove(int entityId, MobEffectId id);
-  void syncPlayerMobEffects();
-  void syncSelfEntityData();
-  void sendOverlayTranslation(std::string_view key);
-  void tryPickItem(const ItemStack &wanted);
-  void cancelActiveUse();
-  void setLivingUseFlags(bool active, bool offHand);
-  void handlePlayerDied(const DamageSource &source);
-  void performRespawn();
-  bool trySleepInBed(Pos bedPos);
-  void switchOrRespawnDimension(World &targetWorld, const DimensionStem &stem,
-                                Vec3 spawnPos, float yaw, float pitch,
-                                Vec3 deltaMovement, std::uint8_t dataToKeep);
   void sendEnchantmentMenuData();
   void sendBrewingStandMenuData(bool force = false);
   void sendBeaconMenuData(bool force = false);
-  void handleSetBeaconPacket(Reader &in);
-  void handleSetCommandBlockPacket(Reader &in);
-  void handleSetStructureBlockPacket(Reader &in);
-  void handleSetJigsawBlockPacket(Reader &in);
-  void handleJigsawGeneratePacket(Reader &in);
-  void handleSetTestBlockPacket(Reader &in);
-  void handleTestInstanceBlockActionPacket(Reader &in);
-  void handleTeleportToEntityPacket(Reader &in);
-  void handleSetCommandMinecartPacket(Reader &in);
-  bool noBlocksAroundPlayer() const;
   void sendFurnaceMenuData(bool force = false);
   void sendAnvilMenuData();
   void sendStonecutterMenuData();
@@ -600,13 +306,6 @@ private:
   void sendMerchantOffers(AbstractVillager &merchant);
   void updateMerchantSellItem();
   void selectTrade(int tradeIndex);
-  void sendUpdateRecipes();
-  void renameItem(Reader &);
-  void containerClick(Reader &);
-  void containerButtonClick(Reader &);
-  void containerSlotStateChanged(Reader &);
-  void containerClose(Reader &);
-  void handlePlaceRecipe(Reader &);
   int activeMenuSlotCount() const noexcept;
   ItemStack activeMenuSlotItem(int slotId) const;
   ItemStack getMenuSlot(const MenuClickContext &ctx, int menuSlot) const;
@@ -648,33 +347,447 @@ private:
                                  int buttonNum);
   void handleMenuPickupAllClick(MenuClickContext &ctx, int slotNum,
                                 int buttonNum);
-  void registerAdminBroadcast();
-  void unregisterAdminBroadcast();
   void closeCurrentContainer(bool notifyClient);
   Entity *findOpenVehicle() const;
   bool openVehicleInventory(std::shared_ptr<Entity> vehicle);
   void sendVehicleInventoryContent();
   void syncVehicleInventoryContainer();
   void closeVehicleInventoryContainer(bool notifyClient);
-  void handleVehicleInventoryContainerClick(Reader &in);
-  void handleVehicleInventoryContainerClose(Reader &in);
+  using OpenContainer = PlayerMenuState::OpenContainer;
+  // Bind once. The adapter also covers login, disconnect and packet-only
+  // sessions. A local adapter can borrow an existing player's live menu.
+  const std::shared_ptr<PlayerMenuState> menuState_;
+  decltype(PlayerMenuState::openContainer) &openContainer_ = menuState_->openContainer;
+  decltype(PlayerMenuState::carriedItem) &carriedItem_ = menuState_->carriedItem;
+  decltype(PlayerMenuState::bundleSelectedItems) &bundleSelectedItems_ = menuState_->bundleSelectedItems;
+  decltype(PlayerMenuState::craftingGrid) &craftingGrid_ = menuState_->craftingGrid;
+  decltype(PlayerMenuState::craftingOutput) &craftingOutput_ = menuState_->craftingOutput;
+  decltype(PlayerMenuState::unreturnedOverflowItems) &unreturnedOverflowItems_ = menuState_->unreturnedOverflowItems;
+  decltype(PlayerMenuState::invQuickCraftMode) &invQuickCraftMode_ = menuState_->invQuickCraftMode;
+  decltype(PlayerMenuState::invQuickCraftEvent) &invQuickCraftEvent_ = menuState_->invQuickCraftEvent;
+  decltype(PlayerMenuState::invQuickCraftSlots) &invQuickCraftSlots_ = menuState_->invQuickCraftSlots;
+  decltype(PlayerMenuState::playerContainer) &playerContainer_ = menuState_->playerContainer;
+  std::array<ItemStack, 27> enderChestFallback_{};
+  bool syncingPlayerEquipment_ = false;
+  int nextContainerId_ = 1;
+  int invStateId_ = 0;
+  World *world_;
+  bool detachingFromWorld_ = false;
+  std::shared_ptr<ServerPlayer> playerEntity_;
+  Phase phase_ = Phase::Handshake;
+  // Before joining (and in packet-only tests) there is no world player.
+  // Transfer these slots once on attach. Live menus always use the entity.
+  using Slots = std::array<ItemStack, 41>;
+  std::unique_ptr<Slots> pendingSlots_ = std::make_unique<Slots>();
+  int pendingMode_ = 1, pendingSelection_ = 0;
+  Vec3 lastReportedPos_;
+  Slots &playerInventory() noexcept {
+    return playerEntity_ ? playerEntity_->inventory : *pendingSlots_;
+  }
+  const Slots &playerInventory() const noexcept {
+    return playerEntity_ ? playerEntity_->inventory : *pendingSlots_;
+  }
+  void selectPlayerSlot(int slot) {
+    if (playerEntity_)
+      playerEntity_->setSelectedSlot(slot);
+    else
+      pendingSelection_ = slot;
+  }
+  int playerSelectedSlot() const noexcept {
+    return playerEntity_ ? playerEntity_->selectedSlot : pendingSelection_;
+  }
+  Vec3 playerPos() const noexcept {
+    return playerEntity_ ? playerEntity_->position : lastReportedPos_;
+  }
+  int playerMode() const noexcept {
+    return playerEntity_ ? playerEntity_->effectiveGameMode() : pendingMode_;
+  }
+  SessionProgression *progression_ = nullptr;
+private:
+  Session *client_;
+};
+
+// 单条连接的确定性协议状态机，与底层 Socket I/O 完全解耦，便于独立单测与无锁主循环推进。
+// 所有成员调用以及 World::tick 均在服务端主线程上串行执行。
+class Session : private MenuController {
+  friend class MenuController;
+public:
+  Session(World &, const ProtocolData &, ServerOptions);
+  ~Session();
+  // Embedded callers use the same codec synchronously. The dedicated server
+  // supplies already decoded packets and only handles game state here.
+  void receive(std::span<const std::uint8_t> bytes);
+  void dispatch(const InboundPacket &);
+  struct ReceiveSettings {
+    Phase phase;
+    int compressionThreshold;
+    std::optional<std::array<std::uint8_t, 16>> enableEncryption;
+  };
+  std::optional<ReceiveSettings> takeReceiveSettings();
+  void tick();
+  // 若当前世界尚无活跃的玩家实体，则按 options_.playerId 为本会话挂载一个权威 ServerPlayer 实体。
+  void attachPlayerEntity();
+  // 在主/世界线程上幂等、可重入地解除本会话与世界的所有绑定（关闭打开容器、移除玩家实体、作废区块生成令牌）。
+  void detachFromWorld();
+  bool isWorldDetached() const noexcept { return worldDetached_; }
+  std::thread::id worldThreadId() const noexcept { return worldThreadId_; }
+  std::shared_ptr<ServerPlayer> playerEntity() const noexcept {
+    return playerEntity_;
+  }
+  void sendTakeItemEntity(int collectorId, int targetId, int amount);
+  void sendEntityEvent(int entityId, std::uint8_t eventId,
+                       EntityEventScope scope = EntityEventScope::TrackingAndSelf);
+  void sendReducedDebugInfo(bool reduced);
+  void sendHurtAnimation(int entityId, float hurtDir);
+  void sendAnimate(int entityId, std::uint8_t action);
+  void sendCooldown(std::string_view itemId, int durationTicks);
+  void sendSetHealth();
+  void sendSetEntityLink(int leasheeId, int holderId);
+  void sendDirtyAttributes(const LivingEntity &entity);
+  void sendDamageEvent(int entityId, const DamageSource &source);
+  void sendDamageEvent(int entityId, int sourceTypeId, int sourceCauseId,
+                       int sourceDirectId, std::optional<Vec3> sourcePos);
+  void sendStopSound(std::optional<std::string_view> soundId,
+                     std::optional<std::uint8_t> source);
+  void sendBossEventRaw(const Bytes &framedPacket);
+  void sendSyncedPacket(const Bytes &framedPacket);
+  void sendSetCamera(int entityId);
+  void setLeaveHandler(std::function<void(Session &)> handler) {
+    options_.onSessionLeave = std::move(handler);
+  }
+  void setProgression(SessionProgression *progression);
+  SessionProgression *progression() const noexcept { return progression_; }
+  void sendMapItemData(int mapId, const MapItemSavedData &data);
+  // 仅用于受管加载票世界（ticketed-world）：该指针在 Session 生命周期内归服务端所有。
+  // 离线投影会话保持不设置，从而沿用旧版空的 set_time 映射语义。
+  void setWorldClockSource(const WorldClocks &, bool advanceTime);
+  // 对应 ServerClockManager.modifyClock：仅发送发生变更的那一条世界时钟记录。
+  void sendWorldClockUpdate(BuiltinWorldClock);
+  void sendWorldClockUpdate(std::string_view clockId);
+  // 发送完整时间同步包（`ClientboundSetTimePacket`），单世界无 WorldClocks 时仅同步 `gameTime`。
+  void sendSetTime();
+  // 在游戏阶段（Play）向客户端同步当前世界的方块标签快照。
+  void sendBlockTagUpdate();
+  // 在 World::tick 的区块与实体广播阶段调用，统一推送实体增量同步包。
+  void broadcastEntities();
+  // All viewers must belong to one world. The batch lives for one broadcast.
+  static void broadcastEntities(std::span<Session *const> viewers);
+  void entityAdded(const Entity &);
+  static void broadcastEntityAdded(const Entity &, std::span<Session *const>);
+  void entityRemoved(int entityId);
+  // 在单刻计时完成后调用；发包耗时本身不计入该刻的挂钟持续时间统计。
+  void sendTickTime(double milliseconds, std::int64_t tick, std::size_t samples = 1);
+  void blockUpdate(Pos, const BlockState &);
+  void flushBlockUpdates();
+  void blockEvent(const BlockEvent &);
+  void levelEvent(const LevelEventBroadcast &event, bool sameDimension = true);
+  void playSound(const SoundBroadcast &event);
+  void playEntitySound(const EntitySoundBroadcast &event);
+  void sendParticles(const ParticleBroadcast &event);
+  void sendBlockEntityData(Pos pos, int typeId, const Bytes &networkNbt);
+  void blockEntityUpdated(const BlockEntity &be);
+  void explosion(Vec3 center, float radius, int blockCount);
+  void explosion(Vec3 center, float radius, int blockCount,
+                 std::optional<Vec3> playerKnockback);
+  void sendBlockDestruction(int breakerEntityId, Pos pos, int progress);
+  void fallingBlockLanded(int entityId, Pos, const BlockState &);
+  // 光照工作线程向主线程投递的快照发布回调：首次发送区块会等待协议就绪的光照快照；
+  // 后续更新则在本回调返回后由不可变快照异步编码，不阻塞主线程。
+  void lightPublished(std::shared_ptr<const LightChunkSnapshot> snapshot);
+  // 显式世界区块生命周期通知：区别于玩家视野边缘变化，可在服务端主线程回调中安全调用。
+  void lightChunkLifecycle(int chunkX, int chunkZ, bool loaded);
+  // 可选启用的受管世界区块驻留钩子（旧版会话从不安装）。
+  // 变为驻留的区块才对网络可见；真正的受管移除会立即作废待发送队列及区块代际令牌。
+  void setManagedResidencyProvider(
+      std::function<bool(int, int)>,
+      std::function<std::vector<std::pair<int, int>>()> ,
+      bool syncImmediately = true);
+  void managedChunkResidency(int chunkX, int chunkZ, bool resident);
+  bool hasManagedChunk(int chunkX, int chunkZ) const;
+  // 绑定指令树与运行时上下文：两者的宿主都在服务端主循环中，生命周期覆盖所有会话。
+  void attachCommands(const command::Dispatcher *, const command::Context *);
+  void sendCommands();
+#ifdef TUFF_CARPET
+  void syncCarpetSettings(int view, int simulation);
+  void sendCarpetFooter(const nbt::Tag &footer);
+#endif
+  const std::string &currentDimensionId() const noexcept {
+    return currentDimensionId_;
+  }
+  const std::string &currentDimensionTypeId() const noexcept {
+    return currentDimensionTypeId_;
+  }
+  World &world() noexcept { return *world_; }
+  const World &world() const noexcept { return *world_; }
+  // 发送 ClientboundRespawnPacket 并将客户端区块、实体与光照跟踪状态重置到 targetWorld
+  //（保留玩家实体 ID，应用跨维位置/旋转/速度并同步难度与玩家能力）。
+  void switchDimension(World &targetWorld, const DimensionStem &stem,
+                       Vec3 spawnPos, float yaw = 0, float pitch = 0,
+                       Vec3 deltaMovement = {}, int deltaFlags = 0);
+  struct RespawnDimensionTarget {
+    World *world = nullptr;
+    const DimensionStem *stem = nullptr;
+    std::function<void(Vec3)> transferPlayerTicket;
+  };
+  void setRespawnDimensionResolver(
+      std::function<std::optional<RespawnDimensionTarget>(std::string_view)>
+          resolver) {
+    respawnDimensionResolver_ = std::move(resolver);
+  }
+  // 发送 ClientboundTickingStatePacket / ClientboundTickingStepPacket 同步服务端 tick 速率/步进状态。
+  void sendTickingState(const TickRateManager &);
+  void sendTickingStep(const TickRateManager &);
+  void sendDifficulty(Difficulty difficulty, bool locked = false);
+  void sendGameEvent(std::uint8_t event, float param);
+  void setGameMode(int mode);
+  void publishRestoredInventory();
+  int gameMode() const noexcept { return playerMode(); }
+  bool canUseGameMasterBlocks() const noexcept;
+  // 发送单条指令反馈消息（ClientboundSystemChatPacket）。
+  void sendCommandMessage(const command::Message &);
+  // 发送纯文本系统聊天消息（用于 /say 广播等）。
+  void sendSystemChat(std::string_view text);
+  // 发送玩家公屏聊天消息（ClientboundDisguisedChatPacket）。
+  void sendDisguisedChat(std::string_view senderName, std::string_view message);
+  // 发送富文本 NBT 组件聊天/actionbar 消息（用于 /tellraw、/title actionbar 等）。
+  void sendSystemComponent(const nbt::Tag &component, bool overlay = false);
+  // 发送标题控制数据包（clear/reset/title/subtitle/actionbar/times）。
+  void sendTitle(const TitleBroadcast &title);
+  // 服务端主动传送当前玩家到指定坐标与朝向并同步 player_position。
+  void teleportPlayer(Vec3 pos, float yaw, float pitch, int deltaFlags = 0);
+  // 非阻塞轮询异步 Mojang 在线正版验证结果；已由 tick() 自动调用，亦可外部显式驱动。
+  void pollAsyncLogin();
+  // 主动断开会话并向客户端发送断连包。
+  void disconnect(const std::string &);
+  void setCommandPermissionLevel(int level);
+  int commandPermissionLevel() const noexcept {
+    return options_.commandPermissionLevel;
+  }
+  const Uuid &uuid() const noexcept { return uuid_; }
+  const std::vector<crypto::AuthProfileProperty> &
+  loginProperties() const noexcept {
+    return loginProperties_;
+  }
+  int latencyMs() const noexcept { return latencyMs_; }
+  int effectiveViewDistance() const noexcept { return effectiveViewDistance_; }
+  bool textFilteringEnabled() const noexcept { return textFilteringEnabled_; }
+  bool isTransfer() const noexcept { return isTransfer_; }
+  bool isCameraSelf() const noexcept {
+    return cameraEntityId_ == 0 || cameraEntityId_ == options_.playerId;
+  }
+  void sendPlayerInfoUpdateFor(const Session &target, std::uint8_t actions);
+  void sendPlayerInfoRemoveFor(const Uuid &targetUuid);
+  std::vector<Bytes> takeOutput();
+  // 排空尚未组帧的 OutPacket 工作项，交由网络写线程编码发送。
+  std::vector<OutPacket> takeOutputItems();
+  std::size_t pendingOutputCount() const noexcept { return output_.size(); }
+  bool hasPendingOutput() const noexcept { return !output_.empty(); }
+  Phase phase() const { return phase_; }
+  bool closed() const { return phase_ == Phase::Closed; }
+  bool closedByBackpressure() const noexcept { return backpressureClosed_; }
+  const std::string &error() const { return error_; }
+  Vec3 playerPosition() const { return playerPos(); }
+  int playerId() const { return options_.playerId; }
+  const std::string &username() const { return username_; }
+  const std::array<ItemStack, 41> &inventory() const { return playerInventory(); }
+  int openContainerId() const {
+    return openContainer_ ? openContainer_->containerId : 0;
+  }
+  const ItemStack &carriedItem() const { return carriedItem_; }
+  const std::array<ItemStack, 4> &craftingGrid() const noexcept {
+    return craftingGrid_;
+  }
+  const ItemStack &craftingOutput() const noexcept { return craftingOutput_; }
+  const std::vector<ItemStack> &unreturnedOverflowItems() const noexcept {
+    return unreturnedOverflowItems_;
+  }
+  /// 返回因背包已满且当前区块未加载而未能归还/掉落的游标、2x2 合成格与临时菜单剩余物品。
+  std::vector<ItemStack> unreturnedMenuItems() const;
+  /// 在玩家重连且区块已加载后重新尝试归还/掉落上次未落盘掉落的临时菜单物品。
+  void restoreUnreturnedMenuItems(const std::vector<ItemStack> &items);
+  std::function<void(std::string_view)> diagnostic;
+  std::function<void(std::string_view senderName,
+                     const command::Message &message)>
+      onCommandBroadcast;
+
+private:
+  // The world broadcast owns each send baseline through its visible pairings.
+  // The last viewer leaving releases it without a global world/ID registry.
+  struct TrackingState;
+  struct TrackedEntity {
+    std::shared_ptr<TrackingState> state;
+    std::uint64_t lastSeenGeneration = 0;
+  };
+  using Audience = std::span<Session *const>;
+  struct WorldTrackingBatch;
+  void handle(const InboundPacket &);
+  void handleLoginKey(const InboundPacket &);
+  void finishOnlineLogin(const std::optional<crypto::AuthProfile> &profile);
+  void completeLogin();
+  void handleClientInformation(const InboundPacket &);
+  bool keepConnectionAlive();
+  void handleKeepAlive(const InboundPacket &);
+  void resetMovePosition();
+  bool updateAwaitingTeleport();
+  bool isEntityVisibleToViewer(const Entity &e) const;
+  void handleChatPacket(const InboundPacket &);
+  void handleSignedChatCommandPacket(const InboundPacket &);
+  void handleChatAckPacket(const InboundPacket &);
+  bool shouldTrackPeers() const noexcept;
+  std::vector<Session *> collectPeerSessions() const;
+  Session *findPeerByEntityId(int entityId) const;
+  void registerPeerSession();
+  void unregisterPeerSession();
+  void broadcastPeerJoin();
+  void broadcastPeerLeave();
+  void broadcastPeerPlayerInfoUpdate(std::uint8_t actions);
+  int activeCompressionThreshold() const noexcept {
+    return txCompressionActive_ ? options_.compressionThreshold : -1;
+  }
+  void play(const InboundPacket &);
+  void join();
+  void finishJoin();
+  void finishRespawn();
+  void resetDimensionViewState();
+  void writeCommonPlayerSpawnInfo(Writer &, const std::string &dimId,
+                                    int dimTypeRegistryId,
+                                    std::int64_t hashedSeed, bool isFlat,
+                                    int seaLevel) const;
+  void writeWorldClock(Writer &, BuiltinWorldClock) const;
+  void writeWorldClock(Writer &, int holderId,
+                       const WorldClockState &state) const;
+  void send(std::string_view name, const Writer &payload = {});
+  void send(std::string_view name, Writer &&payload);
+  void packet(int id, const Writer &payload = {});
+  void packet(int id, Writer &&payload);
+  void scalarPacket(int id, ScalarPayload payload);
+  void enqueue(OutPacket packet);
+  void queue(Bytes bytes);
+  void queueDeferred(std::function<Bytes()> producer,
+                     std::size_t retainedBytes,
+                     std::function<bool()> stillValid = {});
+  void acknowledge(int sequence);
+  void sendBlockUpdate(Pos);
+  void setSlot(int slot, ItemStack stack);
+  ServerPlayerGameMode &actions();
+  void encodeItemComponents(
+      const ItemStack &, std::vector<std::pair<int, Writer>> &encoded) const;
+  void writeExactComponents(Writer &, const ItemStack &) const;
+  void writeComponentPatch(Writer &, const ItemStack &) const;
+  void stack(Writer &, const ItemStack &) const;
+  void syncEntities();
+  bool seesCandidate(const Entity &, std::uint64_t chunk, int trackingChunks) const;
+  void finishTracking();
+  void trackingPacket(Audience, int id, Writer &&);
+  void trackingFrame(Audience, const Bytes &);
+  void sendEntitySpawn(const Entity &, TrackingState &, Audience);
+  void sendEntityChanges(const Entity &, TrackingState &, Audience);
+  void sendEntityDataValues(int entityId, std::span<const EntityDataEntry> entries,
+                            Audience recipients = {});
+  void sendEntityEquipment(const LivingEntity &, TrackingState &, Audience);
+  void sendPassengers(const Entity &, TrackingState &, Audience);
+  // 仅刷新可用区块集合；Play 阶段的视野数据包必须由 join() 在强制登录包之后发送，
+  // 绝不能在配置完成阶段提前触发。
+  void syncManagedResidency();
+  void refreshChunkView(bool force = false);
+  void sendChunkBatch();
+  bool chunkVisible(std::pair<int, int>) const;
+  bool isChunkOnTrackedBorder(int chunkX, int chunkZ) const;
+  void queuePendingChunk(std::pair<int, int>);
+  void expireChunk(std::pair<int, int>);
+  bool hasChunk(Pos) const;
+  void positionPacket(Writer &, Vec3 pos, Vec3 motion, float yaw, float pitch,
+                      int relativeFlags = 0);
+  void sendTeleportPosition(int relativeFlags);
+  bool canInteract(Pos) const;
+  bool isUnderSpawnProtection(Pos pos) const;
+  void sendSpawnProtectionMessage(Pos pos);
+  bool isWithinBlockInteractionRange(Pos pos, double buffer) const;
+  void clearBlockDestructionProgress();
+  void useItemOn(const InboundPacket &);
+  void useItem(const InboundPacket &);
+  void playerInteract(const InboundPacket &);
+  void playerAction(const InboundPacket &);
+  void creativeSlot(const InboundPacket &);
+  void handleEnderOrLecternContainerClose(const InboundPacket &in);
+  void handleSignUpdatePacket(const InboundPacket &in);
+  void tryOpenSignEditorAfterUse(Pos pos, const BlockState &state);
+  void sendSignEditorPacket(Pos pos, bool isFrontText);
+  void sendExperience();
+  void sendMobEffectUpdate(int entityId, const MobEffectInstance &effect,
+                           bool blend = false);
+  void sendMobEffectRemove(int entityId, MobEffectId id);
+  void syncPlayerMobEffects();
+  void syncSelfEntityData();
+  void sendOverlayTranslation(std::string_view key);
+  void tryPickItem(const ItemStack &wanted);
+  void cancelActiveUse();
+  void setLivingUseFlags(bool active, bool offHand);
+  void handlePlayerDied(const DamageSource &source);
+  void performRespawn();
+  void switchOrRespawnDimension(World &targetWorld, const DimensionStem &stem,
+                                Vec3 spawnPos, float yaw, float pitch,
+                                Vec3 deltaMovement, std::uint8_t dataToKeep,
+                                int deltaFlags = 0);
+  void handleSetBeaconPacket(const InboundPacket &in);
+  void handleSetCommandBlockPacket(const InboundPacket &in);
+  void handleSetStructureBlockPacket(const InboundPacket &in);
+  void handleSetJigsawBlockPacket(const InboundPacket &in);
+  void handleJigsawGeneratePacket(const InboundPacket &in);
+  void handleSetTestBlockPacket(const InboundPacket &in);
+  void handleTestInstanceBlockActionPacket(const InboundPacket &in);
+  void handleTeleportToEntityPacket(const InboundPacket &in);
+  void handleSetCommandMinecartPacket(const InboundPacket &in);
+  bool noBlocksAroundPlayer() const;
+  void sendUpdateRecipes();
+  void renameItem(const InboundPacket &);
+  void containerClick(const InboundPacket &);
+  void containerButtonClick(const InboundPacket &);
+  void containerSlotStateChanged(const InboundPacket &);
+  void containerClose(const InboundPacket &);
+  void handlePlaceRecipe(const InboundPacket &);
+  void registerAdminBroadcast();
+  void unregisterAdminBroadcast();
+  void handleVehicleInventoryContainerClose(const InboundPacket &in);
   void assertWorldThread(const char *context) const noexcept;
   void detachPlayerEntity();
+  int executePlayerCommand(std::string_view line, command::Source &source);
   void runCommand(std::string_view line);
+#ifdef TUFF_CARPET
+  void sendCarpetPayload(const nbt::Tag &data);
+  void handleCarpetPayload(std::string_view channel, Reader &in);
+  std::uint64_t carpetRevision_ = 0, commandRevision_ = 0;
+#endif
+#ifdef TUFF_SERVUX
+  friend class ServuxConnection;
+  void syncServux(bool join = false);
+  bool servuxPlacementEnabled();
+  void handleServuxPayload(std::string_view channel, Reader &in);
+  struct ServuxState {
+    std::shared_ptr<servux::Job> job;
+    std::shared_ptr<servux::LitematicaLink> litematica;
+    std::uint64_t revision = 0;
+    unsigned subscriptions = 0, modern = 0, budget = 0;
+    unsigned bulkBudget = 0, structureLimit = 0;
+    std::uint64_t nextRecipes = 0, nextStructures = 0;
+    std::string dimension;
+    int rain = -1, thunder = -1, clear = -1;
+    Pos spawn{};
+    std::string spawnDimension;
+    int chunkX = 0, chunkZ = 0;
+  } servux_;
+#endif
   void sendSuggestions(int requestId, std::string_view line);
-  World *world_;
   World *homeWorld_;
   const ProtocolData &data_;
   ServerOptions options_;
   std::thread::id worldThreadId_;
   bool worldDetached_ = false;
-  bool detachingFromWorld_ = false;
   bool backpressureClosed_ = false;
   bool transferringDimension_ = false;
   bool peerRegistered_ = false;
   bool joinedPeerNotified_ = false;
   bool leaveHookNotified_ = false;
-  std::shared_ptr<ServerPlayer> playerEntity_;
   struct UuidHash {
     std::size_t operator()(const Uuid &u) const noexcept {
       std::size_t h = 14695981039346656037ull;
@@ -694,7 +807,6 @@ private:
   const WorldClocks *worldClocks_ = nullptr;
   bool advanceTime_ = true;
   enum class LoginState { Hello, Key, Verifying, Finished };
-  Phase phase_ = Phase::Handshake;
   LoginState loginState_ = LoginState::Hello;
   std::optional<crypto::AsyncAuthRequest> asyncAuth_;
   bool awaitingKnownPacks_ = false, finishSent_ = false,
@@ -720,9 +832,12 @@ private:
   std::array<std::uint8_t, 4> challenge_{};
   std::shared_ptr<const crypto::RsaKeyPair> rsaKeyPair_;
   std::vector<crypto::AuthProfileProperty> loginProperties_;
-  std::optional<crypto::Aes128Cfb8> rxCipher_, txCipher_;
-  bool sneaking_ = false;
-  int gameMode_ = 1;
+  std::optional<crypto::Aes128Cfb8> txCipher_;
+  std::optional<std::array<std::uint8_t, 16>> pendingRxKey_;
+  bool pendingShift_ = false;
+  bool playerShift() const noexcept {
+    return playerEntity_ ? playerEntity_->isShiftKeyDown() : pendingShift_;
+  }
   int effectiveViewDistance_ = 3;
   std::string clientLanguage_ = "en_us";
   int clientViewDistance_ = 3;
@@ -736,16 +851,17 @@ private:
   int latencyMs_ = 0;
   bool hasLatencySample_ = false;
   std::uint64_t configuredBlockTagRevision_ = 0;
-  Bytes input_;
+  std::unique_ptr<InboundStream> embeddedInput_;
   std::vector<OutPacket> output_;
   std::size_t outputBytes_ = 0;
   std::string username_, error_;
   Uuid uuid_{};
-  Vec3 position_;
   Vec3 respawnMotion_{};
-  float yaw_ = 0, pitch_ = 0;
-  std::array<ItemStack, 41> inventory_{};
-  int selectedSlot_ = 0;
+  float pendingYaw_ = 0, pendingPitch_ = 0;
+  float &playerYaw() noexcept { return playerEntity_ ? playerEntity_->yaw : pendingYaw_; }
+  float &playerPitch() noexcept { return playerEntity_ ? playerEntity_->pitch : pendingPitch_; }
+  float playerYaw() const noexcept { return playerEntity_ ? playerEntity_->yaw : pendingYaw_; }
+  float playerPitch() const noexcept { return playerEntity_ ? playerEntity_->pitch : pendingPitch_; }
   struct ActiveItemUse {
     int handSlot = -1;
     std::int64_t startTick = 0;
@@ -765,88 +881,7 @@ private:
   bool wasSleeping_ = false;
   std::function<std::optional<RespawnDimensionTarget>(std::string_view)>
       respawnDimensionResolver_;
-  struct OpenContainer {
-    int containerId = 0;
-    int menuTypeId = 0;
-    Pos pos{};
-    BlockEntityType type = BlockEntityType::Chest;
-    int slotCount = 0;
-    int stateId = 1;
-    std::uint64_t lastSeenModCount = 0;
-    int quickCraftMode = -1;
-    int quickCraftEvent = 0;
-    std::vector<int> quickCraftSlots;
-    StationMenuKind stationKind = StationMenuKind::None;
-    bool isEnchantmentMenu = false;
-    std::array<ItemStack, 2> transientSlots{};
-    std::array<ItemStack, 4> stationSlots{};
-    std::optional<std::string> anvilItemName;
-    int anvilCost = 0;
-    int anvilRepairItemCountCost = 0;
-    bool anvilOnlyRenaming = false;
-    int stonecutterSelectedRecipe = -1;
-    ItemStack stonecutterLastInput;
-    std::vector<const StonecutterRecipe *> stonecutterVisibleRecipes;
-    std::int64_t stonecutterLastSoundTime = -1;
-    int smithingRecipeError = 0;
-    int loomSelectedPatternIndex = -1;
-    std::vector<std::string> loomSelectablePatterns;
-    std::int64_t loomLastSoundTime = -1;
-    std::int64_t cartographyLastSoundTime = -1;
-    std::array<int, 9> lastCrafterSlotStates{
-        {-1, -1, -1, -1, -1, -1, -1, -1, -1}};
-    int lastCrafterTriggered = -1;
-    std::array<int, 3> enchantCosts{0, 0, 0};
-    std::array<int, 3> enchantClues{-1, -1, -1};
-    std::array<int, 3> enchantLevelClues{-1, -1, -1};
-    int enchantmentSeed = 0;
-    int lastBrewTime = -1;
-    int lastFuel = -1;
-    bool isMerchantMenu = false;
-    int merchantEntityId = 0;
-    std::array<ItemStack, 3> merchantSlots{};
-    int merchantSelectionHint = -1;
-    std::optional<std::size_t> activeMerchantOfferIdx;
-    std::size_t lastMerchantOffersCount = 0;
-    int lastMerchantXp = 0;
-    int lastMerchantLevel = 0;
-    bool isCraftingMenu = false;
-    bool isBeaconMenu = false;
-    bool isEnderChestMenu = false;
-    bool isLecternMenu = false;
-    bool isVehicleInventoryMenu = false;
-    bool isMountMenu = false;
-    int vehicleEntityId = 0;
-    std::vector<ItemStack> vehicleContents;
-    int mountInventoryColumns = 0;
-    int lastLecternPage = -1;
-    std::array<int, 3> lastBeaconData{{-1, -1, -1}};
-    std::array<ItemStack, 10> craftingSlots{};
-    int lastFurnaceLitTime = -1;
-    int lastFurnaceLitTotal = -1;
-    int lastFurnaceCookTime = -1;
-    int lastFurnaceCookTotal = -1;
-  };
-  std::optional<OpenContainer> openContainer_;
-  std::array<ItemStack, 27> enderChestFallback_{};
-  bool syncingPlayerEquipment_ = false;
-  int nextContainerId_ = 1;
-  int invStateId_ = 0;
-  ItemStack carriedItem_;
-  phmap::flat_hash_map<int, int> bundleSelectedItems_;
-  std::array<ItemStack, 4> craftingGrid_{};
-  ItemStack craftingOutput_;
-  std::vector<ItemStack> unreturnedOverflowItems_;
-  int invQuickCraftMode_ = -1;
-  int invQuickCraftEvent_ = 0;
-  std::vector<int> invQuickCraftSlots_;
-  bool isDestroyingBlock_ = false;
-  Pos destroyPos_{};
-  std::int64_t destroyStartTick_ = 0;
-  bool hasDelayedDestroy_ = false;
-  Pos delayedDestroyPos_{};
-  std::int64_t delayedTickStart_ = 0;
-  int lastSentDestroyState_ = -1;
+  std::unique_ptr<ServerPlayerGameMode> protocolGameMode_;
   phmap::flat_hash_map<int, TrackedEntity> trackedEntities_;
   std::vector<Entity *> entityScanScratch_;
   std::vector<int> removedEntityIdsScratch_;
@@ -886,6 +921,5 @@ private:
   std::chrono::steady_clock::time_point keepAliveSentWall_{};
   std::uint64_t syncGeneration_ = 0;
   std::optional<std::int64_t> keepAlive_;
-  SessionProgression *progression_ = nullptr;
 };
 } // namespace tuff::net

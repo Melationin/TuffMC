@@ -22,8 +22,8 @@ bool isChunkWithinTrackingView(int centerX, int centerZ, int viewDistance,
 /// 对应原版 `ChunkMap.TrackedEntity.getEffectiveRange()`：返回实体的有效追踪半径（区块数），0 表示不向客户端同步（如 `minecraft:marker`）。
 int effectiveEntityTrackingRangeChunks(const Entity &e) {
   int range = e.type().clientTrackingRange;
-  if (range <= 0)
-    return 0;
+  if (range <= 0 || !e.isVehicle())
+    return range;
   auto passengers = e.getPassengers();
   std::size_t idx = 0;
   while (idx < passengers.size()) {
@@ -120,7 +120,7 @@ void Session::sendBlockUpdate(Pos p) {
 }
 void Session::blockEvent(const BlockEvent &event) {
   const Vec3 origin{double(event.pos.x), double(event.pos.y), double(event.pos.z)};
-  if (phase_ != Phase::Play || (position_ - origin).lengthSqr() >= 64.0 * 64.0)
+  if (phase_ != Phase::Play || (playerPos() - origin).lengthSqr() >= 64.0 * 64.0)
     return;
   const auto block = data_.blockIds.find(event.block.str());
   if (block == data_.blockIds.end()) {
@@ -145,7 +145,7 @@ void Session::levelEvent(const LevelEventBroadcast &event, bool sameDimension) {
       const Vec3 centerOfBlock{static_cast<double>(event.pos.x) + 0.5,
                                static_cast<double>(event.pos.y) + 0.5,
                                static_cast<double>(event.pos.z) + 0.5};
-      const Vec3 diff = centerOfBlock - position_;
+      const Vec3 diff = centerOfBlock - playerPos();
       const double distSqr = diff.lengthSqr();
       if (distSqr < 32.0 * 32.0) {
         soundPos = centerOfBlock;
@@ -154,10 +154,10 @@ void Session::levelEvent(const LevelEventBroadcast &event, bool sameDimension) {
         const Vec3 dir = dist < 1.0e-5
                              ? Vec3{}
                              : Vec3{diff.x / dist, diff.y / dist, diff.z / dist};
-        soundPos = position_ + Vec3{dir.x * 32.0, dir.y * 32.0, dir.z * 32.0};
+        soundPos = playerPos() + Vec3{dir.x * 32.0, dir.y * 32.0, dir.z * 32.0};
       }
     } else {
-      soundPos = position_;
+      soundPos = playerPos();
     }
     effectivePos = Pos{static_cast<int>(std::floor(soundPos.x)),
                        static_cast<int>(std::floor(soundPos.y)),
@@ -170,7 +170,7 @@ void Session::levelEvent(const LevelEventBroadcast &event, bool sameDimension) {
     const Vec3 origin{static_cast<double>(event.pos.x),
                       static_cast<double>(event.pos.y),
                       static_cast<double>(event.pos.z)};
-    if ((position_ - origin).lengthSqr() >= 64.0 * 64.0)
+    if ((playerPos() - origin).lengthSqr() >= 64.0 * 64.0)
       return;
   }
   try {
@@ -195,7 +195,7 @@ void Session::playSound(const SoundBroadcast &event) {
     range = *regRange;
   }
   const double rangeD = static_cast<double>(range);
-  if ((position_ - event.pos).lengthSqr() >= rangeD * rangeD)
+  if ((playerPos() - event.pos).lengthSqr() >= rangeD * rangeD)
     return;
   try {
     Writer out;
@@ -219,7 +219,7 @@ void Session::playEntitySound(const EntitySoundBroadcast &event) {
     range = *regRange;
   }
   const double rangeD = static_cast<double>(range);
-  if ((position_ - event.entityPos).lengthSqr() >= rangeD * rangeD)
+  if ((playerPos() - event.entityPos).lengthSqr() >= rangeD * rangeD)
     return;
   try {
     Writer out;
@@ -236,9 +236,9 @@ void Session::sendParticles(const ParticleBroadcast &event) {
   if (event.targetEntityId && *event.targetEntityId != options_.playerId)
     return;
   // 对应 ServerLevel.sendParticles -> BlockPos.closerToCenterThan(pos, overrideLimiter ? 512 : 32)。
-  const Pos playerBlockPos{static_cast<int>(std::floor(position_.x)),
-                           static_cast<int>(std::floor(position_.y)),
-                           static_cast<int>(std::floor(position_.z))};
+  const Pos playerBlockPos{static_cast<int>(std::floor(playerPos().x)),
+                           static_cast<int>(std::floor(playerPos().y)),
+                           static_cast<int>(std::floor(playerPos().z))};
   const double dx = static_cast<double>(playerBlockPos.x) + 0.5 - event.pos.x;
   const double dy = static_cast<double>(playerBlockPos.y) + 0.5 - event.pos.y;
   const double dz = static_cast<double>(playerBlockPos.z) + 0.5 - event.pos.z;
@@ -287,7 +287,7 @@ void Session::explosion(Vec3 center, float radius, int blockCount) {
 }
 void Session::explosion(Vec3 center, float radius, int blockCount,
                         std::optional<Vec3> playerKnockback) {
-  if (phase_ != Phase::Play || (position_ - center).lengthSqr() >= 64.0 * 64.0)
+  if (phase_ != Phase::Play || (playerPos() - center).lengthSqr() >= 64.0 * 64.0)
     return;
   const auto &ids = data_.explosionEffectIds;
   const auto effectId = [&](std::string_view name) {
@@ -322,11 +322,11 @@ void Session::explosion(Vec3 center, float radius, int blockCount,
 void Session::sendBlockDestruction(int breakerEntityId, Pos pos, int progress) {
   if (phase_ != Phase::Play || closed())
     return;
-  if (breakerEntityId == this->breakerEntityId())
+  if (breakerEntityId == (playerEntity_ ? playerEntity_->id : options_.playerId))
     return;
-  const double xd = static_cast<double>(pos.x) - position_.x;
-  const double yd = static_cast<double>(pos.y) - position_.y;
-  const double zd = static_cast<double>(pos.z) - position_.z;
+  const double xd = static_cast<double>(pos.x) - playerPos().x;
+  const double yd = static_cast<double>(pos.y) - playerPos().y;
+  const double zd = static_cast<double>(pos.z) - playerPos().z;
   if (xd * xd + yd * yd + zd * zd >= 32.0 * 32.0)
     return;
   Writer out;
@@ -395,7 +395,7 @@ void Session::expireChunk(std::pair<int, int> chunk) {
   awaitingLightChunks_.erase(key);
 }
 void Session::refreshChunkView(bool force) {
-  const std::pair center{chunkCoord(position_.x), chunkCoord(position_.z)};
+  const std::pair center{chunkCoord(playerPos().x), chunkCoord(playerPos().z)};
   if (!force && chunkCenter_ == center)
     return;
   chunkCenter_ = center;
@@ -778,8 +778,57 @@ void Session::managedChunkResidency(int chunkX, int chunkZ, bool resident) {
 }
 
 
+// A world broadcast advances one baseline per entity and compatible set of
+// viewers. Pairings hold it alive between ticks. A new spawn, skipped broadcast
+// or a different protocol registry must never advance another client's clocks.
+struct Session::TrackingState {
+  Vec3 base{}, lastMovement{};
+  std::uint64_t lastMotionRevision = 0, lastDataRevision = 0;
+  std::uint32_t tickCount = 0;
+  int teleportDelay = 0;
+  std::uint8_t yRot = 0, xRot = 0, yHeadRot = 0;
+  bool wasOnGround = false;
+  using Equipment = std::array<ItemStack, static_cast<std::size_t>(EquipmentSlot::Count)>;
+  std::shared_ptr<const Equipment> equipment;
+  std::shared_ptr<const std::vector<int>> passengers;
+
+  bool matches(const TrackingState &other) const {
+    const auto same = [](const auto &a, const auto &b) {
+      return a == b || (a && b && *a == *b);
+    };
+    return tickCount == other.tickCount && teleportDelay == other.teleportDelay &&
+           lastMotionRevision == other.lastMotionRevision &&
+           lastDataRevision == other.lastDataRevision &&
+           base.x == other.base.x && base.y == other.base.y && base.z == other.base.z &&
+           lastMovement.x == other.lastMovement.x && lastMovement.y == other.lastMovement.y &&
+           lastMovement.z == other.lastMovement.z && yRot == other.yRot &&
+           xRot == other.xRot && yHeadRot == other.yHeadRot &&
+           wasOnGround == other.wasOnGround && same(equipment, other.equipment) &&
+           same(passengers, other.passengers);
+  }
+};
+
+void Session::trackingPacket(Audience recipients, int id, Writer &&payload) {
+  if (recipients.size() <= 1) {
+    // Also used by the player's own metadata updates (no audience).
+    packet(id, std::move(payload));
+    return;
+  }
+  auto body = std::make_shared<const Bytes>(std::move(payload.data));
+  for (Session *viewer : recipients) {
+    if (viewer->closed())
+      continue;
+    OutPacket item;
+    item.packetId = id;
+    item.sharedPayload = body;
+    item.compressionThreshold = viewer->activeCompressionThreshold();
+    item.encrypted = viewer->encryptionEnabled_;
+    viewer->enqueue(std::move(item));
+  }
+}
+
 void Session::sendEntityDataValues(
-    int entityId, std::span<const EntityDataEntry> entries) {
+    int entityId, std::span<const EntityDataEntry> entries, Audience recipients) {
   if (entries.empty())
     return;
   Writer values;
@@ -1050,57 +1099,62 @@ void Session::sendEntityDataValues(
   if (encodedCount == 0)
     return;
   values.u8(255);
-  packet(data_.playClientbound.setEntityData, std::move(values));
+  trackingPacket(recipients, data_.playClientbound.setEntityData, std::move(values));
 }
 
 void Session::sendEntityEquipment(const LivingEntity &living,
-                                  TrackedEntity &tracked, bool initial) {
-  constexpr std::size_t kSlotCount =
-      static_cast<std::size_t>(EquipmentSlot::Count);
-  std::array<std::size_t, kSlotCount> slots{};
-  std::size_t slotCount = 0;
-  for (std::size_t i = 0; i < kSlotCount; ++i) {
-    const ItemStack &current =
-        living.getItemBySlot(static_cast<EquipmentSlot>(i));
-    if (initial ? !current.empty() : (current != tracked.lastEquipment[i]))
-      slots[slotCount++] = i;
+                                  TrackingState &state, Audience recipients) {
+  constexpr std::size_t count = static_cast<std::size_t>(EquipmentSlot::Count);
+  std::array<std::size_t, count> changed{};
+  std::size_t size = 0;
+  bool equipped = false;
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto &current = living.getItemBySlot(static_cast<EquipmentSlot>(i));
+    equipped |= !current.empty();
+    if (state.equipment ? current != (*state.equipment)[i] : !current.empty())
+      changed[size++] = i;
   }
-  if (slotCount == 0)
+  if (!size)
     return;
   Writer out;
   out.varInt(living.id);
-  for (std::size_t k = 0; k < slotCount; ++k) {
-    const std::size_t slotIdx = slots[k];
-    const ItemStack &current =
-        living.getItemBySlot(static_cast<EquipmentSlot>(slotIdx));
-    const bool shouldContinue = (k + 1) < slotCount;
-    out.u8(static_cast<std::uint8_t>(slotIdx) |
-           (shouldContinue ? static_cast<std::uint8_t>(0x80u) : 0u));
-    stack(out, current);
-    tracked.lastEquipment[slotIdx] = current;
+  for (std::size_t k = 0; k < size; ++k) {
+    const auto i = changed[k];
+    out.u8(static_cast<std::uint8_t>(i | (k + 1 < size ? 0x80u : 0u)));
+    stack(out, living.getItemBySlot(static_cast<EquipmentSlot>(i)));
   }
-  packet(data_.playClientbound.setEquipment, std::move(out));
+  if (equipped) {
+    auto snapshot = std::make_shared<TrackingState::Equipment>();
+    for (std::size_t i = 0; i < count; ++i)
+      (*snapshot)[i] = living.getItemBySlot(static_cast<EquipmentSlot>(i));
+    state.equipment = std::move(snapshot);
+  } else {
+    state.equipment.reset();
+  }
+  trackingPacket(recipients, data_.playClientbound.setEquipment, std::move(out));
 }
 
-void Session::sendPassengers(const Entity &e, TrackedEntity &tracked) {
-  if (!e.isVehicle() && tracked.lastPassengerIds.empty())
+void Session::sendPassengers(const Entity &e, TrackingState &state, Audience recipients) {
+  if (!e.isVehicle() && !state.passengers)
     return;
-  std::vector<int> passengerIds;
+  std::vector<int> ids;
   const auto passengers = e.getPassengers();
-  passengerIds.reserve(passengers.size());
-  for (const auto &p : passengers) {
+  ids.reserve(passengers.size());
+  for (const auto &p : passengers)
     if (p && !p->isRemoved() && p->id > 0)
-      passengerIds.push_back(p->id);
-  }
-  if (passengerIds == tracked.lastPassengerIds)
+      ids.push_back(p->id);
+  if (state.passengers ? ids == *state.passengers : ids.empty())
     return;
-  tracked.lastPassengerIds = std::move(passengerIds);
   Writer out;
   out.varInt(e.id);
-  out.varInt(static_cast<int>(tracked.lastPassengerIds.size()));
-  for (int pid : tracked.lastPassengerIds)
-    out.varInt(pid);
-  packet(data_.playClientbound.setPassengers, std::move(out));
+  out.varInt(static_cast<int>(ids.size()));
+  for (int id : ids)
+    out.varInt(id);
+  if (ids.empty())
+    state.passengers.reset();
+  else
+    state.passengers = std::make_shared<const std::vector<int>>(std::move(ids));
+  trackingPacket(recipients, data_.playClientbound.setPassengers, std::move(out));
 }
 
 void Session::sendTakeItemEntity(int collectorId, int targetId, int amount) {
@@ -1221,7 +1275,8 @@ void Session::syncSelfEntityData() {
   }
 }
 
-void Session::sendEntitySpawn(const Entity &e, TrackedEntity &tracked) {
+void Session::sendEntitySpawn(const Entity &e, TrackingState &tracked,
+                              Audience recipients) {
   const auto *player = dynamic_cast<const ServerPlayer *>(&e);
   const Session *peer = player ? findPeerByEntityId(e.id) : nullptr;
   // 非玩家实体使用真实的持久化 UUID（存档里就是它）；玩家优先使用会话 UUID（离线默认亦为 offlineUuid）。
@@ -1262,24 +1317,24 @@ void Session::sendEntitySpawn(const Entity &e, TrackedEntity &tracked) {
   out.u8(packDegrees(e.getYHeadRot()));
   out.varInt(e.addEntityPacketData(
       [&](const BlockState &state) { return data_.registry.stateId(state); }));
-  packet(data_.playClientbound.bundleDelimiter);
-  packet(data_.playClientbound.addEntity, std::move(out));
+  trackingPacket(recipients, data_.playClientbound.bundleDelimiter, Writer{});
+  trackingPacket(recipients, data_.playClientbound.addEntity, std::move(out));
 
   // ServerEntity pairs the spawn with the non-default synced data.
   auto initialValues = e.entityData().getNonDefaultValues();
-  sendEntityDataValues(e.id, initialValues);
+  sendEntityDataValues(e.id, initialValues, recipients);
   tracked.lastDataRevision = e.entityData().revision();
-  packet(data_.playClientbound.bundleDelimiter);
+  trackingPacket(recipients, data_.playClientbound.bundleDelimiter, Writer{});
   if (const auto *living = dynamic_cast<const LivingEntity *>(&e)) {
-    sendSyncedPacket(encodeLivingAttributes(*living, data_));
-    sendEntityEquipment(*living, tracked, true);
+    trackingFrame(recipients, encodeLivingAttributes(*living, data_));
+    sendEntityEquipment(*living, tracked, recipients);
   }
-  sendPassengers(e, tracked);
+  sendPassengers(e, tracked, recipients);
   if (e.hasLeash()) {
     if (const auto &ld = e.getLeashData()) {
       if (const auto holder = ld->leashHolder.lock();
           holder && !holder->isRemoved() && holder->id > 0) {
-        sendSetEntityLink(e.id, holder->id);
+        trackingFrame(recipients, encodeSetEntityLink(e.id, holder->id, data_));
       }
     }
   }
@@ -1295,19 +1350,19 @@ void Session::sendEntitySpawn(const Entity &e, TrackedEntity &tracked) {
   tracked.wasOnGround = e.onGround;
 }
 
-void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
+void Session::sendEntityChanges(const Entity &e, TrackingState &tracked,
+                                Audience recipients) {
   // ServerEntity.sendChanges: movement is encoded as a 1/4096 delta against the
   // last sent position (VecDeltaCodec), rotation as 1/256 turns, and a
   // full entity_position_sync only when the delta overflows a short or the
   // ground state changes.
-  sendPassengers(e, tracked);
+  sendPassengers(e, tracked, recipients);
   const int interval = e.type().updateInterval > 0 ? e.type().updateInterval : 3;
-  const bool hasDataChange =
-      (e.entityData().revision() != tracked.lastDataRevision);
-  std::vector<EntityDataEntry> dirtyData;
-  if (hasDataChange)
-    dirtyData = e.entityData().dirtySince(tracked.lastDataRevision);
-  const bool dirty = !dirtyData.empty();
+  const auto revision = e.entityData().revision();
+  std::vector<EntityDataEntry> changes;
+  if (revision != tracked.lastDataRevision)
+    changes = e.entityData().dirtySince(tracked.lastDataRevision);
+  const bool dirty = !changes.empty();
   if (tracked.tickCount % interval == 0 || dirty || e.hurtMarked ||
       e.motionRevision != tracked.lastMotionRevision) {
     tracked.lastMotionRevision = e.motionRevision;
@@ -1320,7 +1375,7 @@ void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
       Writer out;
       out.varInt(e.id);
       lpVector(out, e.deltaMovement);
-      packet(data_.playClientbound.setEntityMotion, std::move(out));
+      trackingPacket(recipients, data_.playClientbound.setEntityMotion, std::move(out));
     }
     const std::uint8_t yRot = packDegrees(e.yaw);
     const std::uint8_t xRot = packDegrees(e.pitch);
@@ -1357,7 +1412,7 @@ void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
       out.f32(e.yaw);
       out.f32(e.pitch);
       out.bool_(e.onGround);
-      packet(data_.playClientbound.entityPositionSync, std::move(out));
+      trackingPacket(recipients, data_.playClientbound.entityPositionSync, std::move(out));
       sentPosition = sentRotation = true;
     } else if (position && rotationChanged) {
       Writer out;
@@ -1368,7 +1423,7 @@ void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
       out.u8(yRot);
       out.u8(xRot);
       out.bool_(e.onGround);
-      packet(data_.playClientbound.moveEntityPosRot, std::move(out));
+      trackingPacket(recipients, data_.playClientbound.moveEntityPosRot, std::move(out));
       sentPosition = sentRotation = true;
     } else if (position) {
       Writer out;
@@ -1377,7 +1432,7 @@ void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
       out.i16(static_cast<std::int16_t>(ya));
       out.i16(static_cast<std::int16_t>(za));
       out.bool_(e.onGround);
-      packet(data_.playClientbound.moveEntityPos, std::move(out));
+      trackingPacket(recipients, data_.playClientbound.moveEntityPos, std::move(out));
       sentPosition = true;
     } else if (rotationChanged) {
       Writer out;
@@ -1385,7 +1440,7 @@ void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
       out.u8(yRot);
       out.u8(xRot);
       out.bool_(e.onGround);
-      packet(data_.playClientbound.moveEntityRot, std::move(out));
+      trackingPacket(recipients, data_.playClientbound.moveEntityRot, std::move(out));
       sentRotation = true;
     }
     if (sentPosition)
@@ -1402,15 +1457,15 @@ void Session::sendEntityChanges(const Entity &e, TrackedEntity &tracked) {
       Writer out;
       out.varInt(e.id);
       out.u8(headRot);
-      packet(data_.playClientbound.rotateHead, std::move(out));
+      trackingPacket(recipients, data_.playClientbound.rotateHead, std::move(out));
       tracked.yHeadRot = headRot;
     }
     if (dirty) {
-      sendEntityDataValues(e.id, dirtyData);
+      sendEntityDataValues(e.id, changes, recipients);
       tracked.lastDataRevision = e.entityData().revision();
     }
     if (const auto *living = dynamic_cast<const LivingEntity *>(&e))
-      sendEntityEquipment(*living, tracked, false);
+      sendEntityEquipment(*living, tracked, recipients);
   }
   ++tracked.tickCount;
 }
@@ -1423,7 +1478,7 @@ bool Session::isEntityVisibleToViewer(const Entity &e) const {
   // Matches 26.1 ChunkMap.TrackedEntity.updatePlayer (ChunkMap.java:1379-1399)
   // and ServerPlayer.broadcastToPlayer (ServerPlayer.java:1161-1167).
   const bool viewerIsSpectator =
-      playerEntity_ ? playerEntity_->isSpectator() : (gameMode_ == 3);
+      playerEntity_ ? playerEntity_->isSpectator() : (playerMode() == 3);
   if (e.isPlayer()) {
     if (viewerIsSpectator) {
       const Session *peer = findPeerByEntityId(e.id);
@@ -1433,6 +1488,119 @@ bool Session::isEntityVisibleToViewer(const Entity &e) const {
   }
   return !e.isSpectator();
 }
+
+// Temporary grouping for one world. Reuse the vectors across its candidates;
+// only the per-entity TrackingState survives. No Session or Entity pointer is
+// retained across broadcasts, including on disconnect or dimension changes.
+struct Session::WorldTrackingBatch {
+  enum class Action { Tick, Add, Passengers };
+  struct Group {
+    std::shared_ptr<TrackingState> state;
+    std::vector<Session *> viewers;
+    std::vector<TrackedEntity *> entries;
+    bool spawn = false;
+  };
+  std::vector<Group> groups;
+  std::size_t used = 0;
+  // Most broadcasts have one baseline. Bound the linear search when many
+  // players re-entered at different ticks. Beyond the first few groups, reuse
+  // identical state handles without an all-pairs comparison of snapshots.
+  static constexpr std::size_t linearLimit = 4;
+  phmap::flat_hash_map<const TrackingState *, std::size_t> overflow;
+
+  void include(Session &viewer, TrackedEntity &entry, bool player) {
+    // Player spawn also sends viewer-specific tab-list information.
+    if (entry.state || !player) {
+      for (std::size_t i = 0; i < std::min(used, linearLimit); ++i) {
+        auto &group = groups[i];
+        if (&group.viewers.front()->data_ != &viewer.data_)
+          continue;
+        if (group.state != entry.state) {
+          if (!group.state || !entry.state || !group.state->matches(*entry.state))
+            continue;
+          // Independently spawned clients with equal baselines can converge.
+          entry.state = group.state;
+        }
+        group.viewers.push_back(&viewer);
+        group.entries.push_back(&entry);
+        return;
+      }
+      if (used >= linearLimit) {
+        // Non-null handles can only have been shared within one registry.
+        // A null handle (a new spawn) must also match the protocol below.
+        auto [it, inserted] = overflow.try_emplace(entry.state.get(), used);
+        if (!inserted) {
+          auto &group = groups[it->second];
+          if (&group.viewers.front()->data_ == &viewer.data_) {
+            group.viewers.push_back(&viewer);
+            group.entries.push_back(&entry);
+            return;
+          }
+        }
+      }
+    }
+    if (used == groups.size())
+      groups.emplace_back();
+    auto &group = groups[used++];
+    group.state = entry.state;
+    group.spawn = !entry.state;
+    group.viewers.push_back(&viewer);
+    group.entries.push_back(&entry);
+  }
+
+  void send(const Entity &entity, Action action) {
+    // Sending may detach a slow client and trigger nested removal broadcasts.
+    // Finish every map access before emitting even the first packet.
+    for (std::size_t i = 0; i < used; ++i) {
+      auto &group = groups[i];
+      // The group itself holds one reference. Split if another viewer still
+      // needs the old state (e.g. an individual broadcast during respawn).
+      if (group.spawn || group.state.use_count() > static_cast<long>(group.entries.size() + 1)) {
+        group.state = group.spawn ? std::make_shared<TrackingState>()
+                                  : std::make_shared<TrackingState>(*group.state);
+        for (auto *entry : group.entries)
+          entry->state = group.state;
+      }
+      group.entries.clear();
+    }
+    for (std::size_t i = 0; i < used; ++i) {
+      auto &group = groups[i];
+      auto &viewers = group.viewers;
+      try {
+        auto &codec = *viewers.front();
+        if (group.spawn)
+          codec.sendEntitySpawn(entity, *group.state, viewers);
+        else if (action == Action::Passengers)
+          codec.sendPassengers(entity, *group.state, viewers);
+        else
+          codec.sendEntityChanges(entity, *group.state, viewers);
+      } catch (const ProtocolError &) {
+        for (auto *viewer : viewers)
+          if (!viewer->closed())
+            viewer->disconnect("Unsupported entity state for protocol 775");
+      }
+      viewers.clear();
+      group.state.reset();
+    }
+    if (!overflow.empty())
+      overflow.clear();
+    used = 0;
+  }
+
+  void track(const Entity &entity, std::uint64_t chunk, int range,
+             Audience viewers, Action action) {
+    for (auto *viewer : viewers) {
+      if (viewer->phase_ != Phase::Play || !viewer->seesCandidate(entity, chunk, range))
+        continue;
+      auto [it, inserted] = viewer->trackedEntities_.try_emplace(entity.id);
+      if (!inserted && action == Action::Add)
+        continue;
+      it->second.lastSeenGeneration = viewer->syncGeneration_;
+      include(*viewer, it->second, inserted && entity.isPlayer());
+    }
+    send(entity, action);
+  }
+};
 
 void Session::syncEntities() {
   // ChunkMap.TrackedEntity only updates entities inside the player's tracking
@@ -1456,6 +1624,8 @@ void Session::syncEntities() {
     for (const auto &ptr : world_->entities)
       entityScanScratch_.push_back(ptr.get());
   }
+  WorldTrackingBatch batch;
+  Session *only[] = {this};
   for (Entity *candidate : entityScanScratch_) {
     if (!candidate)
       continue;
@@ -1463,28 +1633,29 @@ void Session::syncEntities() {
     const auto &e = *candidate;
     const int ecx = chunkCoord(e.position.x);
     const int ecz = chunkCoord(e.position.z);
-    if (e.id == options_.playerId || e.isRemoved() ||
-        !isEntityVisibleToViewer(e) || !world_->isChunkLoaded(ecx, ecz) ||
-        !sentChunks_.contains(packChunkPosKey(ecx, ecz)))
+    if (e.isRemoved() || !world_->isChunkLoaded(ecx, ecz))
       continue;
-    const int trackingChunks = effectiveEntityTrackingRangeChunks(e);
-    if (trackingChunks <= 0)
-      continue;
-    const double visibleRange =
-        static_cast<double>(std::min(trackingChunks, effectiveViewDistance_) * 16);
-    const double dx = position_.x - e.position.x;
-    const double dz = position_.z - e.position.z;
-    if (dx * dx + dz * dz > visibleRange * visibleRange)
-      continue;
-    const auto [tracked, inserted] = trackedEntities_.try_emplace(e.id);
-    if (inserted) {
-      sendEntitySpawn(e, tracked->second);
-      tracked->second.lastSeenGeneration = syncGeneration_;
-    } else {
-      tracked->second.lastSeenGeneration = syncGeneration_;
-      sendEntityChanges(e, tracked->second);
-    }
+    batch.track(e, packChunkPosKey(ecx, ecz), effectiveEntityTrackingRangeChunks(e),
+                only, WorldTrackingBatch::Action::Tick);
+    if (closed())
+      return;
   }
+  finishTracking();
+}
+
+bool Session::seesCandidate(const Entity &e, std::uint64_t chunk,
+                            int trackingChunks) const {
+  if (e.id == options_.playerId || trackingChunks <= 0 ||
+      !sentChunks_.contains(chunk) || !isEntityVisibleToViewer(e))
+    return false;
+  const double visibleRange =
+      static_cast<double>(std::min(trackingChunks, effectiveViewDistance_) * 16);
+  const double dx = playerPos().x - e.position.x;
+  const double dz = playerPos().z - e.position.z;
+  return dx * dx + dz * dz <= visibleRange * visibleRange;
+}
+
+void Session::finishTracking() {
   removedEntityIdsScratch_.clear();
   for (const auto &[id, tracked] : trackedEntities_)
     if (tracked.lastSeenGeneration != syncGeneration_)
@@ -1509,40 +1680,141 @@ void Session::broadcastEntities() {
     disconnect("Unsupported entity state for protocol 775");
   }
 }
-void Session::entityAdded(const Entity &entity) {
-  assertWorldThread("Session::entityAdded");
-  const int ecx = chunkCoord(entity.position.x);
-  const int ecz = chunkCoord(entity.position.z);
-  if (phase_ != Phase::Play || entity.id == options_.playerId ||
-      entity.isRemoved() || !isEntityVisibleToViewer(entity) ||
-      !world_->isChunkLoaded(ecx, ecz) ||
-      !sentChunks_.contains(packChunkPosKey(ecx, ecz)))
+// Partition the union of views at their chunk boundaries. Each resulting
+// rectangle has a fixed audience, even for different centers and distances.
+// This is local to a single broadcast: no cached world pointers survive a tick.
+void Session::broadcastEntities(std::span<Session *const> viewers) {
+  if (viewers.empty())
     return;
-  const int trackingChunks = effectiveEntityTrackingRangeChunks(entity);
-  if (trackingChunks <= 0)
-    return;
-  const double visibleRange =
-      static_cast<double>(std::min(trackingChunks, effectiveViewDistance_) * 16);
-  const double dx = position_.x - entity.position.x;
-  const double dz = position_.z - entity.position.z;
-  if (dx * dx + dz * dz > visibleRange * visibleRange)
-    return;
-  try {
-    const auto [tracked, inserted] = trackedEntities_.try_emplace(entity.id);
-    if (inserted) {
-      sendEntitySpawn(entity, tracked->second);
-      tracked->second.lastSeenGeneration = syncGeneration_;
+  auto *world = viewers.front()->world_;
+  for (auto *viewer : viewers) {
+    viewer->assertWorldThread("Session::broadcastEntities");
+    if (viewer->world_ != world || !viewer->chunkCenter_ ||
+        viewer->phase_ != Phase::Play || viewers.size() == 1) {
+      for (auto *individual : viewers)
+        individual->broadcastEntities();
+      return;
     }
-    if (const auto vehicle = entity.getVehicle(); vehicle && vehicle->id > 0) {
-      if (auto it = trackedEntities_.find(vehicle->id);
-          it != trackedEntities_.end()) {
-        sendPassengers(*vehicle, it->second);
-      }
+  }
+
+  using ViewerList = std::vector<Session *>;
+  struct Candidate {
+    std::shared_ptr<Entity> entity;
+    std::size_t audience;
+  };
+  std::vector<ViewerList> groups;
+  std::vector<Candidate> candidates;
+  // Half-open integer intervals. Split on X first and then only consider
+  // the viewers in that strip when splitting on Z.
+  const auto split = [](std::span<Session *const> sessions, bool x, auto visit) {
+    struct Edge { int at; Session *viewer; bool enter; };
+    std::vector<Edge> edges;
+    edges.reserve(2 * sessions.size());
+    for (auto *viewer : sessions) {
+      const auto [cx, cz] = *viewer->chunkCenter_;
+      const int center = x ? cx : cz;
+      const int distance = viewer->effectiveViewDistance_;
+      edges.push_back({center - distance, viewer, true});
+      edges.push_back({center + distance + 1, viewer, false});
     }
-  } catch (const ProtocolError &) {
-    disconnect("Unsupported entity state for protocol 775");
+    std::sort(edges.begin(), edges.end(), [](const Edge &a, const Edge &b) {
+      return a.at < b.at;
+    });
+    ViewerList active;
+    int start = edges.front().at;
+    for (const auto &edge : edges) {
+      if (start < edge.at && !active.empty())
+        visit(start, edge.at - 1, active);
+      if (edge.enter)
+        active.push_back(edge.viewer);
+      else
+        std::erase(active, edge.viewer);
+      start = edge.at;
+    }
+  };
+  split(viewers, true, [&](int x0, int x1, const ViewerList &strip) {
+    split(strip, false, [&](int z0, int z1, const ViewerList &audience) {
+      const auto index = groups.size();
+      world->entitySectionStorage().forEachSectionInChunkRange(
+          x0, x1, z0, z1, [&](const EntitySectionBucket &bucket) {
+            for (auto *entity : bucket.entities) {
+              if (!entity || entity->isRemoved())
+                continue;
+              // Sending may detach a backpressured player mid-broadcast.
+              candidates.push_back({entity->shared_from_this(), index});
+            }
+          });
+      if (!candidates.empty() && candidates.back().audience == index)
+        groups.push_back(audience);
+    });
+  });
+  std::sort(candidates.begin(), candidates.end(), [](const auto &a, const auto &b) {
+    return a.entity->id < b.entity->id;
+  });
+  for (auto *viewer : viewers)
+    ++viewer->syncGeneration_;
+  WorldTrackingBatch batch;
+  for (const auto &candidate : candidates) {
+    auto &entity = *candidate.entity;
+    if (entity.isRemoved())
+      continue;
+    entity.syncDataFields();
+    const int x = chunkCoord(entity.position.x);
+    const int z = chunkCoord(entity.position.z);
+    if (!world->isChunkLoaded(x, z))
+      continue;
+    const int range = effectiveEntityTrackingRangeChunks(entity);
+    if (range <= 0)
+      continue;
+    const auto chunk = packChunkPosKey(x, z);
+    batch.track(entity, chunk, range, groups[candidate.audience],
+                WorldTrackingBatch::Action::Tick);
+  }
+  for (auto *viewer : viewers) {
+    if (viewer->closed())
+      continue;
+    try {
+      viewer->finishTracking();
+    } catch (const ProtocolError &) {
+      viewer->disconnect("Unsupported entity state for protocol 775");
+    }
   }
 }
+
+void Session::entityAdded(const Entity &entity) {
+  Session *only[] = {this};
+  broadcastEntityAdded(entity, only);
+}
+
+void Session::broadcastEntityAdded(const Entity &entity, Audience viewers) {
+  if (viewers.empty() || entity.isRemoved())
+    return;
+  auto *world = viewers.front()->world_;
+  for (auto *viewer : viewers) {
+    viewer->assertWorldThread("Session::broadcastEntityAdded");
+    if (viewer->world_ != world)
+      throw std::logic_error("entity spawn audience spans multiple worlds");
+  }
+  const int x = chunkCoord(entity.position.x);
+  const int z = chunkCoord(entity.position.z);
+  if (!world->isChunkLoaded(x, z))
+    return;
+  const auto chunk = packChunkPosKey(x, z);
+  const int range = effectiveEntityTrackingRangeChunks(entity);
+  WorldTrackingBatch batch;
+  batch.track(entity, chunk, range, viewers, WorldTrackingBatch::Action::Add);
+  if (const auto vehicle = entity.getVehicle(); vehicle && vehicle->id > 0) {
+    for (auto *viewer : viewers) {
+      if (viewer->phase_ != Phase::Play || !viewer->seesCandidate(entity, chunk, range))
+        continue;
+      if (auto it = viewer->trackedEntities_.find(vehicle->id);
+          it != viewer->trackedEntities_.end())
+        batch.include(*viewer, it->second, vehicle->isPlayer());
+    }
+    batch.send(*vehicle, WorldTrackingBatch::Action::Passengers);
+  }
+}
+
 void Session::entityRemoved(int entityId) {
   assertWorldThread("Session::entityRemoved");
   if (phase_ != Phase::Play)
@@ -1576,7 +1848,13 @@ void Session::entityRemoved(int entityId) {
 }
 
 void Session::sendSyncedPacket(const Bytes &framedPacket) {
-  if (phase_ != Phase::Play || closed() || framedPacket.empty())
+  trackingFrame({}, framedPacket);
+}
+
+void Session::trackingFrame(Audience recipients, const Bytes &framedPacket) {
+  // A shared spawn can close its first recipient mid-bundle. The remaining
+  // viewers still need the attribute and leash packets.
+  if (framedPacket.empty() || (recipients.empty() && phase_ != Phase::Play))
     return;
   Reader r(framedPacket);
   const std::int32_t len = r.varInt();
@@ -1590,7 +1868,7 @@ void Session::sendSyncedPacket(const Bytes &framedPacket) {
   payload.data.assign(
       framedPacket.begin() + static_cast<std::ptrdiff_t>(r.pos),
       framedPacket.begin() + static_cast<std::ptrdiff_t>(r.pos + payloadLen));
-  packet(id, std::move(payload));
+  trackingPacket(recipients, id, std::move(payload));
 }
 
 void Session::sendBossEventRaw(const Bytes &framedPacket) {

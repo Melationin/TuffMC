@@ -1,3 +1,11 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#include "mods/plugin_loader/bridge/combat.hpp"
+#endif
+#ifdef TUFF_CARPET
+#include "mods/carpet/player_rules.hpp"
+#include <iostream>
+#endif
 #include "tuff/world/entity/mob/monster.hpp"
 #include "tuff/simulation/living_motion.hpp"
 #include "tuff/world/levelgen/value_providers.hpp"
@@ -6,6 +14,9 @@
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/mob/slime.hpp"
+#include "tuff/world/entity/mob/tamable_and_pets.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
+#include "tuff/world/level/level_effects.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
@@ -105,6 +116,17 @@ bool checkTotemDeathProtection(LivingEntity &self, World &world,
   for (EquipmentSlot slot : {EquipmentSlot::MainHand, EquipmentSlot::OffHand}) {
     const ItemStack &held = self.getItemBySlot(slot);
     if (!held.empty() && held.is(Items::TOTEM_OF_UNDYING)) {
+#ifdef TUFF_PLUGIN_LOADER
+      plugin::Action resurrect(world, &self, TP_RESURRECT);
+      if (resurrect) {
+        resurrect.text = source.typePath();
+        resurrect.data = self.typeName();
+        resurrect.flags = slot == EquipmentSlot::OffHand ? 1u : 0u;
+        // Veto the protection itself, not just this hand or the lethal damage.
+        if (!resurrect.allow())
+          return false;
+      }
+#endif
       ItemStack updated = held;
       --updated.count;
       self.setItemSlot(slot,
@@ -118,6 +140,9 @@ bool checkTotemDeathProtection(LivingEntity &self, World &world,
       self.addEffect(MobEffectInstance{MobEffectId::FireResistance, 800, 0},
                      &self);
       world.broadcastEntityEvent(self, EntityEvent::ProtectedFromDeath);
+#ifdef TUFF_PLUGIN_LOADER
+      resurrect.finish(true);
+#endif
       return true;
     }
   }
@@ -648,8 +673,10 @@ std::string_view DamageSource::typePath() const noexcept {
 }
 
 DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
-                                    Entity *direct, std::optional<Vec3> pos) {
+                                    Entity *direct, std::optional<Vec3> pos,
+                                    std::string type) {
   DamageSource src;
+  src.explicitType = std::move(type);
   src.kind = kind;
   src.causingEntity = causing;
   src.directEntity = direct ? direct : causing;
@@ -710,7 +737,7 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
     src.bypassesArmor = true;
     break;
   case DamageKind::DryOut:
-    src.bypassesArmor = true;
+    // Drying out bypasses shields but not armor.
     src.noKnockback = true;
     src.foodExhaustion = 0.1f;
     break;
@@ -797,6 +824,12 @@ DamageSource DamageSource::fromKind(DamageKind kind, Entity *causing,
     src.foodExhaustion = 0.1f;
     break;
   case DamageKind::Generic:
+    // Unmapped damage holders also use Generic. Only the vanilla holder
+    // belongs to BYPASSES_ARMOR and NO_KNOCKBACK (26.1 DamageTypeTagsProvider).
+    if (src.typePath() == "generic") {
+      src.bypassesArmor = true;
+      src.noKnockback = true;
+    }
     break;
   }
   return src;
@@ -1019,8 +1052,33 @@ void LivingEntity::setHealth(float value) {
 
 void LivingEntity::heal(float amount) {
   const float current = health();
-  if (current > 0.0f && amount > 0.0f)
-    setHealth(current + amount);
+  if (!(current > 0.0f && amount > 0.0f))
+    return;
+#ifdef TUFF_PLUGIN_LOADER
+  if (lastWorld_) {
+    plugin::Action healAction(*lastWorld_, this, TP_HEAL);
+    if (healAction) {
+      healAction.data = typeName();
+      healAction.mutableFields = TP_EDIT_VALUE;
+      healAction.value = amount;
+      healAction.minValue = 0;
+      healAction.maxValue = 1000000;
+      if (!healAction.allow())
+        return;
+      if (healAction.value != amount) {
+        if (!(healAction.value >= 0 && healAction.value <= healAction.maxValue)) {
+          healAction.finish(false);
+          return;
+        }
+        amount = static_cast<float>(healAction.value);
+      }
+      setHealth(current + amount);
+      healAction.finish(health() > current);
+      return;
+    }
+  }
+#endif
+  setHealth(current + amount);
 }
 
 void LivingEntity::setAbsorptionAmount(float amount) {
@@ -1171,6 +1229,14 @@ bool LivingEntity::randomTeleport(World &world, double xx, double yy, double zz,
   bool ok = false;
   Pos pos{static_cast<int>(std::floor(xx)), static_cast<int>(std::floor(yy)),
           static_cast<int>(std::floor(zz))};
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action teleport(world, this, TP_TELEPORT);
+  if (teleport) {
+    teleport.text = "random";
+    teleport.pos = pos;
+    teleport.destination = {xx, yy, zz};
+  }
+#endif
   if (world.isLoaded(pos)) {
     bool landed = false;
     while (!landed && pos.y > world.minY()) {
@@ -1185,6 +1251,15 @@ bool LivingEntity::randomTeleport(World &world, double xx, double yy, double zz,
       }
     }
     if (landed) {
+#ifdef TUFF_PLUGIN_LOADER
+      // Authorize the descended target before even a temporary setPos.
+      if (teleport) {
+        teleport.pos = pos;
+        teleport.destination = {xx, y, zz};
+        if (!teleport.allow())
+          return false;
+      }
+#endif
       setPos(xx, y, zz);
       if (world.noCollision(this, boundingBox()) &&
           !world.containsAnyLiquid(boundingBox())) {
@@ -1194,6 +1269,9 @@ bool LivingEntity::randomTeleport(World &world, double xx, double yy, double zz,
   }
   if (!ok) {
     setPos(prev);
+#ifdef TUFF_PLUGIN_LOADER
+    teleport.finish(false);
+#endif
     return false;
   }
   if (showParticles) {
@@ -1203,6 +1281,9 @@ bool LivingEntity::randomTeleport(World &world, double xx, double yy, double zz,
   if (auto *mob = dynamic_cast<Mob *>(this); mob && mob->isAiInitialized()) {
     mob->navigation().stop();
   }
+#ifdef TUFF_PLUGIN_LOADER
+  teleport.finish(true);
+#endif
   return true;
 }
 
@@ -1851,6 +1932,20 @@ void LivingEntity::tryAddFrost(World &world) {
   }
 }
 
+void LivingEntity::rideTick(World &world) {
+  Entity::rideTick(world);
+  resetFallDistance();
+}
+
+int LivingEntity::increaseAirSupply(int current) const {
+  return std::min(current + 4, maxAirSupply());
+}
+
+void LivingEntity::setLastHurtMob(Entity &target) {
+  lastHurtMob_ = std::dynamic_pointer_cast<LivingEntity>(target.weak_from_this().lock());
+  lastHurtMobTimestamp_ = tickCount;
+}
+
 void LivingEntity::baseTick(World &world) {
   lastWorld_ = &world;
   if (firstTick_) {
@@ -1915,7 +2010,7 @@ void LivingEntity::baseTick(World &world) {
                   hasEffect(MobEffectId::WaterBreathing) ||
                   hasEffect(MobEffectId::ConduitPower))) {
         // Matches LivingEntity.java:447-449 + MobEffectUtil.java:47-49.
-        setAirSupply(std::min(airSupply() + 4, maxAirSupply()));
+        setAirSupply(increaseAirSupply(airSupply()));
       }
       // Matches LivingEntity.java:451-453.
       if (isPassenger()) {
@@ -1925,7 +2020,7 @@ void LivingEntity::baseTick(World &world) {
         }
       }
     } else if (airSupply() < maxAirSupply()) {
-      setAirSupply(std::min(airSupply() + 4, maxAirSupply()));
+      setAirSupply(increaseAirSupply(airSupply()));
     }
   }
 
@@ -1937,9 +2032,13 @@ void LivingEntity::baseTick(World &world) {
     tickDeath(world);
   if (lastHurtByPlayerMemoryTime_ > 0) {
     --lastHurtByPlayerMemoryTime_;
-    if (lastHurtByPlayerMemoryTime_ == 0)
-      lastHurtByPlayer_.reset();
+  } else if (lastHurtByPlayerUuid_) {
+    // LivingEntity.baseTick clears the reference one tick after reaching zero.
+    lastHurtByPlayerUuid_.reset();
+    lastHurtByPlayer_.reset();
   }
+  if (auto target = lastHurtMob(); target && !target->isAlive())
+    lastHurtMob_.reset();
   if (auto hurtByMob = lastHurtByMob()) {
     const bool wrongWorld =
         (hurtByMob->lastWorldPtr() != nullptr &&
@@ -1959,15 +2058,94 @@ void LivingEntity::baseTick(World &world) {
   yBodyRotO = yBodyRot;
 }
 
+std::shared_ptr<Entity> LivingEntity::lastHurtByPlayer() const {
+  if (!lastHurtByPlayerUuid_)
+    return {};
+  if (auto cached = lastHurtByPlayer_.lock();
+      cached && !cached->isRemoved() && cached->uuid == *lastHurtByPlayerUuid_)
+    return cached;
+
+  // EntityReference.getPlayer resolves by UUID in any dimension, including
+  // after a save/load or a player reconnect with a new runtime entity ID.
+  auto *world = lastWorldPtr();
+  if (!world || !isRegisteredInWorld())
+    return {};
+  auto player = world->entitySectionManager().findByUuid(*lastHurtByPlayerUuid_);
+  if (!player && world->observers().findEntityInOtherDimensions)
+    player = world->observers().findEntityInOtherDimensions(*lastHurtByPlayerUuid_);
+  if (!player || !player->isPlayer() || player->isRemoved())
+    return {};
+  lastHurtByPlayer_ = player;
+  return player;
+}
+
 void LivingEntity::triggerOnDeathMobEffects(World &world) {
   if (deathEffectsTriggered_)
     return;
   deathEffectsTriggered_ = true;
-  // Matches LivingEntity.remove(KILLED) -> triggerOnDeathMobEffects ->
-  // WindChargedMobEffect.onMobRemoved (LivingEntity.java:566-572, 708-731;
-  // WindChargedMobEffect.java:18-40).
+  // 26.1 LivingEntity.remove(KILLED) dispatches the effects still active
+  // at removal, at the final location. Ordinary despawn never enters here.
+  if (hasEffect(MobEffectId::Oozing)) {
+    const int maxCramming = world.rules.maxEntityCramming;
+    int toSpawn = 2;
+    if (maxCramming >= 1) {
+      int nearbySlimes = 0;
+      for (const Entity *other : world.entitiesIn(boundingBox().inflate(2.0))) {
+        if (other && other != this && other->typeName() == "minecraft:slime") {
+          ++nearbySlimes;
+          if (nearbySlimes >= maxCramming)
+            break;
+        }
+      }
+      toSpawn = std::clamp(maxCramming - nearbySlimes, 0, 2);
+    }
+    for (int i = 0; i < toSpawn; ++i) {
+      auto spawned = createEntityById(
+          world, "minecraft:slime",
+          {position.x, position.y + 0.5, position.z}, false);
+      if (auto *slime = dynamic_cast<Slime *>(spawned.get())) {
+        slime->setSize(2, true);
+        slime->yaw = world.random.nextFloat() * 360.0f;
+        slime->pitch = 0.0f;
+        slime->setYHeadRot(slime->yaw);
+        slime->setOldPosAndRot();
+#ifdef TUFF_PLUGIN_LOADER
+        plugin::spawnFresh(world, spawned, "oozing");
+#else
+        world.addEntity(std::move(spawned));
+#endif
+      }
+    }
+  }
+  if (hasEffect(MobEffectId::Weaving) &&
+      (isPlayer() || world.rules.mobGriefing)) {
+    const int cobwebCount = 2 + getRandom().nextInt(2);
+    const Pos origin = blockPosition();
+    std::vector<Pos> placed;
+    placed.reserve(cobwebCount);
+    for (int attempt = 0; attempt < 15 && static_cast<int>(placed.size()) < cobwebCount; ++attempt) {
+      const Pos candidate{
+          origin.x + getRandom().nextInt(3) - 1,
+          origin.y + getRandom().nextInt(3) - 1,
+          origin.z + getRandom().nextInt(3) - 1,
+      };
+      if (std::find(placed.begin(), placed.end(), candidate) != placed.end())
+        continue;
+      const BlockState state = world.getBlock(candidate);
+      if (!state.isAir() && !state.block().metadata().replaceable)
+        continue;
+      const Pos below = candidate.relative(Direction::Down);
+      if (!faceSturdy(world, below, world.getBlock(below), Direction::Up))
+        continue;
+      placed.push_back(candidate);
+    }
+    for (const Pos &p : placed) {
+      world.setBlock(p, Blocks::COBWEB.defaultState(), 3);
+      world.levelEvent(LevelEvents::ANIMATION_SPAWN_COBWEB, p, 0);
+    }
+  }
   if (hasEffect(MobEffectId::WindCharged)) {
-    const float gustStrength = 3.0f + world.random.nextFloat() * 2.0f;
+    const float gustStrength = 3.0f + getRandom().nextFloat() * 2.0f;
     world.explodeTriggerBlock(
         this, {position.x, position.y + dimensions().height * 0.5, position.z},
         gustStrength);
@@ -1981,8 +2159,8 @@ void LivingEntity::tickDeath(World &world) {
 }
 
 void LivingEntity::finishDeath(World &world) {
-  triggerOnDeathMobEffects(world);
   world.broadcastEntityEvent(*this, EntityEvent::Poof);
+  triggerOnDeathMobEffects(world);
   discard();
 }
 
@@ -2097,19 +2275,45 @@ ItemEntity *LivingEntity::drop(World &world, const ItemStack &stack,
   if (thrownFromHand)
     entity->setThrower(this);
   ItemEntity *raw = entity.get();
-  world.addEntity(std::move(entity));
+  if (!world.addEntity(std::move(entity)))
+    return nullptr;
+#ifdef TUFF_PLUGIN_LOADER
+  // Session and menu callers can already have debited the source stack.
+  plugin::Action dropped(world, this, TP_DROP);
+  if (dropped) {
+    dropped.pos = raw->blockPosition();
+    dropped.text = raw->item.id();
+    dropped.data = typeName();
+    dropped.value = raw->item.count;
+    dropped.flags = (thrownFromHand ? 1u : 0u) | (randomly ? 2u : 0u);
+    dropped.finish(true);
+  }
+#endif
+  if (thrownFromHand) {
+    if (auto *player = dynamic_cast<ServerPlayer *>(this);
+        player && player->onHandDrop)
+      player->onHandDrop(raw->item);
+  }
   return raw;
 }
 
 void LivingEntity::dropAllDeathLoot(World &world, const DamageSource &source) {
-  for (auto &piece : equipment_) {
-    if (EnchantmentHelper::shouldVanishOnDeath(piece))
-      piece = {};
-  }
   const bool playerKilled = lastHurtByPlayerMemoryTime_ > 0;
   if (shouldDropLoot(world)) {
+#ifdef TUFF_PLUGIN_LOADER
+    plugin::DeathLoot loot{world, *this};
+    plugin::DeathLoot::Scope lootScope(&loot);
+#endif
     dropFromLootTable(world, source, playerKilled);
     dropCustomDeathLoot(world, source, playerKilled);
+  }
+  // Only Player.dropEquipment destroys cursed items. Mob.dropCustomDeathLoot
+  // skips their drops but leaves the items equipped through the death animation.
+  if (isPlayer() && !world.rules.keepInventory) {
+    for (auto &piece : equipment_) {
+      if (EnchantmentHelper::shouldVanishOnDeath(piece))
+        piece = {};
+    }
   }
   dropEquipment(world);
   dropExperience(world, source.causingEntity);
@@ -2199,6 +2403,12 @@ void LivingEntity::dropFromShearingLootTable(
   }
 }
 
+void LivingEntity::kill(World &world) {
+  // LivingEntity.kill (26.1) uses the normal damage and death pipeline.
+  hurtServer(world, DamageSource::fromKind(DamageKind::GenericKill),
+             std::numeric_limits<float>::max());
+}
+
 void LivingEntity::die(World &world, const DamageSource &source) {
   if (isRemoved() || dead_)
     return;
@@ -2206,65 +2416,30 @@ void LivingEntity::die(World &world, const DamageSource &source) {
     stopSleeping(world);
   stopUsingItem();
   dead_ = true;
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action death(world, this, TP_DEATH);
+  if (death) {
+    death.text = source.typePath();
+    death.data = typeName();
+    death.finish(true);
+  }
+#endif
+#ifdef TUFF_CARPET
+  // LivingEntity_cleanLogsMixin gates the named mob log on the positive flag.
+  if (carpet::cleanLogs && world.rules.showDeathMessages && customName()) {
+    std::string name = *customName();
+    for (char &c : name)
+      if (static_cast<unsigned char>(c) < 32) c = ' ';
+    std::clog << "Named entity " << typeName() << " [" << id << "] " << name
+              << " died at " << position.x << ' ' << position.y << ' ' << position.z << '\n';
+  }
+#endif
   if (!isRemoved()) {
     if (auto *creeper = dynamic_cast<Creeper *>(source.causingEntity))
       creeper->onKilledEntity(world, *this, source);
     world.gameEvent(GameEventId::EntityDie, position,
                     GameEventContext::of(this));
     dropAllDeathLoot(world, source);
-    if (hasEffect(MobEffectId::Oozing) && !dynamic_cast<const Slime *>(this)) {
-      const int maxCramming = world.rules.maxEntityCramming;
-      int toSpawn = 2;
-      if (maxCramming >= 1) {
-        int nearbySlimes = 0;
-        for (const Entity *other : world.entitiesIn(boundingBox().inflate(2.0))) {
-          if (other && other != this && other->typeName() == "minecraft:slime") {
-            ++nearbySlimes;
-            if (nearbySlimes >= maxCramming)
-              break;
-          }
-        }
-        toSpawn = std::clamp(maxCramming - nearbySlimes, 0, 2);
-      }
-      for (int i = 0; i < toSpawn; ++i) {
-        auto spawned = createEntityById(
-            world, "minecraft:slime",
-            {position.x, position.y + 0.5, position.z}, false);
-        if (auto *slime = dynamic_cast<Slime *>(spawned.get())) {
-          slime->setSize(2, true);
-          slime->yaw = world.random.nextFloat() * 360.0f;
-          slime->pitch = 0.0f;
-          slime->setYHeadRot(slime->yaw);
-          slime->setOldPosAndRot();
-          world.addEntity(std::move(spawned));
-        }
-      }
-    }
-    if (hasEffect(MobEffectId::Weaving) &&
-        (isPlayer() || world.rules.mobGriefing)) {
-      const int cobwebCount = 2 + world.random.nextInt(2);
-      const Pos origin = blockPosition();
-      std::vector<Pos> placed;
-      placed.reserve(cobwebCount);
-      for (int attempt = 0; attempt < 15 && static_cast<int>(placed.size()) < cobwebCount; ++attempt) {
-        const Pos candidate{
-            origin.x + world.random.nextInt(3) - 1,
-            origin.y + world.random.nextInt(3) - 1,
-            origin.z + world.random.nextInt(3) - 1,
-        };
-        if (std::find(placed.begin(), placed.end(), candidate) != placed.end())
-          continue;
-        const BlockState state = world.getBlock(candidate);
-        if (!state.isAir() && !state.block().metadata().replaceable)
-          continue;
-        const Pos below = candidate.relative(Direction::Down);
-        if (!faceSturdy(world, below, world.getBlock(below), Direction::Up))
-          continue;
-        placed.push_back(candidate);
-      }
-      for (const Pos &p : placed)
-        world.setBlock(p, Blocks::COBWEB.defaultState());
-    }
     world.broadcastEntityEvent(*this, EntityEvent::Death);
   }
   setPose(Pose::Dying);
@@ -2931,10 +3106,22 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
     return false;
   if (source.isFire && hasEffect(MobEffectId::FireResistance))
     return false;
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action hit(world, this, TP_DAMAGE);
+  if (hit) {
+    hit.text = source.typePath();
+    hit.data = typeName();
+    if (!plugin::allowDamage(hit, damage))
+      return false;
+  }
+  const auto healthBefore = health();
+#endif
 
   if (isSleeping())
     stopSleeping(world);
 
+  // LivingEntity.hurtServer resets this before shield and cooldown checks.
+  noActionTime = 0;
   if (damage < 0.0f)
     damage = 0.0f;
   if ((source.isFreezing || source.kind == DamageKind::Freeze) &&
@@ -3067,8 +3254,13 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
 
   bool tookFullDamage = true;
   if (static_cast<float>(invulnerableTime) > 10.0f && !source.bypassesCooldown) {
-    if (damage <= lastHurt)
+    if (damage <= lastHurt) {
+#ifdef TUFF_PLUGIN_LOADER
+      hit.value = 0;
+      hit.finish(false);
+#endif
       return false;
+    }
     actuallyHurt(world, source, damage - lastHurt);
     lastHurt = damage;
     tookFullDamage = false;
@@ -3080,12 +3272,31 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
     hurtTime = hurtDuration;
   }
 
+#ifdef TUFF_PLUGIN_LOADER
+  // Snapshot health loss before post-attack effects, totem and death.
+  if (hit) {
+    hit.value = healthBefore - health();
+    hit.finish(!wasBlocked || damage > 0.0f);
+  }
+#endif
   if (source.causingEntity) {
+    // LivingEntity.resolvePlayerResponsibleForDamage. A tamed wolf gives
+    // its owner kill credit even if that player cannot currently be resolved.
     if (source.causingEntity->isPlayer()) {
+      lastHurtByPlayerUuid_ = source.causingEntity->uuid;
       lastHurtByPlayer_ = source.causingEntity->weak_from_this();
       lastHurtByPlayerMemoryTime_ = 100;
+    } else if (const auto *wolf = dynamic_cast<const Wolf *>(source.causingEntity);
+               wolf && wolf->isTame()) {
+      lastHurtByPlayerUuid_ = wolf->ownerUuid();
+      lastHurtByPlayer_.reset();
+      lastHurtByPlayerMemoryTime_ = lastHurtByPlayerUuid_ ? 100 : 0;
     }
-    if (source.causingEntity->isLiving()) {
+    // NO_ANGER and NO_ANGER_FROM_WIND_CHARGE affect retaliation only.
+    const auto type = source.typePath();
+    if (source.causingEntity->isLiving() && type != "mob_attack_no_aggro" &&
+        !(type == "wind_charge" && tagBundle().hasTag(
+            typeName(), EntityTypeTag::NoAngerFromWindCharge))) {
       if (auto attacker = std::dynamic_pointer_cast<LivingEntity>(
               source.causingEntity->weak_from_this().lock())) {
         setLastHurtByMob(attacker);
@@ -3139,7 +3350,8 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
   }
 
   if (!wasBlocked) {
-    EnchantmentHelper::doPostAttackEffects(world, *this, source);
+    if (!source.handlesPostAttackEffects)
+      EnchantmentHelper::doPostAttackEffects(world, *this, source);
     if (hasEffect(MobEffectId::Infested) && world.random.nextFloat() <= 0.1f) {
       const int spawnCount = 1 + world.random.nextInt(2);
       const double rad = kPi / 180.0;
@@ -3175,7 +3387,11 @@ bool LivingEntity::hurtServer(World &world, const DamageSource &source,
           sf->setYHeadRot(sf->yaw);
           sf->setOldPosAndRot();
           sf->setDeltaMovement({bx * ca + bz * sa, by, -bx * sa + bz * ca});
+#ifdef TUFF_PLUGIN_LOADER
+          plugin::spawnFresh(world, sf, "infested");
+#else
           world.addEntity(std::move(sf));
+#endif
         }
       }
     }
@@ -3331,6 +3547,12 @@ void LivingEntity::addAdditionalSaveData(nbt::Tag &compound) const {
   addTag(compound, "Health", realTag(5, health()));
   addTag(compound, "HurtTime", intTag(2, static_cast<std::int16_t>(hurtTime)));
   addTag(compound, "HurtByTimestamp", intTag(3, lastHurtByMobTimestamp_));
+  if (lastHurtByPlayerUuid_) {
+    const auto &u = *lastHurtByPlayerUuid_;
+    addTag(compound, "last_hurt_by_player", makeIntArray({u[0], u[1], u[2], u[3]}));
+    addTag(compound, "last_hurt_by_player_memory_time",
+           intTag(3, lastHurtByPlayerMemoryTime_));
+  }
   addTag(compound, "DeathTime",
          intTag(2, static_cast<std::int16_t>(deathTime)));
   addTag(compound, "AbsorptionAmount", realTag(5, absorptionAmount_));
@@ -3394,27 +3616,7 @@ void LivingEntity::addAdditionalSaveData(nbt::Tag &compound) const {
   }
   if (hasAnyEq)
     addTag(compound, "equipment", std::move(eq));
-  if (const auto &leashData = getLeashData(); leashData.has_value()) {
-    if (auto holder = leashData->leashHolder.lock()) {
-      if (holder->typeName() == "minecraft:leash_knot") {
-        const Pos kp = holder->blockPosition();
-        addTag(compound, "leash", makeIntArray({kp.x, kp.y, kp.z}));
-      } else {
-        nbt::Tag lt = nbt::Tag::makeCompound();
-        lt.put("UUID", makeIntArray({holder->uuid[0], holder->uuid[1],
-                                     holder->uuid[2], holder->uuid[3]}));
-        addTag(compound, "leash", std::move(lt));
-      }
-    } else if (leashData->delayedLeashBlockPos.has_value()) {
-      const Pos &kp = *leashData->delayedLeashBlockPos;
-      addTag(compound, "leash", makeIntArray({kp.x, kp.y, kp.z}));
-    } else if (leashData->delayedLeashUuid.has_value()) {
-      const EntityUuid &u = *leashData->delayedLeashUuid;
-      nbt::Tag lt = nbt::Tag::makeCompound();
-      lt.put("UUID", makeIntArray({u[0], u[1], u[2], u[3]}));
-      addTag(compound, "leash", std::move(lt));
-    }
-  }
+  writeLeashData(compound);
 }
 
 void LivingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
@@ -3497,6 +3699,15 @@ void LivingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
     setHealth(maxHealth());
   if (auto ht = integerField(compound, "HurtTime"))
     hurtTime = static_cast<int>(*ht);
+  lastHurtByPlayer_.reset();
+  lastHurtByPlayerUuid_.reset();
+  if (const auto *tag = field(compound, "last_hurt_by_player");
+      tag && tag->isIntArray() && tag->asInts().size() == 4) {
+    const auto &u = tag->asInts();
+    lastHurtByPlayerUuid_ = EntityUuid{u[0], u[1], u[2], u[3]};
+  }
+  lastHurtByPlayerMemoryTime_ = static_cast<int>(
+      integerField(compound, "last_hurt_by_player_memory_time").value_or(0));
   if (auto hbt = integerField(compound, "HurtByTimestamp"))
     lastHurtByMobTimestamp_ = static_cast<int>(*hbt);
   if (auto dt = integerField(compound, "DeathTime"))
@@ -3564,23 +3775,7 @@ void LivingEntity::readAdditionalSaveData(const nbt::Tag &compound) {
     }
   }
 
-  setLeashData(std::nullopt);
-  if (const nbt::Tag *leashTag = field(compound, "leash")) {
-    if (leashTag->isIntArray() && leashTag->asInts().size() == 3) {
-      const auto &ints = leashTag->asInts();
-      LeashData data;
-      data.delayedLeashBlockPos = Pos{ints[0], ints[1], ints[2]};
-      setLeashData(std::move(data));
-    } else if (leashTag->isCompound()) {
-      if (const nbt::Tag *uuidTag = leashTag->get("UUID");
-          uuidTag && uuidTag->isIntArray() && uuidTag->asInts().size() == 4) {
-        const auto &ints = uuidTag->asInts();
-        LeashData data;
-        data.delayedLeashUuid = EntityUuid{ints[0], ints[1], ints[2], ints[3]};
-        setLeashData(std::move(data));
-      }
-    }
-  }
+  readLeashData(compound);
 }
 
 } // namespace tuff

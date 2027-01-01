@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/mob/neutral_mob.hpp"
 #include "tuff/world/entity/mob/neutral_mob.hpp"
 #include "tuff/world/entity/player.hpp"
@@ -13,15 +14,8 @@ namespace {
 
 std::shared_ptr<LivingEntity>
 findLivingByUuid(World &world, const std::array<std::int32_t, 4> &uuid) {
-  for (const auto &entity : world.entities) {
-    if (!entity || entity->isRemoved() || !entity->isLiving()) {
-      continue;
-    }
-    if (entity->uuid == uuid) {
-      return std::dynamic_pointer_cast<LivingEntity>(entity);
-    }
-  }
-  return nullptr;
+  return std::dynamic_pointer_cast<LivingEntity>(
+      world.entitySectionManager().findByUuid(uuid));
 }
 
 bool isValidPlayerTarget(const LivingEntity &target, const World &world) {

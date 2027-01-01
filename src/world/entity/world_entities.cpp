@@ -1,3 +1,10 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#include "mods/plugin_loader/bridge/combat.hpp"
+#endif
+#ifdef TUFF_CARPET
+#include "mods/carpet/gameplay.hpp"
+#endif
 #include "block_clip.hpp"
 #include "tuff/world/entity/vehicles.hpp"
 #include "tuff/world/entity/item/primed_tnt.hpp"
@@ -60,7 +67,101 @@ bool World::hasEntityUuid(
     const std::array<std::int32_t, 4> &uuid) const {
   return entityManager_->hasUuid(uuid);
 }
+#ifdef TUFF_PLUGIN_LOADER
+bool plugin::spawnFresh(World &world, const std::shared_ptr<Entity> &entity,
+                        const char *reason) {
+  if (!entity || entity->isRemoved() || entity->id || entity->isPlayer())
+    return false;
+  plugin::Action event(world, nullptr, TP_SPAWN_BEFORE);
+  if (event) {
+    event.pos = entity->blockPosition();
+    event.text = entity->typeName();
+    event.data = reason;
+    const auto &p = entity->position;
+    const std::array<double, 3> original{p.x, p.y, p.z};
+    event.destination = original;
+    event.mutableFields = TP_EDIT_DESTINATION;
+    if (!event.allow())
+      return false;
+    if (event.destination != original) {
+      const auto [x, y, z] = event.destination;
+      if (!(x >= -30000000 && x < 30000000 && z >= -30000000 &&
+            z < 30000000 && y >= world.minY() && y < world.maxY()) ||
+          !world.worldBorder().isWithinBounds(x, z) ||
+          !world.isLoaded({static_cast<int>(std::floor(x)),
+                           static_cast<int>(std::floor(y)),
+                           static_cast<int>(std::floor(z))})) {
+        event.finish(false);
+        return false;
+      }
+      entity->setPos(x, y, z);
+      entity->oldPosition = entity->position;
+    }
+  }
+  const bool added = world.addEntityWithId(entity, 0) != nullptr;
+  if (added && event) {
+    event.uuid = entity->uuid;
+    event.pos = entity->blockPosition();
+  }
+  event.finish(added);
+  return added;
+}
+
+static bool addDeathDrop(World &world, Entity &victim,
+                         const std::shared_ptr<ItemEntity> &drop) {
+  plugin::Action event(world, &victim, TP_DEATH_DROP);
+  if (event) {
+    auto &stack = drop->item;
+    event.text = stack.id();
+    event.data = victim.typeName();
+    event.value = stack.count;
+    event.destination = {drop->position.x, drop->position.y, drop->position.z};
+    event.mutableFields = TP_EDIT_TEXT | TP_EDIT_VALUE;
+    event.minValue = 1;
+    event.maxValue = 99;
+    if (!event.allow())
+      return false;
+    if (event.text != stack.id() || event.value != stack.count) {
+      const Item *type = itemByName(event.text);
+      if (!type || event.text == "minecraft:air" ||
+          !(event.value >= 1 && event.value <= 99) ||
+          std::trunc(event.value) != event.value) {
+        event.finish(false);
+        return false;
+      }
+      // Keep components on count-only edits. Replacing the type starts
+      // from its own defaults instead of carrying incompatible components.
+      ItemStack next = type == stack.item() ? stack : itemStack(type, 1);
+      if (next.empty() || next.id() != event.text ||
+          event.value > next.maxStackSize()) {
+        event.finish(false);
+        return false;
+      }
+      next.count = static_cast<int>(event.value);
+      stack = std::move(next);
+    }
+  }
+  const bool added = plugin::spawnFresh(world, drop, "death_drop");
+  if (added && event)
+    event.destination = {drop->position.x, drop->position.y, drop->position.z};
+  event.finish(added);
+  return added;
+}
+#endif
+
 std::shared_ptr<Entity> World::addEntity(std::shared_ptr<Entity> entity) {
+#ifdef TUFF_PLUGIN_LOADER
+  // Some custom loot (piglin inventory, extended-lifetime nether star)
+  // constructs ItemEntity directly. Only intercept fresh, anonymous items
+  // in this victim's synchronous loot call, never loaded/transferred bodies.
+  if (auto *loot = plugin::DeathLoot::current; loot && &loot->world == this &&
+      entity && !entity->id && !entity->isRemoved() &&
+      entity->uuid == EntityUuid{} && entity->isItemEntity()) {
+    plugin::DeathLoot::Scope pause(nullptr);
+    if (auto item = std::dynamic_pointer_cast<ItemEntity>(entity))
+      return addDeathDrop(*this, loot->victim, item) ? entity : nullptr;
+  }
+#endif
   return addEntityWithId(std::move(entity), 0);
 }
 
@@ -81,15 +182,14 @@ std::shared_ptr<Entity> World::addEntityWithId(std::shared_ptr<Entity> entity,
   // entries can never become desynchronized (preventing UAF on removal).
   if (!entity || entity->isRemoved())
     return nullptr;
-  if (entity->levelCallback_ != nullptr || entity->sectionBucket_ != nullptr ||
-      std::find(entities.begin(), entities.end(), entity) != entities.end()) {
+  if (entity->levelCallback_ != nullptr || entity->sectionBucket_ != nullptr) {
     return nullptr;
   }
   if (entity->uuid != std::array<std::int32_t, 4>{} &&
       hasEntityUuid(entity->uuid)) {
     return nullptr;
   }
-  if (fixedId > 0 && entityManager_->tickList().contains(fixedId)) {
+  if (fixedId > 0 && entityManager_->hasId(fixedId)) {
     return nullptr;
   }
   const int prevId = entity->id;
@@ -121,6 +221,21 @@ std::shared_ptr<Entity> World::addEntityWithId(std::shared_ptr<Entity> entity,
   if (observers().entityAddedObserver)
     observers().entityAddedObserver(*entity);
   entity->lastWorld_ = this;
+#ifdef TUFF_PLUGIN_LOADER
+  // Registration also covers loads and transfers. Callers may already have
+  // committed state, so this is an observation, never a spawn veto.
+  plugin::Action joined(*this, entity.get(), TP_SPAWN);
+  if (joined) {
+    joined.pos = entity->blockPosition();
+    joined.text = entity->typeName();
+    // Zero means no Mob reason. This is the stored reason, not proof
+    // of which caller added the entity (e.g. reattaching a live body).
+    if (const auto *mob = dynamic_cast<const Mob *>(entity.get()))
+      joined.value = 1 + static_cast<int>(mob->spawnReason());
+    joined.flags = fixedId > 0 ? 1u : 0u;
+    joined.finish(true);
+  }
+#endif
   entity->onAddedToWorld(*this);
   return entity;
 }
@@ -132,6 +247,16 @@ void World::notifyEntityRemoved(Entity &entity) {
     entity.removalObserved_ = true;
     observers().entityRemovedObserver(entity.id);
   }
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action removed(*this, &entity, TP_REMOVE);
+  if (removed) {
+    removed.pos = entity.blockPosition();
+    removed.text = entity.typeName();
+    // Dimension detach keeps the body alive, unlike discard.
+    removed.flags = entity.isRemoved() ? 0u : 1u;
+    removed.finish(true);
+  }
+#endif
 }
 void World::onPlayerMoved(Entity &player) {
   playerGrid_.updatePosition(player);
@@ -224,12 +349,8 @@ std::vector<World::PendingPortalTransfer> World::takePendingPortalTransfers() {
   pendingPortalTransferIds_.clear();
   out.reserve(queued.size());
   for (const auto &entry : queued) {
-    for (const auto &entity : entities) {
-      if (entity && entity->id == entry.entityId && !entity->isRemoved()) {
-        out.push_back({entity, entry.entryPos, entry.kind});
-        break;
-      }
-    }
+    if (auto entity = entityManager_->findById(entry.entityId))
+      out.push_back({std::move(entity), entry.entryPos, entry.kind});
   }
   return out;
 }
@@ -479,7 +600,11 @@ int World::pushLivingEntities(Entity &self, const Aabb &box, bool applyPush,
       sim::PushSource<Entity>{sx, sz, selfRoot, selfPassenger,
                               selfCanReceivePush},
       {rules.maxEntityCramming, applyPush, hasTeams,
-       anyClimbableBlockPossible_},
+       anyClimbableBlockPossible_
+#ifdef TUFF_CARPET
+       , carpet::maxEntityCollisions
+#endif
+      },
       search, pushCandidatesScratch_, Hooks{*this, self, ownTeam, ownRule});
   selfAccX += push.x;
   selfAccZ += push.z;
@@ -539,7 +664,7 @@ World::ItemEntitySnapshotResult
 World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
   ItemEntitySnapshotResult result;
   const auto hasCustomGeneralBase = [](const Entity &e) {
-    return !e.getPassengers().empty() || e.hasVisualFire() ||
+    return e.airSupply() != 300 || !e.getPassengers().empty() || e.hasVisualFire() ||
            e.ticksFrozen() > 0 || e.hasGlowingTag() || e.isInvisible() ||
            e.isSilent() || e.isNoGravity() || e.isInvulnerable() ||
            e.portalCooldown != 0 ||
@@ -552,7 +677,8 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
       -> std::optional<entity_codec::GeneralEntityData> {
     if (e.uuid == entity_codec::EntityUuid{}) {
       result.hasUnsupported = true;
-      result.detail = std::string(label) + " has no persistable UUID";
+      result.detail = std::string(label) + " has no persistable UUID: " +
+                      e.persistenceDescription();
       return std::nullopt;
     }
     std::string error;
@@ -560,7 +686,8 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
     if (tag.isEnd()) {
       result.hasUnsupported = true;
       result.detail =
-          std::string(label) + " is not safely encodable: " + error;
+          std::string(label) + " is not safely encodable: " + error + " " +
+          e.persistenceDescription();
       return std::nullopt;
     }
     entity_codec::GeneralEntityData record;
@@ -579,8 +706,13 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
   const auto entities =
       entitiesInSectionRange(chunkX, chunkX, chunkZ, chunkZ);
   for (const Entity *entity : entities) {
-    if (!entity || entity->isPlayer())
+    if (!entity || entity->excludedFromChunkStorage())
       continue;
+    if (!entity->canSerialize()) {
+      result.hasUnsupported = true;
+      result.detail = "unserializable entity: " + entity->persistenceDescription();
+      return result;
+    }
     // 乘客随载具的 Passengers 一起保存；骑乘玩家或跨区块载具的乘客均不由本区块单独持久化。
     if (entity->isPassenger())
       continue;
@@ -600,7 +732,8 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
           !std::isfinite(tnt->explosionPower) || tnt->explosionPower < 0.0f ||
           tnt->explosionPower > 128.0f) {
         result.hasUnsupported = true;
-        result.detail = "primed tnt has unsupported persisted state";
+        result.detail = "primed tnt has unsupported persisted state: " +
+                        entity->persistenceDescription();
         return result;
       }
       entity_codec::TntEntityData record;
@@ -619,21 +752,16 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
     }
     if (const auto *minecart = dynamic_cast<const Minecart *>(entity)) {
       if (minecart->typeName() != "minecraft:minecart" ||
+          minecart->customDisplayBlock || minecart->displayOffset != 6 ||
           hasCustomGeneralBase(*minecart)) {
         if (!encodeGeneral(*minecart, "minecart"))
           return result;
         continue;
       }
-      if (minecart->customDisplayBlock.has_value() ||
-          minecart->displayOffset != 6 || minecart->airSupply() != 300) {
-        result.hasUnsupported = true;
-        result.detail =
-            "unoccupied minecart has unsupported custom display or air state";
-        return result;
-      }
       if (minecart->uuid == entity_codec::EntityUuid{}) {
         result.hasUnsupported = true;
-        result.detail = "minecart has no persistable UUID";
+        result.detail = "minecart has no persistable UUID: " +
+                        entity->persistenceDescription();
         return result;
       }
       entity_codec::MinecartEntityData record;
@@ -664,8 +792,14 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
           falling->fallDamageMax < 0) {
         result.hasUnsupported = true;
         result.detail =
-            "falling block has unsupported persisted state";
+            "falling block has unsupported persisted state: " +
+                        entity->persistenceDescription();
         return result;
+      }
+      if (hasCustomGeneralBase(*falling)) {
+        if (!encodeGeneral(*falling, "falling block"))
+          return result;
+        continue;
       }
       entity_codec::FallingBlockEntityData record;
       record.uuid = falling->uuid;
@@ -689,8 +823,7 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
       result.records.emplace_back(std::move(record));
       continue;
     }
-    if (isSupportedMobType(entity->typeName()) ||
-        entity->typeName() == "minecraft:experience_orb") {
+    if (entity_codec::isGeneralRoot(entity->typeName())) {
       if (!encodeGeneral(*entity, "entity"))
         return result;
       continue;
@@ -698,13 +831,15 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
     const auto *item = dynamic_cast<const ItemEntity *>(entity);
     if (!item) {
       result.hasUnsupported = true;
-      result.detail = "chunk contains an entity type outside persistence";
+      result.detail = "chunk contains an entity type outside persistence: " +
+                      entity->persistenceDescription();
       return result;
     }
     if (item->item.empty() || item->item.count <= 0 ||
         item->uuid == entity_codec::EntityUuid{}) {
       result.hasUnsupported = true;
-      result.detail = "item entity has no persistable item/UUID";
+      result.detail = "item entity has no persistable item/UUID: " +
+                        entity->persistenceDescription();
       return result;
     }
     const bool hasComponents =
@@ -713,11 +848,6 @@ World::snapshotChunkItemEntities(int chunkX, int chunkZ) const {
       if (!encodeGeneral(*item, "item entity"))
         return result;
       continue;
-    }
-    if (item->airSupply() != 300) {
-      result.hasUnsupported = true;
-      result.detail = "item entity has unsupported nondefault Air";
-      return result;
     }
     entity_codec::ItemEntityData record;
     record.uuid = item->uuid;
@@ -965,6 +1095,7 @@ bool World::visitBlockCollisions(const Aabb &box, double shrinkEps,
           collisionShape(const_cast<World &>(*this), {x, y, z}, state, getCtx());
       if (shape.empty())
         return true;
+      const double eps = blockShapeEpsilon(kind, shape, shrinkEps);
       for (const auto &b : shape) {
         const double bx0 = b.x0 / 16.0 + x;
         const double by0 = b.y0 / 16.0 + y;
@@ -972,9 +1103,7 @@ bool World::visitBlockCollisions(const Aabb &box, double shrinkEps,
         const double bx1 = b.x1 / 16.0 + x;
         const double by1 = b.y1 / 16.0 + y;
         const double bz1 = b.z1 / 16.0 + z;
-        if (bx1 > box.minX + shrinkEps && bx0 < box.maxX - shrinkEps &&
-            by1 > box.minY + shrinkEps && by0 < box.maxY - shrinkEps &&
-            bz1 > box.minZ + shrinkEps && bz0 < box.maxZ - shrinkEps) {
+        if (voxelPartIntersects(box, {bx0, by0, bz0, bx1, by1, bz1}, eps)) {
           if (!onHit(bx0, by0, bz0, bx1, by1, bz1))
             return false;
         }
@@ -996,6 +1125,7 @@ bool World::visitBlockCollisions(const Aabb &box, double shrinkEps,
                  : collisionShape(state);
     if (shape.empty())
       return true;
+    const double eps = blockShapeEpsilon(kind, shape, shrinkEps);
     for (const auto &b : shape) {
       const double bx0 = b.x0 / 16.0 + x;
       const double by0 = b.y0 / 16.0 + y;
@@ -1003,9 +1133,7 @@ bool World::visitBlockCollisions(const Aabb &box, double shrinkEps,
       const double bx1 = b.x1 / 16.0 + x;
       const double by1 = b.y1 / 16.0 + y;
       const double bz1 = b.z1 / 16.0 + z;
-      if (bx1 > box.minX + shrinkEps && bx0 < box.maxX - shrinkEps &&
-          by1 > box.minY + shrinkEps && by0 < box.maxY - shrinkEps &&
-          bz1 > box.minZ + shrinkEps && bz0 < box.maxZ - shrinkEps) {
+      if (voxelPartIntersects(box, {bx0, by0, bz0, bx1, by1, bz1}, eps)) {
         if (!onHit(bx0, by0, bz0, bx1, by1, bz1))
           return false;
       }
@@ -1170,7 +1298,14 @@ double World::collideBlocksOnAxis(int axis, const Aabb &box, double distance,
   int aEnd = computeAEnd(distance);
   const bool haveMovingPistons = hasMovingPistons();
 
-  auto collideSinglePart = [&](const ShapeBox &part) noexcept {
+  // Long sweeps walk one axis at a time. Test the original swept end, not
+  // the progressively clipped distance, just like collectCollisionBoxes.
+  const double endPlane = (positive ? aabbMax(box, axis) : aabbMin(box, axis)) +
+                          distance;
+  auto collideSinglePart = [&](const ShapeBox &part, double eps) noexcept {
+    if (positive ? boxMin(part, axis) >= endPlane - eps
+                 : endPlane >= boxMax(part, axis) - eps)
+      return;
     if (!overlapsOtherAxes(box, part, axis))
       return;
     if (positive) {
@@ -1202,7 +1337,7 @@ double World::collideBlocksOnAxis(int axis, const Aabb &box, double distance,
       const double dx0 = static_cast<double>(x);
       const double dy0 = static_cast<double>(y);
       const double dz0 = static_cast<double>(z);
-      collideSinglePart({dx0, dy0, dz0, dx0 + 1.0, dy0 + 1.0, dz0 + 1.0});
+      collideSinglePart({dx0, dy0, dz0, dx0 + 1.0, dy0 + 1.0, dz0 + 1.0}, 0.0);
       return;
     }
     if (kind == BlockCollisionKind::Empty && !haveMovingPistons)
@@ -1214,10 +1349,11 @@ double World::collideBlocksOnAxis(int axis, const Aabb &box, double distance,
         return;
       const VoxelShape shape =
           collisionShape(const_cast<World &>(*this), {x, y, z}, state, getCtx());
+      const double eps = blockShapeEpsilon(kind, shape);
       for (const auto &b : shape) {
         collideSinglePart({b.x0 / 16.0 + x, b.y0 / 16.0 + y, b.z0 / 16.0 + z,
                            b.x1 / 16.0 + x, b.y1 / 16.0 + y,
-                           b.z1 / 16.0 + z});
+                           b.z1 / 16.0 + z}, eps);
       }
       return;
     }
@@ -1234,9 +1370,10 @@ double World::collideBlocksOnAxis(int axis, const Aabb &box, double distance,
                                              {x, y, z}, state),
                     moving)
                  : collisionShape(state);
+    const double eps = blockShapeEpsilon(kind, shape);
     for (const auto &b : shape) {
       collideSinglePart({b.x0 / 16.0 + x, b.y0 / 16.0 + y, b.z0 / 16.0 + z,
-                         b.x1 / 16.0 + x, b.y1 / 16.0 + y, b.z1 / 16.0 + z});
+                         b.x1 / 16.0 + x, b.y1 / 16.0 + y, b.z1 / 16.0 + z}, eps);
     }
   };
 
@@ -2477,17 +2614,41 @@ void World::spawnItemAt(Vec3 pos, const ItemStack &stack,
   auto entity = std::make_shared<ItemEntity>(*this, pos, stack);
   if (defaultPickupDelay)
     entity->pickupDelay = 10;
+#ifdef TUFF_PLUGIN_LOADER
+  auto *loot = plugin::DeathLoot::current;
+  plugin::DeathLoot::Scope pause(nullptr);
+  const bool added = loot && &loot->world == this
+                         ? addDeathDrop(*this, loot->victim, entity)
+                         : plugin::spawnFresh(*this, entity, "world_item");
+  plugin::Action drop(*this, nullptr, TP_DROP);
+  if (drop) {
+    drop.pos = entity->blockPosition();
+    drop.text = entity->item.id();
+    drop.value = entity->item.count;
+    drop.finish(added);
+  }
+  if (!added)
+    return;
+  pos = entity->position;
+#else
   addEntity(entity);
+#endif
   log.push_back({"entity_spawn",
                  {static_cast<int>(std::floor(pos.x)),
                   static_cast<int>(std::floor(pos.y)),
                   static_cast<int>(std::floor(pos.z))},
-                 "minecraft:item:" + canonical(std::string(stack.id()))});
+                 "minecraft:item:" + canonical(std::string(entity->item.id()))});
 }
 void World::spawnPrimedTnt(Vec3 pos, int fuse) {
   auto entity = std::make_shared<PrimedTnt>(*this, pos);
   entity->fuse = fuse;
+#ifdef TUFF_PLUGIN_LOADER
+  if (!plugin::spawnFresh(*this, entity, "primed_tnt"))
+    return;
+  pos = entity->position;
+#else
   addEntity(entity);
+#endif
   log.push_back({"entity_spawn",
                  {static_cast<int>(std::floor(pos.x)),
                   static_cast<int>(std::floor(pos.y)),
@@ -2496,7 +2657,13 @@ void World::spawnPrimedTnt(Vec3 pos, int fuse) {
 }
 void World::spawnFallingBlock(Vec3 pos, const BlockState &state) {
   auto entity = std::make_shared<FallingBlockEntity>(*this, pos, state);
+#ifdef TUFF_PLUGIN_LOADER
+  if (!plugin::spawnFresh(*this, entity, "falling_block"))
+    return;
+  pos = entity->position;
+#else
   addEntity(entity);
+#endif
   log.push_back({"entity_spawn",
                  {static_cast<int>(std::floor(pos.x)),
                   static_cast<int>(std::floor(pos.y)),
@@ -2505,7 +2672,13 @@ void World::spawnFallingBlock(Vec3 pos, const BlockState &state) {
 }
 void World::spawnMinecart(Vec3 pos) {
   auto entity = std::make_shared<Minecart>(*this, pos);
+#ifdef TUFF_PLUGIN_LOADER
+  if (!plugin::spawnFresh(*this, entity, "minecart"))
+    return;
+  pos = entity->position;
+#else
   addEntity(entity);
+#endif
   log.push_back({"entity_spawn",
                  {static_cast<int>(std::floor(pos.x)),
                   static_cast<int>(std::floor(pos.y)),
@@ -2515,12 +2688,18 @@ void World::spawnMinecart(Vec3 pos) {
 bool World::primeTntBlock(Pos pos, LivingEntity *igniter) {
   if (!rules.tntExplodes)
     return false;
-  const Vec3 spawnPos{pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5};
+  Vec3 spawnPos{pos.x + 0.5, static_cast<double>(pos.y), pos.z + 0.5};
   auto entity = std::make_shared<PrimedTnt>(*this, spawnPos);
   entity->fuse = 80;
   if (igniter != nullptr)
     entity->setOwner(igniter);
+#ifdef TUFF_PLUGIN_LOADER
+  if (!plugin::spawnFresh(*this, entity, "prime_tnt_block"))
+    return false;
+  spawnPos = entity->position;
+#else
   addEntity(entity);
+#endif
   log.push_back({"entity_spawn",
                  {static_cast<int>(std::floor(spawnPos.x)),
                   static_cast<int>(std::floor(spawnPos.y)),

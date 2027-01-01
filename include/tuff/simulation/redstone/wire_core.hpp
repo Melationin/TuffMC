@@ -156,10 +156,9 @@ inline void wireUpdatePowerStrength(W &world, Pos pos,
           : std::max(blockSignal, wireGetIncomingSignal(world, pos));
   if (wirePowerOf(state) != targetStrength) {
     if (world.getBlock(pos) == state) {
-      world.setBlock(pos,
-                     state.with(PropertyKind::Power,
-                                static_cast<std::uint8_t>(targetStrength)),
-                     2);
+      if (!writeSignal(world, pos, state.with(PropertyKind::Power,
+                                              static_cast<std::uint8_t>(targetStrength)), 2))
+        return;
     }
     std::array<Pos, 7> toUpdate{
         pos,

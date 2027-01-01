@@ -1,3 +1,7 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/mob/nether_mobs.hpp"
 #include "tuff/world/entity/mob/piglin.hpp"
 #include "tuff/world/entity/ai/util/random_pos.hpp"
@@ -38,13 +42,8 @@ constexpr double kDespawnOrZombifiedAvoidDist = 6.0;
 
 std::shared_ptr<LivingEntity>
 findLivingByUuid(World &world, const std::array<std::int32_t, 4> &uuid) {
-  for (const auto &e : world.entities) {
-    if (!e || e->isRemoved() || !e->isLiving())
-      continue;
-    if (e->uuid == uuid)
-      return std::dynamic_pointer_cast<LivingEntity>(e);
-  }
-  return nullptr;
+  return std::dynamic_pointer_cast<LivingEntity>(
+      world.entitySectionManager().findByUuid(uuid));
 }
 
 std::shared_ptr<LivingEntity> getLivingFromMemory(const Brain &brain,
@@ -269,7 +268,13 @@ void holdInOffhand(World &world, Piglin &body, const ItemStack &stack) {
     drop->pickupDelay = 10;
     world.addEntity(std::move(drop));
   }
-  body.setItemSlot(EquipmentSlot::OffHand, stack);
+  // Piglin.holdInOffHand guarantees currency without making the mob persistent.
+  if (isPiglinBarterCurrency(stack)) {
+    body.setItemSlot(EquipmentSlot::OffHand, stack);
+    body.setGuaranteedDrop(EquipmentSlot::OffHand);
+  } else {
+    body.setItemSlotAndDropWhenKilled(EquipmentSlot::OffHand, stack);
+  }
 }
 
 std::shared_ptr<LivingEntity> findValidPiglinAttackTarget(World &world,
@@ -1941,6 +1946,18 @@ bool PiglinAi::mobInteract(World &world, Piglin &body, ServerPlayer &player,
 }
 
 void PiglinAi::pickUpItem(World &world, Piglin &body, ItemEntity &itemEntity) {
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action pickup(world, &body, TP_PICKUP);
+  if (pickup) {
+    pickup.pos = itemEntity.blockPosition();
+    pickup.text = itemEntity.item.id();
+    pickup.data = body.typeName();
+    pickup.value = itemEntity.item.count;
+    if (!pickup.allow())
+      return;
+  }
+#endif
+  itemEntity.notifyPickup(world, body);
   body.brain().eraseMemory(MemoryModuleType::WalkTarget);
   body.navigation().stop();
   ItemStack taken;
@@ -1974,6 +1991,13 @@ void PiglinAi::pickUpItem(World &world, Piglin &body, ItemEntity &itemEntity) {
     if (equipped.empty())
       putInInventory(world, body, taken);
   }
+#ifdef TUFF_PLUGIN_LOADER
+  if (pickup) {
+    pickup.flags = itemEntity.isRemoved() ? 0u : static_cast<uint32_t>(itemEntity.item.count);
+    pickup.value -= pickup.flags;
+    pickup.finish(pickup.value > 0);
+  }
+#endif
 }
 
 void PiglinAi::stopHoldingOffHandItem(World &world, Piglin &body,

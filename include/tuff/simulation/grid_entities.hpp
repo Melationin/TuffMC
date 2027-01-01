@@ -763,12 +763,14 @@ struct GridEntity {
   }
 
   template <class W> void tryToMergeItem(W &world, GridEntity &other) {
-    if (!other.isItemMergable())
+    const int limit = other.itemStack.maxStackSize();
+    if (!isItemStackMergable(other.removed, other.pickupDelay, other.itemAge,
+                             other.itemStack.count, limit))
       return;
     const auto target = mergeItemStacks(
         ItemMergeView{itemStack, pickupDelay, itemAge},
         ItemMergeView{other.itemStack, other.pickupDelay, other.itemAge},
-        itemOwner == other.itemOwner);
+        itemOwner == other.itemOwner, limit);
     if (target == MergeTarget::None)
       return;
     auto &from = target == MergeTarget::First ? other : *this;
@@ -784,8 +786,7 @@ struct GridEntity {
       return;
     const Aabb box = boundingBox().inflate(0.5, 0.0, 0.5);
     for (GridEntity *entity : world.entitiesIn(box)) {
-      if (!entity || entity == this || !entity->isItemEntity() ||
-          !entity->isItemMergable()) {
+      if (!entity || entity == this || !entity->isItemEntity()) {
         continue;
       }
       tryToMergeItem(world, *entity);

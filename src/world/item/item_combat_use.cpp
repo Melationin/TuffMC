@@ -1,3 +1,7 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/projectile.hpp"
+#endif
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/projectiles.hpp"
 #include "tuff/world/item/item_combat_use.hpp"
 
@@ -153,6 +157,16 @@ ItemUseResult tridentReleaseUsingFull(World &world, const Item &,
     return result;
   }
 
+  auto trident = std::make_shared<ThrownTrident>();
+  if (params.player)
+    trident->setOwner(params.player);
+  trident->setPos(params.projectileOrigin());
+  trident->shootFromRotation(world, params.pitch, params.yaw, 0.0f, 2.5f, 1.0f);
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::ProjectileLaunch launch(world, params.player, *trident, stack.id(), params.mainHand);
+  if (!launch.allow())
+    return result;
+#endif
   if (stack.hurtAndBreak(1, params.creative, &world.random) && params.player) {
     params.player->broadcastBreakEvent(
         world,
@@ -160,14 +174,8 @@ ItemUseResult tridentReleaseUsingFull(World &world, const Item &,
   }
   ItemStack thrownWeapon = stack;
   thrownWeapon.count = 1;
-
-  auto trident = std::make_shared<ThrownTrident>();
-  if (params.player)
-    trident->setOwner(params.player);
   trident->setPickupItemStack(thrownWeapon);
   trident->setFiredFromWeapon(std::move(thrownWeapon));
-  trident->setPos(params.projectileOrigin());
-  trident->shootFromRotation(world, params.pitch, params.yaw, 0.0f, 2.5f, 1.0f);
   trident->pickup = params.creative ? AbstractArrow::Pickup::CreativeOnly
                                     : AbstractArrow::Pickup::Allowed;
   trident->loyalty = static_cast<std::uint8_t>(
@@ -176,7 +184,12 @@ ItemUseResult tridentReleaseUsingFull(World &world, const Item &,
       stack.components ? stack.components->get<ComponentId::Enchantments>() : nullptr;
   trident->foil = tridentEnch && !tridentEnch->empty();
   trident->syncDataFields();
-  world.addEntity(std::move(trident));
+  auto added = world.addEntity(std::move(trident));
+#ifdef TUFF_PLUGIN_LOADER
+  launch.finish(added.get());
+#endif
+  if (!added)
+    return result;
   world.playSound("minecraft:item.trident.throw", SoundSource::Players,
                   params.eyePos, 1.0f, 1.0f);
   shrinkOne(stack, params.creative);
@@ -191,13 +204,8 @@ ItemUseResult fishingRodUse(World &world, const Item &, ItemStack &stack,
     return result;
 
   if (params.player->fishingHookId.has_value()) {
-    FishingHook *existing = nullptr;
-    for (const auto &e : world.entities) {
-      if (e && !e->isRemoved() && e->id == *params.player->fishingHookId) {
-        existing = dynamic_cast<FishingHook *>(e.get());
-        break;
-      }
-    }
+    auto hook = world.entitySectionManager().findById(*params.player->fishingHookId);
+    auto *existing = dynamic_cast<FishingHook *>(hook.get());
     if (existing) {
       const int dmg = existing->retrieve(world, stack);
       if (dmg > 0) {
@@ -219,18 +227,27 @@ ItemUseResult fishingRodUse(World &world, const Item &, ItemStack &stack,
     params.player->fishingHookId.reset();
   }
 
-  world.playSound("minecraft:entity.fishing_bobber.throw", SoundSource::Neutral,
-                  params.player->position, 0.5f,
-                  0.4f / (world.random.nextFloat() * 0.4f + 0.8f));
+  const float throwPitch = 0.4f / (world.random.nextFloat() * 0.4f + 0.8f);
   const int lureSpeed =
       std::max(0, stack.enchantmentLevel("minecraft:lure") * 5 * 20);
   const int luck =
       std::max(0, stack.enchantmentLevel("minecraft:luck_of_the_sea"));
   auto hook =
       std::make_shared<FishingHook>(world, *params.player, luck, lureSpeed);
-  if (auto added = world.addEntity(std::move(hook))) {
-    params.player->fishingHookId = added->id;
-  }
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::ProjectileLaunch launch(world, params.player, *hook, stack.id(), params.mainHand);
+  if (!launch.allow())
+    return result;
+#endif
+  world.playSound("minecraft:entity.fishing_bobber.throw", SoundSource::Neutral,
+                  params.player->position, 0.5f, throwPitch);
+  auto added = world.addEntity(std::move(hook));
+#ifdef TUFF_PLUGIN_LOADER
+  launch.finish(added.get());
+#endif
+  if (!added)
+    return result;
+  params.player->fishingHookId = added->id;
   world.gameEvent(GameEventId::ItemInteractStart, params.player->position,
                   GameEventContext::of(params.player));
   result.outcome = InteractionOutcome::Success;
@@ -290,7 +307,17 @@ ItemUseResult fireworkRocketUseOn(World &world, const Item &, ItemStack &stack,
   auto rocket = std::make_shared<FireworkRocketEntity>(world, spawnPos, stack,
                                                        params.player, false);
   rocket->markLaunchSoundPlayed();
-  world.addEntity(std::move(rocket));
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::ProjectileLaunch launch(world, params.player, *rocket, stack.id(), params.mainHand);
+  if (!launch.allow())
+    return result;
+#endif
+  auto added = world.addEntity(std::move(rocket));
+#ifdef TUFF_PLUGIN_LOADER
+  launch.finish(added.get());
+#endif
+  if (!added)
+    return result;
   world.playSound("minecraft:entity.firework_rocket.launch",
                   SoundSource::Ambient, spawnPos, 3.0f, 1.0f);
   shrinkOne(stack, params.creative);

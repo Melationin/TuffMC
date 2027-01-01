@@ -1,4 +1,7 @@
 #include "tuff/world/entity/item/falling_block.hpp"
+#ifdef TUFF_CARPET
+#include "mods/carpet/building.hpp"
+#endif
 #include "tuff/world/entity/mob/creaking.hpp"
 #include "tuff/world/entity/mob/golems.hpp"
 #include "tuff/world/block/entity/storage_entities.hpp"
@@ -221,14 +224,19 @@ void structureBlockLoad(BlockEntity &be, const nbt::Tag &in) {
       std::string(nbt_util::getString(in, "name").value_or(""));
   s.author = std::string(nbt_util::getString(in, "author").value_or(""));
   s.metadata = std::string(nbt_util::getString(in, "metadata").value_or(""));
+#ifdef TUFF_CARPET
+  const int axisLimit = carpet::structureBlockLimit;
+#else
+  constexpr int axisLimit = 48;
+#endif
   s.structurePos = {
-      clampStructureInt(nbt_util::getInt(in, "posX").value_or(0), -48, 48),
-      clampStructureInt(nbt_util::getInt(in, "posY").value_or(1), -48, 48),
-      clampStructureInt(nbt_util::getInt(in, "posZ").value_or(0), -48, 48)};
+      clampStructureInt(nbt_util::getInt(in, "posX").value_or(0), -axisLimit, axisLimit),
+      clampStructureInt(nbt_util::getInt(in, "posY").value_or(1), -axisLimit, axisLimit),
+      clampStructureInt(nbt_util::getInt(in, "posZ").value_or(0), -axisLimit, axisLimit)};
   s.structureSize = {
-      clampStructureInt(nbt_util::getInt(in, "sizeX").value_or(0), 0, 48),
-      clampStructureInt(nbt_util::getInt(in, "sizeY").value_or(0), 0, 48),
-      clampStructureInt(nbt_util::getInt(in, "sizeZ").value_or(0), 0, 48)};
+      clampStructureInt(nbt_util::getInt(in, "sizeX").value_or(0), 0, axisLimit),
+      clampStructureInt(nbt_util::getInt(in, "sizeY").value_or(0), 0, axisLimit),
+      clampStructureInt(nbt_util::getInt(in, "sizeZ").value_or(0), 0, axisLimit)};
   s.rotation = structureRotationFromNbt(
       nbt_util::getString(in, "rotation").value_or("NONE"));
   s.mirror = structureMirrorFromNbt(
@@ -1401,6 +1409,10 @@ bool StructureBlockEntity::saveStructure(World &world, Pos blockPos,
   opts.size = structureSize;
   opts.ignoreEntities = ignoreEntities;
   opts.writeToDisk = saveToDisk;
+#ifdef TUFF_CARPET
+  if (carpet::structureBlockIgnored != "minecraft:structure_void")
+    opts.ignoreBlocks.emplace_back(carpet::structureBlockIgnored);
+#endif
   if (!saveWorldStructureTemplate(world, opts))
     return false;
   storageSetChanged(world, blockPos, BlockEntityType::StructureBlock);

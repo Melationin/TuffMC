@@ -87,6 +87,48 @@ def load_samples():
     return samples
 
 
+def render_e6():
+    # Two independent five-round batches, with the server order reversed.
+    runs = {}
+    with (ROOT / "e6-runs.csv").open(encoding="utf-8", newline="") as source:
+        for row in csv.DictReader(source):
+            key = row["engine"], row["batch"], int(row["round"])
+            assert key not in runs and int(row["ticks"]) == 640
+            assert int(row["included"]) == int(key[2] >= 4)
+            mspt = (float(row["end_s"]) - float(row["begin_s"])) * 1000 / 640
+            assert abs(mspt - float(row["mspt"])) < 1e-7
+            runs[key] = mspt
+
+    servers = f8_results.SERVERS
+    assert set(runs) == {(v, b, n) for v in servers for b in ("five", "reverse")
+                         for n in range(1, 6)}
+    svg = [
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 266" width="940" height="266" role="img">',
+        '<title>E6 同点堆积，2,048 个物品实体，每个 63 件石头</title>',
+        '<rect width="100%" height="100%" rx="12" fill="white"/>',
+        '<g font-family="Segoe UI, Microsoft YaHei, sans-serif" fill="#1b2b42" font-size="16">',
+        '<text x="20" y="33" font-weight="700" font-size="21">E6 同点堆积 · 63 件石头</text>',
+        '<text x="918" y="33" text-anchor="end">每组取第 4、5 轮 · 两组均值 · MSPT 越低越好</text>',
+    ]
+    values = {v: sum(runs[v, b, n] for b in ("five", "reverse") for n in (4, 5)) / 4
+              for v in servers}
+    step = max(1, int(max(values.values()) / 6) + 1)
+    for i in range(7):
+        x = 220 + 100 * i
+        svg.append(f'<path d="M{x} 72v176" stroke="#dfe6ed"/>')
+        svg.append(f'<text x="{x}" y="62" text-anchor="middle" fill="#526379">{step*i}</text>')
+    for i, (v, (name, color)) in enumerate(servers.items()):
+        y = 94 + 44 * i
+        width = 100 * values[v] / step
+        svg.extend([
+            f'<text x="20" y="{y+5}" font-weight="600">{name}</text>',
+            f'<rect x="220" y="{y-10}" width="{width:.3f}" height="20" rx="3" fill="{color}"/>',
+            f'<text x="918" y="{y+5}" text-anchor="end" font-weight="600">{values[v]:.3f}</text>',
+        ])
+    svg += ["</g>", "</svg>", ""]
+    (ROOT / "e6.svg").write_bytes("\n".join(svg).encode("utf-8"))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--website", type=Path, help="Also export F8 data to a TuffMC-Website checkout")
@@ -95,4 +137,5 @@ if __name__ == "__main__":
     for filename, title, limit, divisions, codes in CHARTS:
         content = chart(title, limit, divisions, codes.split(), samples)
         (ROOT / (filename + ".svg")).write_bytes(content.encode("utf-8"))
+    render_e6()
     f8_results.render(args.website)

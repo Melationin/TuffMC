@@ -480,16 +480,17 @@ void importEntity(World &world, const Tag &tag) {
     auto block = tag.get("BlockState");
     if (!block || !block->isCompound())
       throw nbt::Error("invalid falling_block BlockState");
-    auto entity =
-        std::make_shared<FallingBlockEntity>(world, pos, state(*block));
-    entity->time = intOr(tag, "Time", 0);
-    entity->dropItem = boolOr(tag, "DropItem", true);
-    entity->hurtEntities = boolOr(tag, "HurtEntities", false);
-    entity->fallDamagePerDistance = floatOr(tag, "FallHurtAmount", 0.0f);
-    entity->fallDamageMax = intOr(tag, "FallHurtMax", 40);
-    entity->cancelDrop = boolOr(tag, "CancelDrop", false);
-    applyRotation(*entity, tag);
-    world.addEntity(entity);
+    // Use the common base reader so importing also restores tags, gravity,
+    // UUID, rotation and passengers rather than only the block-specific fields.
+    auto normalized = tag;
+    normalized.put("id", Tag::makeString("minecraft:falling_block"));
+    normalized.put("Pos", Tag::makeList(6, {Tag::makeDouble(pos.x),
+                                            Tag::makeDouble(pos.y),
+                                            Tag::makeDouble(pos.z)}));
+    auto decoded = entity_codec::decodeEntityNbt(world, normalized);
+    if (decoded.status != entity_codec::DecodeStatus::Ok || !decoded.entity)
+      throw nbt::Error("invalid falling_block entity: " + decoded.detail);
+    entity_codec::addEntityTreeToWorld(world, decoded.entity);
     return;
   }
   if (idView == "minecraft:minecart" || idView == "minecart") {

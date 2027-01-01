@@ -270,7 +270,11 @@ public:
   bool autoSaveEnabled() const noexcept { return autoSaveEnabled_; }
   // 显式强制保存全部脏受管区块及脱载脏 POI（对齐 26.1 ChunkMap.saveAllChunks，
   // 不受 autoSaveEnabled_ / saveOnlyOnUnload_ / 冷却期限制；flush=true 时等待落盘并 syncAll）。
-  std::size_t saveAllDirtyChunks(bool flush = false);
+  // Returns submissions, not successes. Manual saves wait for worker results
+  // even without syncAll. errorOut receives the first failure, if any.
+  std::size_t saveAllDirtyChunks(bool flush = false,
+                                 std::string *errorOut = nullptr,
+                                 bool waitForWrites = false);
 
   // 显式关服流程可等待已接收的 I/O 完成。会先拒绝新需求与迟到的加载安装，随后
   // 保存所有脏的受管区块（包括仍持有加载票的区块）。存在保存失败或阻塞的区块会

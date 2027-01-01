@@ -3,6 +3,7 @@
 #include "tuff/network/session.hpp"
 #include "tuff/network/wire.hpp"
 #include "tuff/world/block/block.hpp"
+#include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/entity/attributes.hpp"
 #include "tuff/world/entity/decoration/display_entities.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
@@ -833,6 +834,102 @@ void testDamageBroadcast(const ProtocolData &data) {
   world.observers().damageEventObserver = {};
 }
 
+void testPushedMinecart(const ProtocolData &data, BlockState side) {
+  World world;
+  loadFloor(world, 0, 0, 0, 0);
+  ServerOptions opts;
+  opts.spawn = {6.5, 64.0, 6.5};
+  opts.chunks = {{0, 0}};
+  opts.spawnPlayerEntity = true;
+  Session session(world, data, opts);
+  joinToPlay(session, data, "CartBuilder");
+  session.setGameMode(1);
+
+  const Pos piston{5, 66, 9}, rail{6, 66, 9}, target{7, 66, 9};
+  world.setBlock(piston, Blocks::PISTON.defaultState().with("facing", "east"), 3);
+  for (int x : {6, 7}) {
+    world.setBlock({x, 65, 9}, Blocks::HOPPER.defaultState(), 3);
+    world.setBlock({x, 66, 10}, Blocks::SOUL_SAND.defaultState(), 3);
+  }
+  world.setBlock(rail, Blocks::RAIL.defaultState(), 3);
+  world.setBlock(target, side, 3);
+  const Vec3 start{6.5, 66.0625, 9.5};
+  std::shared_ptr<MinecartHopper> inventory;
+  if (!side.isAir())
+    inventory = std::make_shared<MinecartHopper>(world, start);
+  std::shared_ptr<Minecart> cart =
+      inventory ? inventory : std::make_shared<Minecart>(world, start);
+  world.addEntity(cart);
+  world.setBlock(rail, Blocks::AIR.defaultState(), 3);
+  for (int i = 0; i < 5; ++i)
+    world.tick();
+  auto hold = [&](const char *id) {
+    Writer w;
+    w.i16(36);
+    writeItemStack(w, data.registry, itemStack(id, 1));
+    session.receive(frame(data.packet("play", "serverbound", "set_creative_mode_slot"),
+                          w.data));
+  };
+  int sequence = 0;
+  auto clickNorth = [&](Pos pos, float z = 0.0f) {
+    Writer w;
+    w.varInt(0);
+    w.position(pos);
+    w.varInt(static_cast<int>(Direction::North));
+    w.f32(0.5f);
+    w.f32(0.5f);
+    w.f32(z);
+    w.bool_(false);
+    w.bool_(false);
+    w.varInt(++sequence);
+    session.receive(frame(data.packet("play", "serverbound", "use_item_on"), w.data));
+  };
+  hold("minecraft:oak_button");
+  clickNorth(piston);
+  clickNorth({5, 66, 8}, 0.875f);
+  for (int i = 0; i < 40; ++i)
+    world.tick();
+  const double overlap = cart->boundingBox().maxX - target.x;
+  require(world.getBlock(piston).getView("extended") == "false",
+          "button pulse retracted piston");
+  // 26.1: the 0.27 base correction crosses the next cell by 0.98F - 0.98
+  // with air or soul sand. A full block clips the cart exactly at x=7.
+  const bool crosses = side.isAir() || side.is(Blocks::SOUL_SAND);
+  require(crosses ? std::abs(overlap - (double(0.98f) - 0.98)) < 1.0e-13
+                  : overlap == 0.0,
+          "piston base correction respects the adjacent collision shape");
+  if (inventory) {
+    inventory->setContainerItem(0, itemStack(Items::STONE, 16));
+    for (int i = 0; i < 144; ++i)
+      world.tick();
+    auto stones = [&](int x) {
+      auto hopper = hopperEntityAt(world, {x, 65, 9});
+      require(hopper != nullptr, "hopper under cart");
+      int count = 0;
+      for (int slot = 0; slot < hopper->containerSize(); ++slot) {
+        const auto &stack = hopper->getItem(slot);
+        if (stack.is(Items::STONE))
+          count += stack.count;
+      }
+      return count;
+    };
+    require(stones(6) == (crosses ? 8 : 16) && stones(7) == (crosses ? 8 : 0) &&
+                inventory->isContainerEmpty(),
+            "hopper container searches use the exact cart bounds");
+    return;
+  }
+  hold("minecraft:soul_sand");
+  clickNorth({7, 66, 10});
+  require(world.getBlock(target).is(Blocks::SOUL_SAND),
+          "place soul sand beside the pushed minecart");
+  world.setBlock(target, Blocks::AIR.defaultState(), 3);
+  const Vec3 before = cart->position;
+  cart->setPos(6.511, 66.0, 9.5);
+  world.synchronizeEntityAfterMove(*cart, before);
+  clickNorth({7, 66, 10});
+  require(world.getBlock(target).isAir(), "real minecart overlap still blocks placement");
+}
+
 void testSyncHelpersSpectatePlacementAndAntiflight(const ProtocolData &data) {
   World world;
   loadFloor(world, -1, 1, -1, 1);
@@ -1567,6 +1664,9 @@ int main(int argc, char **argv) {
   testLoginConfigAndCustomClock(data, assetsDir, scratchDir);
   testMonotonicInventoryStateId(data);
   testDamageBroadcast(data);
+  testPushedMinecart(data, Blocks::AIR.defaultState());
+  testPushedMinecart(data, Blocks::SOUL_SAND.defaultState());
+  testPushedMinecart(data, Blocks::BEEHIVE.defaultState());
   testSyncHelpersSpectatePlacementAndAntiflight(data);
   testBatch3SessionSyncFixes(data);
 

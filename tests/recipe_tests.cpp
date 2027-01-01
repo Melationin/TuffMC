@@ -341,10 +341,9 @@ void testFurnaceExperiencePayout() {
     }
     assert(denominations.empty());
     if (expectedXp == 1) {
-      (void)expected.nextInt(40); // Merge check for the single orb.
-      (void)expected.nextFloat(); // Orb yaw.
-      for (int i = 0; i < 3; ++i)
-        (void)expected.nextDouble(); // Orb movement.
+      // ExperienceOrb.tryMergeToExisting uses level RNG. The orb constructor
+      // draws yaw and movement from its own entity RNG.
+      (void)expected.nextInt(40);
       assert(world.random.nextInt() == expected.nextInt());
     }
   };

@@ -320,6 +320,17 @@ AdvEntityPredicate parseEntityPredicateDirect(JsonVal v) {
     return p;
   if (JsonVal type = v["type"]; type)
     parseStringOrListIds(type, p.types, &p.typeTag);
+  if (JsonVal flags = v["flags"]; flags.isObject()) {
+    if (JsonVal baby = flags["is_baby"]; baby.isBool())
+      p.isBaby = baby.asBool();
+  }
+  if (JsonVal specific = v["type_specific"]; specific.isObject()) {
+    const JsonVal type = specific["type"];
+    if (type.isString() && normalizeId(type.asStringView()) == "minecraft:fishing_hook") {
+      if (JsonVal open = specific["in_open_water"]; open.isBool())
+        p.inOpenWater = open.asBool();
+    }
+  }
   return p;
 }
 
@@ -441,6 +452,8 @@ CriterionConditions parseConditions(CriteriaTriggerId trigger, JsonVal v) {
     if (JsonVal oi = slots["occupied"]; oi)
       c.occupiedSlots = parseIntBounds(oi);
   }
+  if (JsonVal rod = v["rod"]; rod)
+    c.rod = parseItemPredicate(rod);
   if (JsonVal item = v["item"]; item)
     c.item = parseItemPredicate(item);
   if (JsonVal levels = v["levels"]; levels)
@@ -1021,6 +1034,8 @@ std::string_view criteriaTriggerName(CriteriaTriggerId id) noexcept {
     return "minecraft:player_killed_entity";
   case CriteriaTriggerId::EntityKilledPlayer:
     return "minecraft:entity_killed_player";
+  case CriteriaTriggerId::FishingRodHooked:
+    return "minecraft:fishing_rod_hooked";
   case CriteriaTriggerId::ConsumeItem:
     return "minecraft:consume_item";
   case CriteriaTriggerId::PlacedBlock:
@@ -1057,6 +1072,10 @@ std::string_view criteriaTriggerName(CriteriaTriggerId id) noexcept {
     return "minecraft:hero_of_the_village";
   case CriteriaTriggerId::CuredZombieVillager:
     return "minecraft:cured_zombie_villager";
+  case CriteriaTriggerId::ThrownItemPickedUpByEntity:
+    return "minecraft:thrown_item_picked_up_by_entity";
+  case CriteriaTriggerId::ThrownItemPickedUpByPlayer:
+    return "minecraft:thrown_item_picked_up_by_player";
   case CriteriaTriggerId::Unknown:
     return "minecraft:unknown";
   }
@@ -1072,6 +1091,8 @@ CriteriaTriggerId criteriaTriggerIdFromString(std::string_view name) noexcept {
     return CriteriaTriggerId::PlayerKilledEntity;
   if (name == "entity_killed_player")
     return CriteriaTriggerId::EntityKilledPlayer;
+  if (name == "fishing_rod_hooked")
+    return CriteriaTriggerId::FishingRodHooked;
   if (name == "consume_item")
     return CriteriaTriggerId::ConsumeItem;
   if (name == "placed_block")
@@ -1106,6 +1127,10 @@ CriteriaTriggerId criteriaTriggerIdFromString(std::string_view name) noexcept {
     return CriteriaTriggerId::SummonedEntity;
   if (name == "hero_of_the_village")
     return CriteriaTriggerId::HeroOfTheVillage;
+  if (name == "thrown_item_picked_up_by_entity")
+    return CriteriaTriggerId::ThrownItemPickedUpByEntity;
+  if (name == "thrown_item_picked_up_by_player")
+    return CriteriaTriggerId::ThrownItemPickedUpByPlayer;
   if (name == "cured_zombie_villager")
     return CriteriaTriggerId::CuredZombieVillager;
   return CriteriaTriggerId::Unknown;
@@ -1556,6 +1581,20 @@ void AdvancementRegistry::registerBuiltinVanilla() {
       false, false, false,
       {critChangedDim("entered_nether", "minecraft:the_nether")}));
   {
+    auto c = critSimple("distract_piglin", CriteriaTriggerId::ThrownItemPickedUpByEntity);
+    c.conditions.item.emplace().tag = "minecraft:piglin_loved";
+    auto &piglin = c.conditions.entity.emplace();
+    piglin.types.emplace_back("minecraft:piglin");
+    piglin.isBaby = false;
+    c.conditions.excludePiglinSafeArmor = true;
+    // TODO: the alternate item_used_on_entity criterion belongs to direct barter.
+    addDef(makeAdv(
+        "minecraft:nether/distract_piglin", "minecraft:nether/root",
+        "minecraft:gold_ingot", "advancements.nether.distract_piglin.title",
+        "advancements.nether.distract_piglin.description", std::nullopt,
+        AdvancementFrame::Task, true, true, false, {std::move(c)}));
+  }
+  {
     AdvancementCriterion c = critKilledEntity("killed_ghast", "minecraft:ghast");
     AdvDamageSourcePredicate ds;
     ds.tags.push_back("minecraft:is_projectile");
@@ -1759,6 +1798,31 @@ void AdvancementRegistry::registerBuiltinVanilla() {
         "advancements.husbandry.root.description",
         "minecraft:gui/advancements/backgrounds/husbandry",
         AdvancementFrame::Task, false, false, false, {std::move(c)}));
+  }
+  {
+    auto c = critSimple("allay_deliver_item_to_player",
+                        CriteriaTriggerId::ThrownItemPickedUpByPlayer);
+    c.conditions.entity.emplace().types.emplace_back("minecraft:allay");
+    addDef(makeAdv(
+        "minecraft:husbandry/allay_deliver_item_to_player", "minecraft:husbandry/root",
+        "minecraft:cookie", "advancements.husbandry.allay_deliver_item_to_player.title",
+        "advancements.husbandry.allay_deliver_item_to_player.description",
+        std::nullopt, AdvancementFrame::Task, true, true, true, {std::move(c)}));
+  }
+  {
+    // VanillaHusbandryAdvancements.addFish uses a fixed OR list, independent
+    // of the reloadable #fishes tag used by the catch statistic.
+    std::vector<AdvancementCriterion> fish;
+    for (const char *id : {"cod", "tropical_fish", "pufferfish", "salmon"}) {
+      auto criterion = critSimple(id, CriteriaTriggerId::FishingRodHooked);
+      criterion.conditions.item.emplace().items.push_back(normalizeId(id));
+      fish.push_back(std::move(criterion));
+    }
+    addDef(makeAdv(
+        "minecraft:husbandry/fishy_business", "minecraft:husbandry/root",
+        "minecraft:fishing_rod", "advancements.husbandry.fishy_business.title",
+        "advancements.husbandry.fishy_business.description", std::nullopt,
+        AdvancementFrame::Task, true, true, false, std::move(fish), true));
   }
   addDef(makeAdv(
       "minecraft:husbandry/breed_an_animal", "minecraft:husbandry/root",
@@ -2428,6 +2492,33 @@ bool CriteriaTriggerEngine::matchesCriterion(const AdvancementCriterion &crit,
       return false;
     return true;
   }
+
+  case CriteriaTriggerId::FishingRodHooked:
+    if (c.rod && !matchesItemPredicate(*c.rod, ctx.item, tags))
+      return false;
+    if (c.entity) {
+      if (!matchesEntityPredicate(*c.entity, ctx.entityType, tags))
+        return false;
+      if (c.entity->isBaby && ctx.pickupEntityBaby &&
+          c.entity->isBaby != ctx.pickupEntityBaby)
+        return false;
+      if (c.entity->inOpenWater && c.entity->inOpenWater != ctx.fishingOpenWater)
+        return false;
+    }
+    return !c.item ||
+           std::any_of(ctx.fishingItems.begin(), ctx.fishingItems.end(),
+                       [&](const ItemStack &stack) {
+                         return matchesItemPredicate(*c.item, stack, tags);
+                       });
+
+  case CriteriaTriggerId::ThrownItemPickedUpByEntity:
+  case CriteriaTriggerId::ThrownItemPickedUpByPlayer:
+    if (c.excludePiglinSafeArmor && ctx.wearingPiglinSafeArmor != false)
+      return false;
+    if (c.entity && c.entity->isBaby && c.entity->isBaby != ctx.pickupEntityBaby)
+      return false;
+    return (!c.item || matchesItemPredicate(*c.item, ctx.item, tags)) &&
+           (!c.entity || matchesEntityPredicate(*c.entity, ctx.entityType, tags));
 
   case CriteriaTriggerId::ConsumeItem:
   case CriteriaTriggerId::UsedTotem: {

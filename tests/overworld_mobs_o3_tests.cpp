@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
@@ -87,7 +88,7 @@ void testWolfTameHealBreedSitTeleportTargetAngerAndNbt() {
     world.addEntity(wolfMob);
 
     auto player = spawnPlayer(world, {2.5, 64.0, 0.5}, false, "WolfOwner");
-    player->uuid = {11, 22, 33, 44};
+    O3_CHECK(EntitySectionManager::setUuid(*player, {11, 22, 33, 44}));
     player->setItemSlot(EquipmentSlot::MainHand,
                         itemStack("minecraft:bone", 64));
 
@@ -109,7 +110,7 @@ void testWolfTameHealBreedSitTeleportTargetAngerAndNbt() {
 
     // Non-owner cannot toggle sit.
     auto stranger = spawnPlayer(world, {2.5, 64.0, 2.5}, false, "Stranger");
-    stranger->uuid = {99, 98, 97, 96};
+    O3_CHECK(EntitySectionManager::setUuid(*stranger, {99, 98, 97, 96}));
     O3_CHECK(!wolf->interact(world, *stranger));
     O3_CHECK(wolf->isOrderedToSit());
 
@@ -181,7 +182,7 @@ void testWolfTameHealBreedSitTeleportTargetAngerAndNbt() {
     fillFloor(world, Blocks::STONE.defaultState(), -8, 36, 63, -8, 8);
 
     auto player = spawnPlayer(world, {2.5, 64.0, 0.5}, false, "Owner");
-    player->uuid = {1, 2, 3, 4};
+    O3_CHECK(EntitySectionManager::setUuid(*player, {1, 2, 3, 4}));
 
     auto wolfMob = createMob(world, "minecraft:wolf");
     auto *wolf = dynamic_cast<Wolf *>(wolfMob.get());
@@ -239,7 +240,7 @@ void testWolfTameHealBreedSitTeleportTargetAngerAndNbt() {
     auto tamedMob = createMob(world, "minecraft:wolf");
     auto *tamed = dynamic_cast<Wolf *>(tamedMob.get());
     O3_CHECK(tamed != nullptr);
-    tamed->uuid = {70, 71, 72, 73};
+    O3_CHECK(EntitySectionManager::setUuid(*tamed, {70, 71, 72, 73}));
     tamed->setOwnerUuid(EntityUuid{10, 20, 30, 40});
     tamed->setTame(true, true);
     tamed->setHealth(32.0f);
@@ -272,13 +273,13 @@ void testWolfTameHealBreedSitTeleportTargetAngerAndNbt() {
     auto angryMob = createMob(world, "minecraft:wolf");
     auto *angry = dynamic_cast<Wolf *>(angryMob.get());
     O3_CHECK(angry != nullptr);
-    angry->uuid = {80, 81, 82, 83};
+    O3_CHECK(EntitySectionManager::setUuid(*angry, {80, 81, 82, 83}));
     angry->setPos({0.5, 64.0, 0.5});
     angry->onGround = true;
     world.addEntity(angryMob);
 
     auto attacker = spawnPlayer(world, {2.5, 64.0, 0.5}, false, "Attacker");
-    attacker->uuid = {55, 56, 57, 58};
+    O3_CHECK(EntitySectionManager::setUuid(*attacker, {55, 56, 57, 58}));
     O3_CHECK(angry->hurtServer(
         world,
         DamageSource::fromKind(DamageKind::PlayerAttack, attacker.get(),
@@ -332,7 +333,7 @@ void testCatAndOcelotTameTrustFallDespawnAndCreeperAvoidance() {
 
     // Fish taming.
     auto player = spawnPlayer(world, {2.0, 64.0, 0.5}, false, "CatOwner");
-    player->uuid = {21, 22, 23, 24};
+    O3_CHECK(EntitySectionManager::setUuid(*player, {21, 22, 23, 24}));
     player->setItemSlot(EquipmentSlot::MainHand, itemStack("minecraft:cod", 64));
     for (int i = 0; i < 64 && !cat->isTame(); ++i) {
       cat->interact(world, *player);
@@ -352,7 +353,7 @@ void testCatAndOcelotTameTrustFallDespawnAndCreeperAvoidance() {
     O3_CHECK(!cat->isOrderedToSit());
 
     // Cat NBT roundtrip.
-    cat->uuid = {31, 32, 33, 34};
+    O3_CHECK(EntitySectionManager::setUuid(*cat, {31, 32, 33, 34}));
     std::string err;
     nbt::Tag catTag = entity_codec::encodeEntityNbt(*cat, err);
     O3_CHECK(err.empty() && catTag.type() == 10);
@@ -398,7 +399,7 @@ void testCatAndOcelotTameTrustFallDespawnAndCreeperAvoidance() {
     O3_CHECK(ocelot->isTrusting());
     O3_CHECK(!ocelot->removeWhenFarAway(100000.0));
 
-    ocelot->uuid = {41, 42, 43, 44};
+    O3_CHECK(EntitySectionManager::setUuid(*ocelot, {41, 42, 43, 44}));
     std::string err;
     nbt::Tag ocTag = entity_codec::encodeEntityNbt(*ocelot, err);
     O3_CHECK(err.empty() && ocTag.type() == 10);
@@ -556,7 +557,7 @@ void testRabbitHoppingBreedingAvoidanceAndNbt() {
     }
     O3_CHECK(kit != nullptr);
 
-    r1->uuid = {51, 52, 53, 54};
+    O3_CHECK(EntitySectionManager::setUuid(*r1, {51, 52, 53, 54}));
     r1->setRabbitVariant(Rabbit::kVariantSalt);
     r1->setMoreCarrotTicks(42);
     std::string err;
@@ -619,7 +620,7 @@ void testIronGolemCombatTargetingRepairImmunityAndNbt() {
 
   // Player-created ignores player & creeper, attacks zombie, launches upward.
   auto player = spawnPlayer(world, {2.5, 64.0, 0.5}, false, "Creator");
-  player->uuid = {61, 62, 63, 64};
+  O3_CHECK(EntitySectionManager::setUuid(*player, {61, 62, 63, 64}));
   auto creeper = createMob(world, "minecraft:creeper");
   auto zombie = createMob(world, "minecraft:zombie");
   O3_CHECK(creeper != nullptr && zombie != nullptr);
@@ -652,7 +653,7 @@ void testIronGolemCombatTargetingRepairImmunityAndNbt() {
   O3_CHECK(player->getItemBySlot(EquipmentSlot::MainHand).count == 3);
 
   // PlayerCreated / AngerTime / AngryAt NBT roundtrip.
-  golem->uuid = {65, 66, 67, 68};
+  O3_CHECK(EntitySectionManager::setUuid(*golem, {65, 66, 67, 68}));
   golem->angerState().startPersistentAngerTimer(world.random, 400, 780);
   golem->angerState().persistentAngerTarget = player->uuid;
   std::string err;
@@ -742,7 +743,7 @@ void testSnowGolemRangedTrailWaterUltrawarmShearsAndNbt() {
     O3_CHECK(droppedPumpkin);
 
     // Pumpkin NBT roundtrip.
-    sg->uuid = {75, 76, 77, 78};
+    O3_CHECK(EntitySectionManager::setUuid(*sg, {75, 76, 77, 78}));
     std::string err;
     nbt::Tag tag = entity_codec::encodeEntityNbt(*sg, err);
     O3_CHECK(err.empty() && tag.isCompound());

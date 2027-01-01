@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
 #include "tuff/world/entity/decoration/armor_stand.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
@@ -623,8 +626,20 @@ ItemStack Mob::equipItemIfPossibleDefault(World &world,
 
 void Mob::pickUpItem(World &world, ItemEntity &itemEntity) {
   // Matches Mob.pickUpItem (Mob.java:527-538).
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action pickup(world, this, TP_PICKUP);
+  if (pickup) {
+    pickup.pos = itemEntity.blockPosition();
+    pickup.text = itemEntity.item.id();
+    pickup.data = typeName();
+    pickup.value = itemEntity.item.count;
+    if (!pickup.allow())
+      return;
+  }
+#endif
   const ItemStack equipped = equipItemIfPossibleDefault(world, itemEntity.item);
   if (!equipped.empty()) {
+    itemEntity.notifyPickup(world, *this);
     if (world.observers().entityTakenObserver)
       world.observers().entityTakenObserver(id, itemEntity.id, equipped.count);
     itemEntity.item.count -= equipped.count;
@@ -633,6 +648,13 @@ void Mob::pickUpItem(World &world, ItemEntity &itemEntity) {
     else
       itemEntity.syncDataFields();
   }
+#ifdef TUFF_PLUGIN_LOADER
+  if (pickup) {
+    pickup.flags = itemEntity.isRemoved() ? 0u : static_cast<uint32_t>(itemEntity.item.count);
+    pickup.value -= pickup.flags;
+    pickup.finish(pickup.value > 0);
+  }
+#endif
 }
 
 void Mob::aiStep(World &world) {
@@ -748,8 +770,9 @@ void Mob::readAdditionalSaveData(const nbt::Tag &compound) {
     setNoAi(*n != 0);
   if (auto l = integerField(compound, "LeftHanded"))
     setLeftHanded(*l != 0);
-  if (auto c = integerField(compound, "CanPickUpLoot"))
-    setCanPickUpLoot(*c != 0);
+  // Mob.readAdditionalSaveData uses false even for a mob whose constructor
+  // enabled pickup (e.g. /summon villager with only VillagerData).
+  setCanPickUpLoot(integerField(compound, "CanPickUpLoot").value_or(0) != 0);
   noActionTime = 0;
 
   dropChances_.fill(0.085f);
@@ -848,6 +871,7 @@ bool Mob::readAdditionalSaveDataChecked(World &world, const nbt::Tag &compound,
       "HasVisualFire", "Invisible", "Tags", "Passengers",
       "Health", "HurtTime", "HurtByTimestamp", "DeathTime", "AbsorptionAmount",
       "attributes", "active_effects", "FallFlying", "sleeping_pos",
+      "last_hurt_by_player", "last_hurt_by_player_memory_time",
       "SleepingX", "SleepingY", "SleepingZ", "equipment",
       "ArmorItems", "HandItems", "ArmorDropChances", "HandDropChances",
       "CanPickUpLoot", "PersistenceRequired", "drop_chances", "Leashed",
@@ -1275,8 +1299,8 @@ bool Mob::doHurtTarget(World &world, Entity &target) {
   const DamageKind attackKind =
       mobWeaponDamageKind(weapon, type).value_or(
           isMaceSmash ? DamageKind::MaceSmash : DamageKind::MobAttack);
-  DamageSource damageSource = DamageSource::fromKind(attackKind, this, this);
-  damageSource.explicitType = std::move(type);
+  DamageSource damageSource = DamageSource::fromKind(
+      attackKind, this, this, std::nullopt, std::move(type));
 
   const float baseDmg =
       static_cast<float>(attributeValue(AttributeId::AttackDamage)) +
@@ -1322,6 +1346,8 @@ bool Mob::doHurtTarget(World &world, Entity &target) {
       }
     }
   }
+  if (wasHurt)
+    setLastHurtMob(target);
   postPiercingAttack(world, EquipmentSlot::MainHand);
   return wasHurt;
 }

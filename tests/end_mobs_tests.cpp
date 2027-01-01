@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/mob.hpp"
@@ -181,7 +182,7 @@ void testShulkerBulletHomingHitAndNbt() {
     world.addEntity(owner);
 
     auto target = spawnPlayer(world, {12.5, 66.0, 0.5});
-    target->uuid = {11, 22, 33, 44};
+    E1_CHECK(EntitySectionManager::setUuid(*target, {11, 22, 33, 44}));
 
     auto bullet = std::make_shared<ShulkerBullet>(
         world, *owner, *target, ShulkerBullet::Axis::Y);
@@ -462,7 +463,7 @@ void testShulkerAttackTeleportDuplicateAndNbt() {
     auto shulker = std::dynamic_pointer_cast<Shulker>(
         createMob(world, "minecraft:shulker"));
     E1_CHECK(shulker != nullptr);
-    shulker->uuid = {91, 92, 93, 94};
+    E1_CHECK(EntitySectionManager::setUuid(*shulker, {91, 92, 93, 94}));
     shulker->setPos(2.5, 64.0, 3.5);
     shulker->setAttachFace(Direction::North);
     shulker->setRawPeekAmount(50);
@@ -502,7 +503,7 @@ void testEndermiteLifetimeAttackAndEndermanInteraction() {
     auto mite = std::dynamic_pointer_cast<Endermite>(
         createMob(world, "minecraft:endermite"));
     E1_CHECK(mite != nullptr);
-    mite->uuid = {31, 32, 33, 34};
+    E1_CHECK(EntitySectionManager::setUuid(*mite, {31, 32, 33, 34}));
     mite->setPos({0.5, 64.0, 0.5});
     mite->setNoAi(true);
     world.addEntity(mite);

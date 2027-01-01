@@ -111,7 +111,7 @@ ThrownPotion::calculateHorizontalHurtKnockbackDirection(
 void ThrownPotion::dowseFire(World &world, Pos pos) {
   const BlockState state = world.getBlock(pos);
   if (world.hasTag(state, BlockTag::Fire)) {
-    world.removeBlock(pos, false);
+    world.destroyBlock(pos, false, this);
   } else if ((world.hasTag(state, BlockTag::Candles) ||
               world.hasTag(state, BlockTag::CandleCakes)) &&
              state.getView("lit") == "true") {
@@ -298,16 +298,14 @@ void ThrownPotion::onHitBlock(World &world, const BlockHitResult &hit) {
     dowseFire(world, effectPos);
     dowseFire(world, effectPos.relative(opposite(hit.direction)));
     for (Direction dir :
-         {Direction::North, Direction::South, Direction::West,
-          Direction::East}) {
+         {Direction::North, Direction::East, Direction::South,
+          Direction::West}) {
       dowseFire(world, effectPos.relative(dir));
     }
   }
-  finishPotionImpact(world, nullptr, hit.location);
 }
 
-void ThrownPotion::onHitEntity(World &world, const EntityHitResult &hit) {
-  ThrowableItemProjectile::onHitEntity(world, hit);
+void ThrownPotion::afterHit(World &world, const Impact &hit) {
   finishPotionImpact(world, hit.entity, hit.location);
 }
 

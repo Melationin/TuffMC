@@ -23,6 +23,9 @@ struct PushRules {
   bool applyPush;
   bool hasTeams;
   bool mayClimb;
+#ifdef TUFF_CARPET
+  int maxCollisions = 0;
+#endif
 };
 
 template <class E> struct PushSource {
@@ -140,6 +143,11 @@ PushResult pushLivingEntities(E &self, PushSource<E> source, PushRules rules,
                               Search &&search, std::vector<Candidate> &scratch,
                               Hooks &&hooks) {
   PushResult result;
+#ifdef TUFF_CARPET
+  const int cap = rules.maxCollisions;
+  const auto collectLimit = static_cast<std::size_t>(std::max(cap, rules.maxCramming));
+  if (cap <= 0)
+#endif
   if (rules.maxCramming <= 0 && !rules.hasTeams && rules.applyPush &&
       !self.noPhysics && !source.passenger) {
     // Stream impulses without materializing a candidate list.
@@ -172,6 +180,10 @@ PushResult pushLivingEntities(E &self, PushSource<E> source, PushRules rules,
     ++nonPassengers;
   };
   const auto collect = [&](E &other, bool simple) {
+#ifdef TUFF_CARPET
+    if (cap > 0 && targets.size() >= collectLimit)
+      return;
+#endif
     if (!simple && !hooks.eligible(other))
       return;
     if ((!simple || rules.mayClimb) && hooks.climbing(other))
@@ -182,6 +194,12 @@ PushResult pushLivingEntities(E &self, PushSource<E> source, PushRules rules,
     if (simple || !other.isPassenger())
       ++nonPassengers;
   };
+#ifdef TUFF_CARPET
+  // A prefix must preserve mixed simple/special entity order.
+  if (cap > 0)
+    search(push_detail::Visitor{false, collectSimple, collect});
+  else
+#endif
   search(push_detail::Visitor{!rules.mayClimb && !rules.hasTeams,
                               collectSimple, collect});
   if (!targets.size())
@@ -218,6 +236,12 @@ PushResult pushLivingEntities(E &self, PushSource<E> source, PushRules rules,
     else
       push_detail::pushOther(other, source, climbing, result, hooks);
   };
+#ifdef TUFF_CARPET
+  if (cap > 0 && targets.size() > static_cast<std::size_t>(cap)) {
+    targets.used = std::min(targets.used, static_cast<std::size_t>(cap));
+    targets.overflow.resize(static_cast<std::size_t>(cap) - targets.used);
+  }
+#endif
   for (std::size_t i = 0; i < targets.used; ++i)
     apply(targets.local[i]);
   for (const auto &candidate : targets.overflow)

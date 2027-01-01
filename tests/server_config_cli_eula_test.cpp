@@ -183,7 +183,21 @@ void testCliDialectAndParser() {
     const auto v = parseDedicatedCliArgs({"--version"});
     require(v.ok && v.exitCode == 0 && v.options.showVersion,
             "--version sets showVersion");
+    const auto mods = parseDedicatedCliArgs({"--list-mods"});
+    require(mods.ok && mods.options.listMods && !mods.options.listModsJson,
+            "plain Mod listing");
+    const auto json = parseDedicatedCliArgs({"--json", "--list-mods"});
+    require(json.ok && json.options.listMods && json.options.listModsJson &&
+                !json.options.checkWorldJson, "Mod JSON is independent of world checks");
+    for (const auto &bad : std::vector<std::vector<std::string>>{
+             {"--list-mods=1"}, {"--list-mods", "--version"},
+             {"--list-mods", "--check-world", "."}, {"--list-mods", "--ticks", "1"},
+             {"--list-mods", "--full"}, {"--json"}}) {
+      const auto result = parseDedicatedCliArgs(bad);
+      require(!result.ok && result.exitCode == 2, "reject invalid Mod query flags");
+    }
     const std::string help = dedicatedHelpText();
+    require(help.find("--list-mods") != std::string::npos, "help lists Mod query");
     require(help.find("--server-dir") != std::string::npos &&
                 help.find("--init-settings") != std::string::npos &&
                 help.find("--check-world") != std::string::npos &&
@@ -242,6 +256,17 @@ void testTomlLiteAndValidation(const std::filesystem::path &dir) {
   require(customRes.config.shutdownTimeoutS->origin == "tuff.toml:7" &&
               *customRes.config.shutdownTimeoutS->asInt() == 90,
           "shutdown.timeout_s parsed");
+
+  for (int n : {-1, 0, 1, 6, 64, 65}) {
+    const auto parsed = parseTuffToml(
+        "config_version = 1\n[threads]\nnetwork = " + std::to_string(n) + "\n",
+        "tuff.toml");
+    require(parsed.ok == (n >= 0 && n <= 64), "network thread range");
+    if (parsed.ok)
+      require(parsed.config.threadsNetwork &&
+                  *parsed.config.threadsNetwork->asInt() == n,
+              "network worker count preserved");
+  }
 
   // 3. Reject vanilla server.properties keys anywhere in tuff.toml
   const std::string vanillaLeak1 =
@@ -327,6 +352,7 @@ void testEffectiveConfigPrecedence() {
       {"TUFF_LEVEL_NAME", "env_world"},
       {"TUFF_MOTD", "FromEnv"},
       {"TUFF_THREADS_WORLDGEN", "6"},
+      {"TUFF_THREADS_NETWORK", "4"},
       {"TUFF_ASSETS_DIR", "/env/assets"},
       {"TUFF_EULA", "true"},
   };
@@ -369,6 +395,9 @@ void testEffectiveConfigPrecedence() {
   require(cfg.motd.value == "FromEnv" && cfg.motd.source == ConfigSource::Env &&
               cfg.motd.origin == "TUFF_MOTD",
           "motd resolved from TUFF_MOTD");
+  require(cfg.threadsNetwork.value == 4 &&
+              cfg.threadsNetwork.source == ConfigSource::Env,
+          "network pool size from TUFF_THREADS_NETWORK");
   require(cfg.threadsWorldgen.value == 6 &&
               cfg.threadsWorldgen.source == ConfigSource::Env &&
               cfg.threadsWorldgen.origin == "TUFF_THREADS_WORLDGEN",

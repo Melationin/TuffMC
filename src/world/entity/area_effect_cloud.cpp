@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/area_effect_cloud.hpp"
 #include "tuff/world/item/potion.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
@@ -112,11 +113,7 @@ void AreaEffectCloud::setOwner(const Entity *owner) {
 Entity *AreaEffectCloud::owner(World &world) const {
   if (!ownerUuid_)
     return nullptr;
-  for (const auto &ent : world.entities) {
-    if (ent && !ent->isRemoved() && ent->uuid == *ownerUuid_)
-      return ent.get();
-  }
-  return nullptr;
+  return world.entitySectionManager().findByUuid(*ownerUuid_).get();
 }
 
 std::vector<MobEffectInstance> AreaEffectCloud::collectScaledEffects() const {
@@ -209,8 +206,9 @@ void AreaEffectCloud::tick(World &world) {
       continue;
     const double xd = living->position.x - position.x;
     const double zd = living->position.z - position.z;
-    if (xd * xd + zd * zd >
-        static_cast<double>(curRadius) * static_cast<double>(curRadius)) {
+    // AreaEffectCloud.java:228 squares the current radius in float.
+    const float radiusSquared = curRadius * curRadius;
+    if (!(xd * xd + zd * zd <= radiusSquared)) {
       continue;
     }
     victims_[living->id] = tickCount + reapplicationDelay_;

@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/redstone.hpp"
+#endif
 #include "tuff/world/entity/mob/golems.hpp"
 #include "tuff/world/entity/mob/wither.hpp"
 // 红石机关 / 容器 / 杂项家族：`Observer`、`Tnt`、`PistonHead`、`PistonBase` 挂钩、
@@ -101,7 +104,7 @@ bool canSurvivePos(World &world, Pos pos, const BlockState &) {
 
 // ---- onPlace ----
 void tntOnPlace(World &world, Pos p, const BlockState &state,
-                const BlockState &oldState, bool) {
+                const BlockState &oldState, [[maybe_unused]] bool moving) {
   if (!oldState.sameBlock(state) && world.hasNeighborSignal(p) &&
       world.primeTntBlock(p)) {
     // primeTntBlock performs TntBlock.prime; onPlace then removes the block.
@@ -1320,7 +1323,7 @@ std::optional<BlockState>
 pointedDripstoneGetStateForPlacement(World &world, const Block &block,
                                       const BlockPlaceContext &ctx) {
   Direction nearestVertical = Direction::Down;
-  for (Direction d : lookingDirections(ctx.playerYaw, ctx.playerPitch)) {
+  for (Direction d : placementDirections(ctx)) {
     if (d == Direction::Up || d == Direction::Down) {
       nearestVertical = d;
       break;
@@ -2096,7 +2099,7 @@ void bindMechanismAndMiscInteractions(Block &block,
             -> std::optional<BlockState> {
           return barrelPlacementState(
               b.defaultState(),
-              lookingDirections(ctx.playerYaw, ctx.playerPitch)[0]);
+              placementDirections(ctx)[0]);
         };
       };
 
@@ -2217,7 +2220,7 @@ void bindMechanismAndMiscInteractions(Block &block,
              -> std::optional<BlockState> {
            return crafterPlacementState(
                w, ctx.targetPos, b.defaultState(),
-               lookingDirections(ctx.playerYaw, ctx.playerPitch)[0],
+               placementDirections(ctx)[0],
                ctx.horizontalFacing);
          };
          ib.setPlacedBy = &crafterSetPlacedBy;
@@ -2241,7 +2244,7 @@ void bindMechanismAndMiscInteractions(Block &block,
            return b.defaultState().with(
                "facing",
                directionName(
-                   lookingDirections(ctx.playerYaw, ctx.playerPitch)[0]));
+                   placementDirections(ctx)[0]));
          };
        }},
       {&Blocks::REDSTONE_LAMP,
@@ -2300,6 +2303,18 @@ void bindMechanismAndMiscInteractions(Block &block,
        [](Block &, BlockInteractionBehaviours &ib) {
          ib.canSurvive = &bubbleColumnCanSurvive;
        }},
+#ifdef TUFF_CARPET
+      {&Blocks::BUDDING_AMETHYST,
+       [](Block &, BlockInteractionBehaviours &ib) {
+         ib.playerDestroy = [](World &world, Pos pos, const BlockState &,
+                               const ItemStack &tool) {
+           if (carpet::movableAmethyst && world.rules.blockDrops &&
+               !tool.empty() && world.hasTag(*tool.item(), ItemTag::Pickaxes) &&
+               tool.enchantmentLevel("minecraft:silk_touch") > 0)
+             world.spawnItem(pos, "minecraft:budding_amethyst");
+         };
+       }},
+#endif
       {&Blocks::ICE,
        [](Block &, BlockInteractionBehaviours &ib) {
          ib.playerDestroy = &icePlayerDestroy;

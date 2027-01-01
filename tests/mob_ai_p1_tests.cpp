@@ -8,6 +8,7 @@
 #include "tuff/world/entity/ai/goal/target_goals.hpp"
 #include "tuff/world/entity/ai/navigation/path_navigation.hpp"
 #include "tuff/world/entity/ai/pathfinder/path.hpp"
+#include "tuff/world/entity/entity_base.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
 #include "tuff/world/entity/mob/allay.hpp"

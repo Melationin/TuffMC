@@ -5,6 +5,7 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/mob/monster.hpp"
+#include "tuff/world/entity/mob/tamable_and_pets.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/potion.hpp"
@@ -1864,6 +1865,184 @@ void testIndirectMagicPotionKnockback() {
   assert(victim.deltaMovement.z > 0.0);
 }
 
+void testGenericDamageHolder() {
+  World world;
+  LivingEntity victim("minecraft:villager");
+  victim.attributes().ensure(AttributeId::Armor).setBaseValue(8);
+  victim.attributes().ensure(AttributeId::ArmorToughness).setBaseValue(2);
+  const auto generic = DamageSource::fromKind(DamageKind::Generic);
+  assert(generic.bypassesArmor && generic.noKnockback);
+  assert(victim.hurtServer(world, generic, 1.0f));
+  assert(victim.health() == 19);
+  const auto fallback = DamageSource::fromKind(
+      DamageKind::Generic, nullptr, nullptr, std::nullopt, "example:impact");
+  assert(!fallback.bypassesArmor && !fallback.noKnockback);
+  victim.invulnerableTime = 0;
+  assert(victim.hurtServer(world, fallback, 1.0f));
+  assert(std::abs(victim.health() - 18.304f) < 1e-5f);
+  const auto dry = DamageSource::fromKind(DamageKind::DryOut);
+  assert(!dry.bypassesArmor && dry.noKnockback);
+}
+
+void testP1DamageMemoryAndRiding() {
+  World w;
+  w.loadChunk(0, 0);
+  auto player = std::make_shared<ServerPlayer>(w, Vec3{2, 64, 2}, "Owner");
+  auto wolf = std::dynamic_pointer_cast<Wolf>(createMob(w, "minecraft:wolf"));
+  auto zombie = createMob(w, "minecraft:zombie");
+  auto cow = createMob(w, "minecraft:cow");
+  wolf->setPos(3,64,2);
+  zombie->setPos(4,64,2);
+  cow->setPos(6,64,2);
+  w.addEntity(player);
+  w.addEntity(wolf);
+  w.addEntity(zombie);
+  w.addEntity(cow);
+  wolf->tame(*player);
+  wolf->setOrderedToSit(false);
+  auto src = DamageSource::fromKind(DamageKind::Projectile, player.get());
+  src.explicitType = "minecraft:wind_charge";
+  zombie->noActionTime = 601;
+  assert(zombie->hurtServer(w, src, 1));
+  assert(zombie->noActionTime == 0 && !zombie->lastHurtByMob());
+  assert(zombie->lastHurtByPlayer() == player);
+  zombie->noActionTime = 602;
+  assert(!zombie->hurtServer(w, src, 1) && zombie->noActionTime == 0);
+  assert(cow->hurtServer(w, src, 1) && cow->lastHurtByMob() == player);
+  src.explicitType = "minecraft:mob_attack_no_aggro";
+  assert(zombie->hurtServer(w, src, 3) && !zombie->lastHurtByMob());
+
+  // This wolf follows the owner's attack, even though only the cow remembers
+  // taking damage from that player. The timestamp is the attacker's clock.
+  player->tickCount = 7;
+  player->setLastHurtMob(*zombie);
+  OwnerHurtTargetGoal assist(*wolf);
+  assert(assist.canUse(w));
+  assist.start(w);
+  assert(wolf->getTarget() == zombie && !assist.canUse(w));
+  auto cart = std::make_shared<Minecart>(w, Vec3{6,64,2});
+  w.addEntity(cart);
+  player->setLastHurtMob(*cart);
+  assert(!player->lastHurtMob());
+  assert(cow->startRiding(*cart, true));
+  cow->fallDistance = 8;
+  cow->rideTick(w);
+  assert(cow->fallDistance == 0);
+}
+
+void testP1PlayerEquipment() {
+  World w;
+  w.loadChunk(0, 0);
+  auto p = std::make_shared<ServerPlayer>(w, Vec3{5.5,64,5.5}, "Equipment");
+  p->creative = false;
+  w.addEntity(p);
+  p->setItemSlot(EquipmentSlot::MainHand, itemStack("minecraft:turtle_helmet", 1));
+  p->tick(w);
+  assert(!p->hasEffect(MobEffectId::WaterBreathing));
+  p->setItemSlot(EquipmentSlot::Head, itemStack("minecraft:turtle_helmet", 1));
+  p->tick(w);
+  auto *breath = p->getEffect(MobEffectId::WaterBreathing);
+  assert(breath && breath->duration == 200 && !breath->ambient &&
+         !breath->visible && breath->showIcon);
+  w.setBlock({5,65,5}, defaultState("water"));
+  p->tick(w);
+  p->tick(w);
+  assert(p->isEyeInWater() && p->getEffect(MobEffectId::WaterBreathing)->duration < 200);
+  w.setBlock({5,65,5}, Blocks::AIR.defaultState());
+  p->tick(w);
+  p->tick(w);
+
+  auto data = std::make_shared<ItemComponentData>();
+  auto eq = nbt::Tag::makeCompound();
+  eq.put("slot", nbt::Tag::makeString("feet"));
+  data->setExtra("minecraft:equippable", eq);
+  data->setExtra("minecraft:glider", nbt::Tag::makeCompound());
+  ItemStack custom(*itemStack("minecraft:diamond_boots", 1).item(), 1, data);
+  p->setItemSlot(EquipmentSlot::Head, custom);
+  p->onGround = false;
+  assert(!p->tryToStartFallFlying(w));
+  p->setItemSlot(EquipmentSlot::Feet, custom);
+  auto cart = std::make_shared<Minecart>(w, p->position);
+  w.addEntity(cart);
+  assert(p->startRiding(*cart, true));
+  assert(!p->tryToStartFallFlying(w));
+  p->stopRiding();
+  p->onGround = false;
+  assert(p->tryToStartFallFlying(w));
+  p->fallFlyTicks = 19;
+  p->tick(w);
+  assert(p->getItemBySlot(EquipmentSlot::Feet).damageValue() == 1);
+  auto disabled = std::make_shared<ItemComponentData>(*data);
+  disabled->markRemoved(ComponentId::Equippable);
+  p->setItemSlot(EquipmentSlot::Feet, ItemStack(*custom.item(), 1, disabled));
+  p->tick(w);
+  assert(!p->isFallFlying());
+}
+
+void testPlayerCreditFromWolfAndReload() {
+  World w;
+  w.loadChunk(0, 0);
+  const Vec3 p{1.5, 64, 1.5};
+  auto owner = std::make_shared<ServerPlayer>(w, p, "Owner");
+  auto wolf = std::dynamic_pointer_cast<Wolf>(createMob(w, "minecraft:wolf"));
+  auto victim = createMob(w, "minecraft:zombie");
+  assert(wolf && victim);
+  w.addEntity(owner);
+  w.addEntity(wolf);
+  w.addEntity(victim);
+  victim->setPos(p);
+  wolf->tame(*owner);
+  const auto attack =
+      DamageSource::fromKind(DamageKind::MobAttack, wolf.get(), wolf.get());
+  assert(victim->hurtServer(w, attack, 3));
+  assert(victim->lastHurtByPlayerMemoryTime() == 100);
+  assert(victim->lastHurtByPlayer() == owner);
+  assert(victim->lastHurtByMob() == wolf);
+  victim->baseTick(w);
+  std::string error;
+  auto tag = entity_codec::encodeEntityNbt(*victim, error);
+  assert(error.empty() && tag.get("last_hurt_by_player"));
+  const auto &uuid = tag.get("last_hurt_by_player")->asInts();
+  assert(std::equal(uuid.begin(), uuid.end(), owner->uuid.begin(), owner->uuid.end()));
+
+  World target;
+  target.loadChunk(0, 0);
+  auto loaded = entity_codec::decodeEntityNbt(target, tag);
+  auto restored = std::dynamic_pointer_cast<LivingEntity>(loaded.entity);
+  assert(restored && target.addEntity(restored));
+  assert(restored->lastHurtByPlayerMemoryTime() == 99);
+  assert(!restored->lastHurtByPlayer());
+  target.observers().findEntityInOtherDimensions =
+      [&](const EntityUuid &id) -> std::shared_ptr<Entity> {
+    return id == owner->uuid ? owner : nullptr;
+  };
+  assert(restored->lastHurtByPlayer() == owner);
+  // At time zero XP is no longer eligible. EntityReference itself clears
+  // on the next baseTick, matching LivingEntity.java:477-481.
+  for (int i = 0; i < 99; ++i)
+    restored->baseTick(target);
+  assert(restored->lastHurtByPlayerMemoryTime() == 0);
+  assert(restored->lastHurtByPlayer() == owner);
+  restored->baseTick(target);
+  assert(!restored->lastHurtByPlayer());
+  const auto expired = entity_codec::encodeEntityNbt(*restored, error);
+  assert(error.empty() && !expired.get("last_hurt_by_player"));
+  assert(!expired.get("last_hurt_by_player_memory_time"));
+
+  // An unowned tamed wolf clears previous credit. An untamed wolf leaves
+  // another player's existing credit alone.
+  for (bool tame : {false, true}) {
+    auto z = createMob(w, "minecraft:zombie");
+    w.addEntity(z);
+    z->setLastHurtByPlayer(owner, 37);
+    wolf->setOwnerUuid(std::nullopt);
+    wolf->setTame(tame, false);
+    assert(z->hurtServer(w, attack, 3));
+    assert(z->lastHurtByPlayerMemoryTime() == (tame ? 0 : 37));
+    assert(z->lastHurtByPlayer() == (tame ? nullptr : owner));
+  }
+}
+
 void testPlayerDeathEffectsFireOnce() {
   World world;
   setupFloor(world, Blocks::STONE.defaultState(), -3, 3, 63, -3, 3);
@@ -2279,6 +2458,10 @@ int main() {
   testBatch1Worker2AuditParityFixes();
   testMinecartTntRetainsOnlySharedCausers();
   testIndirectMagicPotionKnockback();
+  testGenericDamageHolder();
+  testP1DamageMemoryAndRiding();
+  testP1PlayerEquipment();
+  testPlayerCreditFromWolfAndReload();
   testPlayerDeathEffectsFireOnce();
   testBlocksAttacksSaturationAndWear();
   testPeacefulStarvationFloor();

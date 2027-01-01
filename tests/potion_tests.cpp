@@ -160,6 +160,19 @@ void testHungerSaturationAbsorptionAndFlags() {
 }
 
 void testTrialChambersEffects() {
+  const auto slimeCount = [](const World &world) {
+    int count = 0;
+    for (const auto &e : world.entities)
+      if (!e->isRemoved() && e->typeName() == "minecraft:slime")
+        ++count;
+    return count;
+  };
+  const auto kill = [](World &w, Zombie &zombie) {
+    zombie.setNoAi(true);
+    check(zombie.hurtServer(w, DamageSource::fromKind(DamageKind::GenericKill),
+                            1000.0f),
+          "lethal damage accepted");
+  };
   // 1) Oozing spawns up to 2 size-2 slimes and respects maxEntityCramming; Slimes immune.
   {
     World w;
@@ -173,7 +186,13 @@ void testTrialChambersEffects() {
     zombie->setPos({0.5, 64.0, 0.5});
     zombie->addEffect(MobEffectInstance{MobEffectId::Oozing, 100, 0});
     w.addEntity(zombie);
-    zombie->die(w, DamageSource::fromKind(DamageKind::Generic));
+    kill(w, *zombie);
+    check(slimeCount(w) == 0, "oozing waits for KILLED removal");
+    for (int t = 0; t < 19; ++t)
+      w.tick();
+    check(slimeCount(w) == 0 && !zombie->isRemoved(), "no oozing during death");
+    w.tick();
+    check(zombie->isRemoved(), "death animation completed");
 
     int spawnedSlimes = 0;
     for (const auto &ent : w.entities) {
@@ -183,23 +202,57 @@ void testTrialChambersEffects() {
       }
     }
     check(spawnedSlimes == 2, "oozing spawns 2 slimes");
-
-    // Cramming cap = 2 prevents spawning additional slimes near existing 2 slimes.
-    w.rules.maxEntityCramming = 2;
-    auto zombie2 = std::make_shared<Zombie>("minecraft:zombie");
-    zombie2->setPos({0.5, 64.0, 0.5});
-    zombie2->addEffect(MobEffectInstance{MobEffectId::Oozing, 100, 0});
-    w.addEntity(zombie2);
-    zombie2->die(w, DamageSource::fromKind(DamageKind::Generic));
-    int afterCapSlimes = 0;
-    for (const auto &ent : w.entities) {
-      if (dynamic_cast<Slime *>(ent.get()))
-        ++afterCapSlimes;
-    }
-    check(afterCapSlimes == 2, "oozing respects world.rules.maxEntityCramming");
   }
 
-  // 2) Weaving places 2..3 cobwebs on die and halves cobweb slowdown.
+  // OozingMobEffect.NearbySlimes samples the two-block expansion at removal.
+  // Advance the dying mob alone so existing slimes cannot jump away.
+  for (int nearby : {0, 1, 2}) {
+    World w;
+    prepareFlatFloor(w);
+    w.rules.maxEntityCramming = 2;
+    auto z = std::make_shared<Zombie>("minecraft:zombie");
+    z->setPos({0.5, 64.0, 0.5});
+    z->addEffect(MobEffectInstance{MobEffectId::Oozing, 100, 0});
+    w.addEntity(z);
+    kill(w, *z);
+    for (int t = 0; t < 19; ++t)
+      z->baseTick(w);
+    for (int i = 0; i < 2; ++i) {
+      auto slime = std::make_shared<Slime>();
+      slime->setSize(2, true);
+      slime->setPos({i < nearby ? 0.5 : 6.5, 64.0, 0.5});
+      w.addEntity(slime);
+    }
+    z->baseTick(w);
+    check(z->isRemoved() && slimeCount(w) == 2 + (2 - nearby),
+          "oozing counts nearby slimes on the actual removal tick");
+  }
+
+  // Only effects still present at KILLED removal are dispatched. An early
+  // discard is not a kill, and the optional immediate-removal mode is one.
+  for (int mode = 0; mode < 3; ++mode) {
+    World w;
+    prepareFlatFloor(w);
+    auto z = std::make_shared<Zombie>("minecraft:zombie");
+    z->setPos({0.5, 64.0, 0.5});
+    z->addEffect(MobEffectInstance{MobEffectId::Oozing, mode == 0 ? 3 : 100, 0});
+    w.addEntity(z);
+    w.immediateMobRemoval = mode == 2;
+    kill(w, *z);
+    if (mode == 1)
+      z->discard();
+    if (mode == 2) {
+      check(z->isRemoved() && slimeCount(w) == 2, "immediate KILLED effects");
+      z->triggerOnDeathMobEffects(w);
+      check(slimeCount(w) == 2, "no repeated removal effects");
+    } else {
+      for (int t = 0; t < 20; ++t)
+        w.tick();
+      check(slimeCount(w) == 0, "expired effect or discarded corpse");
+    }
+  }
+
+  // 2) Weaving uses the final position and requires mobGriefing on removal.
   {
     World w;
     prepareFlatFloor(w);
@@ -208,14 +261,22 @@ void testTrialChambersEffects() {
     zombie->addEffect(MobEffectInstance{MobEffectId::Weaving, 200, 0});
     w.addEntity(zombie);
 
-    zombie->die(w, DamageSource::fromKind(DamageKind::Generic));
+    zombie->getRandom().setSeed(42);
+    kill(w, *zombie);
+    for (int i = 0; i < 19; ++i)
+      w.tick();
+    for (int dx = -1; dx <= 1; ++dx)
+      for (int dz = -1; dz <= 1; ++dz)
+        check(!w.getBlock({dx, 64, dz}).is(Blocks::COBWEB), "no early weaving");
+    zombie->setPos({5.5, 64.0, 0.5});
+    w.tick();
     int cobwebs = 0;
     for (int dx = -1; dx <= 1; ++dx)
       for (int dy = -1; dy <= 1; ++dy)
         for (int dz = -1; dz <= 1; ++dz)
-          if (w.getBlock({dx, 64 + dy, dz}).is(Blocks::COBWEB))
+          if (w.getBlock({5 + dx, 64 + dy, dz}).is(Blocks::COBWEB))
             ++cobwebs;
-    check(cobwebs >= 2 && cobwebs <= 3, "weaving places 2..3 cobwebs on death");
+    check(cobwebs > 0 && cobwebs <= 3, "weaving places up to the requested webs at removal");
 
     // Check Weaving cobweb movement multiplier in tick (0.5 vs 0.25 horizontal speed).
     World cw;

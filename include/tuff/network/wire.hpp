@@ -6,6 +6,7 @@
 #include <array>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -273,6 +274,18 @@ ProtocolLightUpdate prepareLayerLightUpdate(
     const LightLayerVersion *previous = nullptr);
 // 编码 ClientboundLightUpdatePacket 完整包体：先写入 VarInt 区块坐标 x/z，再写入光照数据。
 Bytes encodeLightUpdate(const ProtocolLightUpdate &);
+struct ScalarPayload {
+  static ScalarPayload i64(std::int64_t value);
+  static ScalarPayload varInt(std::int32_t value);
+  std::span<const std::uint8_t> view() const noexcept {
+    return {bytes_.data(), size_};
+  }
+
+private:
+  std::uint8_t size_ = 0;
+  std::array<std::uint8_t, 8> bytes_{};
+};
+
 // 一条入队的下行客户端数据包：可以是已帧化字节/未帧化载荷，也可以是由写线程执行的延迟编码闭包。
 struct OutPacket {
   Bytes bytes;                     // 已帧化字节；若 packetId >= 0 则为待帧化载荷
@@ -286,6 +299,16 @@ struct OutPacket {
   bool preframedBody = false;      // bytes 已含未压缩长度前缀，开启压缩时需重封帧
   bool encrypted = false;          // true 时在写线程最后阶段经 AES-128-CFB8 加密
   std::optional<std::array<std::uint8_t, 16>> enableTxEncryptionKey;
+  // Frequent scalar replies need no separately allocated byte vector.
+  ScalarPayload scalar{};
+  // Only protocol payloads are shared. Framing and encryption belong to each
+  // connection, and a slow reader must pay the full cost of every retained body.
+  std::shared_ptr<const Bytes> sharedPayload{};
+  std::span<const std::uint8_t> payload() const noexcept {
+    if (auto view = scalar.view(); !view.empty())
+      return view;
+    return sharedPayload ? *sharedPayload : bytes;
+  }
 };
 inline constexpr std::size_t maxQueuedOutputBytes = 16 * 1024 * 1024;
 inline constexpr std::size_t maxQueuedOutputPackets = 65536;
@@ -302,6 +325,10 @@ inline std::size_t outPacketCharge(const OutPacket &packet) noexcept {
       result += amount;
   };
   add(packet.bytes.capacity());
+  if (packet.sharedPayload) {
+    add(sizeof(Bytes));
+    add(packet.sharedPayload->capacity());
+  }
   add(packet.deferred && !packet.retainedBytes ? 4096 : packet.retainedBytes);
   return result;
 }

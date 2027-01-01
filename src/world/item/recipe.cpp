@@ -1,6 +1,6 @@
 #include "tuff/world/item/recipe.hpp"
 
-#include "tuff/core/json.hpp"
+#include "tuff/world/item/recipe_json.hpp"
 #include "tuff/world/item/enchantment.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_nbt_codec.hpp"
@@ -481,6 +481,8 @@ bool parseBoundedInteger(JsonVal node, int min, int max, int &out) {
   return true;
 }
 
+} // namespace
+
 std::optional<nbt::Tag> recipeJsonToNbt(JsonVal node) {
   if (node.isString())
     return nbt_util::strTag(node.asString());
@@ -532,6 +534,8 @@ std::optional<nbt::Tag> recipeJsonToNbt(JsonVal node) {
   }
   return std::nullopt;
 }
+
+namespace {
 
 bool parseResultNode(JsonVal node, ItemStack &out, std::string &err,
                      nbt::Tag *resultPatch = nullptr) {

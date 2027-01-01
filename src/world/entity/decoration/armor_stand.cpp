@@ -327,6 +327,13 @@ void ArmorStand::brokenByAnything(World &world) {
   }
 }
 
+void ArmorStand::kill(World &world) {
+  // ArmorStand.kill removes immediately, including when called by hurtServer.
+  triggerOnDeathMobEffects(world);
+  discard();
+  world.gameEvent(GameEventId::EntityDie, position, GameEventContext::of(this));
+}
+
 bool ArmorStand::hurtServer(World &world, const DamageSource &source,
                             float amount) {
   (void)amount;

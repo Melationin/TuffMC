@@ -1,3 +1,7 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/mechanisms.hpp"
+#include "tuff/world/level/world.hpp"
+#endif
 #include "tuff/world/levelgen/feature.hpp"
 
 #include "tuff/world/block/block_tags.hpp"
@@ -158,7 +162,8 @@ constexpr std::array<Direction, 6> kAllDirections{
 constexpr std::array<Direction, 4> kHorizDirections{
     Direction::North, Direction::East, Direction::South, Direction::West};
 
-template <typename T> void javaShuffle(std::vector<T> &vec, RandomSource &rng) {
+template <typename T, typename Rng>
+void javaShuffle(std::vector<T> &vec, Rng &rng) {
   for (int i = static_cast<int>(vec.size()); i > 1; --i) {
     const int swapTo = rng.nextInt(i);
     std::swap(vec[static_cast<std::size_t>(i - 1)],
@@ -778,8 +783,18 @@ bool placeChorusPlant(WorldGenRegion &region, RandomSource &rng, Pos origin) {
 // 8b. CoralFeature + CoralTree + CoralClaw + CoralMushroom
 // ============================================================================
 
-const Block *pickRandomBlockFromTag(const WorldGenRegion &region, BlockTag tag,
-                                    RandomSource &rng) {
+#ifdef TUFF_CARPET
+// Live bonemeal uses Level.setBlock (including callbacks) and the level RNG.
+inline BlockState getBlock(const World &world, Pos p) {
+  return world.getBlock(p);
+}
+inline bool setBlock(World &world, Pos p, const BlockState &state, int flags) {
+  return world.setBlock(p, state, flags);
+}
+#endif
+
+const Block *pickRandomBlockFromTag(const auto &region, BlockTag tag,
+                                    auto &rng) {
   const auto members =
       region.tagBundle().blocks.members(static_cast<std::uint16_t>(tag));
   if (members.empty())
@@ -789,7 +804,7 @@ const Block *pickRandomBlockFromTag(const WorldGenRegion &region, BlockTag tag,
   return findBlockByName(chosen);
 }
 
-bool placeCoralBlock(WorldGenRegion &region, RandomSource &rng, Pos pos,
+bool placeCoralBlock(auto &region, auto &rng, Pos pos,
                      const BlockState &state) {
   const Pos above = posAbove(pos);
   const BlockState targetState = getBlock(region, pos);
@@ -828,12 +843,8 @@ bool placeCoralBlock(WorldGenRegion &region, RandomSource &rng, Pos pos,
   return false;
 }
 
-bool placeCoralTree(WorldGenRegion &region, RandomSource &rng, Pos origin) {
-  const Block *coral =
-      pickRandomBlockFromTag(region, BlockTag::CoralBlocks, rng);
-  if (!coral)
-    return false;
-  const BlockState state = coral->defaultState();
+bool placeCoralTree(auto &region, auto &rng, Pos origin,
+                    const BlockState &state) {
   Pos mutPos = origin;
   const int trunkHeight = rng.nextInt(3) + 1;
   for (int i = 0; i < trunkHeight; ++i) {
@@ -866,12 +877,8 @@ bool placeCoralTree(WorldGenRegion &region, RandomSource &rng, Pos origin) {
   return true;
 }
 
-bool placeCoralClaw(WorldGenRegion &region, RandomSource &rng, Pos origin) {
-  const Block *coral =
-      pickRandomBlockFromTag(region, BlockTag::CoralBlocks, rng);
-  if (!coral)
-    return false;
-  const BlockState state = coral->defaultState();
+bool placeCoralClaw(auto &region, auto &rng, Pos origin,
+                    const BlockState &state) {
   if (!placeCoralBlock(region, rng, origin, state))
     return false;
 
@@ -943,12 +950,8 @@ bool placeCoralClaw(WorldGenRegion &region, RandomSource &rng, Pos origin) {
   return true;
 }
 
-bool placeCoralMushroom(WorldGenRegion &region, RandomSource &rng, Pos origin) {
-  const Block *coral =
-      pickRandomBlockFromTag(region, BlockTag::CoralBlocks, rng);
-  if (!coral)
-    return false;
-  const BlockState state = coral->defaultState();
+bool placeCoralMushroom(auto &region, auto &rng, Pos origin,
+                        const BlockState &state) {
   const int height = rng.nextInt(3) + 3;
   const int width = rng.nextInt(3) + 3;
   const int length = rng.nextInt(3) + 3;
@@ -3493,11 +3496,19 @@ bool placeExtraConfiguredFeature(const ConfiguredFeature &cf,
   case ConfiguredFeature::Kind::ChorusPlant:
     return placeChorusPlant(region, rng, origin);
   case ConfiguredFeature::Kind::CoralClaw:
-    return placeCoralClaw(region, rng, origin);
   case ConfiguredFeature::Kind::CoralMushroom:
-    return placeCoralMushroom(region, rng, origin);
-  case ConfiguredFeature::Kind::CoralTree:
-    return placeCoralTree(region, rng, origin);
+  case ConfiguredFeature::Kind::CoralTree: {
+    const Block *coral =
+        pickRandomBlockFromTag(region, BlockTag::CoralBlocks, rng);
+    if (!coral)
+      return false;
+    const auto state = coral->defaultState();
+    if (cf.kind == ConfiguredFeature::Kind::CoralClaw)
+      return placeCoralClaw(region, rng, origin, state);
+    if (cf.kind == ConfiguredFeature::Kind::CoralTree)
+      return placeCoralTree(region, rng, origin, state);
+    return placeCoralMushroom(region, rng, origin, state);
+  }
   case ConfiguredFeature::Kind::DeltaFeature:
     return placeDeltaFeature(cf, region, rng, origin);
   case ConfiguredFeature::Kind::DesertWell:
@@ -3548,3 +3559,20 @@ bool placeExtraConfiguredFeature(const ConfiguredFeature &cf,
 }
 
 } // namespace tuff::worldgen
+
+#ifdef TUFF_CARPET
+namespace tuff::carpet {
+// CoralFeatureInterface.growSpecific calls placeFeature directly, bypassing
+// CoralFeature.place's random coral-block selection.
+bool growCoral(World &world, Pos origin, const BlockState &state, int variant) {
+  switch (variant) {
+  case 0:
+    return worldgen::placeCoralClaw(world, world.random, origin, state);
+  case 1:
+    return worldgen::placeCoralTree(world, world.random, origin, state);
+  default:
+    return worldgen::placeCoralMushroom(world, world.random, origin, state);
+  }
+}
+} // namespace tuff::carpet
+#endif

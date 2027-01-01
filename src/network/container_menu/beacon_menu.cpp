@@ -1,3 +1,4 @@
+#include "network/inbound.hpp"
 #include "network/container_menu/menu_internal.hpp"
 #include "tuff/network/beacon_menu.hpp"
 #include "tuff/world/item/item_tags.hpp"
@@ -38,7 +39,7 @@ bool BeaconMenu::updateEffects(std::optional<MobEffectId> primary,
   return true;
 }
 
-void Session::sendBeaconMenuData(bool force) {
+void MenuController::sendBeaconMenuData(bool force) {
   if (!openContainer_ || !openContainer_->isBeaconMenu ||
       phase_ != Phase::Play || !world_)
     return;
@@ -62,18 +63,13 @@ void Session::sendBeaconMenuData(bool force) {
   }
 }
 
-void Session::handleSetBeaconPacket(Reader &in) {
+void Session::handleSetBeaconPacket(const InboundPacket &in) {
   // ServerboundSetBeaconPacket：Optional<VarInt> primary + Optional<VarInt> secondary。
-  const bool hasPrimary = in.bool_();
-  std::optional<int> primaryId;
-  if (hasPrimary)
-    primaryId = in.varInt();
-  const bool hasSecondary = in.bool_();
-  std::optional<int> secondaryId;
-  if (hasSecondary)
-    secondaryId = in.varInt();
-  if (!in.empty())
-    throw ProtocolError("invalid set_beacon");
+  const auto &[primaryId, secondaryId] = in.get<inbound::Beacon>();
+  configureBeacon(primaryId, secondaryId);
+}
+
+void MenuController::configureBeacon(std::optional<int> primaryId, std::optional<int> secondaryId) {
 
   if (!openContainer_ || !openContainer_->isBeaconMenu || !world_ ||
       phase_ != Phase::Play)

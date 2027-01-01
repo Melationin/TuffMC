@@ -1,4 +1,18 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#include "mods/plugin_loader/bridge/combat.hpp"
+#endif
+#ifdef TUFF_PLUGIN_LOADER
+#include "bridge/commands.hpp"
+#endif
+#include "network/inbound.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
+#ifdef TUFF_CARPET
+#include "mods/carpet/player_rules.hpp"
+#endif
+#include "network/container_menu/menu_internal.hpp"
 #include "tuff/world/entity/decoration/hanging.hpp"
+#include "tuff/world/entity/player_menu.hpp"
 #include "network/session_internal.hpp"
 #include "tuff/network/protocol_sync.hpp"
 #include "tuff/network/session_progression.hpp"
@@ -54,6 +68,8 @@ void Session::attachCommands(const command::Dispatcher *dispatcher,
   commandContext_ = context;
 }
 void Session::sendCommandMessage(const command::Message &message) {
+  if (message.component)
+    return sendSystemComponent(*message.component);
   if (phase_ != Phase::Play)
     return;
   Writer out;
@@ -272,18 +288,12 @@ void Session::broadcastPeerPlayerInfoUpdate(std::uint8_t actions) {
       peer->sendPlayerInfoUpdateFor(*this, actions);
   }
 }
-void Session::handleClientInformation(Reader &in) {
-  const std::string language = in.string(16);
-  const int rawViewDist = static_cast<int>(static_cast<std::int8_t>(in.u8()));
-  const int chatVis = in.varInt();
-  const bool chatColors = in.bool_();
-  const std::uint8_t modelCustom = in.u8();
-  const int mainHand = in.varInt();
-  const bool textFilteringEnabled = in.bool_();
-  const bool allowsListing = in.bool_();
-  const int particleStatus = in.varInt();
+void Session::handleClientInformation(const InboundPacket &in) {
+  const auto &[language, rawViewDist, chatVis, chatColors, modelCustom, mainHand,
+               textFilteringEnabled, allowsListing, particleStatus] =
+      in.get<inbound::ClientInfo>();
   if (chatVis < 0 || chatVis > 2 || mainHand < 0 || mainHand > 1 ||
-      particleStatus < 0 || particleStatus > 2 || !in.empty()) {
+      particleStatus < 0 || particleStatus > 2) {
     throw ProtocolError("invalid client_information");
   }
   clientLanguage_ = language;
@@ -309,9 +319,8 @@ void Session::handleClientInformation(Reader &in) {
   }
   if (phase_ == Phase::Play && !closed()) {
     if (effectiveViewDistance_ != oldEffective) {
-      Writer rad;
-      rad.varInt(effectiveViewDistance_);
-      send("set_chunk_cache_radius", std::move(rad));
+      scalarPacket(data_.playClientbound.setChunkCacheRadius,
+                   ScalarPayload::varInt(effectiveViewDistance_));
       refreshChunkView(true);
     }
     if (listingChanged) {
@@ -321,25 +330,29 @@ void Session::handleClientInformation(Reader &in) {
     }
   }
 }
-void Session::handleChatPacket(Reader &in) {
-  const std::string message = in.string(256);
-  (void)in.i64(); // timeStamp
-  (void)in.i64(); // salt
-  if (in.bool_())
-    (void)in.raw(256); // MessageSignature
-  const int offset = in.varInt();
-  (void)in.raw(3); // acknowledged FixedBitSet(20)
-  (void)in.u8();   // checksum
-  if (offset < 0 || !in.empty())
-    throw ProtocolError("invalid chat");
+void Session::handleChatPacket(const InboundPacket &in) {
+  std::string_view message = in.get<std::string>();
   for (unsigned char c : message) {
     if (c < 0x20 || c == 0x7F) {
       disconnect("Illegal characters in chat");
       return;
     }
   }
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action chat(*world_, playerEntity_.get(), TP_CHAT);
+  if (chat) {
+    chat.text = message;
+    chat.mutableFields = TP_EDIT_TEXT;
+    if (!chat.allow()) return;
+    message = chat.text; // Only the existing unsigned broadcast consumes this view.
+  }
+#endif
   if (options_.chatBroadcast) {
     options_.chatBroadcast(username_, message);
+#ifdef TUFF_PLUGIN_LOADER
+    chat.finish(true);
+#endif
+
     return;
   }
   if (shouldTrackPeers()) {
@@ -357,28 +370,17 @@ void Session::handleChatPacket(Reader &in) {
   } else if (chatVisibility_ != 2) {
     sendDisguisedChat(username_, message);
   }
+#ifdef TUFF_PLUGIN_LOADER
+  chat.finish(true);
+#endif
 }
-void Session::handleSignedChatCommandPacket(Reader &in) {
-  const std::string command = in.string(32767);
-  (void)in.i64(); // timeStamp
-  (void)in.i64(); // salt
-  const int argSigCount = in.varInt();
-  if (argSigCount < 0 || argSigCount > 8)
-    throw ProtocolError("invalid chat_command_signed argument signatures");
-  for (int i = 0; i < argSigCount; ++i) {
-    (void)in.string(16);
-    (void)in.raw(256);
-  }
-  const int offset = in.varInt();
-  (void)in.raw(3); // acknowledged FixedBitSet(20)
-  (void)in.u8();   // checksum
-  if (offset < 0 || !in.empty())
-    throw ProtocolError("invalid chat_command_signed");
+void Session::handleSignedChatCommandPacket(const InboundPacket &in) {
+  const auto &command = in.get<std::string>();
   runCommand(command);
 }
-void Session::handleChatAckPacket(Reader &in) {
-  const int offset = in.varInt();
-  if (offset < 0 || !in.empty())
+void Session::handleChatAckPacket(const InboundPacket &in) {
+  const int offset = in.get<int>();
+  if (offset < 0)
     throw ProtocolError("invalid chat_ack");
 }
 void Session::sendSystemComponent(const nbt::Tag &component, bool overlay) {
@@ -446,15 +448,13 @@ void Session::sendTitle(const TitleBroadcast &title) {
   }
   }
 }
-void Session::teleportPlayer(Vec3 pos, float yaw, float pitch) {
+void Session::teleportPlayer(Vec3 pos, float yaw, float pitch, int deltaFlags) {
   clientIsFloating_ = false;
   aboveGroundTickCount_ = 0;
-  position_ = pos;
-  yaw_ = yaw;
-  pitch_ = pitch;
+  lastReportedPos_ = pos;
+  playerYaw() = yaw;
+  playerPitch() = pitch;
   if (playerEntity_) {
-    playerEntity_->yaw = yaw;
-    playerEntity_->pitch = pitch;
     playerEntity_->setYHeadRot(yaw);
     playerEntity_->yHeadRotO = yaw;
     playerEntity_->setPos(pos);
@@ -462,7 +462,7 @@ void Session::teleportPlayer(Vec3 pos, float yaw, float pitch) {
   }
   if (phase_ != Phase::Play)
     return;
-  sendTeleportPosition(0);
+  sendTeleportPosition(deltaFlags);
 }
 
 void Session::sendTeleportPosition(int relativeFlags) {
@@ -470,14 +470,14 @@ void Session::sendTeleportPosition(int relativeFlags) {
   aboveGroundTickCount_ = 0;
   awaitingTeleportFlags_ = relativeFlags;
   awaitingTeleportTime_ = playTickCount_;
-  awaitingTeleportPos_ = position_;
+  awaitingTeleportPos_ = playerPos();
   teleportPending_ = true;
   if (++pendingTeleportId_ == std::numeric_limits<int>::max())
     pendingTeleportId_ = 0;
   Writer tp;
   tp.varInt(pendingTeleportId_);
-  positionPacket(tp, position_, {}, relativeFlags ? 0.0f : yaw_,
-                 relativeFlags ? 0.0f : pitch_, relativeFlags);
+  positionPacket(tp, playerPos(), {}, (relativeFlags & (1 << 3)) ? 0.0f : playerYaw(),
+                 (relativeFlags & (1 << 4)) ? 0.0f : playerPitch(), relativeFlags);
   packet(data_.playClientbound.playerPosition, std::move(tp));
 }
 void Session::registerAdminBroadcast() {
@@ -552,7 +552,7 @@ void Session::restoreUnreturnedMenuItems(const std::vector<ItemStack> &items) {
   }
 }
 
-void Session::closeCurrentContainer(bool notifyClient) {
+void MenuController::closeCurrentContainer(bool notifyClient) {
   if (openContainer_) {
     if (openContainer_->isVehicleInventoryMenu)
       closeVehicleInventoryContainer(notifyClient);
@@ -566,7 +566,7 @@ void Session::closeCurrentContainer(bool notifyClient) {
   // nor be dropped into a loaded chunk.
   const bool keepInv = world_ && world_->rules.keepInventory;
   const bool dropInsteadOfReturn =
-      playerEntity_ && !playerEntity_->isAlive() && !keepInv;
+      playerEntity_ && playerEntity_->isDeadOrDying() && !keepInv;
   auto returnOrDrop = [&](ItemStack &s) {
     if (s.empty())
       return;
@@ -574,8 +574,8 @@ void Session::closeCurrentContainer(bool notifyClient) {
       if (EnchantmentHelper::shouldVanishOnDeath(s)) {
         s = {};
       } else if (world_ &&
-                 world_->isChunkLoaded(chunkCoord(position_.x),
-                                       chunkCoord(position_.z)) &&
+                 world_->isChunkLoaded(chunkCoord(playerPos().x),
+                                       chunkCoord(playerPos().z)) &&
                  playerEntity_->drop(*world_, s, true, false) != nullptr) {
         s = {};
       }
@@ -610,15 +610,13 @@ void Session::closeCurrentContainer(bool notifyClient) {
   }
 }
 
-Entity *Session::findOpenVehicle() const {
+Entity *MenuController::findOpenVehicle() const {
   if (!openContainer_ || !openContainer_->isVehicleInventoryMenu || !world_ ||
       !playerEntity_ || playerEntity_->isRemoved()) {
     return nullptr;
   }
   const int eid = openContainer_->vehicleEntityId;
-  for (const auto &e : world_->entities) {
-    if (!e || e->id != eid || e->isRemoved() || !e->isAlive())
-      continue;
+  if (auto e = world_->entitySectionManager().findById(eid); e && e->isAlive()) {
     if (!playerEntity_->isWithinEntityInteractionRange(*e, 4.0))
       return nullptr;
     if (openContainer_->isMountMenu) {
@@ -636,7 +634,7 @@ Entity *Session::findOpenVehicle() const {
   return nullptr;
 }
 
-bool Session::openVehicleInventory(std::shared_ptr<Entity> veh) {
+bool MenuController::openVehicleInventory(std::shared_ptr<Entity> veh) {
   if (phase_ != Phase::Play || !world_ || !playerEntity_ ||
       playerEntity_->isRemoved()) {
     return false;
@@ -704,17 +702,13 @@ bool Session::openVehicleInventory(std::shared_ptr<Entity> veh) {
     nbtText(openOut, hopper ? "Minecart with Hopper" : title);
     send("open_screen", std::move(openOut));
     sendVehicleInventoryContent();
-    if (!hopper) {
-      world_->gameEvent(GameEventId::ContainerOpen, veh->position,
-                        GameEventContext::of(playerEntity_.get()));
-      PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, true);
-    }
+    actions().vehicleMenuEvent(*veh, true);
     return true;
   }
   return false;
 }
 
-void Session::sendVehicleInventoryContent() {
+void MenuController::sendVehicleInventoryContent() {
   if (!openContainer_ || !openContainer_->isVehicleInventoryMenu ||
       phase_ != Phase::Play) {
     return;
@@ -751,14 +745,14 @@ void Session::sendVehicleInventoryContent() {
     }
   }
   for (int i = 9; i <= 35; ++i)
-    stack(out, inventory_[i]);
+    stack(out, playerInventory()[i]);
   for (int i = 0; i <= 8; ++i)
-    stack(out, inventory_[i]);
+    stack(out, playerInventory()[i]);
   stack(out, carriedItem_);
   send("container_set_content", std::move(out));
 }
 
-void Session::syncVehicleInventoryContainer() {
+void MenuController::syncVehicleInventoryContainer() {
   if (!openContainer_ || !openContainer_->isVehicleInventoryMenu ||
       phase_ != Phase::Play) {
     return;
@@ -781,30 +775,25 @@ void Session::syncVehicleInventoryContainer() {
   }
 }
 
-void Session::closeVehicleInventoryContainer(bool notifyClient) {
+void MenuController::closeVehicleInventoryContainer(bool notifyClient) {
   if (!openContainer_ || !openContainer_->isVehicleInventoryMenu)
     return;
   // Do not reapply the menu's reach check here: walking away closes it too.
   if (world_ && playerEntity_ && !openContainer_->isMountMenu &&
       openContainer_->type == BlockEntityType::Chest) {
-    for (const auto &e : world_->entities) {
-      if (e && e->id == openContainer_->vehicleEntityId) {
-        world_->gameEvent(GameEventId::ContainerClose, e->position,
-                          GameEventContext::of(playerEntity_.get()));
-        break;
-      }
-    }
+    if (auto e = world_->entitySectionManager().findById(openContainer_->vehicleEntityId))
+      actions().vehicleMenuEvent(*e, false);
   }
   const int cid = openContainer_->containerId;
   openContainer_.reset();
   bundleSelectedItems_.clear();
   if (!carriedItem_.empty()) {
-    if (playerEntity_ && !playerEntity_->isAlive() && world_ &&
+    if (playerEntity_ && playerEntity_->isDeadOrDying() && world_ &&
         !world_->rules.keepInventory) {
       if (EnchantmentHelper::shouldVanishOnDeath(carriedItem_)) {
         carriedItem_ = {};
-      } else if (world_->isChunkLoaded(chunkCoord(position_.x),
-                                       chunkCoord(position_.z)) &&
+      } else if (world_->isChunkLoaded(chunkCoord(playerPos().x),
+                                       chunkCoord(playerPos().z)) &&
                  playerEntity_->drop(*world_, carriedItem_, true, false) !=
                      nullptr) {
         carriedItem_ = {};
@@ -819,42 +808,27 @@ void Session::closeVehicleInventoryContainer(bool notifyClient) {
     out.varInt(cid);
     send("container_close", std::move(out));
   }
-  if (detachingFromWorld_ || closed()) {
-    syncHeldEquipment();
-  } else {
-    for (int i = 0; i <= 35; ++i)
-      setSlot(i, inventory_[i]);
+  syncHeldEquipment();
+  if (client() && !detachingFromWorld_ && !closed()) {
+    for (int i = 0; i <= 35; ++i) {
+      Writer slot;
+      slot.varInt(i);
+      stack(slot, playerInventory()[i]);
+      send("set_player_inventory", std::move(slot));
+    }
   }
 }
 
-void Session::handleVehicleInventoryContainerClose(Reader &in) {
-  const int cid = in.varInt();
-  if (!in.empty())
-    throw ProtocolError("invalid container close");
+void Session::handleVehicleInventoryContainerClose(const InboundPacket &in) {
+  const int cid = in.get<int>();
   if (openContainer_ && openContainer_->isVehicleInventoryMenu &&
       cid == openContainer_->containerId) {
     closeVehicleInventoryContainer(false);
   }
 }
 
-void Session::handleVehicleInventoryContainerClick(Reader &in) {
-  const int cid = in.varInt();
-  const int clientStateId = in.varInt();
-  const int slotNum = in.i16();
-  const int buttonNum = static_cast<int>(static_cast<std::int8_t>(in.u8()));
-  const int input = in.varInt();
-  const int changedCount = in.varInt();
-  if (changedCount < 0 || changedCount > 128)
-    throw ProtocolError("invalid container_click slot count");
-  std::vector<std::pair<int, HashedStack>> changedSlots;
-  changedSlots.reserve(static_cast<std::size_t>(changedCount));
-  for (int i = 0; i < changedCount; ++i) {
-    const int changedSlot = in.i16();
-    changedSlots.emplace_back(changedSlot, readHashedStack(in));
-  }
-  const HashedStack clientCarried = readHashedStack(in);
-  if (!in.empty())
-    throw ProtocolError("trailing container_click data");
+void MenuController::clickVehicle(const MenuClick &click) {
+  const auto &[cid, clientStateId, slotNum, buttonNum, input, changedSlots, clientCarried] = click;
 
   if (!openContainer_ || !openContainer_->isVehicleInventoryMenu ||
       cid != openContainer_->containerId) {
@@ -878,7 +852,7 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
   const int ext = openContainer_->slotCount;
   const int totalSlots = ext + 36;
   const bool creativeMode =
-      playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
+      playerEntity_ ? playerEntity_->creative : (playerMode() == 1);
 
   auto toPlayerIdx = [ext](int menuSlot) -> int {
     const int rel = menuSlot - ext;
@@ -912,7 +886,7 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
       return ce ? ce->getContainerItem(menuSlot) : ItemStack{};
     }
     const int pIdx = toPlayerIdx(menuSlot);
-    return pIdx >= 0 ? inventory_[static_cast<std::size_t>(pIdx)] : ItemStack{};
+    return pIdx >= 0 ? playerInventory()[static_cast<std::size_t>(pIdx)] : ItemStack{};
   };
   auto canPlace = [&](int menuSlot, const ItemStack &st) -> bool {
     if (!hasSlot(menuSlot))
@@ -959,11 +933,13 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
     }
     const int pIdx = toPlayerIdx(menuSlot);
     if (pIdx >= 0) {
-      inventory_[static_cast<std::size_t>(pIdx)] = val;
-      if (playerEntity_ && !syncingPlayerEquipment_) {
+      if (playerEntity_) {
+        const bool previous = syncingPlayerEquipment_;
         syncingPlayerEquipment_ = true;
-        playerEntity_->setInventoryItem(pIdx, val);
-        syncingPlayerEquipment_ = false;
+        playerEntity_->setInventoryItem(pIdx, std::move(val));
+        syncingPlayerEquipment_ = previous;
+      } else {
+        playerInventory()[static_cast<std::size_t>(pIdx)] = std::move(val);
       }
     }
   };
@@ -973,37 +949,8 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
   };
   auto insertRange = [&](ItemStack &moving, int startSlot, int endExcl,
                          bool reverse) {
-    if (moving.empty())
-      return;
-    const int first = reverse ? (endExcl - 1) : startSlot;
-    const int stop = reverse ? (startSlot - 1) : endExcl;
-    const int step = reverse ? -1 : 1;
-    if (moving.maxStackSize() > 1) {
-      for (int s = first; s != stop && !moving.empty(); s += step) {
-        ItemStack cur = getSlot(s);
-        if (canPlace(s, moving) && !cur.empty() &&
-            cur.isSameItemSameComponents(moving)) {
-          const int limit = slotMaxStack(s, moving);
-          if (cur.count < limit) {
-            const int add = std::min(moving.count, limit - cur.count);
-            cur.count += add;
-            setSlotVal(s, std::move(cur));
-            moving.count -= add;
-          }
-        }
-      }
-    }
-    for (int s = first; s != stop && !moving.empty(); s += step) {
-      if (canPlace(s, moving) && getSlot(s).empty()) {
-        const int put = std::min(moving.count, slotMaxStack(s, moving));
-        ItemStack placed = moving;
-        placed.count = put;
-        setSlotVal(s, std::move(placed));
-        moving.count -= put;
-      }
-    }
-    if (moving.count <= 0)
-      moving = {};
+    insertPlayerMenuRange(moving, startSlot, endExcl, reverse,
+                          getSlot, setSlotVal, canPlace, slotMaxStack);
   };
 
   if (input != 5) {
@@ -1015,16 +962,15 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
   case 0: { // PICKUP
     if (slotNum == -999) {
       if (!carriedItem_.empty() &&
-          world_->isChunkLoaded(chunkCoord(position_.x),
-                                chunkCoord(position_.z))) {
+          world_->isChunkLoaded(chunkCoord(playerPos().x),
+                                chunkCoord(playerPos().z))) {
         if (buttonNum == 0) {
-          world_->spawnItemAt(position_ + Vec3{0, 1.3, 0},
-                              std::move(carriedItem_));
+          dropFromHand(carriedItem_);
           carriedItem_ = {};
         } else if (buttonNum == 1) {
           ItemStack drop = carriedItem_;
           drop.count = 1;
-          world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
+          dropFromHand(drop);
           if (--carriedItem_.count <= 0)
             carriedItem_ = {};
         }
@@ -1154,6 +1100,10 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
     break;
   }
   case 1: { // QUICK_MOVE
+    if (!isMount) {
+      quickMoveStorageSlot(slotNum, ext, getSlot, setSlotVal, canPlace, slotMaxStack);
+      break;
+    }
     if (!hasSlot(slotNum))
       break;
     ItemStack moving = getSlot(slotNum);
@@ -1186,7 +1136,7 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
     const int hotbarMenuSlot = (invIdx <= 8) ? (ext + 27 + invIdx) : -1;
     if (hotbarMenuSlot != slotNum) {
       ItemStack a = getSlot(slotNum);
-      ItemStack b = inventory_[static_cast<std::size_t>(invIdx)];
+      ItemStack b = playerInventory()[static_cast<std::size_t>(invIdx)];
       if (canPlace(slotNum, b) &&
           b.count <= slotMaxStack(slotNum, b)) {
         setSlot(invIdx, std::move(a));
@@ -1214,11 +1164,11 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
       break;
     ItemStack s = getSlot(slotNum);
     if (!s.empty() &&
-        world_->isChunkLoaded(chunkCoord(position_.x), chunkCoord(position_.z))) {
+        world_->isChunkLoaded(chunkCoord(playerPos().x), chunkCoord(playerPos().z))) {
       const int dropCount = (buttonNum == 1) ? s.count : 1;
       ItemStack drop = s;
       drop.count = dropCount;
-      world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
+      dropFromHand(drop);
       s.count -= dropCount;
       setSlotVal(slotNum, s.count > 0 ? s : ItemStack{});
     }
@@ -1319,17 +1269,19 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
     bundleSelectedItems_.erase(kCursorBundleSelection);
   syncHeldEquipment();
 
+  if (!client())
+    return;
   const bool hasClientHashes = !changedSlots.empty() || clientCarried.present;
   bool hashMismatch = (clientStateId != openContainer_->stateId);
   for (const auto &[changedSlotIdx, hashed] : changedSlots) {
     if (!hasSlot(changedSlotIdx) ||
-        !hashedStackMatches(data_.registry, hashed, getSlot(changedSlotIdx))) {
+        !hashedStackMatches(client()->data_.registry, hashed, getSlot(changedSlotIdx))) {
       hashMismatch = true;
       break;
     }
   }
   if (!hashMismatch &&
-      !hashedStackMatches(data_.registry, clientCarried, carriedItem_)) {
+      !hashedStackMatches(client()->data_.registry, clientCarried, carriedItem_)) {
     hashMismatch = true;
   }
   if (!hasClientHashes || hashMismatch) {
@@ -1338,18 +1290,17 @@ void Session::handleVehicleInventoryContainerClick(Reader &in) {
   }
 }
 
-void Session::runCommand(std::string_view line) {
+int Session::executePlayerCommand(std::string_view line, command::Source &source) {
   if (!commands_ || !commandContext_)
-    return;
+    return -1;
   if (!line.empty() && line.front() == '/')
     line.remove_prefix(1);
-  command::Source source;
   source.permissionLevel = options_.commandPermissionLevel;
   source.name = username_;
   source.world = world_;
-  source.position = position_;
-  source.yaw = yaw_;
-  source.pitch = pitch_;
+  source.position = playerPos();
+  source.yaw = playerYaw();
+  source.pitch = playerPitch();
   source.entity = playerEntity_.get();
   source.setGameMode = [this](int mode) { setGameMode(mode); };
   command::Context runCtx = *commandContext_;
@@ -1362,7 +1313,39 @@ void Session::runCommand(std::string_view line) {
       return 0;
     };
   }
-  const int rc = commands_->run(line, source, runCtx);
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::DirectCall pluginSource(source);
+  const auto result = commands_->run(line, source, runCtx);
+  if (result < 0 && source.messages.empty()) {
+    if (auto diagnostic = pluginSource.diagnostic(line); !diagnostic.empty()) {
+      sendSystemChat(diagnostic);
+      source.hadFailure = true;
+    }
+  }
+  return result;
+#else
+  return commands_->run(line, source, runCtx);
+#endif
+}
+void Session::runCommand(std::string_view line) {
+  if (!commands_ || !commandContext_)
+    return;
+  command::Source source;
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action commandEvent(*world_, playerEntity_.get(), TP_COMMAND);
+  if (commandEvent) {
+    commandEvent.text = line;
+    commandEvent.mutableFields = TP_EDIT_TEXT;
+    if (!commandEvent.allow()) return;
+    line = commandEvent.text; // Dispatch once with the original player's permissions.
+  }
+#endif
+  const int rc = executePlayerCommand(line, source);
+#ifdef TUFF_PLUGIN_LOADER
+  commandEvent.value = rc;
+  commandEvent.finish(rc >= 0 && !source.hadFailure);
+#endif
+
   if (rc < 0 && source.messages.empty() && !source.hadFailure) {
     // The client parses against the exported tree before sending, so this is a
     // malformed or unknown line: brigadier would answer with a syntax error.
@@ -1416,9 +1399,9 @@ void Session::sendSuggestions(int requestId, std::string_view line) {
     source.permissionLevel = options_.commandPermissionLevel;
     source.name = username_;
     source.world = world_;
-    source.position = position_;
-    source.yaw = yaw_;
-    source.pitch = pitch_;
+    source.position = playerPos();
+    source.yaw = playerYaw();
+    source.pitch = playerPitch();
     source.entity = playerEntity_.get();
     auto completion = commands_->suggestions(body, source);
     if (slash)
@@ -1432,7 +1415,7 @@ void Session::sendSuggestions(int requestId, std::string_view line) {
       out.string(text);
       out.bool_(false); // Optional<Component> tooltip: none.
     }
-    send("command_suggestions", out);
+    packet(data_.playClientbound.commandSuggestions, std::move(out));
   } catch (const ProtocolError &) {
     disconnect("Command suggestion packet failed");
   }
@@ -1445,14 +1428,14 @@ void Session::sendCommands() {
     source.permissionLevel = options_.commandPermissionLevel;
     source.name = username_;
     source.world = world_;
-    source.position = position_;
-    source.yaw = yaw_;
-    source.pitch = pitch_;
+    source.position = playerPos();
+    source.yaw = playerYaw();
+    source.pitch = playerPitch();
     source.entity = playerEntity_.get();
     Writer out;
     const auto tree = encodeCommandTree(commands_->root(), &source);
     out.raw(tree);
-    send("commands", out);
+    send("commands", std::move(out));
   } catch (const ProtocolError &) {
     disconnect("Command tree packet failed");
   }
@@ -1492,61 +1475,52 @@ void Session::tryPickItem(const ItemStack &wanted) {
   if (wanted.empty())
     return;
   const bool creativeMode =
-      playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
+      playerEntity_ ? playerEntity_->creative : (playerMode() == 1);
   // Search existing inventory 0..35 first (ServerGamePacketListenerImpl.tryPickItem).
   int foundSlot = -1;
   for (int i = 0; i <= 35; ++i) {
-    if (!inventory_[i].empty() &&
-        inventory_[i].isSameItemSameComponents(wanted)) {
+    if (!playerInventory()[i].empty() &&
+        playerInventory()[i].isSameItemSameComponents(wanted)) {
       foundSlot = i;
       break;
     }
   }
   if (foundSlot >= 0 && foundSlot <= 8) {
-    if (foundSlot != selectedSlot_) {
-      selectedSlot_ = foundSlot;
-      syncHeldEquipment();
-      Writer out;
-      out.varInt(selectedSlot_);
-      send("set_held_slot", out);
+    if (foundSlot != playerSelectedSlot()) {
+      selectPlayerSlot(foundSlot);
+      scalarPacket(data_.playClientbound.setHeldSlot, ScalarPayload::varInt(playerSelectedSlot()));
     }
   } else if (foundSlot >= 9 && foundSlot <= 35) {
     int dstSlot = -1;
     for (int i = 0; i <= 8; ++i) {
-      if (inventory_[i].empty()) {
+      if (playerInventory()[i].empty()) {
         dstSlot = i;
         break;
       }
     }
     if (dstSlot < 0)
-      dstSlot = selectedSlot_;
-    ItemStack picked = inventory_[foundSlot];
-    setSlot(foundSlot, inventory_[dstSlot]);
+      dstSlot = playerSelectedSlot();
+    ItemStack picked = playerInventory()[foundSlot];
+    setSlot(foundSlot, playerInventory()[dstSlot]);
     setSlot(dstSlot, std::move(picked));
-    if (dstSlot != selectedSlot_) {
-      selectedSlot_ = dstSlot;
-      syncHeldEquipment();
-      Writer out;
-      out.varInt(selectedSlot_);
-      send("set_held_slot", out);
+    if (dstSlot != playerSelectedSlot()) {
+      selectPlayerSlot(dstSlot);
+      scalarPacket(data_.playClientbound.setHeldSlot, ScalarPayload::varInt(playerSelectedSlot()));
     }
   } else if (creativeMode) {
-    int dstSlot = selectedSlot_;
-    if (!inventory_[dstSlot].empty()) {
+    int dstSlot = playerSelectedSlot();
+    if (!playerInventory()[dstSlot].empty()) {
       for (int i = 0; i <= 8; ++i) {
-        if (inventory_[i].empty()) {
+        if (playerInventory()[i].empty()) {
           dstSlot = i;
           break;
         }
       }
     }
     setSlot(dstSlot, wanted);
-    if (dstSlot != selectedSlot_) {
-      selectedSlot_ = dstSlot;
-      syncHeldEquipment();
-      Writer out;
-      out.varInt(selectedSlot_);
-      send("set_held_slot", out);
+    if (dstSlot != playerSelectedSlot()) {
+      selectPlayerSlot(dstSlot);
+      scalarPacket(data_.playClientbound.setHeldSlot, ScalarPayload::varInt(playerSelectedSlot()));
     }
   }
 }
@@ -1558,28 +1532,10 @@ void Session::setGameMode(int mode) {
     clearBlockDestructionProgress();
   if (mode != 3)
     cameraEntityId_ = 0;
-  gameMode_ = mode;
-  if (playerEntity_) {
-    playerEntity_->creative = (mode == 1);
-    {
-      auto &reachAttr =
-          playerEntity_->attributes().ensure(AttributeId::BlockInteractionRange);
-      if (playerEntity_->creative) {
-        reachAttr.addOrUpdateTransientModifier(AttributeModifier{
-            "minecraft:creative_mode_block_range", 0.5, AttributeOp::AddValue});
-      } else {
-        reachAttr.removeModifier("minecraft:creative_mode_block_range");
-      }
-    }
-    playerEntity_->adventure = (mode == 2);
-    playerEntity_->setSpectator(mode == 3);
-    playerEntity_->noPhysics = (mode == 3);
-    playerEntity_->mayBuild = (mode == 0 || mode == 1);
-    if (mode != 1 && mode != 3)
-      playerEntity_->flying = false;
-    else if (mode == 3)
-      playerEntity_->flying = true;
-  }
+  if (!playerEntity_)
+    pendingMode_ = mode;
+  else
+    playerEntity_->applyGameMode(mode);
   if (mode == 1 || mode == 3) {
     clientIsFloating_ = false;
     aboveGroundTickCount_ = 0;
@@ -1599,7 +1555,7 @@ void Session::setGameMode(int mode) {
   abilities.u8(flags);
   abilities.f32(0.05f);
   abilities.f32(0.1f);
-  send("player_abilities", abilities);
+  packet(data_.playClientbound.playerAbilities, std::move(abilities));
 }
 
 void Session::handlePlayerDied(const DamageSource &source) {
@@ -1613,7 +1569,27 @@ void Session::handlePlayerDied(const DamageSource &source) {
           static_cast<int>(std::floor(playerEntity_->position.y)),
           static_cast<int>(std::floor(playerEntity_->position.z))}};
   cancelActiveUse();
+#ifdef TUFF_PLUGIN_LOADER
+  const bool keepInventory = world_->rules.keepInventory;
+  const bool drainOnClose = bool(openContainer_);
+  auto dropDeathSlot = [&](ItemStack &slot) {
+    if (slot.empty())
+      return;
+    // Debit once before callbacks. A veto suppresses the world item, never
+    // refunds the source or gives menu cleanup a second chance to drop it.
+    ItemStack stack = std::exchange(slot, ItemStack{});
+    if (EnchantmentHelper::shouldVanishOnDeath(stack))
+      return;
+    plugin::DeathLoot loot{*world_, *playerEntity_};
+    plugin::DeathLoot::Scope scope(&loot);
+    playerEntity_->drop(*world_, stack, true, false);
+  };
+#endif
   if (openContainer_) {
+#ifdef TUFF_PLUGIN_LOADER
+    if (!keepInventory) {
+      auto &dropTransientSlot = dropDeathSlot;
+#else
     if (!world_->rules.keepInventory) {
       auto dropTransientSlot = [&](ItemStack &ts) {
         if (!ts.empty() && !EnchantmentHelper::shouldVanishOnDeath(ts)) {
@@ -1621,6 +1597,7 @@ void Session::handlePlayerDied(const DamageSource &source) {
         }
         ts = {};
       };
+#endif
       for (ItemStack &ts : openContainer_->transientSlots)
         dropTransientSlot(ts);
       for (std::size_t i = 1; i < openContainer_->craftingSlots.size(); ++i)
@@ -1643,15 +1620,30 @@ void Session::handlePlayerDied(const DamageSource &source) {
       }
       if (!carriedItem_.empty())
         dropTransientSlot(carriedItem_);
+#ifdef TUFF_PLUGIN_LOADER
+      // closeCurrentContainer also drains the inventory menu.
+      for (auto &slot : craftingGrid_)
+        dropDeathSlot(slot);
+#endif
     }
     closeCurrentContainer(true);
   }
+#ifdef TUFF_PLUGIN_LOADER
+  if (!keepInventory) {
+    for (auto &slot : playerInventory())
+      dropDeathSlot(slot);
+    if (!drainOnClose) {
+      dropDeathSlot(carriedItem_);
+      for (auto &slot : craftingGrid_)
+        dropDeathSlot(slot);
+    }
+#else
   if (!world_->rules.keepInventory) {
-    for (int i = 0; i < static_cast<int>(inventory_.size()); ++i) {
-      if (!inventory_[i].empty()) {
-        if (!EnchantmentHelper::shouldVanishOnDeath(inventory_[i]))
-          playerEntity_->drop(*world_, inventory_[i], true, false);
-        inventory_[i] = {};
+    for (int i = 0; i < static_cast<int>(playerInventory().size()); ++i) {
+      if (!playerInventory()[i].empty()) {
+        if (!EnchantmentHelper::shouldVanishOnDeath(playerInventory()[i]))
+          playerEntity_->drop(*world_, playerInventory()[i], true, false);
+        playerInventory()[i] = {};
       }
     }
     if (!carriedItem_.empty()) {
@@ -1666,6 +1658,7 @@ void Session::handlePlayerDied(const DamageSource &source) {
         craft = {};
       }
     }
+#endif
     craftingOutput_ = {};
     syncHeldEquipment();
     sendPlayerInventoryContent();
@@ -1918,6 +1911,11 @@ void Session::performRespawn() {
   switchOrRespawnDimension(*targetWorld, *targetStem, spawnPos, spawnYaw,
                            spawnPitch, {}, dataToKeep);
   resetMovePosition();
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action respawn(*world_, playerEntity_.get(), TP_RESPAWN);
+  respawn.flags = endExitRespawn;
+  respawn.finish(true);
+#endif
   if (!endExitRespawn && options_.hardcore) {
     // Matches 26.1 ServerGamePacketListenerImpl.handleClientCommand (1862-1865):
     // hardcore death respawn switches to Spectator and disables spectator chunk generation.
@@ -1952,6 +1950,9 @@ void Session::tick() {
       return;
     if (phase_ == Phase::Configuration)
       return;
+#ifdef TUFF_SERVUX
+    syncServux();
+#endif
     resetMovePosition();
     ++playTickCount_;
     knownMovePackets_ = receivedMovePackets_;
@@ -1965,10 +1966,10 @@ void Session::tick() {
       }
     }
     if (activeUse_) {
-      const bool validSlot = (activeUse_->handSlot == selectedSlot_ ||
+      const bool validSlot = (activeUse_->handSlot == playerSelectedSlot() ||
                               activeUse_->handSlot == 40);
       const ItemStack held =
-          validSlot ? inventory_[activeUse_->handSlot] : ItemStack{};
+          validSlot ? playerInventory()[activeUse_->handSlot] : ItemStack{};
       if (!playerEntity_ || !playerEntity_->isAlive() || teleportPending_ ||
           !validSlot || held.empty() || held.id() != activeUse_->itemId) {
         cancelActiveUse();
@@ -1979,15 +1980,9 @@ void Session::tick() {
           if (elapsed64 >= activeUse_->useDurationTicks) {
             const ActiveItemUse active = *activeUse_;
             cancelActiveUse();
-            ItemUseParams params;
-            params.eyePos = position_ + Vec3{0, sneaking_ ? 1.27 : 1.62, 0};
-            params.yaw = yaw_;
-            params.pitch = pitch_;
-            params.creative = playerEntity_->creative;
-            params.sneaking = sneaking_;
-            params.mainHand = (active.handSlot != 40);
+            auto &mode = actions();
+            auto params = mode.itemParams(active.handSlot);
             params.reach = 5.0;
-            params.player = playerEntity_.get();
             ItemStack updated = held;
             const ItemUseResult res = finishUsingItem(*world_, updated, params);
             if (res.consumesAction()) {
@@ -2004,19 +1999,9 @@ void Session::tick() {
           }
         } else {
           const Item *heldDef = held.item();
-          ItemUseParams params;
-          params.eyePos = position_ + Vec3{0, sneaking_ ? 1.27 : 1.62, 0};
-          params.yaw = yaw_;
-          params.pitch = pitch_;
-          params.creative = playerEntity_->creative;
-          params.sneaking = sneaking_;
-          params.mainHand = (activeUse_->handSlot != 40);
+          auto &mode = actions();
+          auto params = mode.itemParams(activeUse_->handSlot);
           params.reach = 5.0;
-          params.player = playerEntity_.get();
-          params.canVisitBlock = [&](Pos p) {
-            return world_->isLoaded(p) && hasChunk(p);
-          };
-          params.canInteract = [&](Pos p) { return canInteract(p); };
           const auto kind = heldDef->behavior();
           if (kind == ItemBehaviorKind::Brush || kind == ItemBehaviorKind::Bundle ||
               kind == ItemBehaviorKind::Crossbow) {
@@ -2029,9 +2014,6 @@ void Session::tick() {
             params.eyePos = playerEntity_->eyePosition();
             params.reach = playerEntity_->blockInteractionRange();
             params.stopUsing = [this]() { cancelActiveUse(); };
-            params.findOrConsumeProjectile = [&](bool consume) {
-              return findOrConsumeArrow(consume);
-            };
             int bundleMenuSlot = -1;
             if (kind == ItemBehaviorKind::Bundle &&
                 (!openContainer_ || handSlot != 40)) {
@@ -2059,12 +2041,12 @@ void Session::tick() {
             cancelActiveUse();
             if (!alreadyStoppedInWorldTick ||
                 (heldDef && heldDef->behavior() != ItemBehaviorKind::Spyglass)) {
-              ItemStack updated = inventory_[active.handSlot];
+              ItemStack updated = playerInventory()[active.handSlot];
               if (!updated.empty() && updated.id() == active.itemId) {
                 const ItemUseResult res =
                     finishUsingItem(*world_, updated, params);
                 if (res.consumesAction()) {
-                  if (updated != inventory_[active.handSlot])
+                  if (updated != playerInventory()[active.handSlot])
                     setSlot(active.handSlot, std::move(updated));
                   if (world_->observers().entityEventSelfOnlyObserver) {
                     world_->sendEntityEventToSelf(*playerEntity_,
@@ -2083,8 +2065,8 @@ void Session::tick() {
     }
     if (playerEntity_ && !playerEntity_->isRemoved() && !teleportPending_ &&
         world_->gameTime() % 10 == 0) {
-      for (int handSlot : {selectedSlot_, 40}) {
-        ItemStack mapStack = inventory_[handSlot];
+      for (int handSlot : {playerSelectedSlot(), 40}) {
+        ItemStack mapStack = playerInventory()[handSlot];
         if (mapStack.is(Items::FILLED_MAP) &&
             updateHeldMap(*world_, *playerEntity_, mapStack) &&
             mapStack.components) {
@@ -2096,12 +2078,12 @@ void Session::tick() {
         }
       }
     }
-    for (int slot = 0; slot < static_cast<int>(inventory_.size()); ++slot) {
-      if (!inventory_[slot].is(Items::COMPASS))
+    for (int slot = 0; slot < static_cast<int>(playerInventory().size()); ++slot) {
+      if (!playerInventory()[slot].is(Items::COMPASS))
         continue;
-      ItemStack updated = inventory_[slot];
+      ItemStack updated = playerInventory()[slot];
       tickLodestoneCompass(*world_, updated);
-      if (updated != inventory_[slot])
+      if (updated != playerInventory()[slot])
         setSlot(slot, std::move(updated));
     }
     if (playerEntity_ && !playerEntity_->isRemoved()) {
@@ -2115,23 +2097,21 @@ void Session::tick() {
       if (wasSleeping_ && !playerEntity_->isSleeping()) {
         wasSleeping_ = false;
         if (!teleportPending_ &&
-            (playerEntity_->position - position_).lengthSqr() > 1.0e-6) {
-          position_ = playerEntity_->position;
-          yaw_ = playerEntity_->yaw;
-          pitch_ = playerEntity_->pitch;
+            (playerEntity_->position - lastReportedPos_).lengthSqr() > 1.0e-6) {
+          lastReportedPos_ = playerEntity_->position;
           teleportPending_ = true;
           ++pendingTeleportId_;
           Writer tp;
           tp.varInt(pendingTeleportId_);
-          positionPacket(tp, position_, {}, yaw_, pitch_);
+          positionPacket(tp, playerPos(), {}, playerYaw(), playerPitch());
           packet(data_.playClientbound.playerPosition, std::move(tp));
         }
       } else {
         wasSleeping_ = playerEntity_->isSleeping();
       }
       if (!teleportPending_ &&
-          (playerEntity_->position - position_).lengthSqr() > 1.0e-6) {
-        position_ = playerEntity_->position;
+          (playerEntity_->position - lastReportedPos_).lengthSqr() > 1.0e-6) {
+        lastReportedPos_ = playerEntity_->position;
       }
       if (!hasSentHealth_ ||
           playerEntity_->health() != lastSentHealth_ ||
@@ -2144,6 +2124,10 @@ void Session::tick() {
               encodeDirtyLivingAttributes(*playerEntity_, data_)) {
         sendSyncedPacket(*dirtyAttrs);
       }
+#ifdef TUFF_CARPET
+      if (carpet::antiCheatDisabled && aboveGroundTickCount_ > 70)
+        --aboveGroundTickCount_;
+#endif
       if (clientIsFloating_ && !playerEntity_->isSleeping() &&
           !playerEntity_->isPassenger() && playerEntity_->isAlive() &&
           !playerEntity_->isSpectator() && !playerEntity_->creative &&
@@ -2170,67 +2154,8 @@ void Session::tick() {
       clientIsFloating_ = false;
       aboveGroundTickCount_ = 0;
     }
-    if (hasDelayedDestroy_) {
-      if (!world_->isLoaded(delayedDestroyPos_)) {
-        hasDelayedDestroy_ = false;
-        lastSentDestroyState_ = -1;
-        broadcastBlockDestruction(breakerEntityId(), delayedDestroyPos_, -1);
-      } else {
-        const BlockState blockState = world_->getBlock(delayedDestroyPos_);
-        if (blockState.isAir() ||
-            blockState.block().metadata().hardness < 0.0f) {
-          hasDelayedDestroy_ = false;
-          lastSentDestroyState_ = -1;
-          broadcastBlockDestruction(breakerEntityId(), delayedDestroyPos_, -1);
-        } else {
-          ItemStack held = inventory_[selectedSlot_];
-          if (held.empty() && playerEntity_)
-            held = playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
-          const std::int64_t ticksSpent = std::max<std::int64_t>(
-              0, world_->gameTime() - delayedTickStart_);
-          const float destroyProgress =
-              blockDestroyProgress(blockState, held) *
-              static_cast<float>(ticksSpent + 1);
-          const int state = static_cast<int>(destroyProgress * 10.0f);
-          if (state != lastSentDestroyState_) {
-            broadcastBlockDestruction(breakerEntityId(), delayedDestroyPos_,
-                                      state);
-            lastSentDestroyState_ = state;
-          }
-          if (destroyProgress >= 1.0f) {
-            hasDelayedDestroy_ = false;
-            lastSentDestroyState_ = -1;
-            broadcastBlockDestruction(breakerEntityId(), delayedDestroyPos_,
-                                      -1);
-            tryDestroyBlock(delayedDestroyPos_);
-          }
-        }
-      }
-    } else if (isDestroyingBlock_) {
-      if (!world_->isLoaded(destroyPos_)) {
-        clearBlockDestructionProgress();
-      } else {
-        const BlockState blockState = world_->getBlock(destroyPos_);
-        if (blockState.isAir() ||
-            blockState.block().metadata().hardness < 0.0f) {
-          clearBlockDestructionProgress();
-        } else {
-          ItemStack held = inventory_[selectedSlot_];
-          if (held.empty() && playerEntity_)
-            held = playerEntity_->getItemBySlot(EquipmentSlot::MainHand);
-          const std::int64_t ticksSpent = std::max<std::int64_t>(
-              0, world_->gameTime() - destroyStartTick_);
-          const float destroyProgress =
-              blockDestroyProgress(blockState, held) *
-              static_cast<float>(ticksSpent + 1);
-          const int state = static_cast<int>(destroyProgress * 10.0f);
-          if (state != lastSentDestroyState_) {
-            broadcastBlockDestruction(breakerEntityId(), destroyPos_, state);
-            lastSentDestroyState_ = state;
-          }
-        }
-      }
-    }
+    if (!playerEntity_ && protocolGameMode_)
+      actions().tick();
     refreshChunkView();
     if (openContainer_ && openContainer_->isVehicleInventoryMenu)
       syncVehicleInventoryContainer();
@@ -2271,49 +2196,66 @@ bool Session::noBlocksAroundPlayer() const {
   return true;
 }
 
-void Session::handleTeleportToEntityPacket(Reader &in) {
-  const auto rawUuid = in.raw(16);
-  if (!in.empty())
-    throw ProtocolError("invalid teleport_to_entity");
+void Session::handleTeleportToEntityPacket(const InboundPacket &in) {
+  const auto &words = in.get<EntityUuid>();
   if (!world_ || !playerEntity_ || playerEntity_->isRemoved() ||
       !playerEntity_->isSpectator() || teleportPending_) {
     return;
   }
-  Uuid targetUuid{};
-  std::copy(rawUuid.begin(), rawUuid.end(), targetUuid.begin());
-  for (const auto &ptr : world_->entities) {
-    if (!ptr || ptr->isRemoved() || ptr.get() == playerEntity_.get())
-      continue;
-    if (uuidFromWords(ptr->uuid) == targetUuid) {
-      teleportPlayer(ptr->position, ptr->yaw, ptr->pitch);
-      return;
+  auto spectate = [&](const Entity &target) {
+    auto pos = target.position;
+#ifdef TUFF_PLUGIN_LOADER
+    plugin::Action action(*world_, playerEntity_.get(), TP_TELEPORT);
+    if (action) {
+      action.text = "spectator";
+      action.data = world_->dimensionId();
+      action.value = target.id;
+      const std::array<double, 3> original{pos.x, pos.y, pos.z};
+      action.destination = original;
+      action.mutableFields = TP_EDIT_DESTINATION;
+      if (!action.allow()) return;
+      if (action.destination != original) {
+        const auto [x, y, z] = action.destination;
+        if (!(x >= -30000000 && x < 30000000 && z >= -30000000 &&
+              z < 30000000 && y >= world_->minY() && y < world_->maxY()) ||
+            !world_->worldBorder().isWithinBounds(x, z) ||
+            !world_->isLoaded({int(std::floor(x)), int(std::floor(y)), int(std::floor(z))})) {
+          action.finish(false);
+          return;
+        }
+        pos = {x, y, z};
+      }
     }
+#endif
+    teleportPlayer(pos, target.yaw, target.pitch);
+#ifdef TUFF_PLUGIN_LOADER
+    action.finish(true);
+#endif
+  };
+  if (auto ptr = world_->entitySectionManager().findByUuid(words);
+      ptr && ptr != playerEntity_) {
+    spectate(*ptr);
+    return;
   }
+  const Uuid targetUuid = uuidFromWords(words);
   for (Session *peer : collectPeerSessions()) {
     if (peer && peer != this && peer->uuid() == targetUuid &&
         peer->playerEntity() && !peer->playerEntity()->isRemoved()) {
-      const auto &pe = *peer->playerEntity();
-      teleportPlayer(pe.position, pe.yaw, pe.pitch);
+      spectate(*peer->playerEntity());
       return;
     }
   }
 }
 
-void Session::handleSetCommandMinecartPacket(Reader &in) {
-  const int entityId = in.varInt();
-  const std::string command = in.string(32767);
-  const bool trackOutput = in.bool_();
-  if (!in.empty())
-    throw ProtocolError("invalid set_command_minecart");
+void Session::handleSetCommandMinecartPacket(const InboundPacket &in) {
+  const auto &[entityId, command, trackOutput] = in.get<inbound::MinecartCommand>();
   if (!canUseGameMasterBlocks()) {
     sendCommandMessage(command::Message{"advMode.notAllowed", {}});
     return;
   }
   if (!world_)
     return;
-  for (const auto &ptr : world_->entities) {
-    if (!ptr || ptr->id != entityId || ptr->isRemoved())
-      continue;
+  if (auto ptr = world_->entitySectionManager().findById(entityId)) {
     if (auto *cart = dynamic_cast<MinecartCommandBlock *>(ptr.get())) {
       cart->command = command;
       cart->successCount = 0;

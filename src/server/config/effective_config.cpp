@@ -895,7 +895,7 @@ EffectiveConfigResult resolveEffectiveConfig(const EffectiveConfigInput &input) 
   if (!applyTomlEnvInt("threads", "worldgen", 0, 256, cfg.threadsWorldgen) ||
       !applyTomlEnvInt("threads", "light", 1, 64, cfg.threadsLight) ||
       !applyTomlEnvInt("threads", "chunk_io", 1, 64, cfg.threadsChunkIo) ||
-      !applyTomlEnvInt("threads", "network", 1, 64, cfg.threadsNetwork) ||
+      !applyTomlEnvInt("threads", "network", 0, 64, cfg.threadsNetwork) ||
       !applyTomlEnvEnum("memory", "allocator",
                         {"jemalloc", "mimalloc", "system"},
                         cfg.memoryAllocator) ||

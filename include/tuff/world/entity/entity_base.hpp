@@ -281,10 +281,13 @@ public:
   // TODO(perf): 高频热路径后续可评估无虚调用/静态标签或分桶批处理优化
   virtual EntityDimensions getDimensions(Pose pose) const;
   virtual void syncDataFields() {}
-  /// 对应原版 `EntityType.canSerialize` 与当前受管区块持久化白名单：
-  /// 玩家与尚未接入 `snapshotChunkItemEntities` 的实体返回 `false`，避免静默丢弃或误写玩家进区块实体表。
-  // TODO: 待受管区块实体存储扩展至全部通用非 AI 实体后，将其对齐为原版 `EntityType.canSerialize()`（仅玩家/闪电/浮标为 false）。
-  virtual bool canSerialize() const { return false; }
+  /// Save only types with both a storage flag and a restore factory.
+  /// Synthetic entities such as dragon parts can opt out per instance.
+  virtual bool canSerialize() const;
+  // Vanilla noSave types and synthetic parts do not belong in chunk NBT.
+  // Unknown persistent types must instead fail the snapshot.
+  bool excludedFromChunkStorage() const;
+  std::string persistenceDescription() const;
   /// 对应原版 `Entity.addAdditionalSaveData`：仅写入本实体子类独有的 NBT 字段（公共基类字段由编解码器统一写入）。
   virtual void addAdditionalSaveData(nbt::Tag &compound) const {
     (void)compound;
@@ -671,7 +674,7 @@ public:
   void spawnAtLocation(World &world, const ItemStack &stack);
 
   // 骑乘与载具树接口（对应原版 `Entity.java:2322-2472`）。
-  void rideTick(World &world);
+  virtual void rideTick(World &world);
   virtual void positionRider(Entity &passenger);
   virtual void onPassengerTurned(Entity &passenger) { (void)passenger; }
   virtual Vec3 getVehicleAttachmentPoint(const Entity &vehicle) const;
@@ -761,6 +764,9 @@ public:
   virtual void signalTo(Vec3 target) { (void)target; }
 
 protected:
+  void writeLeashData(nbt::Tag &compound) const;
+  void readLeashData(const nbt::Tag &compound);
+
   virtual float computeNextStep() const {
     return static_cast<float>(static_cast<int>(moveDist) + 1);
   }
@@ -860,6 +866,8 @@ std::shared_ptr<Entity> createEntityById(World &world, std::string_view typeId,
                                          bool forRestore = false);
 /// 判断给定资源 ID（可省略 `minecraft:` 前缀）是否已接入统一实体工厂。
 bool canCreateEntityById(std::string_view typeId);
+/// Accepts short and namespaced IDs. Unknown and noSave types return false.
+bool canSerializeEntityById(std::string_view typeId);
 /// 返回统一实体工厂支持的所有规范实体 ID（供 `/summon` 补全与元数据校验复用）。
 const std::vector<std::string_view> &registeredEntityFactoryIds();
 

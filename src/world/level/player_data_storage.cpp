@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/level/player_data_storage.hpp"
 
 #include "tuff/world/chunk/data_fixer.hpp"
@@ -87,23 +88,7 @@ void backupCorruptedFile(const std::filesystem::path &src,
 }
 
 void applyGameModeToPlayer(ServerPlayer &player, int mode) {
-  const int clamped = std::clamp(mode, 0, 3);
-  player.creative = (clamped == 1);
-  player.adventure = (clamped == 2);
-  player.setSpectator(clamped == 3);
-  player.noPhysics = (clamped == 3);
-  player.mayBuild = (clamped == 0 || clamped == 1);
-  if (clamped == 3)
-    player.flying = true;
-  else if (clamped != 1)
-    player.flying = false;
-  auto &reachAttr = player.attributes().ensure(AttributeId::BlockInteractionRange);
-  if (player.creative) {
-    reachAttr.addOrUpdateTransientModifier(AttributeModifier{
-        "minecraft:creative_mode_block_range", 0.5, AttributeOp::AddValue});
-  } else {
-    reachAttr.removeModifier("minecraft:creative_mode_block_range");
-  }
+  player.applyGameMode(std::clamp(mode, 0, 3));
 }
 
 void upgradePlayerRootInPlace(nbt::RootTag &root) {
@@ -231,6 +216,11 @@ nbt::RootTag PlayerDataStorage::encodePlayer(
   }
   root.name.clear();
   nbt::Tag &c = root.value;
+#ifdef TUFF_PLUGIN_LOADER
+  if (player.extraNbt)
+    if (const auto *saved = player.extraNbt->get("tuff:plugin_data"))
+      c.put("tuff:plugin_data", *saved);
+#endif
 
   c.put("DataVersion", nbt::Tag::makeInt(kCurrentDataVersion));
 
@@ -404,6 +394,13 @@ LoadedPlayerData PlayerDataStorage::decodePlayer(ServerPlayer &player,
   if (!c.isCompound())
     return result;
 
+#ifdef TUFF_PLUGIN_LOADER
+  if (player.extraNbt) player.extraNbt->erase("tuff:plugin_data");
+  if (const auto *saved = c.get("tuff:plugin_data")) {
+    if (!player.extraNbt) player.extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+    player.extraNbt->put("tuff:plugin_data", *saved);
+  }
+#endif
   // Pos
   if (const nbt::Tag *posTag = field(c, "Pos");
       posTag && posTag->isList() && posTag->asList().size() >= 3) {
@@ -472,7 +469,9 @@ LoadedPlayerData PlayerDataStorage::decodePlayer(ServerPlayer &player,
   if (const nbt::Tag *uuidTag = field(c, "UUID");
       uuidTag && uuidTag->isIntArray() && uuidTag->asInts().size() == 4) {
     const auto &ints = uuidTag->asInts();
-    player.uuid = {ints[0], ints[1], ints[2], ints[3]};
+    // A player joining an active session can already be indexed. A conflicting
+    // saved UUID must not replace another entity or invalidate the login key.
+    EntitySectionManager::setUuid(player, {ints[0], ints[1], ints[2], ints[3]});
   }
 
   // Dimension

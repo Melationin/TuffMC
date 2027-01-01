@@ -1,3 +1,10 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#include "mods/plugin_loader/bridge/combat.hpp"
+#endif
+#ifdef TUFF_CARPET
+#include "mods/carpet/gameplay.hpp"
+#endif
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "world/entity/internal.hpp"
 #include "tuff/simulation/simple_entity_kernels.hpp"
@@ -16,8 +23,9 @@
 namespace tuff {
 
 ItemEntity::ItemEntity(World &world, Vec3 pos, ItemStack stack)
-    : ItemEntity(world, pos, std::move(stack),
-                 initialItemMotion(world.random)) {}
+    : ItemEntity(world, pos, std::move(stack), Vec3{}) {
+  setDeltaMovement(initialItemMotion(random_));
+}
 
 ItemEntity::ItemEntity(World &world, Vec3 pos, ItemStack stack, Vec3 motion,
                        RestoreFromStorageTag)
@@ -39,13 +47,15 @@ ItemEntity::ItemEntity(World &world, Vec3 pos, ItemStack stack, Vec3 motion)
   entityData_.set(kDataItemId, item);
   setPos(pos);
   setDeltaMovement(motion);
+  bobOffs = random_.nextFloat() * static_cast<float>(std::numbers::pi) * 2.0f;
   yaw = random_.nextFloat() * 360.0f;
-  bobOffs = random_.nextFloat() * static_cast<float>(std::numbers::pi) *
-            2.0f;
   oldPosition = position;
 }
 
 void ItemEntity::syncDataFields() {
+#if TUFF_OPT_ITEM_MERGE_INDEX
+  WorldEntitySpatialTraits::syncItem(*this);
+#endif
   entityData_.set(kDataItemId, item);
 }
 
@@ -217,6 +227,16 @@ bool ItemEntity::hurt(World &world, DamageKind kind, float damage) {
 
 bool ItemEntity::hurtServer(World &world, const DamageSource &source,
                             float damage) {
+#ifdef TUFF_CARPET
+  if (carpet::lightningKillsDropsFix && age <= 8 &&
+      source.kind == DamageKind::LightningBolt && source.directEntity &&
+      source.directEntity->typeName() == "minecraft:lightning_bolt") {
+    // LightningBolt::tick ignites before dispatching the damage.
+    if (remainingFireTicks == 8 * 20)
+      clearFire();
+    return false;
+  }
+#endif
   // Matches ItemEntity.hurtServer (ItemEntity.java:279-297) and
   // Entity.isInvulnerableToBase (Entity.java:2951-2956).
   if (isRemoved() || item.empty())
@@ -237,13 +257,32 @@ bool ItemEntity::hurtServer(World &world, const DamageSource &source,
   }
   if (!itemStackCanBeHurtBy(item, source))
     return false;
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action hit(world, this, TP_DAMAGE);
+  if (hit) {
+    hit.text = source.typePath();
+    hit.data = typeName();
+    if (!plugin::allowDamage(hit, damage))
+      return false;
+  }
+  const auto healthBefore = health;
+#endif
   hurtMarked = true;
   health = sim::itemHealthAfterDamage(health, damage);
+#ifdef TUFF_PLUGIN_LOADER
+  hit.value = healthBefore - health;
+  hit.finish(true);
+#endif
   world.gameEvent(GameEventId::EntityDamage, position,
                   GameEventContext::of(source.causingEntity));
   if (health <= 0) {
     sim::spillDestroyedItem(item, [&](const ItemStack &inner) {
+#ifdef TUFF_PLUGIN_LOADER
+      plugin::spawnFresh(world, std::make_shared<ItemEntity>(world, position, inner),
+                         "destroyed_item");
+#else
       world.addEntity(std::make_shared<ItemEntity>(world, position, inner));
+#endif
     });
     discard();
   }
@@ -274,11 +313,14 @@ bool ItemEntity::ignoreExplosion(World &world, ExplosionInteraction interaction,
 
 void ItemEntity::tryToMerge(World &world, ItemEntity &other) {
   (void)world;
-  if (!other.isMergable())
+  const int limit = other.item.maxStackSize();
+  if (!isItemStackMergable(other.isRemoved(), other.pickupDelay, other.age,
+                           other.item.count, limit))
     return;
   const auto target = mergeItemStacks(
       ItemMergeView{item, pickupDelay, age},
-      ItemMergeView{other.item, other.pickupDelay, other.age}, owner == other.owner);
+      ItemMergeView{other.item, other.pickupDelay, other.age},
+      owner == other.owner, limit);
   if (target == MergeTarget::None)
     return;
   auto &to = target == MergeTarget::First ? *this : other;
@@ -294,39 +336,81 @@ void ItemEntity::mergeWithNeighbours(World &world) {
   if (!isMergable())
     return;
   auto box = boundingBox().inflate(0.5, 0.0, 0.5);
-  world.forEachEntityInFlags(
-      box, static_cast<std::uint8_t>(EntitySectionFlag::Item),
-      [&](Entity &entity) -> bool {
-        if (&entity == this || !entity.isItemEntity())
-          return true;
-        auto &other = static_cast<ItemEntity &>(entity);
-        if (!other.isMergable())
-          return true;
-        tryToMerge(world, other);
-        return !isRemoved();
+  world.entitySectionManager().visitItemMergeCandidates(
+      *this, box, [](ItemEntity &source, ItemEntity &other, World &level) {
+        source.tryToMerge(level, other);
+        return !source.isRemoved();
       });
 }
 
+void ItemEntity::notifyPickup(World &world, LivingEntity &collector) const {
+  if (!thrower)
+    return;
+  auto source = world.entitySectionManager().findByUuid(*thrower);
+  if (!source && world.observers().findEntityInOtherDimensions)
+    source = world.observers().findEntityInOtherDimensions(*thrower);
+  if (!source || source->isRemoved())
+    return;
+  // LivingEntity.onItemPickup runs before ServerPlayer.onItemPickup.
+  if (auto *player = dynamic_cast<ServerPlayer *>(source.get());
+      player && player->onThrownItemPickedUpByEntity)
+    player->onThrownItemPickedUpByEntity(item, collector);
+  if (auto *player = dynamic_cast<ServerPlayer *>(&collector);
+      player && player->onThrownItemPickedUpByPlayer)
+    player->onThrownItemPickedUpByPlayer(item, *source);
+}
+
 void ItemEntity::playerTouch(World &world, ServerPlayer &player) {
-  if (pickupDelay != 0 || item.empty())
+  if (isRemoved() || pickupDelay != 0 || item.empty())
     return;
   if (owner.has_value() && *owner != player.uuid)
     return;
   const int originalCount = item.count;
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action pickup(world, &player, TP_PICKUP);
+  if (pickup) {
+    pickup.pos = blockPosition();
+    pickup.text = item.id();
+    pickup.data = player.typeName();
+    pickup.value = originalCount;
+    if (!pickup.allow())
+      return;
+  }
+#endif
   int accepted = originalCount;
   if (player.onItemPickup)
     accepted = std::clamp(player.onItemPickup(item), 0, originalCount);
-  if (accepted <= 0)
+#ifdef TUFF_PLUGIN_LOADER
+  // AFTER carries the accepted count and the remaining stack size.
+  pickup.value = accepted;
+  pickup.flags = static_cast<uint32_t>(originalCount - accepted);
+#endif
+  if (accepted <= 0) {
+#ifdef TUFF_PLUGIN_LOADER
+    pickup.finish(false);
+#endif
     return;
-  // Matches ItemEntity.playerTouch (ItemEntity.java:333-343):
-  // report pre-pickup orgCount to entityTakenObserver even on partial pickup.
+  }
+  // Inventory.add loops until no progress. A survival partial insertion
+  // changes the stack, but the final failed iteration returns false.
+  if (accepted < originalCount) {
+    item.count -= accepted;
+    syncDataFields();
+#ifdef TUFF_PLUGIN_LOADER
+    pickup.finish(true);
+#endif
+    return;
+  }
   if (world.observers().entityTakenObserver)
     world.observers().entityTakenObserver(player.id, id, originalCount);
-  item.count -= accepted;
-  if (item.count <= 0)
-    discard();
-  else
-    syncDataFields();
+  // Java restores the original count on the discarded stack before criteria.
+  discard();
+  if (player.onItemCollected)
+    player.onItemCollected(item, originalCount);
+  notifyPickup(world, player);
+#ifdef TUFF_PLUGIN_LOADER
+  pickup.finish(true);
+#endif
 }
 
 void ItemEntity::tick(World &world) {
@@ -349,7 +433,7 @@ void ItemEntity::tick(World &world) {
     bool isNoGravity() const { return self.isNoGravity(); }
     Vec3 &deltaMovement() { return self.deltaMovement; }
     bool refreshNoPhysics() {
-      self.noPhysics = !world.noCollision(self.boundingBox().deflate(1.0e-7));
+      self.noPhysics = !world.noCollision(&self, self.boundingBox().deflate(1.0e-7));
       return self.noPhysics;
     }
     void pushOutOfBlocks() {

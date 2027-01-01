@@ -19,6 +19,10 @@
 namespace tuff::redstone_sim {
 
 template <> struct RedstoneWorldTraits<World> {
+  static void dropAndRemove(World &, Pos, const BlockState &);
+  static void refreshComparator(World &, Pos, const BlockState &, int, int);
+  static bool writeSignal(World &, Pos, BlockState, int, int *);
+
   static void dropBlockLoot(World &w, Pos pos, const BlockState &state) {
     w.dropBlockLoot(pos, state);
   }

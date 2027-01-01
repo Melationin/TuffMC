@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/mob/illagers.hpp"
 #include "tuff/world/entity/vehicles.hpp"
 #include "tuff/world/entity/projectiles.hpp"
@@ -185,9 +186,9 @@ constexpr auto kNonMobFactories = std::to_array<EntityFactoryEntry>({
        return std::make_shared<EndCrystal>(world, pos);
      }},
     {"minecraft:experience_orb",
-     [](World &world, std::string_view, Vec3 pos,
+     [](World &, std::string_view, Vec3 pos,
         bool) -> std::shared_ptr<Entity> {
-       return std::make_shared<ExperienceOrb>(world, pos, 1);
+       return std::make_shared<ExperienceOrb>(pos);
      }},
     {"minecraft:armor_stand",
      [](World &world, std::string_view, Vec3 pos,
@@ -434,7 +435,7 @@ nbt::Tag encodeEntityRecursive(const Entity &entity, std::string &error,
     auto &pItems = pList.asList();
     pItems.reserve(passengers.size());
     for (const auto &p : passengers) {
-      if (!p || p->isRemoved())
+      if (!p || p->isRemoved() || p->excludedFromChunkStorage())
         continue;
       nbt::Tag pt = encodeEntityRecursive(*p, error, depth + 1);
       if (pt.isEnd())
@@ -512,7 +513,15 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
   }
 
   bool unsupported = false;
-  if (!ent->readAdditionalSaveDataChecked(world, tag, unsupported,
+  // Plugin data belongs to the base entity. Keep it out of strict subtype
+  // field validators, including on a host built without the plugin loader.
+  const auto *saved = field(tag, "tuff:plugin_data");
+  std::optional<nbt::Tag> subtype;
+  if (saved) {
+    subtype.emplace(tag);
+    subtype->erase("tuff:plugin_data");
+  }
+  if (!ent->readAdditionalSaveDataChecked(world, subtype ? *subtype : tag, unsupported,
                                           out.detail)) {
     out.status =
         unsupported ? DecodeStatus::Unsupported : DecodeStatus::Corrupt;
@@ -577,6 +586,10 @@ DecodedGeneralEntity decodeEntityRecursive(World &world, const nbt::Tag &tag,
       if (entry.isString() && !entry.asStringView().empty())
         ent->commandTags.insert(entry.asString());
     }
+  }
+  if (saved) {
+    if (!ent->extraNbt) ent->extraNbt = std::make_unique<nbt::Tag>(nbt::Tag::makeCompound());
+    ent->extraNbt->put("tuff:plugin_data", *saved);
   }
   ent->syncDataFields();
 
@@ -776,8 +789,7 @@ void addEntityTreeToWorld(World &world, const std::shared_ptr<Entity> &root) {
   constexpr std::array<std::int32_t, 4> kZeroUuid{};
   std::set<std::array<std::int32_t, 4>> seenUuids;
   for (const auto &node : tree) {
-    if (std::find(world.entities.begin(), world.entities.end(), node) !=
-        world.entities.end()) {
+    if (world.entitySectionManager().findById(node->id) == node) {
       return;
     }
     if (node->uuid != kZeroUuid) {

@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "commands/command_arguments_internal.hpp"
 #include "tuff/commands/command_arguments.hpp"
 #include "tuff/commands/command.hpp"
@@ -8,6 +9,7 @@
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_tags.hpp"
+#include "tuff/world/level/advancement_system.hpp"
 #include "tuff/world/level/server_worlds.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/levelgen/value_providers.hpp"
@@ -1080,10 +1082,8 @@ World *resolveEntityOwnWorld(const Context &ctx, const Source &src,
       for (const auto &lvl : ctx.worlds->levels()) {
         if (!lvl || !lvl->world)
           continue;
-        for (const auto &ent : lvl->world->entities) {
-          if (ent.get() == entity)
-            return lvl->world.get();
-        }
+        if (lvl->world->entitySectionManager().findById(entity->id).get() == entity)
+          return lvl->world.get();
       }
     }
     if (World *lastW = entity->lastWorldPtr())
@@ -1307,7 +1307,25 @@ bool entityMatchesSelector(const EntitySelector &sel, const Context &ctx,
     const auto *sp = dynamic_cast<const ServerPlayer *>(&e);
     if (!sp || !resolvedWorld)
       return false;
+    // Online players earn criteria in the same store that is synced and saved.
+    const auto *live = ctx.playerAdvancements ? ctx.playerAdvancements(*sp) : nullptr;
     for (const auto &af : sel.advancementFilters) {
+      if (live && ctx.advancementRegistry) {
+        if (const auto *entry = ctx.advancementRegistry->get(af.id)) {
+          const auto *progress = live->progressOf(entry->id);
+          if (af.done && *af.done != (progress && progress->isDone()))
+            return false;
+          for (const auto &[criterion, expected] : af.criteria) {
+            if (!entry->criteria.contains(criterion))
+              return false;
+            const bool granted = progress && progress->criteria.contains(criterion) &&
+                                 progress->criteria.at(criterion).granted;
+            if (granted != expected)
+              return false;
+          }
+          continue;
+        }
+      }
       const AdvancementDefinition *def = resolvedWorld->findAdvancement(af.id);
       if (!def)
         return false;
@@ -2453,10 +2471,8 @@ std::vector<Entity *> EntitySelector::findEntities(const Context &ctx,
   }
   if (entityUuid) {
     for (World *w : collectTargetWorlds(ctx, src, false)) {
-      for (const auto &ent : w->entities) {
-        if (ent && !ent->isRemoved() && ent->uuid == *entityUuid)
-          return {ent.get()};
-      }
+      if (auto ent = w->entitySectionManager().findByUuid(*entityUuid))
+        return {ent.get()};
     }
     return result;
   }
@@ -2485,6 +2501,22 @@ std::vector<Entity *> EntitySelector::findEntities(const Context &ctx,
   }
 
   for (World *w : collectTargetWorlds(ctx, src, worldLimited)) {
+    if (playersOnlyType) {
+      // PlayerGrid uses swap removal. Preserve world order for selector limits
+      // and equal-distance ties before applying the selector's own sort.
+      std::vector<std::shared_ptr<Entity>> players;
+      w->playerGrid().forEachPlayer([&](Entity &p) {
+        if (auto player = w->entitySectionManager().findById(p.id);
+            player.get() == &p)
+          players.push_back(std::move(player));
+      });
+      w->entitySectionManager().sortByRegistration(players);
+      for (const auto &p : players) {
+        if (entityMatchesSelector(*this, ctx, src, w, *p, origin, absAabb))
+          result.push_back(p.get());
+      }
+      continue;
+    }
     for (const auto &ent : w->entities) {
       if (!ent || ent->isRemoved())
         continue;

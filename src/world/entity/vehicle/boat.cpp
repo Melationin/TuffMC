@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/vehicle.hpp"
+#endif
 #include "world/entity/internal.hpp"
 #include "tuff/simulation/entity_damage.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
@@ -189,6 +192,14 @@ AbstractBoat::AbstractBoat(World &world, Vec3 pos, std::string typeName,
   entityData_.define(kDataBubbleTimeId, EntityDataSerializer::Int, 0);
   setPos(pos);
   oldPosition = pos;
+}
+
+void AbstractBoat::addAdditionalSaveData(nbt::Tag &compound) const {
+  writeLeashData(compound);
+}
+
+void AbstractBoat::readAdditionalSaveData(const nbt::Tag &compound) {
+  readLeashData(compound);
 }
 
 void AbstractBoat::syncDataFields() {
@@ -643,6 +654,9 @@ void AbstractBoat::controlBoat() {
 }
 
 void AbstractBoat::tick(World &world) {
+#ifdef TUFF_PLUGIN_LOADER
+  const auto from = position;
+#endif
   oldStatus_ = status_;
   status_ = computeStatus(world);
   if (status_ != Status::UnderWater && status_ != Status::UnderFlowingWater)
@@ -700,6 +714,9 @@ void AbstractBoat::tick(World &world) {
       }
     }
   }
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::vehicleMoved(world, *this, from);
+#endif
 }
 
 Boat::Boat(World &world, Vec3 pos, std::string typeName, std::string dropItem)

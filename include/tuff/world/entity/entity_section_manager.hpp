@@ -5,6 +5,7 @@
 // - `EntityTickList`：双缓冲写时复制（CoW）活跃实体刻列表（对应 `EntityTickList.java`）。
 // - `EntitySectionManager`：实体回调载体（`onEntityMove` / `onEntityRemove`）、UUID 集合、
 //   按区块计数与待清扫标记（对应 `PersistentEntitySectionManager.java`）。
+#include "tuff/optimization_controls.hpp"
 #include "tuff/simulation/entity_spatial_index.hpp"
 #include "tuff/simulation/entity_tick_list.hpp"
 #include "tuff/world/level/engine_types.hpp"
@@ -13,11 +14,23 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace tuff {
 
 class Entity;
 class World;
+class ItemEntity;
+#if TUFF_OPT_ITEM_MERGE_INDEX
+struct ItemMergeIndex;
+struct WorldEntitySpatialTraits;
+
+template <> struct EntitySectionExtra<WorldEntitySpatialTraits> {
+  EntitySectionExtra();
+  ~EntitySectionExtra();
+  std::unique_ptr<ItemMergeIndex> itemMerges;
+};
+#endif
 
 // `EntitySectionBucketOf` / `EntitySectionStorageOf` 对 `World` 实体 `Entity` 的零开销适配器。
 // 实现于 `entity_section_manager.cpp` 中，并在该 TU 内对下方两个模板做显式实例化。
@@ -25,7 +38,10 @@ struct WorldEntitySpatialTraits {
   static void bindSlot(
       Entity &entity, std::uint64_t sectionKey,
       EntitySectionBucketOf<Entity, WorldEntitySpatialTraits> *bucket,
-      std::uint32_t index) noexcept;
+      std::uint32_t index);
+#if TUFF_OPT_ITEM_MERGE_INDEX
+  static void syncItem(ItemEntity &entity);
+#endif
   static void updateSlotIndex(Entity &entity, std::uint32_t index) noexcept;
   static void clearSlotIfMatches(
       Entity &entity,
@@ -69,6 +85,11 @@ public:
   EntityTickList &tickList() noexcept { return tickList_; }
   const EntityTickList &tickList() const noexcept { return tickList_; }
 
+  // Direct uuid writes are only valid before registration. Live NBT restores
+  // must update the key and the entity together, including after a World move.
+  static bool setUuid(Entity &entity, const std::array<std::int32_t, 4> &uuid);
+  void notifyLeashChanged(const Entity &entity, const Entity *holder) const;
+
   bool hasUuid(const std::array<std::int32_t, 4> &uuid) const noexcept {
     return entitiesByUuid_.contains(uuid);
   }
@@ -76,6 +97,23 @@ public:
     auto it = entitiesByUuid_.find(uuid);
     return it == entitiesByUuid_.end() ? nullptr : it->second.lock();
   }
+  // Unlike tickList(), this covers tracked and hidden entities as well.
+  bool hasId(int id) const noexcept { return byId_.contains(id); }
+  std::shared_ptr<Entity> findById(int id) const;
+  std::shared_ptr<Entity> findFirstByIdOrUuid(
+      int id, const std::array<std::int32_t, 4> &uuid) const;
+  // Preserve World::entities insertion order, including fixed IDs and transfers.
+  void sortByRegistration(std::vector<std::shared_ptr<Entity>> &entities) const;
+  std::vector<std::shared_ptr<Entity>> livingInBox(const Aabb &box) const;
+  void noteLivingWidth(double width) noexcept {
+    if (width > maxLivingRadius_ * 2.0)
+      maxLivingRadius_ = width * 0.5;
+  }
+  // These queries are dimension-wide even if the entity has moved from its bed
+  // or crystal. Only maintain lists for the two types that need them.
+  const std::vector<int> &dragonIds() const noexcept { return dragonIds_; }
+  const std::vector<int> &villagerIds() const noexcept { return villagerIds_; }
+
   bool hasNonPlayerEntitiesInChunk(std::uint64_t chunkKey) const noexcept {
     return entityCountsByChunk_.contains(chunkKey);
   }
@@ -105,6 +143,9 @@ public:
   void syncEntityPushState(Entity &entity) noexcept;
   void syncEntityHardCollider(Entity &entity) noexcept;
   void onPlayerMoved(Entity &entity) noexcept;
+  // Candidates remain in section/slot order. The visitor may merge or discard.
+  void visitItemMergeCandidates(ItemEntity &source, const Aabb &box,
+                                bool (*visit)(ItemEntity &, ItemEntity &, World &));
   void onContainerMove(const Entity &entity, std::uint64_t newSectionKey);
   void onContainerChanged(const Entity &entity);
 
@@ -118,6 +159,16 @@ private:
   void decrementChunkEntityCount(std::uint64_t chunkKey) noexcept;
   void syncChunkEntitiesTicking(int chunkX, int chunkZ, bool shouldTick,
                                 bool accessibilityChanged);
+
+  struct IdEntry {
+    std::weak_ptr<Entity> entity;
+    std::uint64_t order;
+  };
+  void unindex(Entity &entity);
+  phmap::flat_hash_map<int, IdEntry> byId_;
+  std::uint64_t nextOrder_ = 0;
+  double maxLivingRadius_ = 2.0;
+  std::vector<int> dragonIds_, villagerIds_;
 
   World *world_ = nullptr;
   EntitySectionStorage storage_;

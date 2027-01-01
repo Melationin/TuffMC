@@ -90,6 +90,9 @@ enum class CriteriaTriggerId : std::uint8_t {
   SummonedEntity,
   HeroOfTheVillage,
   CuredZombieVillager,
+  ThrownItemPickedUpByEntity,
+  ThrownItemPickedUpByPlayer,
+  FishingRodHooked,
   Unknown,
 };
 
@@ -138,6 +141,8 @@ struct AdvItemPredicate {
 struct AdvEntityPredicate {
   std::vector<std::string> types;
   std::optional<std::string> typeTag;
+  std::optional<bool> isBaby;
+  std::optional<bool> inOpenWater;
 };
 
 /// 方块条件谓词（对齐 `BlockPredicate` 核心字段）。
@@ -183,12 +188,17 @@ struct AdvPlayerPredicate {
 struct CriterionConditions {
   // SimpleCriterionTrigger common `player` predicate
   std::optional<AdvPlayerPredicate> player;
+  // VanillaNetherAdvancements: four inverted armor-slot tests.
+  bool excludePiglinSafeArmor = false;
 
   // inventory_changed
   std::vector<AdvItemPredicate> items;
   IntBounds emptySlots;
   IntBounds fullSlots;
   IntBounds occupiedSlots;
+
+  // fishing_rod_hooked
+  std::optional<AdvItemPredicate> rod;
 
   // consume_item / used_totem / enchanted_item
   std::optional<AdvItemPredicate> item;
@@ -429,6 +439,12 @@ struct TriggerContext {
 
   // entity-based triggers (player_killed_entity, entity_killed_player, tame_animal, summoned_entity)
   std::string entityType;
+  // fishing_rod_hooked: item is the rod. Either the hooked item's stack or
+  // the complete loot roll can satisfy the item condition.
+  std::span<const ItemStack> fishingItems;
+  std::optional<bool> fishingOpenWater;
+  std::optional<bool> pickupEntityBaby;
+  std::optional<bool> wearingPiglinSafeArmor;
   std::vector<std::string> damageTags;
   std::string directDamageEntityType;
   std::string sourceDamageEntityType;

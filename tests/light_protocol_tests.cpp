@@ -1205,12 +1205,17 @@ void tickPacingCatchUpAndOverload() {
   auto now = t0;
   for (int i = 0; i < 10; ++i) {
     if (!pacing.isTickDue(now)) {
-      require(pacing.pollTimeoutMs(now, false) >= 0,
-              "pollTimeoutMs is non-negative when ahead");
+      const auto deadline = pacing.nextTick();
+      require(pacing.wakeDeadline(now, false, deadline + kTick) == deadline &&
+                  pacing.wakeDeadline(deadline - microseconds(400), false,
+                                      deadline + kTick) == deadline &&
+                  pacing.wakeDeadline(now, false, now) == now &&
+                  pacing.wakeDeadline(now, true, deadline) == now,
+              "wait for an exact tick or earlier maintenance, except in sprint");
       now = pacing.nextTick();
     } else {
-      require(pacing.pollTimeoutMs(now, false) == 0,
-              "pollTimeoutMs is 0 during catch-up");
+      require(pacing.wakeDeadline(now, false, now + kTick) <= now,
+              "catch-up does not wait");
     }
     const auto step = pacing.onNormalTickStart(now, kTick);
     require(!step.overloaded, "200ms spike must NOT trigger overload skip");

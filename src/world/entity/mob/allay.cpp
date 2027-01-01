@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
 #include "world/entity/block_clip.hpp"
 #include "world/entity/ai/pathfinder/fly_node_evaluator.hpp"
 #include "tuff/world/entity/mob/allay.hpp"
@@ -298,15 +301,37 @@ bool Allay::allayConsidersItemEqual(const ItemStack &a,
     return false;
   if (!a.isSameItem(b))
     return false;
-  const auto *pcA = a.components
-                        ? a.components->get<ComponentId::PotionContents>()
-                        : nullptr;
-  const auto *pcB = b.components
-                        ? b.components->get<ComponentId::PotionContents>()
-                        : nullptr;
-  const std::string pA = pcA ? pcA->potionId : std::string{};
-  const std::string pB = pcB ? pcB->potionId : std::string{};
-  return pA == pB;
+  // Allay.hasNonMatchingPotion compares the effective component, not the
+  // patch. In 26.1 every item prototype with POTION_CONTENTS defaults to EMPTY.
+  const auto potion = [](const ItemStack &stack) {
+    return stack.components
+               ? stack.components->query<ComponentId::PotionContents>()
+               : ComponentPatchQuery<PotionContentsData>{};
+  };
+  const auto left = potion(a);
+  const auto right = potion(b);
+  if (left.state == right.state && left.value == right.value)
+    return true;
+  if (!left.value || !right.value) {
+    constexpr auto key = "minecraft:potion_contents";
+    if (itemHasComponent(a, key) != itemHasComponent(b, key))
+      return false;
+    return (!left.value || left.value->empty()) &&
+           (!right.value || right.value->empty());
+  }
+
+  const auto &x = *left.value;
+  const auto &y = *right.value;
+  // MobEffectInstance.equals (26.1) excludes the hidden effect chain.
+  return x.potionId == y.potionId && x.customColor == y.customColor &&
+         x.customName == y.customName &&
+         std::equal(x.customEffects.begin(), x.customEffects.end(),
+                    y.customEffects.begin(), y.customEffects.end(),
+                    [](const MobEffectInstance &l, const MobEffectInstance &r) {
+                      return l.effect == r.effect && l.duration == r.duration &&
+                             l.amplifier == r.amplifier && l.ambient == r.ambient &&
+                             l.visible == r.visible && l.showIcon == r.showIcon;
+                    });
 }
 
 bool Allay::wantsToPickUp(World &world, const ItemStack &stack) const {
@@ -496,7 +521,19 @@ void Allay::aiStep(World &world) {
         continue;
       if (!wantsToPickUp(world, ie->item))
         continue;
+#ifdef TUFF_PLUGIN_LOADER
+      plugin::Action pickup(world, this, TP_PICKUP);
+      if (pickup) {
+        pickup.pos = ie->blockPosition();
+        pickup.text = ie->item.id();
+        pickup.data = typeName();
+        pickup.value = ie->item.count;
+        if (!pickup.allow())
+          continue;
+      }
+#endif
       if (inventorySlot_.empty()) {
+        ie->notifyPickup(world, *this);
         inventorySlot_ = ie->item;
         ie->discard();
       } else {
@@ -504,12 +541,22 @@ void Allay::aiStep(World &world) {
             inventorySlot_.maxStackSize() - inventorySlot_.count;
         const int take = std::min(space, ie->item.count);
         if (take > 0) {
+          ie->notifyPickup(world, *this);
           inventorySlot_.count += take;
           ie->item.count -= take;
           if (ie->item.count <= 0)
             ie->discard();
+          else
+            ie->syncDataFields();
         }
       }
+#ifdef TUFF_PLUGIN_LOADER
+      if (pickup) {
+        pickup.flags = ie->isRemoved() ? 0u : static_cast<uint32_t>(ie->item.count);
+        pickup.value -= pickup.flags;
+        pickup.finish(pickup.value > 0);
+      }
+#endif
       if (!inventorySlot_.empty())
         break;
     }

@@ -1,5 +1,6 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/block/entity/piston.hpp"
 #include "tuff/world/block/redstone.hpp"
@@ -331,8 +332,11 @@ void escapeThroughEmptyCollision() {
   world.rawSetBlock({1, 64, 1}, defaultState("smooth_stone"));
   world.rawSetBlock({2, 64, 1}, defaultState("rail"));
   ItemEntity item(world, {1.5, 64.0, 1.5}, itemStack("white_carpet"), {});
+  item.getRandom().setSeed(42);
+  Random expected(42);
+  const float speed = expected.nextFloat() * 0.2f + 0.1f;
   item.moveTowardsClosestSpace(world, 1.5, 64.125, 1.5);
-  require(item.deltaMovement.x > 0 && close(item.deltaMovement.y, 0) &&
+  require(item.deltaMovement.x == speed && close(item.deltaMovement.y, 0) &&
               close(item.deltaMovement.z, 0),
           "empty rail collision is a valid exit from an embedded block");
 }
@@ -1412,6 +1416,212 @@ void noGravityPhysicsEntities() {
           "clearing NoGravity resumes normal gravity");
 }
 
+void itemMergeCandidateOrder(bool dense) {
+  auto drop = [dense](World &world, ItemStack stack) {
+    if (dense && world.entities.empty()) {
+      for (int i = 0; i < 70; ++i)
+        world.addEntity(std::make_shared<ItemEntity>(
+            world, Vec3{2.5, 64, 0.5}, ItemStack(Items::STONE, 63), Vec3{}));
+    }
+    auto e = std::make_shared<ItemEntity>(
+        world, Vec3{0.5, 64, 0.5}, std::move(stack), Vec3{});
+    e->pickupDelay = 0;
+    world.addEntity(e);
+    return e;
+  };
+  auto stone = [](int count, int limit) {
+    ItemComponentData data;
+    data.set<ComponentId::MaxStackSize>(limit);
+    return withItemComponents(ItemStack(Items::STONE, count), data);
+  };
+
+  // Tick only the initiating item at a 40-tick boundary. Candidates must
+  // not get their own merge pass and mask a wrong survivor or stale count.
+  {
+    auto w = floorWorld();
+    auto a = drop(w, ItemStack(Items::STONE, 30));
+    auto b = drop(w, ItemStack(Items::STONE, 20));
+    auto c = drop(w, ItemStack(Items::STONE, 20));
+    a->tickCount = 39;
+    a->age = 88;
+    b->age = 17;
+    a->pickupDelay = 3;
+    b->pickupDelay = 7;
+    w.tick();
+    require(!a->isRemoved() && b->isRemoved() && !c->isRemoved() &&
+                a->item.count == 50 && c->item.count == 20 &&
+                a->age == 18 && a->pickupDelay == 7,
+            "30+20 fills the first stack too far to accept the next 20");
+  }
+  {
+    auto w = floorWorld();
+    auto a = drop(w, ItemStack(Items::STONE, 40));
+    auto b = drop(w, ItemStack(Items::STONE, 40));
+    auto c = drop(w, ItemStack(Items::DIRT, 1));
+    ItemComponentData patch;
+    patch.set<ComponentId::RepairCost>(1);
+    auto d = drop(w, withItemComponents(ItemStack(Items::STONE, 1), patch));
+    auto e = drop(w, ItemStack(Items::STONE, 1));
+    auto f = drop(w, ItemStack(Items::STONE, 1));
+    e->pickupDelay = 32767;
+    f->age = -32768;
+    auto exact = drop(w, ItemStack(Items::STONE, 24));
+    a->tickCount = 39;
+    w.tick();
+    require(a->item.count == 64 && b->item.count == 40 &&
+                !c->isRemoved() && !d->isRemoved() && !e->isRemoved() &&
+                !f->isRemoved() && exact->isRemoved(),
+            "skip overflow, other IDs, components and ineligible candidates");
+  }
+  {
+    auto w = floorWorld();
+    auto a = drop(w, ItemStack(Items::STONE, 3));
+    auto b = drop(w, ItemStack(Items::STONE, 3));
+    auto c = drop(w, ItemStack(Items::STONE, 2));
+    a->tickCount = 39;
+    w.tick();
+    require(a->isRemoved() && !b->isRemoved() && b->item.count == 6 &&
+                !c->isRemoved() && c->item.count == 2,
+            "equal counts keep the neighbour and stop the removed initiator");
+  }
+  {
+    auto w = floorWorld();
+    auto a = drop(w, stone(30, 99));
+    auto b = drop(w, stone(40, 99));
+    auto c = drop(w, stone(5, 99));
+    a->tickCount = 39;
+    w.tick();
+    require(!a->isRemoved() && a->item.count == 11 &&
+                b->item.count == 64 && !b->isRemoved() && c->isRemoved(),
+            "partial transfer leaves 6 on the initiator before the next pair");
+  }
+  {
+    auto w = floorWorld();
+    auto a = drop(w, stone(9, 16));
+    auto b = drop(w, stone(8, 16));
+    auto c = drop(w, stone(7, 16));
+    a->tickCount = 39;
+    w.tick();
+    require(a->item.count == 16 && b->item.count == 8 && c->isRemoved(),
+            "respect a low custom limit and distinct but equal components");
+  }
+}
+
+void itemMergeIndexControl() {
+  struct Probe : ItemEntity {
+    using ItemEntity::ItemEntity;
+    int candidates = 0;
+  };
+  auto w = floorWorld();
+  const Vec3 pos{0.5, 64, 0.5};
+  auto source = std::make_shared<Probe>(w, pos, ItemStack(Items::STONE, 63), Vec3{});
+  w.addEntity(source);
+  std::shared_ptr<ItemEntity> last;
+  for (int i = 0; i < 11; ++i) {
+    last = std::make_shared<ItemEntity>(w, pos, ItemStack(Items::STONE, 63), Vec3{});
+    w.addEntity(last);
+  }
+  auto count = [&] {
+    source->candidates = 0;
+    w.entitySectionManager().visitItemMergeCandidates(
+        *source, source->boundingBox().inflate(0.5, 0.0, 0.5),
+        [](ItemEntity &self, ItemEntity &, World &) {
+          ++static_cast<Probe &>(self).candidates;
+          return true;
+        });
+    return source->candidates;
+  };
+  require(count() == (TUFF_OPT_ITEM_MERGE_INDEX ? 0 : 11),
+          "only the indexed build skips all the large neighbours");
+  last->item.count = 1;
+  last->syncDataFields();
+  require(count() == (TUFF_OPT_ITEM_MERGE_INDEX ? 1 : 11),
+          "a small neighbour must become visible immediately");
+}
+
+void itemMergeSectionIndex() {
+  auto drop = [](World &world, int count, double x = 0.5) {
+    auto e = std::make_shared<ItemEntity>(
+        world, Vec3{x, 64, 0.5}, ItemStack(Items::STONE, count), Vec3{});
+    world.addEntity(e);
+    return e;
+  };
+  auto merge = [](World &world, ItemEntity &source) {
+    source.tickCount = 39;
+    world.tick();
+  };
+  {
+    auto w = floorWorld();
+    // Build a dense section, then shrink a previously ineligible neighbour
+    // through a real partial minecart pickup. No intervening world tick.
+    auto b = drop(w, 63);
+    auto a = drop(w, 40);
+    for (int i = 0; i < 12; ++i)
+      drop(w, 63, 2.5);
+    merge(w, *a);
+    require(a->item.count == 40 && b->item.count == 63,
+            "two large piles must not merge");
+    MinecartHopper cart(w, Vec3{0.5, 64.0625, 0.5});
+    for (int i = 0; i < 5; ++i)
+      cart.setContainerItem(i, ItemStack(Items::STONE, i ? 64 : 25));
+    cart.tick(w);
+    require(b->item.count == 24 && cart.getContainerItem(0).count == 64,
+            "cart takes exactly 39, leaving a small candidate");
+    merge(w, *a);
+    require(a->item.count == 64 && b->isRemoved(),
+            "partial cart pickup updates the half-full group immediately");
+  }
+  {
+    auto w = floorWorld();
+    std::vector<std::shared_ptr<ItemEntity>> filler;
+    for (int i = 0; i < 100; ++i)
+      filler.push_back(drop(w, 63));
+    auto a = drop(w, 63);
+    auto b = drop(w, 63);
+    merge(w, *a);
+    b->item = ItemStack(Items::DIRT, 1);
+    b->syncDataFields();
+    merge(w, *a);
+    require(!b->isRemoved(), "different item type stays separate");
+    for (int i = 0; i < 70; ++i)
+      filler[i]->discard();
+    merge(w, *a);
+    b->item = ItemStack(Items::STONE, 1);
+    b->syncDataFields();
+    b->setPos(Vec3{2.5, 64, 0.5});
+    merge(w, *a);
+    require(!b->isRemoved(), "indexed slots still check current bounds");
+    b->setPos(Vec3{0.5, 64, 0.5});
+    merge(w, *a);
+    require(b->isRemoved() && a->item.count == 64,
+            "slot compaction and item replacement preserve merge eligibility");
+    auto c = drop(w, 1, -0.5);
+    c->setPos(Vec3{0.5, 64, 0.5});
+    merge(w, *filler.back());
+    require(c->isRemoved() && filler.back()->item.count == 64,
+            "arrival from a different section enters the existing index");
+  }
+  {
+    auto w = floorWorld();
+    ItemComponentData data;
+    data.set<ComponentId::MaxStackSize>(98);
+    auto custom = [&](int n) {
+      auto e = drop(w, n);
+      e->item = withItemComponents(e->item, data);
+      e->syncDataFields();
+      return e;
+    };
+    auto a = custom(49);
+    auto b = custom(49);
+    auto c = custom(60);
+    for (int i = 0; i < 12; ++i)
+      drop(w, 63);
+    merge(w, *a);
+    require(a->item.count == 30 && b->item.count == 64 && c->item.count == 64,
+            "a partial 49+49 transfer enables a later 60 in the same word");
+  }
+}
+
 void itemMergeOwnerBoundaryAndResistance() {
   // 1) Owner boundary on item merging (ItemEntity.java:224-233).
   auto world = floorWorld();
@@ -1590,6 +1800,33 @@ void fallingConcretePowderSturdyFace() {
   run(world, 3);
   require(world.getBlock({2, 64, 0}).is(Blocks::WHITE_CONCRETE),
           "concrete powder hardens when touching an open waterlogged face");
+}
+
+void experienceOrbPickupOrder() {
+  auto world = floorWorld();
+  const Vec3 pos{0.5, 64, 0.5};
+  auto player = std::make_shared<ServerPlayer>(world, pos, "Repair");
+  world.addEntity(player);
+  auto first = std::make_shared<ExperienceOrb>(world, pos, 1);
+  auto second = std::make_shared<ExperienceOrb>(world, pos, 5);
+  world.addEntity(first);
+  world.addEntity(second);
+  auto tool = withItemDamage(withItemEnchantment(
+      itemStack("minecraft:diamond_pickaxe", 1), "minecraft:mending", 1), 10);
+  auto item = std::make_shared<ItemEntity>(world, pos, tool, Vec3{});
+  item->pickupDelay = 0;
+  world.addEntity(item);
+  player->onItemPickup = [&](const ItemStack &stack) {
+    player->setItemSlot(EquipmentSlot::MainHand, stack);
+    return stack.count;
+  };
+  player->getRandom().setSeed(42); // java.util.Random.nextInt(2) == 1
+  player->touchNearbyEntities(world);
+  require(item->isRemoved() && !first->isRemoved() && second->isRemoved(),
+          "touch all items before choosing a single random experience orb");
+  require(player->totalExperience == 0 &&
+              player->getItemBySlot(EquipmentSlot::MainHand).damageValue() == 0,
+          "the newly collected pickaxe receives Mending on the same tick");
 }
 
 void experienceOrbMendingOddDurability() {
@@ -2219,10 +2456,15 @@ int main() {
     storageEntityImport();
     clipTraversal();
     noGravityPhysicsEntities();
+    itemMergeCandidateOrder(false);
+    itemMergeCandidateOrder(true);
+    itemMergeIndexControl();
+    itemMergeSectionIndex();
     itemMergeOwnerBoundaryAndResistance();
     primedTntFluidInteractionAndOwnerRoundTrip();
     fallingConcretePowderSturdyFace();
-    experienceOrbMendingOddDurability();
+    experienceOrbPickupOrder();
+  experienceOrbMendingOddDurability();
     mobCanPickUpLootEquip();
     generalEntityCodecMotionNormalization();
     flushAgainstSlabStepUp();

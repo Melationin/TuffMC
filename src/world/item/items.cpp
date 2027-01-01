@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/gameplay.hpp"
+#endif
 #include "tuff/world/item/item.hpp"
 #include "world/item/items_internal.hpp"
 
@@ -1083,6 +1086,22 @@ void ItemStack::setItem(const Item *item) {
 }
 
 int ItemStack::maxStackSize() const {
+#ifdef TUFF_CARPET
+  if (carpet::stackableShulkerBoxes != "false" && item_ &&
+      id().ends_with("shulker_box")) {
+    const int limit = carpet::shulkerStackLimit();
+    const auto *block = item_->primaryBlock();
+    if (limit > 1 && block && block->isShulkerBox()) {
+      if (!components)
+        return limit;
+      const auto contents = components->query<ComponentId::Container>();
+      if (!contents.isPresent() ||
+          std::none_of(contents.value->begin(), contents.value->end(),
+                       [](const ItemStack &slot) { return !slot.empty(); }))
+        return limit;
+    }
+  }
+#endif
   if (components) {
     const auto q = components->query<ComponentId::MaxStackSize>();
     if (q.isRemoved())

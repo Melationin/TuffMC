@@ -1,3 +1,9 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/physics.hpp"
+#endif
+#ifdef TUFF_CARPET
+#include "mods/carpet/player_rules.hpp"
+#endif
 #include "tuff/simulation/blocks/piston_callbacks.hpp"
 #include "world/block/blocks/block_families_internal.hpp"
 #include "tuff/world/entity/decoration/armor_stand.hpp"
@@ -57,6 +63,10 @@ template <> struct piston_core::PistonWorldTraits<World> {
       w.observers().pistonEntityMutationObserver(p);
   }
   static bool entityIgnoresPistonPush(const Entity &entity) {
+#ifdef TUFF_CARPET
+    if (carpet::phases(entity))
+      return true;
+#endif
     if (const auto *stand = dynamic_cast<const ArmorStand *>(&entity))
       return stand->isMarker();
     const std::string_view type = entity.typeName();
@@ -78,6 +88,10 @@ template <> struct piston_core::PistonWorldTraits<World> {
 
 void detail::bindPistonBehaviours(const Block &block, BlockBehaviours &b) {
   piston_core::bindPiston(block, b);
+#ifdef TUFF_PLUGIN_LOADER
+  if (&block == &Blocks::PISTON || &block == &Blocks::STICKY_PISTON)
+    b.triggerEvent = &pistonBlockEvent;
+#endif
 }
 
 bool pistonIsPushable(World &w, Pos p, const BlockState &s, Direction d,
@@ -97,8 +111,12 @@ bool PistonStructureResolver::resolve() {
   const bool ok = impl.resolve();
   const auto pushed = impl.toPush();
   pushCount_ = pushed.size();
+#ifdef TUFF_CARPET
+  push_.assign(pushed.begin(), pushed.end());
+#else
   for (std::size_t i = 0; i < pushCount_; ++i)
     push_[i] = pushed[i];
+#endif
   destroy_ = impl.toDestroy();
   return ok;
 }
@@ -117,24 +135,61 @@ void pistonOnPlace(World &w, Pos p, const BlockState &s,
 
 bool pistonBlockEvent(World &w, Pos p, const BlockState &s, int type,
                       int data) {
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::PhysicsCommit commit(w);
+  plugin::Action a(w, nullptr, TP_PISTON);
+  if (a && type >= 0 && type <= 2) {
+    const Direction facing = piston_core::detail::facing(s);
+    // Stale power events still need the native correction path.
+    if (piston_core::detail::poweredT(w, p, facing) == (type == 0)) {
+      if (type == 0 && !PistonStructureResolver(w, p, facing, true).resolve())
+        return false;
+      const Pos arm = p.relative(facing);
+      a.pos = p;
+      a.destination = {double(arm.x), double(arm.y), double(arm.z)};
+      a.text = s.name();
+      a.flags = type;
+      a.value = type == 0 ? 1 : 0;
+      if (!a.allow())
+        return false;
+      const bool result = w.getBlock(p) == s &&
+                          piston_core::pistonBlockEventT(w, p, s, type, data);
+      a.finish(result);
+      return result;
+    }
+  }
+#endif
   return piston_core::pistonBlockEventT(w, p, s, type, data);
 }
 
 void moveEntityByPiston(World &world, Direction pistonDirection, Entity &entity,
                         double delta, Direction movement) {
+#ifdef TUFF_CARPET
+  if (carpet::phases(entity))
+    return;
+#endif
   piston_core::moveEntityByPistonT(world, pistonDirection, entity, delta,
                                    movement);
 }
 
 void pistonTickSingleSlot(World &w, PistonTickerSlot &slot) {
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::PhysicsCommit commit(w);
+#endif
   piston_core::pistonTickSingleSlotT(w, slot);
 }
 
 void pistonTickBlockEntities(World &w) {
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::PhysicsCommit commit(w);
+#endif
   piston_core::pistonTickBlockEntitiesT(w);
 }
 
 void pistonPreRemoveSideEffects(World &w, Pos p) {
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::PhysicsCommit commit(w);
+#endif
   piston_core::pistonPreRemoveSideEffectsT(w, p);
 }
 

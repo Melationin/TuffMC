@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/mob/warden.hpp"
 #include "tuff/world/entity/mob/breeze.hpp"
 #include "tuff/world/entity/mob/creaking.hpp"
@@ -868,8 +869,7 @@ Vec3 rotateDeltaMovementForPortal(const Vec3 &delta, float yawDelta,
 
 bool isEntityRegisteredInWorld(const World &world,
                                const std::shared_ptr<Entity> &entity) {
-  return std::find(world.entities.begin(), world.entities.end(), entity) !=
-         world.entities.end();
+  return entity && world.entitySectionManager().findById(entity->id) == entity;
 }
 
 bool isCollisionShapeFullBlock(const BlockState &state) {
@@ -1310,6 +1310,8 @@ bool teleportEntityTreeThroughPortal(
       entity->setPortalCooldown(cooldownDelay);
     entity->clearPortalProcess();
     sourceWorld.synchronizeEntityAfterMove(*entity, prevPos);
+    if (auto *item = dynamic_cast<ItemEntity *>(entity.get()))
+      item->afterTeleport(sourceWorld);
     return true;
   }
 
@@ -1432,6 +1434,8 @@ bool teleportEntityTreeThroughPortal(
       newPassenger->startRiding(*entity, /*force=*/true, /*sendEvent=*/false);
     }
   }
+  if (auto *item = dynamic_cast<ItemEntity *>(entity.get()))
+    item->afterTeleport(targetWorld);
   return true;
 }
 
@@ -1450,7 +1454,8 @@ void prepareEntityDimensionTransfer(World &sourceWorld, Entity &entity) {
   if (!living)
     return;
   living->setLastHurtByMob(nullptr);
-  living->setLastHurtByPlayer(nullptr, 0);
+  // Entity.restoreFrom keeps the player's UUID and remaining kill credit
+  // (LivingEntity.addAdditionalSaveData/readAdditionalSaveData).
   living->clearStabbedEntities();
   auto *mob = dynamic_cast<Mob *>(living);
   if (!mob)

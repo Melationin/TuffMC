@@ -1,3 +1,11 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/player_rules.hpp"
+#endif
+#include "tuff/world/entity/player.hpp"
+#include "tuff/world/entity/player_game_mode.hpp"
+#include "world/entity/entity_nbt_helpers.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
+#include "tuff/world/entity/mob/tamable_and_pets.hpp"
 #include "tuff/world/entity/decoration/armor_stand.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
@@ -19,7 +27,25 @@
 #include <numbers>
 
 namespace tuff {
+#ifdef TUFF_CARPET
+bool carpet::phases(const Entity &entity) noexcept {
+  if (!creativeNoClip || !entity.isPlayer())
+    return false;
+  auto *player = dynamic_cast<const ServerPlayer *>(&entity);
+  return player && player->creative && player->flying;
+}
 
+void carpet::syncPhysics(ServerPlayer &player) noexcept {
+  // Mode changes separately clear spectator/creative abilities. Preserve
+  // independent physics overrides on survival and adventure players.
+  if (player.isSpectator() || player.creative)
+    player.noPhysics = player.isSpectator() || phases(player);
+  if (player.noPhysics || player.isPassenger())
+    player.onGround = false;
+}
+#endif
+
+Avatar::~Avatar() = default;
 ServerPlayer::~ServerPlayer() = default;
 
 namespace EnchantmentHelper {
@@ -565,15 +591,23 @@ void ItemCooldowns::removeCooldown(std::string_view itemId) {
   }
 }
 
-ServerPlayer::ServerPlayer(World &world, Vec3 pos, std::string name)
-    : LivingEntity("minecraft:player"), username(std::move(name)),
-      enchantmentSeed(random_.nextInt()) {
-  (void)world;
-  isPlayer_ = true;
+Avatar::Avatar(std::string_view typeId) : LivingEntity(typeId) {
   entityData_.define(kDataPlayerMainHandId, EntityDataSerializer::HumanoidArm,
                      1);
   entityData_.define(kDataPlayerModeCustomisationId, EntityDataSerializer::Byte,
                      std::int8_t{0});
+}
+
+ServerPlayer::ServerPlayer(World &world, Vec3 pos, std::string name)
+    : Player(world, pos, std::move(name)) {
+  // World and command paths use isPlayer() to downcast to ServerPlayer.
+  isPlayer_ = true;
+}
+
+Player::Player(World &world, Vec3 pos, std::string name)
+    : Avatar("minecraft:player"), username(std::move(name)),
+      enchantmentSeed(random_.nextInt()) {
+  (void)world;
   entityData_.define(kDataPlayerAbsorptionId, EntityDataSerializer::Float,
                      0.0f);
   entityData_.define(kDataScoreId, EntityDataSerializer::Int, 0);
@@ -603,8 +637,10 @@ ServerPlayer::ServerPlayer(World &world, Vec3 pos, std::string name)
   setPos(pos);
 }
 
-EntityDimensions ServerPlayer::getDimensions(Pose p) const {
+EntityDimensions Avatar::getDimensions(Pose p) const {
   switch (p) {
+  case Pose::Dying:
+    return {0.2f, 0.2f, 1.62f, true};
   case Pose::Sleeping:
     return {0.2f, 0.2f, 0.2f, true};
   case Pose::Swimming:
@@ -618,7 +654,7 @@ EntityDimensions ServerPlayer::getDimensions(Pose p) const {
   }
 }
 
-void ServerPlayer::syncDataFields() {
+void Player::syncDataFields() {
   LivingEntity::syncDataFields();
   entityData_.set(kDataPlayerAbsorptionId, absorptionAmount_);
 }
@@ -630,14 +666,14 @@ void ServerPlayer::completeUsingItem(World &world) {
   }
 }
 
-void ServerPlayer::updateSwimming(World &world) {
+void Player::updateSwimming(World &world) {
   if (flying)
     setSwimming(false);
   else
     Entity::updateSwimming(world);
 }
 
-void ServerPlayer::setSprinting(bool value) {
+void Player::setSprinting(bool value) {
   Entity::setSprinting(value);
   auto &speedAttr = attributes_.ensure(AttributeId::MovementSpeed);
   if (value) {
@@ -649,7 +685,7 @@ void ServerPlayer::setSprinting(bool value) {
   setSpeed(static_cast<float>(speedAttr.getValue()));
 }
 
-void ServerPlayer::stopSleeping(World &world) {
+void Player::stopSleeping(World &world) {
   const bool wasSleeping = isSleeping();
   sleepCounter = 0;
   LivingEntity::stopSleeping(world);
@@ -663,7 +699,7 @@ void ServerPlayer::stopSleeping(World &world) {
     onStopSleeping();
 }
 
-void ServerPlayer::stopSleeping() {
+void Player::stopSleeping() {
   sleepCounter = 0;
   LivingEntity::stopSleeping();
   if (isShiftKeyDown()) {
@@ -674,7 +710,7 @@ void ServerPlayer::stopSleeping() {
     onStopSleeping();
 }
 
-bool ServerPlayer::sleepInBedAt(World &world, Pos bedPos) {
+bool Player::sleepInBedAt(World &world, Pos bedPos) {
   if (!isAlive() || isSpectator() || !dimensionAllowsSleeping(world))
     return false;
   const BlockState state = world.getBlock(bedPos);
@@ -687,8 +723,8 @@ bool ServerPlayer::sleepInBedAt(World &world, Pos bedPos) {
   return true;
 }
 
-void ServerPlayer::applyEquipmentSlotInternal(EquipmentSlot slot,
-                                              const ItemStack &stack) {
+void Player::applyEquipmentSlotInternal(EquipmentSlot slot,
+                                        const ItemStack &stack) {
   LivingEntity::setItemSlot(slot, stack);
   const ItemStack &stored = equipment_[static_cast<std::size_t>(slot)];
   if (slot == EquipmentSlot::MainHand) {
@@ -704,7 +740,7 @@ void ServerPlayer::applyEquipmentSlotInternal(EquipmentSlot slot,
   }
 }
 
-void ServerPlayer::setItemSlot(EquipmentSlot slot, ItemStack stack) {
+void Player::setItemSlot(EquipmentSlot slot, ItemStack stack) {
   applyEquipmentSlotInternal(slot, stack);
   const ItemStack &stored = equipment_[static_cast<std::size_t>(slot)];
   int invSlot = -1;
@@ -730,20 +766,28 @@ void ServerPlayer::setItemSlot(EquipmentSlot slot, ItemStack stack) {
   default:
     break;
   }
-  if (invSlot >= 0 && invSlot < static_cast<int>(inventory.size()))
-    inventory[static_cast<std::size_t>(invSlot)] = stored;
+  if (invSlot >= 0 && invSlot < static_cast<int>(inventory.size())) {
+    auto &item = inventory[static_cast<std::size_t>(invSlot)];
+    // The connection may read this same inventory. Detect changes before
+    // writing it, then publish the mapped slot through the normal packet hook.
+    const bool notify = onInventorySlotChanged &&
+        (item.count != stored.count || !item.isSameItemSameComponents(stored));
+    item = stored;
+    if (notify)
+      onInventorySlotChanged(invSlot, item);
+  }
   if (onEquipmentChanged)
     onEquipmentChanged(slot, stored);
 }
 
-const ItemStack &ServerPlayer::getInventoryItem(int slot) const {
+const ItemStack &Player::getInventoryItem(int slot) const {
   static const ItemStack kEmpty;
   if (slot < 0 || slot >= static_cast<int>(inventory.size()))
     return kEmpty;
   return inventory[static_cast<std::size_t>(slot)];
 }
 
-void ServerPlayer::setInventoryItem(int slot, ItemStack stack) {
+void Player::setInventoryItem(int slot, ItemStack stack) {
   if (slot < 0 || slot >= static_cast<int>(inventory.size()))
     return;
   inventory[static_cast<std::size_t>(slot)] = std::move(stack);
@@ -765,30 +809,36 @@ void ServerPlayer::setInventoryItem(int slot, ItemStack stack) {
     onInventorySlotChanged(slot, stored);
 }
 
-void ServerPlayer::setSelectedSlot(int slot) {
+void Player::setSelectedSlot(int slot) {
   selectedSlot = std::clamp(slot, 0, 8);
   applyEquipmentSlotInternal(
       EquipmentSlot::MainHand,
       inventory[static_cast<std::size_t>(selectedSlot)]);
 }
 
-const ItemStack &ServerPlayer::getEnderChestItem(int slot) const {
+const ItemStack &Player::getEnderChestItem(int slot) const {
   static const ItemStack kEmpty;
   if (slot < 0 || slot >= static_cast<int>(enderChest.size()))
     return kEmpty;
   return enderChest[static_cast<std::size_t>(slot)];
 }
 
-void ServerPlayer::setEnderChestItem(int slot, ItemStack stack) {
+void Player::setEnderChestItem(int slot, ItemStack stack) {
   if (slot < 0 || slot >= static_cast<int>(enderChest.size()))
     return;
   enderChest[static_cast<std::size_t>(slot)] = std::move(stack);
 }
 
-void ServerPlayer::syncInventoryFromSession(const std::array<ItemStack, 41> &inv,
-                                            int selected) {
-  inventory = inv;
-  selectedSlot = std::clamp(selected, 0, 8);
+void Player::syncInventoryFromSession(const std::array<ItemStack, 41> &inv,
+                                      int selected) {
+  if (&inv != &inventory)
+    inventory = inv;
+  selectedSlot = selected;
+  refreshInventoryEquipment();
+}
+
+void Player::refreshInventoryEquipment() {
+  selectedSlot = std::clamp(selectedSlot, 0, 8);
   applyEquipmentSlotInternal(
       EquipmentSlot::MainHand,
       inventory[static_cast<std::size_t>(selectedSlot)]);
@@ -799,14 +849,14 @@ void ServerPlayer::syncInventoryFromSession(const std::array<ItemStack, 41> &inv
   applyEquipmentSlotInternal(EquipmentSlot::Head, inventory[39]);
 }
 
-float ServerPlayer::getCurrentItemAttackStrengthDelay() const noexcept {
+float Player::getCurrentItemAttackStrengthDelay() const noexcept {
   const double speed = attributes_.getValue(AttributeId::AttackSpeed);
   if (speed <= 0.0)
     return 20.0f;
   return static_cast<float>(1.0 / speed * 20.0);
 }
 
-float ServerPlayer::getAttackStrengthScale(float adjustTicks) const noexcept {
+float Player::getAttackStrengthScale(float adjustTicks) const noexcept {
   const float delay = getCurrentItemAttackStrengthDelay();
   if (delay <= 0.0f)
     return 1.0f;
@@ -815,8 +865,8 @@ float ServerPlayer::getAttackStrengthScale(float adjustTicks) const noexcept {
       1.0f);
 }
 
-bool ServerPlayer::cannotAttackWithItem(const ItemStack &stack,
-                                          int tolerance) const noexcept {
+bool Player::cannotAttackWithItem(const ItemStack &stack,
+                                  int tolerance) const noexcept {
   float minCharge = 0.0f;
   if (stack.item() && stack.item()->behavior() == ItemBehaviorKind::Spear) {
     minCharge = 1.0f;
@@ -841,8 +891,8 @@ bool ServerPlayer::cannotAttackWithItem(const ItemStack &stack,
   return optimistic < minCharge;
 }
 
-float ServerPlayer::getDestroySpeed(const BlockState &state,
-                                    const WorldTagBundle *tags) const {
+float Player::getDestroySpeed(const BlockState &state,
+                              const WorldTagBundle *tags) const {
   float speed = getItemBySlot(EquipmentSlot::MainHand).destroySpeed(state, tags);
   if (speed > 1.0f) {
     speed += static_cast<float>(attributes_.getValue(AttributeId::MiningEfficiency));
@@ -876,21 +926,26 @@ float ServerPlayer::getDestroySpeed(const BlockState &state,
   return speed;
 }
 
-bool ServerPlayer::isWithinEntityInteractionRange(const Entity &entity,
-                                                  double buffer) const {
+bool Player::isWithinEntityInteractionRange(const Entity &entity,
+                                            double buffer) const {
   if (entity.isRemoved())
     return false;
   return isWithinEntityInteractionRange(entity.boundingBox(), buffer);
 }
 
-bool ServerPlayer::isWithinEntityInteractionRange(const Aabb &box,
-                                                  double buffer) const {
+bool Player::isWithinEntityInteractionRange(const Aabb &box,
+                                            double buffer) const {
   const double maxRange = entityInteractionRange() + buffer;
   const Vec3 eye = eyePosition();
   const double dx = std::max({box.minX - eye.x, 0.0, eye.x - box.maxX});
   const double dy = std::max({box.minY - eye.y, 0.0, eye.y - box.maxY});
   const double dz = std::max({box.minZ - eye.z, 0.0, eye.z - box.maxZ});
-  return (dx * dx + dy * dy + dz * dz) < maxRange * maxRange;
+  const double distance = dx * dx + dy * dy + dz * dz;
+#ifdef TUFF_CARPET
+  if (carpet::antiCheatDisabled && maxRange * maxRange < 1024 && distance < 1024)
+    return true;
+#endif
+  return distance < maxRange * maxRange;
 }
 
 Vec3 ServerPlayer::knownSpeed() const {
@@ -912,13 +967,13 @@ Vec3 ServerPlayer::knownMovement() const {
   return lastClientMovement_;
 }
 
-bool ServerPlayer::canPlayerFitWithinBlocksAndEntitiesWhen(World &world,
-                                                           Pose p) const {
+bool Player::canPlayerFitWithinBlocksAndEntitiesWhen(World &world,
+                                                     Pose p) const {
   return world.noCollision(
       this, getDimensions(p).makeBoundingBox(position).deflate(1.0e-7));
 }
 
-Pose ServerPlayer::getDesiredPose() const {
+Pose Player::getDesiredPose() const {
   if (isSleeping())
     return Pose::Sleeping;
   if (isSwimming())
@@ -930,13 +985,16 @@ Pose ServerPlayer::getDesiredPose() const {
   return (isShiftKeyDown() && !flying) ? Pose::Crouching : Pose::Standing;
 }
 
-void ServerPlayer::updatePlayerPose(World &world) {
+void Player::updatePlayerPose(World &world) {
   if (!isAlive())
     return;
   if (canPlayerFitWithinBlocksAndEntitiesWhen(world, Pose::Swimming)) {
     const Pose desired = getDesiredPose();
     Pose actual = Pose::Standing;
     if (isSpectator() || isPassenger() ||
+#ifdef TUFF_CARPET
+        carpet::phases(*this) ||
+#endif
         canPlayerFitWithinBlocksAndEntitiesWhen(world, desired)) {
       actual = desired;
     } else if (canPlayerFitWithinBlocksAndEntitiesWhen(world, Pose::Crouching)) {
@@ -1007,6 +1065,7 @@ bool ServerPlayer::stabAttack(World &world, EquipmentSlot slot, Entity &target,
   if (!wasHurt && !dealsKnockback && !dismounted)
     return false;
 
+  setLastHurtMob(target);
   if (const int wear = effectiveWeaponDamagePerAttack(weaponItem);
       wear > 0 && !creative && appliesMeleeWear(target)) {
     const bool broken = weaponItem.hurtAndBreak(
@@ -1142,8 +1201,8 @@ bool ServerPlayer::attack(World &world, Entity &target) {
   const DamageKind attackKind =
       damageKindFromItemComponent(weapon, type).value_or(
           isMaceSmash ? DamageKind::MaceSmash : DamageKind::PlayerAttack);
-  DamageSource source = DamageSource::fromKind(attackKind, this, this);
-  source.explicitType = std::move(type);
+  DamageSource source = DamageSource::fromKind(
+      attackKind, this, this, std::nullopt, std::move(type));
   source.isCreativePlayer = creative;
 
   float rawDamage = static_cast<float>(attributeValue(AttributeId::AttackDamage));
@@ -1253,6 +1312,7 @@ bool ServerPlayer::attack(World &world, Entity &target) {
       }
     }
 
+    setLastHurtMob(target);
     const bool smashHit = isMaceSmash && appliesMeleeWear(target);
     if (smashHit)
       applyMaceSmashEffects(world, *this, target, smashFallDist);
@@ -1277,18 +1337,55 @@ bool ServerPlayer::attack(World &world, Entity &target) {
   return wasHurt;
 }
 
-bool ServerPlayer::canGlideWithChest() const {
-  const ItemStack &chest = getItemBySlot(EquipmentSlot::Chest);
-  if (chest.empty() || !chest.item() || !chest.item()->glider())
+namespace {
+// EquipmentSlot.VALUES and the effective EQUIPPABLE component. A patch may
+// replace or remove the slot supplied by the item prototype.
+bool equippedInSlot(const ItemStack &stack, EquipmentSlot slot) {
+  if (stack.empty() || !stack.item())
     return false;
-  if (chest.isDamageableItem() && chest.damageValue() >= chest.maxDamage() - 1)
-    return false;
-  return true;
+  if (stack.components) {
+    if (stack.components->isRemoved(ComponentId::Equippable))
+      return false;
+    if (const auto *component = stack.components->getExtra(ComponentId::Equippable)) {
+      const auto *name = entity_nbt::field(*component, "slot");
+      return name && name->isString() &&
+             name->asStringView() ==
+                 entity_nbt::kEquipmentSlotNames[static_cast<size_t>(slot)].second;
+    }
+  }
+  return static_cast<int>(stack.item()->metadata().equipSlot) ==
+         static_cast<int>(slot) + 1;
 }
 
-bool ServerPlayer::tryToStartFallFlying(World &world) {
-  if (onGround || flying || isFallFlying() || isInWater(world) ||
-      hasEffect(MobEffectId::Levitation) || !canGlideWithChest()) {
+bool canGlideUsing(const ItemStack &stack, EquipmentSlot slot) {
+  return equippedInSlot(stack, slot) && itemHasComponent(stack, "minecraft:glider") &&
+         !(stack.isDamageableItem() && stack.damageValue() >= stack.maxDamage() - 1);
+}
+
+bool canPlayerGlide(const Player &player) {
+  if (player.flying || player.onGround || player.isPassenger() ||
+      player.hasEffect(MobEffectId::Levitation))
+    return false;
+  for (const auto &[slot, name] : entity_nbt::kEquipmentSlotNames)
+    if (canGlideUsing(player.getItemBySlot(slot), slot))
+      return true;
+  return false;
+}
+} // namespace
+
+bool Player::canGlideWithChest() const {
+  return canGlideUsing(getItemBySlot(EquipmentSlot::Chest), EquipmentSlot::Chest);
+}
+
+bool Player::tryToStartFallFlying(World &world) {
+#ifdef TUFF_CARPET
+  if (carpet::antiCheatDisabled && canGlideWithChest() &&
+      getItemBySlot(EquipmentSlot::Chest).is(Items::ELYTRA)) {
+    setSharedFlag(kFlagFallFlying, true);
+    return true;
+  }
+#endif
+  if (isFallFlying() || !canPlayerGlide(*this) || isInWater(world)) {
     return false;
   }
   setSharedFlag(kFlagFallFlying, true);
@@ -1297,7 +1394,7 @@ bool ServerPlayer::tryToStartFallFlying(World &world) {
   return true;
 }
 
-void ServerPlayer::stopFallFlying(World &world) {
+void Player::stopFallFlying(World &world) {
   fallFlyTicks = 0;
   if (!isFallFlying() && pose() != Pose::FallFlying)
     return;
@@ -1310,6 +1407,8 @@ void ServerPlayer::stopFallFlying(World &world) {
 
 void ServerPlayer::resetForRespawn(Vec3 spawnPos, float newYaw,
                                    float newPitch) {
+  // ServerPlayer.restoreFrom copies tags into a fresh player, not the timestamp.
+  timeEntitySatOnShoulder_ = 0;
   dead_ = false;
   deathTime = 0;
   deathEffectsTriggered_ = false;
@@ -1349,7 +1448,7 @@ void ServerPlayer::resetForRespawn(Vec3 spawnPos, float newYaw,
   refreshDimensions();
 }
 
-int ServerPlayer::getXpNeededForNextLevel() const noexcept {
+int Player::getXpNeededForNextLevel() const noexcept {
   if (experienceLevel >= 30)
     return 112 + (experienceLevel - 30) * 9;
   if (experienceLevel >= 15)
@@ -1357,7 +1456,7 @@ int ServerPlayer::getXpNeededForNextLevel() const noexcept {
   return 7 + experienceLevel * 2;
 }
 
-void ServerPlayer::giveExperienceLevels(int levels) {
+void Player::giveExperienceLevels(int levels) {
   if (levels == 0)
     return;
   const std::int64_t next =
@@ -1373,7 +1472,7 @@ void ServerPlayer::giveExperienceLevels(int levels) {
     onExperienceChanged();
 }
 
-void ServerPlayer::giveExperiencePoints(int points) {
+void Player::giveExperiencePoints(int points) {
   const int needed = getXpNeededForNextLevel();
   if (needed > 0)
     experienceProgress += static_cast<float>(points) / static_cast<float>(needed);
@@ -1404,7 +1503,7 @@ void ServerPlayer::giveExperiencePoints(int points) {
     onExperienceChanged();
 }
 
-void ServerPlayer::onEnchantmentPerformed(World &world, int levelCost) {
+void Player::onEnchantmentPerformed(World &world, int levelCost) {
   (void)world;
   experienceLevel -= levelCost;
   if (experienceLevel < 0) {
@@ -1456,6 +1555,20 @@ bool ServerPlayer::hurtServer(World &world, const DamageSource &source,
       directPlayer && !canHarmPlayer(world, *directPlayer)) {
     return false;
   }
+  // Player.hurtServer releases before difficulty scaling and damage cooldown,
+  // but after Entity.isInvulnerableToBase and the dead-player check.
+  if (!isRemoved() &&
+      (!isInvulnerable() || source.bypassesInvulnerability ||
+       source.isCreativePlayer ||
+       (source.causingEntity && source.causingEntity->isPlayer() &&
+        static_cast<const ServerPlayer *>(source.causingEntity)->creative)) &&
+      !(source.isFire && fireImmune()) &&
+      !(source.isFall && tagBundle().hasTag(typeName(), EntityTypeTag::FallDamageImmune))) {
+    noActionTime = 0;
+    if (isDeadOrDying())
+      return false;
+    removeEntitiesOnShoulder(world);
+  }
   // 26.1 Player.hurtServer (Player.java:685-703)
   if (source.scalesWithDifficulty()) {
     if (world.difficulty == Difficulty::Peaceful)
@@ -1470,15 +1583,15 @@ bool ServerPlayer::hurtServer(World &world, const DamageSource &source,
   return LivingEntity::hurtServer(world, source, amount);
 }
 
-void ServerPlayer::causeFoodExhaustion(float amount) {
+void Player::causeFoodExhaustion(float amount) {
   // Matches Player.causeFoodExhaustion (Player.java:1546-1552).
   if (!creative && !spectator && !isInvulnerable() && amount > 0.0f) {
     foodData.addExhaustion(amount);
   }
 }
 
-void ServerPlayer::actuallyHurt(World &world, const DamageSource &source,
-                                float damage) {
+void Player::actuallyHurt(World &world, const DamageSource &source,
+                          float damage) {
   // Matches Player.actuallyHurt (Player.java:746-768): apply damage-source food
   // exhaustion only when health is actually lost after armor/magic/absorption.
   damage = getDamageAfterArmorAbsorb(source, damage);
@@ -1529,8 +1642,8 @@ void ServerPlayer::checkMovementStatistics(World &world, double dx, double dy,
   }
 }
 
-bool ServerPlayer::causeFallDamage(World &world, double distance,
-                                   float damageMultiplier, DamageKind kind) {
+bool Player::causeFallDamage(World &world, double distance,
+                             float damageMultiplier, DamageKind kind) {
   if (creative || spectator || flying ||
       hasEffect(MobEffectId::SlowFalling)) {
     return false;
@@ -1538,7 +1651,7 @@ bool ServerPlayer::causeFallDamage(World &world, double distance,
   return LivingEntity::causeFallDamage(world, distance, damageMultiplier, kind);
 }
 
-int ServerPlayer::getBaseExperienceReward(World &world) const {
+int Player::getBaseExperienceReward(World &world) const {
   return (!world.rules.keepInventory && !spectator)
              ? std::min(experienceLevel * 7, 100)
              : 0;
@@ -1547,6 +1660,7 @@ int ServerPlayer::getBaseExperienceReward(World &world) const {
 void ServerPlayer::die(World &world, const DamageSource &source) {
   if (dead_)
     return;
+  removeEntitiesOnShoulder(world);
   LivingEntity::die(world, source);
   clearFire();
   clearFreeze();
@@ -1563,7 +1677,7 @@ void ServerPlayer::tickDeath(World &world) {
     triggerOnDeathMobEffects(world);
 }
 
-void ServerPlayer::hurtArmor(const DamageSource &source, float damage) {
+void Player::hurtArmor(const DamageSource &source, float damage) {
   if (damage <= 0.0f || creative || spectator)
     return;
   static constexpr std::array<EquipmentSlot, 4> kArmorSlots{
@@ -1572,14 +1686,14 @@ void ServerPlayer::hurtArmor(const DamageSource &source, float damage) {
   doHurtEquipment(source, damage, kArmorSlots);
 }
 
-void ServerPlayer::hurtHelmet(const DamageSource &source, float damage) {
+void Player::hurtHelmet(const DamageSource &source, float damage) {
   if (damage <= 0.0f || creative || spectator)
     return;
   static constexpr std::array<EquipmentSlot, 1> kHeadSlot{EquipmentSlot::Head};
   doHurtEquipment(source, damage, kHeadSlot);
 }
 
-int ServerPlayer::portalTransitionTime(const World &world) const {
+int Player::portalTransitionTime(const World &world) const {
   // 26.1 NetherPortalBlock.getPortalTransitionTime (NetherPortalBlock.java:121-129):
   // player.getAbilities().invulnerable ? PLAYERS_NETHER_PORTAL_CREATIVE_DELAY : PLAYERS_NETHER_PORTAL_DEFAULT_DELAY
   // GameType.updatePlayerAbilities sets invulnerable=true for Creative and Spectator.
@@ -1595,24 +1709,37 @@ void ServerPlayer::processPortalCooldown() {
 }
 
 void ServerPlayer::touchNearbyEntities(World &world) {
+#ifdef TUFF_CARPET
+  if (carpet::phases(*this))
+    return;
+#endif
   if (!isAlive() || isSpectator() || isRemoved())
     return;
   const Aabb pickupBox = [&]() {
-    if (isPassenger() && getVehicle()) {
+    if (isPassenger() && getVehicle() && !getVehicle()->isRemoved()) {
       const Aabb a = boundingBox();
       const Aabb b = getVehicle()->boundingBox();
       return Aabb{std::min(a.minX, b.minX), std::min(a.minY, b.minY),
                   std::min(a.minZ, b.minZ), std::max(a.maxX, b.maxX),
-                  std::max(a.maxY, b.maxY), std::max(a.maxZ, b.maxZ)};
+                  std::max(a.maxY, b.maxY), std::max(a.maxZ, b.maxZ)}
+          .inflate(1.0, 0.0, 1.0);
     }
     return boundingBox().inflate(1.0, 0.5, 1.0);
   }();
-  const auto nearby = world.entitiesIn(pickupBox);
+  auto nearby = world.entitiesIn(pickupBox);
+  // Player.aiStep touches non-orbs first. Reuse the already visited prefix
+  // for orbs so the random choice preserves the world's iteration order.
+  int orbCount = 0;
   for (Entity *e : nearby) {
-    if (!e || e->isRemoved())
+    if (!e || e == this)
       continue;
-    e->playerTouch(world, *this);
+    if (e->typeName() == "minecraft:experience_orb")
+      nearby[orbCount++] = e;
+    else if (!e->isRemoved())
+      e->playerTouch(world, *this);
   }
+  if (orbCount > 0)
+    nearby[getRandom().nextInt(orbCount)]->playerTouch(world, *this);
 }
 
 void ServerPlayer::jumpFromGround(World &world) {
@@ -1630,7 +1757,7 @@ void ServerPlayer::onExplosionHit(World &world, const Entity *directSource) {
   setIgnoreFallDamageFromCurrentImpulse(isWindCharge, position);
 }
 
-void ServerPlayer::travel(World &world, Vec3 input) {
+void Player::travel(World &world, Vec3 input) {
   // Matches Player.travel (Player.java:1366-1387): ability flight skips fluid
   // travel via isAffectedByFluids() and preserves vertical velocity * 0.6.
   if (isPassenger()) {
@@ -1667,7 +1794,9 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
   oldPosition = prev;
   yaw = newYaw;
   pitch = newPitch;
+#ifndef TUFF_CARPET
   setYHeadRot(newYaw);
+#endif
   onGround = onGroundNow;
   if (isPassenger()) {
     return;
@@ -1700,9 +1829,7 @@ void ServerPlayer::applyClientMovement(World &world, Vec3 pos, float newYaw,
   // Entity.doCheckFallDamage (Entity.java:1468-1495, 3605-3612) +
   // LivingEntity.checkFallDamage (LivingEntity.java:363-394).
   setOnGroundWithMovement(world, onGroundNow, clientDelta);
-  if (isFallFlying() &&
-      (onGroundNow || isInWater(world) || hasEffect(MobEffectId::Levitation) ||
-       !canGlideWithChest())) {
+  if (isFallFlying() && !canPlayerGlide(*this)) {
     stopFallFlying(world);
   }
   if (flying || spectator || onClimbable(world) ||
@@ -1746,17 +1873,59 @@ Vec3 ServerPlayer::resolveMoveCollision(World &world, Vec3 delta) {
   return collide(world, delta);
 }
 
+void ServerPlayer::applyGameMode(int mode) {
+  creative = mode == 1;
+  adventure = mode == 2;
+  setSpectator(mode == 3);
+  noPhysics = spectator;
+  mayBuild = mode == 0 || creative;
+  if (!creative)
+    flying = spectator;
+  syncCreativeBlockRangeAttribute(attributes_, creative);
+#ifdef TUFF_CARPET
+  carpet::syncPhysics(*this);
+#endif
+}
+
 void ServerPlayer::tick(World &world) {
+  // ServerPlayer.java:586. Both network players and Carpet enter here once.
+  if (gameModeController_)
+    gameModeController(world).tick();
+  // Establish vanilla physics before Carpet applies creativeNoClip.
+  noPhysics = isSpectator();
+#ifdef TUFF_CARPET
+  carpet::syncPhysics(*this);
+#endif
   syncCreativeBlockRangeAttribute(attributes_, creative);
   if (invulnerableTime > 0)
     --invulnerableTime;
+  Player::tick(world);
+}
+
+void Player::tickCooldowns() {
+  cooldowns.tick();
+}
+
+void ServerPlayer::tickCooldowns() {
+  // Keep tracker advancement after cooldown callbacks and before baseTick.
+  Player::tickCooldowns();
+  wardenSpawnTracker.tick();
+}
+
+void Player::tick(World &world) {
   if (takeXpDelay > 0)
     --takeXpDelay;
-  cooldowns.tick();
-  wardenSpawnTracker.tick();
-
-  baseTick(world);
-  updatingUsingItem(world);
+  if (isSpectator() || isPassenger())
+    onGround = false;
+  if (isAlive())
+    tickSleep(world);
+  // LivingEntity invokes the player-specific aiStep exactly once. In
+  // particular a connected player must not run the mob travel path too.
+  LivingEntity::tick(world);
+  const auto x = std::clamp(position.x, -29999999.0, 29999999.0);
+  const auto z = std::clamp(position.z, -29999999.0, 29999999.0);
+  if (x != position.x || z != position.z)
+    setPos({x, position.y, z});
   // Matches Player.tick (Player.java:258-275): increment attackStrengthTicker
   // and compare/reset lastItemInMainHand_ AFTER baseTick/updatingUsingItem so
   // item-use completion replacing or emptying main hand resets on the same tick.
@@ -1768,41 +1937,64 @@ void ServerPlayer::tick(World &world) {
     }
     lastItemInMainHand_ = mainHandItem;
   }
-  if (currentImpulseContextResetGraceTime_ > 0)
-    --currentImpulseContextResetGraceTime_;
+  if (!isEyeInWater()) {
+    for (const auto &[slot, name] : entity_nbt::kEquipmentSlotNames) {
+      const auto &stack = getItemBySlot(slot);
+      if (stack.id() == "minecraft:turtle_helmet" && equippedInSlot(stack, slot)) {
+        addEffect({MobEffectId::WaterBreathing, 200, 0, false, false, true});
+        break;
+      }
+    }
+  }
+  tickCooldowns();
+  if (isAlive())
+    updatePlayerPose(world);
+}
+
+void Player::aiStep(World &world) {
   if (!isAlive())
     return;
   if (isSprinting() &&
       ((!creative && !spectator && !foodData.hasEnoughFood()) || isSleeping())) {
     setSprinting(false);
   }
+  tickGliding(world);
+  tickRegeneration(world);
+  tickMovement(world);
+  finishPlayerTick(world);
+}
+
+void Player::tickGliding(World &world) {
   if (isFallFlying()) {
-    if (onGround || isInWater(world) || hasEffect(MobEffectId::Levitation) ||
-        !canGlideWithChest()) {
+    if (!canPlayerGlide(*this)) {
       stopFallFlying(world);
     } else {
-      if ((fallFlyTicks + 1) % 20 == 0 && !creative && !spectator) {
-        ItemStack chest = getItemBySlot(EquipmentSlot::Chest);
-        if (!chest.empty() && chest.item() && chest.item()->glider() &&
-            chest.isDamageableItem()) {
-          if (chest.hurtAndBreak(1, false, &world.random)) {
-            broadcastBreakEvent(world, EquipmentSlot::Chest);
-          }
-          setItemSlot(EquipmentSlot::Chest, std::move(chest));
+      ++fallFlyTicks;
+      if (fallFlyTicks % 20 == 0) {
+        // LivingEntity.updateFallFlying samples even a single eligible slot.
+        std::array<EquipmentSlot, static_cast<size_t>(EquipmentSlot::Count)> slots{};
+        int count = 0;
+        for (const auto &[slot, name] : entity_nbt::kEquipmentSlotNames)
+          if (canGlideUsing(getItemBySlot(slot), slot))
+            slots[count++] = slot;
+        const auto slot = slots[getRandom().nextInt(count)];
+        ItemStack stack = getItemBySlot(slot);
+        if (!creative && !spectator && stack.isDamageableItem()) {
+          if (stack.hurtAndBreak(1, false, &world.random))
+            broadcastBreakEvent(world, slot);
+          setItemSlot(slot, std::move(stack));
         }
       }
-      ++fallFlyTicks;
-      if (fallFlyTicks % 10 == 0) {
+      if (fallFlyTicks % 10 == 0)
         world.gameEvent(GameEventId::ElytraGlide, position,
                         GameEventContext::of(this));
-      }
-      if (!canGlideWithChest()) {
-        stopFallFlying(world);
-      }
     }
   } else {
     fallFlyTicks = 0;
   }
+}
+
+void ServerPlayer::tickRegeneration(World &world) {
   if (world.difficulty == Difficulty::Peaceful &&
       world.rules.naturalHealthRegeneration) {
     if (tickCount % 20 == 0) {
@@ -1821,9 +2013,11 @@ void ServerPlayer::tick(World &world) {
                   world.difficulty == Difficulty::Peaceful,
                   world.difficulty == Difficulty::Hard);
   }
+}
 
-  // Matches LivingEntity.java:2725-2727 + Player.java:241-249: wake sleeper
-  // before advancing sleepCounter if the bed is gone or dimension forbids sleep.
+void Player::tickSleep(World &world) {
+  // Preserve TUFF’s wake-before-count ordering for invalid beds. See
+  // LivingEntity.java:2725-2727 and Player.java:241-249.
   if (isSleeping() && (!checkBedExists(world) || !dimensionAllowsSleeping(world))) {
     stopSleeping(world);
   }
@@ -1837,23 +2031,25 @@ void ServerPlayer::tick(World &world) {
       sleepCounter = kSleepDurationTicks;
     if (world.observers().nightSkippedObserver && allPlayersSleptThroughNight(world)) {
       world.observers().nightSkippedObserver();
-      std::vector<ServerPlayer *> sleepers;
+      std::vector<Player *> sleepers;
       world.playerGrid().forEachPlayer([&](Entity &e) {
-        if (auto *p = dynamic_cast<ServerPlayer *>(&e)) {
+        if (auto *p = dynamic_cast<Player *>(&e)) {
           if (p->isSleeping())
             sleepers.push_back(p);
         }
       });
-      for (ServerPlayer *p : sleepers)
+      for (Player *p : sleepers)
         p->stopSleeping(world);
     }
   }
+}
 
+void Player::tickMovement(World &world) {
   // ServerPlayer driven externally by client packets skips passive wander
   // unless non-zero impulse/velocity is active (e.g. knockback/riding).
   const Aabb beforeTravelBox = boundingBox();
   if (hurtMarked || !isPassenger()) {
-    if (deltaMovement.lengthSqr() > 1.0e-7) {
+    if (deltaMovement.lengthSqr() > 1.0e-7 || !isClientAuthoritative()) {
       travel(world, {static_cast<double>(xxa), static_cast<double>(yya),
                      static_cast<double>(zza)});
     }
@@ -1869,11 +2065,22 @@ void ServerPlayer::tick(World &world) {
   tryAddFrost(world);
   if (tickCount % 40 == 0 && isFullyFrozen() && canFreeze())
     hurtServer(world, DamageSource::fromKind(DamageKind::Freeze), 1.0f);
+}
+
+void Player::finishPlayerTick(World &world) {
   if (!isSpectator() && world.runsNormally())
     pushEntities(world);
   touchNearbyEntities(world);
-  if (isAlive())
-    updatePlayerPose(world);
+  handleShoulderEntities(world);
+}
+
+void ServerPlayer::finishPlayerTick(World &world) {
+#ifdef TUFF_CARPET
+  // Player.aiStep catches up to the body after any same-tick rotation packets.
+  if (clientMovedThisTick_)
+    setYHeadRot(yaw);
+#endif
+  Player::finishPlayerTick(world);
   if (!clientMovedThisTick_)
     lastClientMovement_ = {};
   clientMovedThisTick_ = false;
@@ -1983,20 +2190,145 @@ std::optional<int> WardenSpawnTracker::tryWarn(World &world, Pos pos,
   return synced.warningLevel;
 }
 
-void ServerPlayer::addAdditionalSaveData(nbt::Tag &compound) const {
-  LivingEntity::addAdditionalSaveData(compound);
-  nbt_util::putTag(compound, "seenCredits",
-                   nbt::Tag::makeByte(seenCredits ? 1 : 0));
-  nbt_util::putTag(compound, "TimeSinceRest",
-                   nbt::Tag::makeLong(timeSinceRest));
-  nbt_util::putTag(compound, "warden_spawn_tracker",
-                   codec::encodeNbt(wardenSpawnTracker));
-  if (raidOmenPosition_.has_value()) {
-    nbt_util::putTag(compound, "raid_omen_position",
-                     nbt::Tag::makeIntArray({raidOmenPosition_->x,
-                                             raidOmenPosition_->y,
-                                             raidOmenPosition_->z}));
+namespace {
+constexpr const char *shoulderKeys[] = {"ShoulderEntityLeft", "ShoulderEntityRight"};
+
+bool isShoulderParrot(const nbt::Tag &tag) {
+  const auto id = nbt_util::getString(tag, "id").value_or("");
+  return id == "minecraft:parrot" || id == "parrot";
+}
+
+// Parrot.MOB_SOUND_MAP includes cave_spider (same sound as spider) and
+// happy_ghast (intentionally empty). Both participate in random selection.
+constexpr std::string_view mimicTypes[] = {
+    "blaze", "bogged", "breeze", "camel_husk", "cave_spider", "creaking",
+    "creeper", "drowned", "elder_guardian", "ender_dragon", "endermite",
+    "evoker", "ghast", "happy_ghast", "guardian", "hoglin", "husk",
+    "illusioner", "magma_cube", "parched", "phantom", "piglin", "piglin_brute",
+    "pillager", "ravager", "shulker", "silverfish", "skeleton", "slime",
+    "spider", "stray", "vex", "vindicator", "warden", "witch", "wither",
+    "wither_skeleton", "zoglin", "zombie", "zombie_horse", "zombie_nautilus",
+    "zombie_villager"};
+
+std::string mimicSound(std::string_view type) {
+  if (type == "happy_ghast")
+    return "minecraft:intentionally_empty";
+  return "minecraft:entity.parrot.imitate." +
+         std::string(type == "cave_spider" ? "spider" : type);
+}
+
+float parrotPitch(Random &random) {
+  const float first = random.nextFloat();
+  return (first - random.nextFloat()) * 0.2f + 1.0f;
+}
+
+void playShoulderSound(World &world, ServerPlayer &player, const nbt::Tag &tag) {
+  auto &random = player.getRandom();
+  if (tag.asCompound().empty() || nbt_util::getBool(tag, "Silent").value_or(false) ||
+      random.nextInt(200) != 0 || !isShoulderParrot(tag))
+    return;
+  // Imitation uses level RNG. Do not filter silent mobs until after selection.
+  if (player.isAlive() && !player.isSilent() && world.random.nextInt(2) == 0) {
+    std::vector<Mob *> nearby;
+    for (Entity *e : world.entitiesIn(player.boundingBox().inflate(20.0))) {
+      auto *mob = dynamic_cast<Mob *>(e);
+      if (!mob || !mob->typeName().starts_with("minecraft:"))
+        continue;
+      const auto type = std::string_view(mob->typeName()).substr(10);
+      if (std::ranges::find(mimicTypes, type) != std::end(mimicTypes))
+        nearby.push_back(mob);
+    }
+    if (!nearby.empty()) {
+      auto *mob = nearby[world.random.nextInt(static_cast<int>(nearby.size()))];
+      if (!mob->isSilent()) {
+        world.playSound(mimicSound(std::string_view(mob->typeName()).substr(10)),
+                        SoundSource::Players, player.position, 0.7f,
+                        parrotPitch(world.random));
+        return;
+      }
+    }
   }
+  std::string sound = "minecraft:entity.parrot.ambient";
+  if (world.difficulty != Difficulty::Peaceful && random.nextInt(1000) == 0)
+    sound = mimicSound(mimicTypes[random.nextInt(static_cast<int>(std::size(mimicTypes)))]);
+  world.playSound(sound, SoundSource::Players, player.position, 1.0f,
+                  parrotPitch(random));
+}
+} // namespace
+
+void ServerPlayer::setShoulderEntity(int slot, nbt::Tag tag) {
+  std::optional<std::uint32_t> variant;
+  if (isShoulderParrot(tag)) {
+    if (auto id = nbt_util::getInt(tag, "Variant"))
+      variant = static_cast<std::uint32_t>(std::clamp<std::int64_t>(*id, 0, 4));
+  }
+  shoulders_[slot] = std::move(tag);
+  entityData_.set(slot == 0 ? kDataShoulderParrotLeftId : kDataShoulderParrotRightId,
+                  variant);
+}
+
+bool ServerPlayer::setEntityOnShoulder(World &world, nbt::Tag tag) {
+  if (isPassenger() || !onGround || isInWater() || isInPowderSnow ||
+      !tag.isCompound())
+    return false;
+  for (int slot = 0; slot < 2; ++slot) {
+    if (shoulders_[slot].asCompound().empty()) {
+      setShoulderEntity(slot, std::move(tag));
+      timeEntitySatOnShoulder_ = world.gameTime();
+      return true;
+    }
+  }
+  return false;
+}
+
+void ServerPlayer::startAutoSpinAttack(int ticks, float dmg, ItemStack weapon) {
+  // Player.startAutoSpinAttack releases the shoulders before setting bit 4.
+  autoSpinAttackTicks_ = ticks;
+  autoSpinAttackDmg_ = dmg;
+  autoSpinAttackItemStack_ = std::move(weapon);
+  if (isRegisteredInWorld() && lastWorldPtr())
+    removeEntitiesOnShoulder(*lastWorldPtr());
+  setLivingFlag(kLivingFlagAutoSpinAttack, true);
+}
+
+void ServerPlayer::handleShoulderEntities(World &world) {
+  if (shoulders_[0].asCompound().empty() && shoulders_[1].asCompound().empty())
+    return;
+  for (const auto &tag : shoulders_)
+    playShoulderSound(world, *this, tag);
+  if (fallDistance > 0.5 || isInWater() || flying || isSleeping() || isInPowderSnow)
+    removeEntitiesOnShoulder(world);
+}
+
+void ServerPlayer::removeEntitiesOnShoulder(World &world) {
+  // Both shoulders share the timestamp of the most recent successful landing.
+  if (timeEntitySatOnShoulder_ + 20 >= world.gameTime())
+    return;
+  for (int slot = 0; slot < 2; ++slot) {
+    if (shoulders_[slot].asCompound().empty())
+      continue;
+    auto &tag = shoulders_[slot];
+    // Entity.load defaults Pos to Vec3.ZERO. The chunk codec requires Pos,
+    // while shoulder data can also originate from a partial entity tag.
+    if (!tag.contains("Pos"))
+      tag.put("Pos", nbt::Tag::makeList(6, {nbt::Tag::makeDouble(0),
+                                            nbt::Tag::makeDouble(0),
+                                            nbt::Tag::makeDouble(0)}));
+    if (nbt_util::getString(tag, "id") == "parrot")
+      tag.put("id", nbt::Tag::makeString("minecraft:parrot"));
+    auto decoded = entity_codec::decodeEntityNbt(world, tag);
+    if (decoded.status == entity_codec::DecodeStatus::Ok && decoded.entity) {
+      if (auto *pet = dynamic_cast<TamableAnimal *>(decoded.entity.get()))
+        pet->setOwner(this);
+      decoded.entity->setPos(position.x, position.y + 0.7f, position.z);
+      world.addEntity(std::move(decoded.entity));
+    }
+    setShoulderEntity(slot, nbt::Tag::makeCompound());
+  }
+}
+
+void Player::addAdditionalSaveData(nbt::Tag &compound) const {
+  LivingEntity::addAdditionalSaveData(compound);
   {
     std::vector<nbt::Tag> ecList;
     for (int i = 0; i < static_cast<int>(enderChest.size()); ++i) {
@@ -2015,8 +2347,58 @@ void ServerPlayer::addAdditionalSaveData(nbt::Tag &compound) const {
   }
 }
 
-void ServerPlayer::readAdditionalSaveData(const nbt::Tag &compound) {
+void ServerPlayer::addAdditionalSaveData(nbt::Tag &compound) const {
+  Player::addAdditionalSaveData(compound);
+  for (int slot = 0; slot < 2; ++slot) {
+    // PlayerDataStorage can start from the previous login document.
+    if (shoulders_[slot].asCompound().empty())
+      compound.erase(shoulderKeys[slot]);
+    else
+      compound.put(shoulderKeys[slot], shoulders_[slot]);
+  }
+  nbt_util::putTag(compound, "seenCredits",
+                   nbt::Tag::makeByte(seenCredits ? 1 : 0));
+  nbt_util::putTag(compound, "TimeSinceRest",
+                   nbt::Tag::makeLong(timeSinceRest));
+  nbt_util::putTag(compound, "warden_spawn_tracker",
+                   codec::encodeNbt(wardenSpawnTracker));
+  if (raidOmenPosition_.has_value()) {
+    nbt_util::putTag(compound, "raid_omen_position",
+                     nbt::Tag::makeIntArray({raidOmenPosition_->x,
+                                             raidOmenPosition_->y,
+                                             raidOmenPosition_->z}));
+  }
+}
+
+void Player::readAdditionalSaveData(const nbt::Tag &compound) {
   LivingEntity::readAdditionalSaveData(compound);
+  enderChest.fill({});
+  if (const nbt::Tag *ecTag = nbt_util::getField(compound, "EnderItems");
+      ecTag && ecTag->isList()) {
+    for (const nbt::Tag &entry : ecTag->asList()) {
+      if (!entry.isCompound())
+        continue;
+      const nbt::Tag *slotTag = entry.get("Slot");
+      if (!slotTag || !slotTag->isInteger())
+        continue;
+      const int slot =
+          slotTag->isByte()
+              ? static_cast<int>(static_cast<std::uint8_t>(slotTag->asNumber()))
+              : static_cast<int>(slotTag->asNumber());
+      if (slot < 0 || slot >= static_cast<int>(enderChest.size()))
+        continue;
+      if (auto decoded = decodeItemStackNbt(entry); decoded && !decoded->empty())
+        enderChest[static_cast<std::size_t>(slot)] = std::move(*decoded);
+    }
+  }
+}
+
+void ServerPlayer::readAdditionalSaveData(const nbt::Tag &compound) {
+  Player::readAdditionalSaveData(compound);
+  for (int slot = 0; slot < 2; ++slot) {
+    const auto *tag = compound.get(shoulderKeys[slot]);
+    setShoulderEntity(slot, tag && tag->isCompound() ? *tag : nbt::Tag::makeCompound());
+  }
   seenCredits = nbt_util::getBool(compound, "seenCredits").value_or(false);
   if (const nbt::Tag *tsrTag = nbt_util::getField(compound, "TimeSinceRest");
       tsrTag && tsrTag->isInteger()) {
@@ -2040,25 +2422,6 @@ void ServerPlayer::readAdditionalSaveData(const nbt::Tag &compound) {
     raidOmenPosition_ = Pos{ints[0], ints[1], ints[2]};
   } else {
     raidOmenPosition_.reset();
-  }
-  enderChest.fill({});
-  if (const nbt::Tag *ecTag = nbt_util::getField(compound, "EnderItems");
-      ecTag && ecTag->isList()) {
-    for (const nbt::Tag &entry : ecTag->asList()) {
-      if (!entry.isCompound())
-        continue;
-      const nbt::Tag *slotTag = entry.get("Slot");
-      if (!slotTag || !slotTag->isInteger())
-        continue;
-      const int slot =
-          slotTag->isByte()
-              ? static_cast<int>(static_cast<std::uint8_t>(slotTag->asNumber()))
-              : static_cast<int>(slotTag->asNumber());
-      if (slot < 0 || slot >= static_cast<int>(enderChest.size()))
-        continue;
-      if (auto decoded = decodeItemStackNbt(entry); decoded && !decoded->empty())
-        enderChest[static_cast<std::size_t>(slot)] = std::move(*decoded);
-    }
   }
 }
 

@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
 #include "world/level/internal.hpp"
 #include "world/gameplay_bindings.hpp"
 #include "tuff/world/entity/entity_section_manager.hpp"
@@ -1309,6 +1312,12 @@ bool World::installGeneratedProtoChunk(
     for (auto &sec : chunk->postProcessing)
       sec.clear();
   }
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action installed(*this, nullptr, TP_CHUNK_LOAD);
+  installed.pos = {pos.x, 0, pos.z};
+  installed.flags = 1;
+  installed.finish(true);
+#endif
   return true;
 }
 
@@ -1347,11 +1356,10 @@ bool World::managedChunkPersistenceState(int x, int z,
   const std::uint64_t key = chunkKey(x, z);
   if (entityManager_->hasNonPlayerEntitiesInChunk(key)) {
     for (const Entity *entity : entitiesInSectionRange(x, x, z, z)) {
-      if (!entity || entity->isPlayer())
-        continue;
-      if (!entity->canSerialize()) {
-        reason =
-            "chunk contains an entity type outside supported persistence";
+      if (entity && !entity->canSerialize() &&
+          !entity->excludedFromChunkStorage()) {
+        reason = "chunk contains an entity type outside supported persistence: " +
+                 entity->persistenceDescription();
         return true;
       }
     }
@@ -1404,12 +1412,8 @@ bool World::removeManagedChunk(int x, int z, std::string &error,
       return;
     if (!seenUnload.insert(&ent).second)
       return;
-    for (const auto &owned : entities) {
-      if (owned && owned.get() == &ent) {
-        toUnload.push_back(owned);
-        break;
-      }
-    }
+    if (auto owned = entityManager_->findById(ent.id); owned.get() == &ent)
+      toUnload.push_back(std::move(owned));
     for (const auto &passenger : ent.getPassengers()) {
       if (passenger)
         self(self, *passenger);
@@ -1441,8 +1445,11 @@ bool World::removeManagedChunk(int x, int z, std::string &error,
     }
     entityManager_->detachEntity(*entity);
     entity->lastWorld_ = nullptr;
-    std::erase_if(entities, [entity](const std::shared_ptr<Entity> &cand) {
-      return cand.get() == entity;
+  }
+  // Compact once per column, keeping the order of all survivors.
+  if (!toUnload.empty()) {
+    std::erase_if(entities, [&](const std::shared_ptr<Entity> &cand) {
+      return seenUnload.contains(cand.get());
     });
   }
   removeRandomTickingChunk(*resident);
@@ -1540,6 +1547,13 @@ void World::loadChunk(int x, int z, bool registerLight) {
     if (!wasLoaded && observers_->lightChunkLifecycleObserver)
       observers_->lightChunkLifecycleObserver(x, z, true);
   }
+#ifdef TUFF_PLUGIN_LOADER
+  if (!wasLoaded) {
+    plugin::Action installed(*this, nullptr, TP_CHUNK_LOAD);
+    installed.pos = {x, 0, z};
+    installed.finish(true);
+  }
+#endif
 }
 
 void World::unloadChunk(int x, int z) {
@@ -1567,6 +1581,13 @@ void World::unloadChunk(int x, int z) {
     if (wasLoaded && observers_->lightChunkLifecycleObserver)
       observers_->lightChunkLifecycleObserver(x, z, false);
   }
+#ifdef TUFF_PLUGIN_LOADER
+  if (wasLoaded) {
+    plugin::Action unloaded(*this, nullptr, TP_CHUNK_UNLOAD);
+    unloaded.pos = {x, 0, z};
+    unloaded.finish(true);
+  }
+#endif
 }
 
 std::unique_ptr<LightChunkInput> World::makeLightChunkInput(int x, int z) const {

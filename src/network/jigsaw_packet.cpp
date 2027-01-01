@@ -1,3 +1,4 @@
+#include "network/inbound.hpp"
 #include "tuff/network/jigsaw_packet.hpp"
 
 #include "tuff/network/session.hpp"
@@ -56,12 +57,11 @@ void writeServerboundJigsawGeneratePacket(
   out.bool_(packet.keepJigsaws);
 }
 
-void Session::handleSetJigsawBlockPacket(Reader &in) {
+void Session::handleSetJigsawBlockPacket(const InboundPacket &in) {
   // ServerGamePacketListenerImpl.handleSetJigsawBlock: canUseGameMasterBlocks().
   if (!canUseGameMasterBlocks())
     return;
-  const ServerboundSetJigsawBlockPacket packet =
-      readServerboundSetJigsawBlockPacket(in);
+  const auto &packet = in.get<ServerboundSetJigsawBlockPacket>();
   if (!world_ || !world_->isLoaded(packet.pos))
     return;
   auto be = jigsawEntityAt(*world_, packet.pos);
@@ -81,12 +81,11 @@ void Session::handleSetJigsawBlockPacket(Reader &in) {
   world_->notifyBlockEntityUpdate(packet.pos);
 }
 
-void Session::handleJigsawGeneratePacket(Reader &in) {
+void Session::handleJigsawGeneratePacket(const InboundPacket &in) {
   // ServerGamePacketListenerImpl.handleJigsawGenerate: canUseGameMasterBlocks().
   if (!canUseGameMasterBlocks())
     return;
-  const ServerboundJigsawGeneratePacket packet =
-      readServerboundJigsawGeneratePacket(in);
+  const auto &packet = in.get<ServerboundJigsawGeneratePacket>();
   if (!world_ || !world_->isLoaded(packet.pos))
     return;
   auto be = jigsawEntityAt(*world_, packet.pos);

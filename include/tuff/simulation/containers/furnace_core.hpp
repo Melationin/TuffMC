@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/simulation/containers/production_decision.hpp"
 // Templated 26.1 Furnace / BlastFurnace / Smoker smelting engine and block
 // callbacks (zero World / Entity / BlockEntity / tuff_core dependencies):
 // shared identically by `World` and `FixedGridWorld`.
@@ -53,7 +54,7 @@ inline void furnaceServerTickT(W &world, Pos pos, const BlockState &state,
   const bool hasFuel = !fuel.empty();
   if (isLit || (hasFuel && hasIngredient)) {
     if (hasIngredient) {
-      const std::optional<SimSmeltingMatch> recipe =
+      std::optional<SimSmeltingMatch> recipe =
           Traits::matchSmeltingRecipe(world, furnace, ingredient);
       auto canBurn = [&](const ItemStack &burnResult) {
         if (burnResult.empty())
@@ -76,6 +77,12 @@ inline void furnaceServerTickT(W &world, Pos pos, const BlockState &state,
                 kind == ContainerKind::Smoker) {
               newLitTime /= 2;
             }
+            auto ignition = productionDecision<Traits>();
+            if constexpr (requires { typename Traits::Production; }) {
+              if (newLitTime > 0 &&
+                  !ignition.fuel(world, pos, fuel, ingredient, newLitTime))
+                newLitTime = 0;
+            }
             Traits::setFurnaceLitTimeRemaining(furnace, newLitTime);
             Traits::setFurnaceLitTotalTime(furnace, newLitTime);
             if (newLitTime > 0) {
@@ -91,6 +98,7 @@ inline void furnaceServerTickT(W &world, Pos pos, const BlockState &state,
               } else {
                 Traits::setFurnaceSlotItem(world, furnace, 1, fuel);
               }
+              ignition.finish(true);
               isLit = true;
               changed = true;
             }
@@ -104,24 +112,37 @@ inline void furnaceServerTickT(W &world, Pos pos, const BlockState &state,
                 Traits::furnaceCookingTotalTime(furnace)) {
               Traits::setFurnaceCookingTimer(furnace, 0);
               Traits::setFurnaceCookingTotalTime(furnace, recipe->cookingTime);
-              ItemStack resultSlot = Traits::furnaceGetItem(furnace, 2);
-              if (resultSlot.empty()) {
-                Traits::setFurnaceSlotItem(world, furnace, 2, recipe->result);
-              } else {
-                resultSlot.count += recipe->result.count;
-                Traits::setFurnaceSlotItem(world, furnace, 2, resultSlot);
+              auto smelt = productionDecision<Traits>();
+              bool accepted = true;
+              if constexpr (requires { typename Traits::Production; }) {
+                auto &result = recipe->result;
+                const int capacity = Traits::furnaceMaxStackSize(furnace, result) -
+                                     Traits::furnaceGetItem(furnace, 2).count;
+                accepted = smelt.smelt(world, pos, result, recipe->recipeId, capacity);
               }
-              if (ingredient.is(Items::WET_SPONGE) &&
-                  Traits::furnaceGetItem(furnace, 1).is(Items::BUCKET)) {
-                Traits::setFurnaceSlotItem(world, furnace, 1,
-                                           itemStack(Items::WATER_BUCKET, 1));
-              }
-              Traits::shrinkFurnaceInput(world, furnace);
-              if constexpr (requires {
-                              Traits::onFurnaceRecipeCooked(world, furnace,
-                                                            recipe->recipeId);
-                            }) {
-                Traits::onFurnaceRecipeCooked(world, furnace, recipe->recipeId);
+              // On denial restart cooking without XP, output or a wet-sponge
+              // bucket. Already burning fuel still ages normally.
+              if (accepted) {
+                ItemStack resultSlot = Traits::furnaceGetItem(furnace, 2);
+                if (resultSlot.empty()) {
+                  Traits::setFurnaceSlotItem(world, furnace, 2, recipe->result);
+                } else {
+                  resultSlot.count += recipe->result.count;
+                  Traits::setFurnaceSlotItem(world, furnace, 2, resultSlot);
+                }
+                if (ingredient.is(Items::WET_SPONGE) &&
+                    Traits::furnaceGetItem(furnace, 1).is(Items::BUCKET)) {
+                  Traits::setFurnaceSlotItem(world, furnace, 1,
+                                             itemStack(Items::WATER_BUCKET, 1));
+                }
+                Traits::shrinkFurnaceInput(world, furnace);
+                if constexpr (requires {
+                                Traits::onFurnaceRecipeCooked(world, furnace,
+                                                              recipe->recipeId);
+                              }) {
+                  Traits::onFurnaceRecipeCooked(world, furnace, recipe->recipeId);
+                }
+                smelt.finish(true);
               }
               changed = true;
             }

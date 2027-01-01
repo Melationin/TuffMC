@@ -1,4 +1,5 @@
 #pragma once
+#include "tuff/simulation/containers/production_decision.hpp"
 // Templated 26.1 Crafter engine, orientation placement, redstone edge
 // triggering, item dispensing, crafting tick & server-tick cooldown reset
 // (zero World / Entity / BlockEntity / tuff_core dependencies): shared
@@ -202,8 +203,13 @@ inline void crafterTickT(W &world, Pos pos, const BlockState &state) {
   auto crafter = Traits::crafterAt(world, pos);
   if (!crafter)
     return;
-  std::optional<SimCraftingMatch> match =
-      Traits::matchCraftingRecipe(world, pos, *crafter);
+  auto craft = productionDecision<Traits>();
+  auto match = [&] {
+    if constexpr (requires { Traits::matchCraftingRecipe(world, pos, *crafter, craft); })
+      return Traits::matchCraftingRecipe(world, pos, *crafter, craft);
+    else
+      return Traits::matchCraftingRecipe(world, pos, *crafter);
+  }();
   if (!match || match->result.empty()) {
     crafter_detail::emitCrafterFailEvent<W, Traits>(world, pos);
     return;
@@ -232,6 +238,7 @@ inline void crafterTickT(W &world, Pos pos, const BlockState &state) {
     }
   }
   Traits::setCrafterChanged(world, *crafter);
+  craft.finish(true);
 }
 
 template <typename W, typename Traits = ContainerWorldTraits<W>>

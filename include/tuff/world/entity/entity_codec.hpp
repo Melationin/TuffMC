@@ -196,6 +196,8 @@ struct DecodedGeneralEntityChunk {
 std::shared_ptr<Entity> restoreForDimensionChange(World &target, const Entity &old);
 nbt::Tag encodeEntityNbt(const Entity &entity, std::string &error);
 DecodedGeneralEntity decodeEntityNbt(World &world, const nbt::Tag &tag);
+/// Shared allowlist for general root records in snapshots and region files.
+bool isGeneralRoot(std::string_view id);
 /// Disk loads must not replace an incomplete passenger tree on the next save.
 DecodedGeneralEntity decodeStoredEntity(World &world, const nbt::Tag &tag);
 DecodedGeneralEntityChunk

@@ -1195,9 +1195,21 @@ void WorldChunkManager::flushOffTerrainPois() {
   }
 }
 
-std::size_t WorldChunkManager::saveAllDirtyChunks(bool flush) {
-  if (!accepting())
+std::size_t WorldChunkManager::saveAllDirtyChunks(bool flush,
+                                                  std::string *errorOut,
+                                                  bool waitForWrites) {
+  if (errorOut)
+    errorOut->clear();
+  const auto fail = [&](std::string reason) {
+    if (!errorOut)
+      std::cerr << "CHUNK_SAVE_ERROR " << reason << '\n';
+    else if (errorOut->empty())
+      *errorOut = std::move(reason);
+  };
+  if (!accepting()) {
+    fail("chunk manager is closing");
     return 0;
+  }
   observeTickTime();
   flushPendingControllerDirtySync();
   world_.drainLightPublications();
@@ -1225,46 +1237,85 @@ std::size_t WorldChunkManager::saveAllDirtyChunks(bool flush) {
     }
   }
   std::size_t submitted = 0;
-  for (auto &[position, holder] : managedHolders_) {
-    ChunkPersistenceState *chunk = holder ? holder->persistence() : nullptr;
-    if (!chunk || !chunk->blocker.empty())
-      continue;
-    if (chunk->inFlightVersion == 0 && chunk->isDirty()) {
+  const auto submitDirty = [&](bool initial) {
+    for (auto &[position, holder] : managedHolders_) {
+      ChunkPersistenceState *chunk = holder ? holder->persistence() : nullptr;
+      if (!chunk || !chunk->isDirty() || chunk->inFlightVersion != 0 ||
+          !chunk->blocker.empty())
+        continue;
+      // Retry previous failures on a new command, but do not spin on a
+      // dynamic blocker or a failed worker write within this command.
+      if (!initial) {
+        if (chunk->hasFlag(ChunkPersistenceState::kDynamicBlocked))
+          continue;
+        const auto status = controller_->status(position);
+        if (status && status->failure == ChunkLoadFailure::Io)
+          continue;
+      }
       if (scheduleSave(position, *chunk, /*forceRetry=*/true))
         ++submitted;
     }
-  }
-  if (flush) {
+  };
+  submitDirty(true);
+  if (flush || waitForWrites) {
     for (int pass = 0; pass < 2000; ++pass) {
       controller_->drain();
       processSaveCompletions();
       world_.drainLightPublications();
       processLightSaveCompletions();
       flushOffTerrainPois();
-      bool anyInFlight = inFlightSaveCount_ > 0;
-      bool newlyQueued = false;
-      for (auto &[position, holder] : managedHolders_) {
-        ChunkPersistenceState *chunk = holder ? holder->persistence() : nullptr;
-        if (!chunk || !chunk->blocker.empty() || chunk->inFlightVersion != 0)
-          continue;
-        if (chunk->isDirty() && chunk->failedVersion != chunk->dirtyVersion) {
-          if (scheduleSave(position, *chunk, /*forceRetry=*/true)) {
-            ++submitted;
-            newlyQueued = true;
-          }
-        }
+      if (inFlightSaveCount_ == 0) {
+        // A pre-existing write may have covered only an older revision.
+        submitDirty(false);
+        if (inFlightSaveCount_ == 0)
+          break;
       }
-      if (!anyInFlight && !newlyQueued)
-        break;
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    for (const auto &[position, holder] : managedHolders_) {
+      const auto *chunk = holder ? holder->persistence() : nullptr;
+      if (!chunk)
+        continue;
+      std::string reason = chunk->blocker;
+      // An unsupported entity may block persistence without having produced
+      // a dirty snapshot. Recheck live state instead of trusting stale errors.
+      if (!chunk->isDirty() && !chunk->inFlightVersion && reason.empty() &&
+          !persistenceBlocker(position, reason))
+        continue;
+      if (chunk->inFlightVersion) {
+        reason = "timed out waiting for chunk write";
+      } else if (reason.empty()) {
+        if (const auto it = errors_.find(position); it != errors_.end())
+          reason = it->second;
+        else if (const auto status = controller_->status(position);
+                 status && status->failure == ChunkLoadFailure::Io)
+          reason = status->detail;
+      }
+      fail("chunk (" + std::to_string(position.x) + ", " +
+           std::to_string(position.z) + "): " +
+           (reason.empty() ? "dirty chunk was not saved" : reason));
+      break;
+    }
+    if (inFlightSaveCount_ != 0)
+      fail("timed out waiting for chunk writes");
+    if (generationStore_ && !generationStore_->flushPending())
+      fail("generated chunk write failed");
+  }
+  if (flush) {
     (void)world_.pois().flushDirty();
-    if (terrainStore_)
-      (void)terrainStore_->syncAll();
-    if (entityStore_)
-      (void)entityStore_->syncAll();
-    if (poiStore_)
-      (void)poiStore_->syncAll();
+    if (poiStore_ && world_.pois().hasDirtyChunks())
+      fail("POI write failed");
+    const auto sync = [&](const auto &store, const char *name) {
+      std::string detail;
+      if (store && !store->syncAll(&detail))
+        fail(std::string(name) + " syncAll failed" +
+             (detail.empty() ? "" : ": " + detail));
+    };
+    sync(terrainStore_, "terrain");
+    sync(entityStore_, "entity");
+    sync(poiStore_, "POI");
+  } else if (!dirtyOffTerrainPois_.empty()) {
+    fail("off-terrain POI write failed");
   }
   return submitted;
 }
@@ -1519,7 +1570,11 @@ ChunkShutdownResult WorldChunkManager::close() {
           continue;
         controller_->updateDemand(position, ticket_levels::NoTicketSource);
         (void)controller_->retryEviction(position);
-        drain();
+        // All live-world saves have settled. Unloading a chunk can publish a
+        // boundary relight for its neighbours. Do not dirty their saved
+        // versions with light from a partially dismantled world. Keep draining
+        // IO and checking eviction failures, including any real late writes.
+        controller_->drain();
       }
       for (const ChunkTicketPos &position : initiallyManaged) {
         ChunkPersistenceState *chunkPtr = findManagedChunk(position);
@@ -1556,7 +1611,8 @@ ChunkShutdownResult WorldChunkManager::close() {
       else
         result.fatalError += "; " + detail;
     }
-    drain();
+    // No more saves can be scheduled after the storage worker closes.
+    controller_->drain();
     detachWorldCallbacks();
   } catch (const std::exception &error) {
     result.fatalError = error.what();

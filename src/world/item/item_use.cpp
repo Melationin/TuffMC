@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/projectile.hpp"
+#endif
 #include "tuff/world/entity/mob/golems.hpp"
 #include "tuff/world/entity/mob/overworld_monsters.hpp"
 #include "tuff/world/entity/mob/wave2_animals.hpp"
@@ -949,6 +952,9 @@ ItemUseResult solidBucketUseOn(World &world, const Item &item, ItemStack &stack,
       block ? block->getStateForPlacement(world, context) : std::nullopt;
   if (!placement ||
       !placement->block().canSurvive(world, target, *placement) ||
+#ifdef TUFF_PLUGIN_LOADER
+      !plugin::BucketUse::allow(&params, target) ||
+#endif
       !world.setBlock(target, *placement, 11)) {
     result.outcome = InteractionOutcome::Fail;
     return result;
@@ -1058,6 +1064,22 @@ void playThrowableLaunchSound(World &world, const ItemUseParams &params,
 template <typename ProjT, float Power = 1.5f>
 ItemUseResult throwableUse(World &world, const Item &, ItemStack &stack,
                            const ItemUseParams &params) {
+  auto proj = std::make_shared<ProjT>();
+  if constexpr (std::is_base_of_v<ThrowableItemProjectile, ProjT>) {
+    proj->item = stack;
+    proj->item.count = 1;
+  }
+  proj->syncDataFields();
+  if (params.player)
+    proj->setOwner(params.player);
+  proj->setPos(params.projectileOrigin(std::is_same_v<ProjT, WindCharge>));
+  constexpr float roll = std::is_same_v<ProjT, ThrownExperienceBottle> ? -20.0f : 0.0f;
+  proj->shootFromRotation(world, params.pitch, params.yaw, roll, Power, 1.0f);
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::ProjectileLaunch launch(world, params.player, *proj, stack.id(), params.mainHand);
+  if (!launch.allow())
+    return {};
+#endif
   if constexpr (std::is_same_v<ProjT, Snowball>)
     playThrowableLaunchSound(world, params, "minecraft:entity.snowball.throw",
                              SoundSource::Neutral);
@@ -1070,18 +1092,12 @@ ItemUseResult throwableUse(World &world, const Item &, ItemStack &stack,
   else if constexpr (std::is_same_v<ProjT, ThrownExperienceBottle>)
     playThrowableLaunchSound(world, params, "minecraft:entity.experience_bottle.throw",
                              SoundSource::Neutral);
-  auto proj = std::make_shared<ProjT>();
-  if constexpr (std::is_base_of_v<ThrowableItemProjectile, ProjT>) {
-    proj->item = stack;
-    proj->item.count = 1;
-  }
-  proj->syncDataFields();
-  if (params.player)
-    proj->setOwner(params.player);
-  proj->setPos(params.projectileOrigin(std::is_same_v<ProjT, WindCharge>));
-  constexpr float roll = std::is_same_v<ProjT, ThrownExperienceBottle> ? -20.0f : 0.0f;
-  proj->shootFromRotation(world, params.pitch, params.yaw, roll, Power, 1.0f);
-  world.addEntity(std::move(proj));
+  auto added = world.addEntity(std::move(proj));
+#ifdef TUFF_PLUGIN_LOADER
+  launch.finish(added.get());
+#endif
+  if (!added)
+    return {};
   if constexpr (std::is_same_v<ProjT, WindCharge>)
     playThrowableLaunchSound(world, params, "minecraft:entity.wind_charge.throw",
                              SoundSource::Neutral);
@@ -1137,16 +1153,28 @@ ItemUseResult emptyBucketUse(World &world, const Item &, ItemStack &stack,
   const BlockState state = world.getBlock(hit.pos);
   std::string taken;
   if (state.is(Blocks::POWDER_SNOW)) {
+#ifdef TUFF_PLUGIN_LOADER
+    if (!plugin::BucketUse::allow(&params, hit.pos))
+      return result;
+#endif
     taken = "minecraft:powder_snow_bucket";
     world.setBlock(hit.pos, airState(), 11);
   } else if (state.block().isLiquidContainer() &&
              state.block().isWaterloggedHost() && waterloggedOf(state)) {
+#ifdef TUFF_PLUGIN_LOADER
+    if (!plugin::BucketUse::allow(&params, hit.pos))
+      return result;
+#endif
     world.setBlock(hit.pos,
                    state.with(PropertyKind::Waterlogged, std::uint8_t{0}), 3);
     taken = "minecraft:water_bucket";
   } else if (isLiquidBlock(state)) {
     const FluidState fluid = fluidStateOf(state);
     if (fluid.isSource() && !fluid.isEmpty()) {
+#ifdef TUFF_PLUGIN_LOADER
+      if (!plugin::BucketUse::allow(&params, hit.pos))
+        return result;
+#endif
       taken = fluid.is(Fluids::lava()) ? "minecraft:lava_bucket"
                                        : "minecraft:water_bucket";
       world.setBlock(hit.pos, airState(), 11);
@@ -1188,6 +1216,10 @@ bool tryPlaceFluidBucket(World &world, const ItemUseParams &params,
         ((mayReplace || canContainer) && (!params.sneaking || !allowFallback));
     if (!canInside)
       return allowFallback && self(self, hit.pos.relative(hit.face), false);
+#ifdef TUFF_PLUGIN_LOADER
+    if (!plugin::BucketUse::allow(&params, p))
+      return false;
+#endif
     if (isWater && world.dimension().waterEvaporates) {
       const float first = world.random.nextFloat();
       const float pitch = 2.6f + (first - world.random.nextFloat()) * 0.8f;
@@ -1511,6 +1543,28 @@ std::string_view emptySoundForMobBucket(std::string_view itemId) {
 
 } // namespace
 
+#ifdef TUFF_PLUGIN_LOADER
+// Air-use can be vetoed before the native bucket callback has a target.
+// Repeat only the read-only clip in that case, including the possible fallback.
+void plugin::repairAirBucket(World &world, const ItemUseParams &params,
+                             const ItemStack &held, std::vector<Pos> &updates) {
+  if (!held.item() || (held.item()->behavior() != ItemBehaviorKind::Bucket &&
+                       held.item()->behavior() != ItemBehaviorKind::MobBucket))
+    return;
+  const bool pickup = held.is(Items::BUCKET);
+  const RayHit hit = povClip(world, params.eyePos, params.yaw, params.pitch,
+                             params.reach, pickup ? FluidClipMode::SourceOnly
+                                                  : FluidClipMode::None,
+                             params.canVisitBlock);
+  if (!hit.hit)
+    return;
+  updates.push_back(hit.pos);
+  const Pos adjacent = hit.pos.relative(hit.face);
+  if (!pickup && world.isLoaded(adjacent))
+    updates.push_back(adjacent);
+}
+#endif
+
 void restoreMobBucketData(World &world, Entity &entity, const ItemStack &stack) {
   auto *axolotl = dynamic_cast<Axolotl *>(&entity);
   if (axolotl)
@@ -1715,8 +1769,6 @@ ItemUseResult potionUseOn(World &world, const Item &, ItemStack &stack,
 
 ItemUseResult splashPotionUse(World &world, const Item &, ItemStack &stack,
                               const ItemUseParams &params) {
-  playThrowableLaunchSound(world, params, "minecraft:entity.splash_potion.throw",
-                           SoundSource::Players);
   ItemStack single = stack;
   single.count = 1;
   auto proj = std::make_shared<ThrownPotion>(std::move(single));
@@ -1725,7 +1777,19 @@ ItemUseResult splashPotionUse(World &world, const Item &, ItemStack &stack,
     proj->setOwner(params.player);
   proj->setPos(params.projectileOrigin());
   proj->shootFromRotation(world, params.pitch, params.yaw, -20.0f, 0.5f, 1.0f);
-  world.addEntity(std::move(proj));
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::ProjectileLaunch launch(world, params.player, *proj, stack.id(), params.mainHand);
+  if (!launch.allow())
+    return {};
+#endif
+  playThrowableLaunchSound(world, params, "minecraft:entity.splash_potion.throw",
+                           SoundSource::Players);
+  auto added = world.addEntity(std::move(proj));
+#ifdef TUFF_PLUGIN_LOADER
+  launch.finish(added.get());
+#endif
+  if (!added)
+    return {};
   shrinkOne(stack, params.creative);
   ItemUseResult result;
   result.outcome = InteractionOutcome::Success;
@@ -1734,8 +1798,6 @@ ItemUseResult splashPotionUse(World &world, const Item &, ItemStack &stack,
 
 ItemUseResult lingeringPotionUse(World &world, const Item &, ItemStack &stack,
                                  const ItemUseParams &params) {
-  playThrowableLaunchSound(world, params, "minecraft:entity.lingering_potion.throw",
-                           SoundSource::Neutral);
   ItemStack single = stack;
   single.count = 1;
   auto proj = std::make_shared<ThrownLingeringPotion>(std::move(single));
@@ -1744,7 +1806,19 @@ ItemUseResult lingeringPotionUse(World &world, const Item &, ItemStack &stack,
     proj->setOwner(params.player);
   proj->setPos(params.projectileOrigin());
   proj->shootFromRotation(world, params.pitch, params.yaw, -20.0f, 0.5f, 1.0f);
-  world.addEntity(std::move(proj));
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::ProjectileLaunch launch(world, params.player, *proj, stack.id(), params.mainHand);
+  if (!launch.allow())
+    return {};
+#endif
+  playThrowableLaunchSound(world, params, "minecraft:entity.lingering_potion.throw",
+                           SoundSource::Neutral);
+  auto added = world.addEntity(std::move(proj));
+#ifdef TUFF_PLUGIN_LOADER
+  launch.finish(added.get());
+#endif
+  if (!added)
+    return {};
   shrinkOne(stack, params.creative);
   ItemUseResult result;
   result.outcome = InteractionOutcome::Success;
@@ -1938,17 +2012,8 @@ ItemUseResult bowReleaseUsing(World &world, const Item &, ItemStack &stack,
 
   const bool hasInfinity = stack.enchantmentLevel("minecraft:infinity") > 0;
   std::optional<ItemStack> ammo;
-  if (params.findOrConsumeProjectile) {
+  if (params.findOrConsumeProjectile)
     ammo = params.findOrConsumeProjectile(false);
-    if (ammo && !ammo->empty()) {
-      const bool isRegularArrow = ammo->is(Items::ARROW);
-      const bool skipConsume =
-          params.creative || (hasInfinity && isRegularArrow);
-      if (!skipConsume) {
-        ammo = params.findOrConsumeProjectile(true);
-      }
-    }
-  }
   if ((!ammo || ammo->empty()) && params.creative) {
     ammo = itemStack(Items::ARROW, 1);
   }
@@ -1969,7 +2034,26 @@ ItemUseResult bowReleaseUsing(World &world, const Item &, ItemStack &stack,
     arrow->igniteForSeconds(100.0f);
   arrow->pickup = infiniteArrow ? AbstractArrow::Pickup::CreativeOnly
                                 : AbstractArrow::Pickup::Allowed;
-  world.addEntity(std::move(arrow));
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::ProjectileLaunch launch(world, params.player, *arrow, stack.id(), params.mainHand, true);
+  if (!launch.allow())
+    return result;
+#endif
+  if (!infiniteArrow) {
+    const auto consumed = params.findOrConsumeProjectile(true);
+    if (!consumed || consumed->empty()) {
+#ifdef TUFF_PLUGIN_LOADER
+      launch.finish(nullptr);
+#endif
+      return result;
+    }
+  }
+  auto added = world.addEntity(std::move(arrow));
+#ifdef TUFF_PLUGIN_LOADER
+  launch.finish(added.get());
+#endif
+  if (!added)
+    return result;
   hurtItemOne(world, stack, params.player, params.creative, params.mainHand);
   const Vec3 soundPos = params.player ? params.player->position : params.eyePos;
   const float pitch =
@@ -2044,9 +2128,28 @@ ItemUseResult crossbowUse(World &world, const Item &, ItemStack &stack,
         std::clamp(stack.enchantmentLevel("minecraft:piercing"), 0, 255));
     const ItemStack weaponCopy = stack;
 
-    ItemComponentData comp = *stack.components;
-    comp.clear(ComponentId::ChargedProjectiles);
-    stack = withItemComponents(std::move(stack), std::move(comp));
+    // Multishot spends a single charge. Clear it only on the first
+    // accepted shot; a partial veto must never create extra ammunition.
+    bool fired = false;
+    auto fire = [&](std::shared_ptr<Projectile> shot) {
+#ifdef TUFF_PLUGIN_LOADER
+      plugin::ProjectileLaunch launch(world, params.player, *shot, weaponCopy.id(),
+                                      params.mainHand, true);
+      if (!launch.allow())
+        return false;
+#endif
+      auto added = world.addEntity(std::move(shot));
+      if (added && !fired) {
+        ItemComponentData comp = *stack.components;
+        comp.clear(ComponentId::ChargedProjectiles);
+        stack = withItemComponents(std::move(stack), std::move(comp));
+        fired = true;
+      }
+#ifdef TUFF_PLUGIN_LOADER
+      launch.finish(added.get());
+#endif
+      return added != nullptr;
+    };
 
     bool hasFirework = false;
     for (const ItemStack &projStack : projectiles) {
@@ -2074,7 +2177,8 @@ ItemUseResult crossbowUse(World &world, const Item &, ItemStack &stack,
             world, params.eyePos - Vec3{0.0, 0.15, 0.0}, projStack,
             params.player, true);
         rocket->shoot(world, dir.x, dir.y, dir.z, power, 1.0f);
-        world.addEntity(std::move(rocket));
+        if (!fire(std::move(rocket)))
+          continue;
         world.playSound("minecraft:item.crossbow.shoot", SoundSource::Players,
                         params.eyePos, 1.0f, pitchBase);
         hurtItemOne(world, stack, params.player, params.creative,
@@ -2094,7 +2198,8 @@ ItemUseResult crossbowUse(World &world, const Item &, ItemStack &stack,
       arrow->pickup = (params.creative || i > 0)
                           ? AbstractArrow::Pickup::CreativeOnly
                           : AbstractArrow::Pickup::Allowed;
-      world.addEntity(std::move(arrow));
+      if (!fire(std::move(arrow)))
+        continue;
       world.playSound("minecraft:item.crossbow.shoot", SoundSource::Players,
                       params.eyePos, 1.0f, pitchBase);
       hurtItemOne(world, stack, params.player, params.creative,
@@ -2102,6 +2207,8 @@ ItemUseResult crossbowUse(World &world, const Item &, ItemStack &stack,
       if (stack.empty())
         break;
     }
+    if (!fired)
+      return result;
     result.outcome = InteractionOutcome::Consume;
     return result;
   }

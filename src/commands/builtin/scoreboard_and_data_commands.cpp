@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "commands/builtin/scoreboard_data_internal.hpp"
 #include "tuff/core/json.hpp"
 #include "tuff/commands/builtin_commands.hpp"
@@ -109,10 +110,8 @@ collectOnlineBossBarPlayers(const Context &ctx, const Source &src,
   std::vector<ServerPlayer *> online;
   std::set<std::string> seenUuids;
   for (World *w : worlds) {
-    for (const auto &ent : w->entities) {
-      if (!ent || !ent->isPlayer() || ent->isRemoved())
-        continue;
-      auto *p = static_cast<ServerPlayer *>(ent.get());
+    for (Entity *ent : w->players()) {
+      auto *p = static_cast<ServerPlayer *>(ent);
       const std::string uuidStr = formatBossBarUuid(p->uuid);
       if (bar.players.contains(uuidStr) && seenUuids.insert(uuidStr).second) {
         online.push_back(p);
@@ -135,19 +134,15 @@ World *findEntityWorld(const Context &ctx, const Source &src,
   if (!target)
     return resolveWorld(ctx, src);
   if (src.world) {
-    for (const auto &ent : src.world->entities) {
-      if (ent.get() == target)
-        return src.world;
-    }
+    if (src.world->entitySectionManager().findById(target->id).get() == target)
+      return src.world;
   }
   if (ctx.worlds) {
     for (const auto &level : ctx.worlds->levels()) {
       if (!level || !level->world)
         continue;
-      for (const auto &ent : level->world->entities) {
-        if (ent.get() == target)
-          return level->world.get();
-      }
+      if (level->world->entitySectionManager().findById(target->id).get() == target)
+        return level->world.get();
     }
   }
   return resolveWorld(ctx, src);
@@ -4057,10 +4052,14 @@ void registerSpreadPlayersCommand(Dispatcher &dispatcher) {
 
     for (const auto &[e, dest] : placements) {
       if (ctx.teleportEntity) {
-        ctx.teleportEntity(*e, *w, dest, e->yaw, e->pitch);
+        ctx.teleportEntity(*e, *w, dest, e->yaw, e->pitch, {});
       } else {
+        const Vec3 previous = e->position;
         e->setPos(dest);
         e->oldPosition = dest;
+        w->synchronizeEntityAfterMove(*e, previous);
+        if (auto *item = dynamic_cast<ItemEntity *>(e))
+          item->afterTeleport(*w);
       }
     }
     src.success(respectTeams ? "commands.spreadplayers.success.teams"
@@ -4173,7 +4172,18 @@ void registerAdvancementCommand(Dispatcher &dispatcher) {
                       : std::nullopt;
     int changedTotal = 0;
     for (ServerPlayer *p : players) {
+      auto *live = ctx.playerAdvancements ? ctx.playerAdvancements(*p) : nullptr;
       for (const ResolvedAdvancement *def : nodes) {
+        if (live && ctx.advancementRegistry && ctx.advancementRegistry->get(def->id)) {
+          const auto &registry = *ctx.advancementRegistry;
+          if (criterion)
+            changedTotal += grant ? live->grantCriterion(registry, def->id, *criterion)
+                                  : live->revokeCriterion(registry, def->id, *criterion);
+          else
+            changedTotal += grant ? live->grantAdvancement(registry, def->id)
+                                  : live->revokeAdvancement(registry, def->id);
+          continue;
+        }
         const bool ch = grant ? grantAdvancementNode(ctx, *w, *p, *def, criterion)
                               : revokeAdvancementNode(*p, *def, criterion);
         if (ch)

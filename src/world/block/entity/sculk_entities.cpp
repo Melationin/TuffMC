@@ -1,3 +1,7 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
+#ifdef TUFF_CARPET
+#include "mods/carpet/extra_rules.hpp"
+#endif
 #include "tuff/world/entity/mob/warden.hpp"
 #include "tuff/world/block/entity/sculk_entities.hpp"
 #include "world/block/entity/sculk_entities_detail.hpp"
@@ -878,7 +882,7 @@ void sculkSensorOnReceive(World &world, Pos, GameEventId event,
 
   const int freq = gameEventFrequency(event);
   be->lastVibrationFrequency = freq;
-  const int radius = be->isCalibrated() ? 16 : 8;
+  const int radius = be->makeVibrationUser().radius;
   const int calculatedPower =
       vibrationRedstoneStrengthForDistance(receivingDistance, radius);
   // Preserve projectile owner attribution when a projectile (e.g., snowball)
@@ -1225,6 +1229,10 @@ void SculkSpreader::updateCursors(World &world, Pos originPos, Random &random,
 VibrationUserCallbacks SculkSensorBlockEntity::makeVibrationUser() {
   VibrationUserCallbacks user;
   user.radius = isCalibrated() ? 16 : 8;
+#ifdef TUFF_CARPET
+  if (!isCalibrated())
+    user.radius = carpet::sculkSensorRange;
+#endif
   user.pos = pos;
   user.listenableTag = GameEventTag::Vibrations;
   user.requiresAdjacentChunksToBeTicking = true;
@@ -1264,10 +1272,8 @@ ServerPlayer *SculkShriekerBlockEntity::tryGetPlayer(World &world,
   }
   if (const auto *item = dynamic_cast<const ItemEntity *>(sourceEntity)) {
     if (item->thrower) {
-      for (const auto &e : world.entities) {
-        if (e && e->uuid == *item->thrower)
-          return dynamic_cast<ServerPlayer *>(e.get());
-      }
+      auto entity = world.entitySectionManager().findByUuid(*item->thrower);
+      return dynamic_cast<ServerPlayer *>(entity.get());
     }
   }
   return nullptr;
@@ -1520,6 +1526,11 @@ void sculkSensorOnAttach(World &world, BlockEntity &be) {
   GameEventListener listener;
   listener.blockPos = sensor.pos;
   listener.radius = sensor.isCalibrated() ? 16 : 8;
+#ifdef TUFF_CARPET
+  // Negative radius identifies a live, uncalibrated sensor in the dispatcher.
+  if (!sensor.isCalibrated())
+    listener.radius = -1;
+#endif
   listener.deliveryMode = GameEventDeliveryMode::Unspecified;
   listener.handleEvent = &sculkSensorHandleGameEvent;
   listener.userData = &sensor;

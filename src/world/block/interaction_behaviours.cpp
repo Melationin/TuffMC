@@ -6,6 +6,10 @@
 #include "world/block/blocks/block_families_internal.hpp"
 
 #include <array>
+#ifdef TUFF_CARPET
+#include "mods/carpet/player_rules.hpp"
+#include "tuff/world/entity/entity_base.hpp"
+#endif
 #include <cmath>
 #include <numbers>
 
@@ -14,6 +18,15 @@ namespace tuff {
 namespace {
 const detail::GameplayBindingsAutoRegister kGameplayBindings;
 } // namespace
+
+std::array<Direction, 6> placementDirections(const BlockPlaceContext &ctx) {
+  float yaw = ctx.playerYaw;
+#ifdef TUFF_CARPET
+  if (!carpet::placementRotationFix && ctx.sourceEntity && ctx.sourceEntity->isPlayer())
+    yaw = ctx.sourceEntity->getYHeadRot();
+#endif
+  return lookingDirections(yaw, ctx.playerPitch);
+}
 
 std::array<Direction, 6> lookingDirections(float yaw, float pitch) {
   const double yr = yaw * std::numbers::pi / 180.0;
@@ -49,7 +62,7 @@ namespace {
 std::optional<BlockState>
 genericFacingGetStateForPlacement(World &world, const Block &block,
                                   const BlockPlaceContext &ctx) {
-  const Direction dir3d = lookingDirections(ctx.playerYaw, ctx.playerPitch)[0];
+  const Direction dir3d = placementDirections(ctx)[0];
   const Direction candidate = opposite(dir3d);
   const Property *facingProp = block.stateDefinition().find("facing");
   std::uint32_t idx = 0;

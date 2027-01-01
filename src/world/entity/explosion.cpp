@@ -1,3 +1,9 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
+#ifdef TUFF_CARPET
+#include "mods/carpet/events.hpp"
+#endif
 #include "tuff/simulation/explosion_kernel.hpp"
 #include "tuff/simulation/explosion_exposure.hpp"
 #include "tuff/world/entity/vehicles.hpp"
@@ -685,12 +691,49 @@ LivingEntity *explosionBlockIndirectSource(World &world,
   return indirectExplosionSource(world, ctx.sourceEntity);
 }
 
+// Both destructive and trigger explosions keep entity effects independent
+// of the block ray pass. Even an empty pass consumes one sample per ray.
+static bool skipExplosionBlockRays(float radius) {
+  return radius <= 0.0f;
+}
+
+#ifdef TUFF_PLUGIN_LOADER
+// Bit 0 permits the original block effect (destruction or wind trigger).
+// Bit 1 permits ignition. Neither bit can bypass gamerules or grant new effects.
+static bool allowExplosion(plugin::Action &event, Vec3 center, float &radius,
+                           bool &blocks, bool &fire, const char *mode) {
+  if (!event)
+    return true;
+  event.destination = {center.x, center.y, center.z};
+  event.text = mode;
+  event.value = radius;
+  const uint32_t original = (blocks ? 1u : 0u) | (fire ? 2u : 0u);
+  event.flags = original;
+  event.mutableFields = TP_EDIT_VALUE | (original ? TP_EDIT_FLAGS : 0);
+  event.minValue = 0;
+  event.maxValue = 64;
+  if (!event.allow())
+    return false;
+  if (event.value != radius) {
+    if (!std::isfinite(event.value) || event.value < 0 || event.value > 64) {
+      event.finish(false);
+      return false;
+    }
+    radius = static_cast<float>(event.value);
+  }
+  event.flags &= original;
+  blocks = (event.flags & 1u) != 0;
+  fire = (event.flags & 2u) != 0;
+  event.value = radius;
+  return true;
+}
+#endif
+
 ExplosionResult World::explode(
     Entity *source, Vec3 center, float radius, bool fire,
     const DamageSource *damageSource,
     std::optional<ExplosionInteraction> interaction,
     const ExplosionDamageCalculator *damageCalculator) {
-  gameEvent(GameEventId::Explode, center, GameEventContext::of(source));
   const ExplosionInteraction effectiveInteraction =
       interaction.value_or(inferExplosionInteraction(source));
   enum class DestroyMode { Keep, Destroy, DestroyWithDecay };
@@ -719,6 +762,15 @@ ExplosionResult World::explode(
     break;
   }
 
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action before(*this, source, TP_EXPLODE);
+  bool blocks = destroyMode != DestroyMode::Keep;
+  if (!allowExplosion(before, center, radius, blocks, fire, "explosion"))
+    return {};
+  if (!blocks)
+    destroyMode = DestroyMode::Keep;
+#endif
+  gameEvent(GameEventId::Explode, center, GameEventContext::of(source));
   ExplosionResult result;
   // ServerExplosion.calculateExplodedPositions.
   // TODO: generic block-entity explosion hooks.
@@ -838,7 +890,7 @@ ExplosionResult World::explode(
     }
     const Explosion2BitCache *grid2bPtr = grid2b.valid ? &grid2b : nullptr;
     const auto &steps = explosionSteps();
-    if (radius <= 0.0f) {
+    if (skipExplosionBlockRays(radius)) {
       for (std::size_t i = 0; i < steps.size(); ++i)
         (void)random.nextFloat();
     } else if (allAirInReach) {
@@ -1130,8 +1182,23 @@ ExplosionResult World::explode(
     }
   }
   lastExplosionResult_ = result;
+#ifdef TUFF_PLUGIN_LOADER
+  before.finish(true);
+  plugin::Action explosionEvent(*this, nullptr, TP_EXPLOSION);
+  if (explosionEvent) {
+    explosionEvent.destination = {center.x, center.y, center.z};
+    explosionEvent.value = radius;
+    explosionEvent.flags = result.blockCount;
+    explosionEvent.finish(true);
+  }
+#endif
   if (observers().explosionObserver)
     observers().explosionObserver(center, radius, result.blockCount);
+#ifdef TUFF_CARPET
+  if (carpet::monitor::audience.explosions)
+    carpet::monitor::explosion(center, radius, fire, result.blockCount,
+                               static_cast<int>(result.hitPlayers.size()), gameTime());
+#endif
   return result;
 }
 
@@ -1146,6 +1213,16 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
   //   2. Compute entity exposure and apply knockback BEFORE block triggers so
   //      mutated doors/trapdoors/gates cannot alter the same burst's exposure.
   //   3. Deduplicate, shuffle, and invoke block onExplosionHit(TriggerBlock).
+  bool canTrigger =
+      !(source != nullptr &&
+        source->typeName() == "minecraft:breeze_wind_charge" &&
+        !rules.mobGriefing);
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action before(*this, source, TP_EXPLODE);
+  bool fire = false;
+  if (!allowExplosion(before, center, radius, canTrigger, fire, "trigger"))
+    return {};
+#endif
   gameEvent(GameEventId::Explode, center, GameEventContext::of(source));
   ExplosionResult result;
   if (!explosionWorkspace_)
@@ -1159,11 +1236,6 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
   } workspaceLease(*explosionWorkspace_);
   std::vector<Pos> &toBlow = workspaceLease.frame.targets;
   toBlow.clear();
-
-  const bool canTrigger =
-      !(source != nullptr &&
-        source->typeName() == "minecraft:breeze_wind_charge" &&
-        !rules.mobGriefing);
 
   const double blockReach =
       radius > 0.0f
@@ -1232,7 +1304,7 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
 
     // 1. ServerExplosion.calculateExplodedPositions (ServerExplosion.java:122-169)
     const auto &steps = explosionSteps();
-    if (radius <= 0.0f) {
+    if (skipExplosionBlockRays(radius)) {
       for (std::size_t i = 0; i < steps.size(); ++i)
         (void)random.nextFloat();
     } else if (allAirInReach) {
@@ -1403,8 +1475,23 @@ ExplosionResult World::explodeTriggerBlock(Entity *source, Vec3 center,
   }
 
   lastExplosionResult_ = result;
+#ifdef TUFF_PLUGIN_LOADER
+  before.finish(true);
+  plugin::Action explosionEvent(*this, nullptr, TP_EXPLOSION);
+  if (explosionEvent) {
+    explosionEvent.destination = {center.x, center.y, center.z};
+    explosionEvent.value = radius;
+    explosionEvent.flags = result.blockCount;
+    explosionEvent.finish(true);
+  }
+#endif
   if (observers().explosionObserver)
     observers().explosionObserver(center, radius, result.blockCount);
+#ifdef TUFF_CARPET
+  if (carpet::monitor::audience.explosions)
+    carpet::monitor::explosion(center, radius, false, result.blockCount,
+                               static_cast<int>(result.hitPlayers.size()), gameTime());
+#endif
   return result;
 }
 

@@ -45,6 +45,8 @@ struct DedicatedCliOptions {
   bool recreateRegionFiles = false;
   bool showHelp = false;
   bool showVersion = false;
+  bool listMods = false;
+  bool listModsJson = false;
 };
 
 struct DedicatedParseResult {

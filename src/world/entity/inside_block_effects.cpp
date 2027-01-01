@@ -1,4 +1,7 @@
 #include "world/entity/internal.hpp"
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/combust.hpp"
+#endif
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/chunk/local_section_cache.hpp"
 #include "tuff/world/fluid/fluid_flow.hpp"
@@ -26,7 +29,13 @@ void applyBuiltinEffect(InsideBlockEffectType type, Entity &entity,
       if (entity.remainingFireTicks < 0) {
         ++entity.remainingFireTicks;
       } else if (entity.isPlayer()) {
+#ifdef TUFF_PLUGIN_LOADER
+        plugin::FireContact contact(entity, 1 + world.random.nextInt(2));
+        entity.igniteForSeconds(8.0f);
+        break;
+#else
         entity.remainingFireTicks += 1 + world.random.nextInt(2);
+#endif
       }
       if (entity.remainingFireTicks >= 0)
         entity.igniteForSeconds(8.0f);

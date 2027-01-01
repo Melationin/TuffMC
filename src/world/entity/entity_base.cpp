@@ -1,5 +1,18 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/combust.hpp"
+#endif
+#ifdef TUFF_CARPET
+#include "mods/carpet/player_rules.hpp"
+#endif
+#ifdef TUFF_CARPET
+#include "mods/carpet/events.hpp"
+#endif
 #include "team_check.hpp"
+#include "tuff/world/entity/mob/ender_dragon.hpp"
+#include "tuff/world/entity/mob/flying_and_witch.hpp"
+#include "tuff/world/entity/mob/happy_ghast.hpp"
 #include "world/entity/internal.hpp"
+#include "world/entity/entity_nbt_helpers.hpp"
 #include "tuff/world/level/player_data_storage.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
 #include "tuff/simulation/entity_base_tick.hpp"
@@ -24,6 +37,27 @@
 namespace tuff {
 
 Entity::~Entity() = default;
+
+bool canSerializeEntityById(std::string_view typeId) {
+  const EntityType *type = entityType(std::string(typeId));
+  return type && type->canSerialize && canCreateEntityById(type->name);
+}
+
+bool Entity::excludedFromChunkStorage() const {
+  return isPlayer() || !type().canSerialize ||
+         (typeName() == "minecraft:ender_dragon" &&
+          dynamic_cast<const EnderDragonPart *>(this));
+}
+
+std::string Entity::persistenceDescription() const {
+  return typeName() + " uuid=" + PlayerDataStorage::formatUuid(uuid) +
+         " pos=(" + std::to_string(position.x) + "," +
+         std::to_string(position.y) + "," + std::to_string(position.z) + ")";
+}
+
+bool Entity::canSerialize() const {
+  return type().canSerialize && canCreateEntityById(typeName());
+}
 
 bool Entity::considersEntityAsAlly(const Entity &other) const {
   return lastWorld_ && sameScoreboardTeam(*lastWorld_, *this, other);
@@ -268,6 +302,8 @@ void Entity::refreshDimensions() {
   const Pose p = pose();
   const EntityDimensions newDim = getDimensions(p);
   dimensions_ = newDim;
+  if (levelCallback_ && isLiving())
+    levelCallback_->noteLivingWidth(newDim.width);
   eyeHeight_ = newDim.eyeHeight;
   reapplyPosition();
 }
@@ -276,6 +312,8 @@ void Entity::refreshDimensions(World &world) {
   const Pose p = pose();
   const EntityDimensions newDim = getDimensions(p);
   dimensions_ = newDim;
+  if (levelCallback_ && isLiving())
+    levelCallback_->noteLivingWidth(newDim.width);
   eyeHeight_ = newDim.eyeHeight;
   reapplyPosition();
   const bool isSmall = newDim.width <= 4.0f && newDim.height <= 4.0f;
@@ -326,6 +364,10 @@ void Entity::setSharedFlag(int flag, bool value) {
 }
 void Entity::discard() {
   discardOnce([&] {
+#ifdef TUFF_CARPET
+    if (carpet::monitor::audience.fallingBlocks || carpet::monitor::audience.projectiles)
+      carpet::monitor::finishTrajectory(*this);
+#endif
     unRide();
     if (levelCallback_ != nullptr) {
       EntitySectionManager *cb = levelCallback_;
@@ -431,6 +473,37 @@ void Entity::push(Entity &entity) {
   }
 }
 void Entity::igniteForTicks(int ticks) {
+#ifdef TUFF_PLUGIN_LOADER
+  if (auto *c = plugin::FireContact::current; c && &c->player == this)
+    ticks = std::max(ticks, remainingFireTicks + c->increment);
+  // LivingEntity has already applied burning_time. Never shorten an existing
+  // burn, even if a listener lowers the proposed duration below it.
+  if (ticks > remainingFireTicks && ticks > 0 && lastWorld_) {
+    plugin::Action combust(*lastWorld_, this, TP_COMBUST);
+    if (combust) {
+      combust.data = typeName();
+      combust.mutableFields = TP_EDIT_VALUE;
+      combust.value = ticks;
+      combust.minValue = 0;
+      combust.maxValue = 32767;
+      if (!combust.allow())
+        return;
+      if (combust.value != ticks) {
+        if (!(combust.value >= 0 && combust.value <= combust.maxValue) ||
+            std::floor(combust.value) != combust.value) {
+          combust.finish(false);
+          return;
+        }
+        ticks = static_cast<int>(combust.value);
+      }
+      const bool extend = ticks > 0 && ticks > remainingFireTicks;
+      if (extend) remainingFireTicks = ticks;
+      if (ticks > 0) clearFreeze();
+      combust.finish(extend);
+      return;
+    }
+  }
+#endif
   if (remainingFireTicks < ticks)
     remainingFireTicks = ticks;
   clearFreeze();
@@ -462,6 +535,10 @@ int Entity::dimensionChangingDelay() const {
 }
 // 26.1 Entity.java:3134-3136: (ignorePassenger || !this.isPassenger()) && this.isAlive()
 bool Entity::canUsePortal(bool allowVehicles) const {
+#ifdef TUFF_CARPET
+  if (carpet::phases(*this))
+    return false;
+#endif
   return (allowVehicles || !isPassenger()) && isAlive();
 }
 // 26.1 Entity.java:3138-3148: prevent End->Overworld vehicle transfer while a player rider has not seenCredits.
@@ -517,9 +594,24 @@ void Entity::handlePortal(World &world) {
     ready = allowed && portalProcess_.portalTime++ >= transitionTime;
   }
   if (ready) {
+#ifdef TUFF_PLUGIN_LOADER
+    // This action reports admission to the portal path, not arrival.
+    const bool registered = id > 0;
+    plugin::Action portal(world, this, TP_TELEPORT);
+    if (portal) {
+      portal.pos = portalProcess_.entryPosition;
+      portal.text = "portal_request";
+      portal.value = static_cast<int>(portalProcess_.kind);
+      if (!portal.allow())
+        return;
+    }
+#endif
     setPortalCooldown();
     world.queuePortalTransfer(*this, portalProcess_.entryPosition,
                               portalProcess_.kind);
+#ifdef TUFF_PLUGIN_LOADER
+    portal.finish(registered);
+#endif
   } else if (!portalProcess_.insidePortalThisTick &&
              portalProcess_.portalTime <= 0) {
     portalProcess_ = {};
@@ -874,7 +966,7 @@ void Entity::moveTowardsClosestSpace(World &world, double x, double y,
       }
     }
   }
-  double speed = world.random.nextFloat() * 0.2 + 0.1;
+  const float speed = random_.nextFloat() * 0.2f + 0.1f;
   Vec3 scaled = deltaMovement * 0.75;
   if (closestDirection == Direction::West)
     deltaMovement = {-speed, scaled.y, scaled.z};
@@ -1078,8 +1170,8 @@ bool Entity::updateFluidInteraction(World &world) {
     if (!wasTouchingWater && !firstTick_) {
       doWaterSplashEffect(world);
     }
+    // WaterFluid.entityInside queues Extinguish after baseTick's fire damage.
     wasTouchingWater = true;
-    clearFire();
   } else {
     wasTouchingWater = false;
   }
@@ -1144,7 +1236,72 @@ void Entity::spawnAtLocation(World &world, const ItemStack &stack) {
 void Entity::rideTick(World &world) {
   sim::rideTick(*this, [&] { tick(world); });
 }
-Vec3 Entity::getVehicleAttachmentPoint(const Entity &) const { return {}; }
+Vec3 Entity::getVehicleAttachmentPoint(const Entity &vehicle) const {
+  // Entity.java:2345 and EntityAttachment.VEHICLE: the default is at the
+  // feet. All 26.1 vehicle points are vertical, so yaw leaves them unchanged.
+  const std::string_view id = typeName();
+  const auto *living = dynamic_cast<const LivingEntity *>(this);
+  float scale = living
+                    ? static_cast<float>(living->attributeValue(AttributeId::Scale))
+                    : 1.0f;
+  // Spider.java:178 and CaveSpider.java:60 override the dimensions lookup.
+  if (id == "minecraft:spider" || id == "minecraft:cave_spider") {
+    if (vehicle.dimensions().width > dimensions().width)
+      return {};
+    const double y = id == "minecraft:cave_spider" ? 0.21875 : 0.3125;
+    return {0.0, y * scale, 0.0};
+  }
+  if (pose() == Pose::Sleeping)
+    return {};
+
+  // EntityType.Builder.ridingOffset(float) stores the negated float as a
+  // double. Avatar instead registers a Vec3 directly (Avatar.java:18-38).
+  const bool baby = living && living->isBaby();
+  double y;
+  if (id == "minecraft:player" || id == "minecraft:mannequin") {
+    if (pose() == Pose::FallFlying || pose() == Pose::Swimming ||
+        pose() == Pose::SpinAttack || pose() == Pose::Dying)
+      return {};
+    y = 0.6;
+  } else if (id == "minecraft:zombie" || id == "minecraft:zombie_villager" ||
+             id == "minecraft:husk" || id == "minecraft:drowned" ||
+             id == "minecraft:zombified_piglin" || id == "minecraft:piglin") {
+    // These classes replace the entire dimensions object for babies.
+    y = baby ? (id == "minecraft:zombie_villager" ? 0.125f : 0.1875f) : 0.7f;
+  } else if (id == "minecraft:happy_ghast") {
+    scale = std::min(scale, 1.0f);
+    y = -0.5 * (baby ? HappyGhast::kBabyScale : 1.0f);
+  } else {
+    if (id == "minecraft:bogged" || id == "minecraft:parched" ||
+        id == "minecraft:skeleton" || id == "minecraft:stray" ||
+        id == "minecraft:piglin_brute")
+      y = 0.7f;
+    else if (id == "minecraft:evoker" || id == "minecraft:illusioner" ||
+             id == "minecraft:pillager" || id == "minecraft:vindicator")
+      y = 0.6f;
+    else if (id == "minecraft:allay" || id == "minecraft:vex")
+      y = -0.04f;
+    else if (id == "minecraft:ghast")
+      y = -0.5f;
+    else if (id == "minecraft:giant")
+      y = 3.75f;
+    else if (id == "minecraft:wither_skeleton")
+      y = 0.875f;
+    else if (id == "minecraft:phantom")
+      y = 0.125f;
+    else
+      return {};
+    // LivingEntity.getDefaultDimensions, then Phantom.java:206-209.
+    if (baby)
+      y *= 0.5f;
+    if (id == "minecraft:phantom") {
+      if (const auto *phantom = dynamic_cast<const Phantom *>(this))
+        y *= 1.0f + 0.15f * static_cast<float>(phantom->getPhantomSize());
+    }
+  }
+  // LivingEntity.java:3660-3666 scales the attachment once, after age/size.
+  return {0.0, y * scale, 0.0};
+}
 Vec3 Entity::getPassengerAttachmentPoint(const Entity &, EntityDimensions dims,
                                          float scale) const {
   return {0.0, static_cast<double>(dims.height) * static_cast<double>(scale),
@@ -1156,15 +1313,57 @@ Vec3 Entity::getPassengerRidingPosition(const Entity &passenger) const {
 void Entity::positionRider(Entity &passenger) {
   sim::positionRider(*this, passenger);
 }
+#ifdef TUFF_PLUGIN_LOADER
+namespace plugin {
+namespace {
+// Only explicit SDK requests may veto a detach. Native cleanup, ejection
+// and mountVehicle's implicit detach must always leave both links consistent.
+thread_local Entity *requestedDismount = nullptr;
+void describeRide(Action &a, Entity &vehicle) {
+  a.text = vehicle.typeName();
+  a.value = vehicle.id; // world-local id, look up with entity.by_id
+  a.destination = {vehicle.position.x, vehicle.position.y, vehicle.position.z};
+}
+} // namespace
+
+bool requestDismount(Entity &rider) {
+  struct Restore {
+    Entity *saved = requestedDismount;
+    ~Restore() { requestedDismount = saved; }
+  } restore;
+  requestedDismount = &rider;
+  rider.stopRiding();
+  return !rider.isPassenger();
+}
+} // namespace plugin
+#endif
+
 bool Entity::startRiding(Entity &vehicle, bool force, bool sendEvent) {
+#ifdef TUFF_PLUGIN_LOADER
+  std::optional<plugin::Action> mount;
+  // Silent mounts include saved passenger-tree reconstruction. Refusing
+  // one there would discard a passenger during load.
+  if (auto *w = lastWorld_ ? lastWorld_ : vehicle.lastWorldPtr(); sendEvent && w) {
+    mount.emplace(*w, this, TP_MOUNT);
+    if (*mount) {
+      plugin::describeRide(*mount, vehicle);
+      mount->flags = force ? 1u : 0u;
+      if (!mount->allow()) return false;
+    }
+  }
+#endif
   if (!mountVehicle(
           vehicle, force,
           [](const Entity &e) {
             return e.couldAcceptPassenger() && e.type().canSerialize;
           },
           [&] { setPose(Pose::Standing); },
-          [](Entity &e) { e.syncSectionPushState(); }))
+          [](Entity &e) { e.syncSectionPushState(); })) {
+#ifdef TUFF_PLUGIN_LOADER
+    if (mount) mount->finish(false);
+#endif
     return false;
+  }
   if (sendEvent) {
     if (World *w = lastWorld_ ? lastWorld_ : vehicle.lastWorldPtr()) {
       w->gameEvent(GameEventId::EntityMount, vehicle.position,
@@ -1181,14 +1380,33 @@ bool Entity::startRiding(Entity &vehicle, bool force, bool sendEvent) {
       mob->setLeashed(false);
     }
   }
+#ifdef TUFF_PLUGIN_LOADER
+  if (mount) mount->finish(true);
+#endif
   return true;
 }
 void Entity::removeVehicle() {
+#ifdef TUFF_PLUGIN_LOADER
+  std::optional<plugin::Action> dismount;
+  if (auto parent = getVehicle(); parent && lastWorld_) {
+    dismount.emplace(*lastWorld_, this, TP_DISMOUNT);
+    if (*dismount) {
+      plugin::describeRide(*dismount, *parent);
+      if (plugin::requestedDismount == this) {
+        dismount->flags = 1;
+        if (!dismount->allow()) return;
+      }
+    }
+  }
+#endif
   auto old = detachVehicle([](Entity &e) { e.syncSectionPushState(); });
   if (old && !unloading_ && lastWorld_ != nullptr) {
     lastWorld_->gameEvent(GameEventId::EntityDismount, old->position,
                           GameEventContext::of(this));
   }
+#ifdef TUFF_PLUGIN_LOADER
+  if (dismount) dismount->finish(bool(old));
+#endif
 }
 void Entity::stopRiding() { removeVehicle(); }
 Vec3 Entity::getDismountLocationForPassenger(
@@ -1203,6 +1421,52 @@ Vec3 Entity::getLookAngle() const {
   const double yRot = -static_cast<double>(yaw) * kDegToRad;
   const double cosX = std::cos(xRot);
   return Vec3{std::sin(yRot) * cosX, -std::sin(xRot), std::cos(yRot) * cosX};
+}
+
+void Entity::writeLeashData(nbt::Tag &compound) const {
+  using namespace entity_nbt;
+  if (const auto &leashData = getLeashData(); leashData.has_value()) {
+    if (auto holder = leashData->leashHolder.lock()) {
+      if (holder->typeName() == "minecraft:leash_knot") {
+        const Pos kp = holder->blockPosition();
+        addTag(compound, "leash", makeIntArray({kp.x, kp.y, kp.z}));
+      } else {
+        nbt::Tag lt = nbt::Tag::makeCompound();
+        lt.put("UUID", makeIntArray({holder->uuid[0], holder->uuid[1],
+                                     holder->uuid[2], holder->uuid[3]}));
+        addTag(compound, "leash", std::move(lt));
+      }
+    } else if (leashData->delayedLeashBlockPos.has_value()) {
+      const Pos &kp = *leashData->delayedLeashBlockPos;
+      addTag(compound, "leash", makeIntArray({kp.x, kp.y, kp.z}));
+    } else if (leashData->delayedLeashUuid.has_value()) {
+      const EntityUuid &u = *leashData->delayedLeashUuid;
+      nbt::Tag lt = nbt::Tag::makeCompound();
+      lt.put("UUID", makeIntArray({u[0], u[1], u[2], u[3]}));
+      addTag(compound, "leash", std::move(lt));
+    }
+  }
+}
+
+void Entity::readLeashData(const nbt::Tag &compound) {
+  using namespace entity_nbt;
+  setLeashData(std::nullopt);
+  if (const nbt::Tag *leashTag = field(compound, "leash")) {
+    if (leashTag->isIntArray() && leashTag->asInts().size() == 3) {
+      const auto &ints = leashTag->asInts();
+      LeashData data;
+      data.delayedLeashBlockPos = Pos{ints[0], ints[1], ints[2]};
+      setLeashData(std::move(data));
+    } else if (leashTag->isCompound()) {
+      if (const nbt::Tag *uuidTag = leashTag->get("UUID");
+          uuidTag && uuidTag->isIntArray() && uuidTag->asInts().size() == 4) {
+        const auto &ints = uuidTag->asInts();
+        LeashData data;
+        data.delayedLeashUuid = EntityUuid{ints[0], ints[1], ints[2], ints[3]};
+        setLeashData(std::move(data));
+      }
+    }
+  }
 }
 
 double Entity::leashDistanceTo(const Entity &other) const {
@@ -1254,8 +1518,12 @@ void Entity::setLeashedTo(Entity &holder, bool sendPacket) {
   if (isPassenger())
     stopRiding();
 
-  if (onLeashChanged && oldHolder.get() != &holder)
-    onLeashChanged(*this, &holder);
+  if (oldHolder.get() != &holder) {
+    if (onLeashChanged)
+      onLeashChanged(*this, &holder);
+    else if (levelCallback_)
+      levelCallback_->notifyLeashChanged(*this, &holder);
+  }
 }
 
 void Entity::dropLeash(World &world, bool sendPacket, bool dropLead) {
@@ -1279,8 +1547,12 @@ void Entity::dropLeash(World &world, bool sendPacket, bool dropLead) {
   if (oldHolder)
     oldHolder->notifyLeasheeRemoved(*this);
 
-  if (onLeashChanged && hadLink)
-    onLeashChanged(*this, nullptr);
+  if (hadLink) {
+    if (onLeashChanged)
+      onLeashChanged(*this, nullptr);
+    else if (levelCallback_)
+      levelCallback_->notifyLeashChanged(*this, nullptr);
+  }
 }
 
 void Entity::tickLeash(World &world) {
@@ -1301,12 +1573,7 @@ void Entity::tickLeash(World &world) {
     Entity *resolved = nullptr;
     if (leashData_->delayedLeashUuid.has_value()) {
       const EntityUuid targetUuid = *leashData_->delayedLeashUuid;
-      for (const auto &ent : world.entities) {
-        if (ent && !ent->isRemoved() && ent->uuid == targetUuid) {
-          resolved = ent.get();
-          break;
-        }
-      }
+      resolved = world.entitySectionManager().findByUuid(targetUuid).get();
       if (!resolved) {
         world.playerGrid().forEachPlayer([&](Entity &p) {
           if (!p.isRemoved() && p.uuid == targetUuid) {

@@ -410,6 +410,28 @@ void testMiniWorldCollisionAndStepUp() {
   assert(approx(jointStop.x, 0.1) && approx(jointStop.y, 0.0));
 }
 
+void testSweptShapeTolerance() {
+  MiniCollisionWorld reader;
+  const Pos at{1, 64, 0};
+  reader.setBlock(at, Blocks::STONE_SLAB.defaultState());
+  const Aabb fromWest{0.1, 64.1, 0.1, 0.75, 64.4, 0.9};
+  const Aabb fromEast{2.25, 64.1, 0.1, 2.9, 64.4, 0.9};
+  const double tiny = 0.25 + 2.0e-8;
+  const double real = 0.25 + 2.0e-7;
+  assert(!hasBlockCollision(reader, fromWest.expandTowards({tiny, 0, 0})));
+  assert(collideBlocksOnAxis(reader, 0, fromWest, tiny) == tiny);
+  assert(collideBlocksOnAxis(reader, 0, fromEast, -tiny) == -tiny);
+  assert(collideBlocksOnAxis(reader, 0, fromWest, real) == 0.25);
+  assert(collideBlocksOnAxis(reader, 0, fromEast, -real) == -0.25);
+  assert(!hasBlockCollision(reader, {1.1, 64.5 - 2e-8, 0.2, 1.9, 65, 0.7}));
+  assert(!hasBlockCollision(reader, {1.1, 64.2, 1 - 2e-8, 1.9, 65, 1.7}));
+  assert(reader.shapeLookupCount == 7);
+  reader.setBlock(at, Blocks::STONE.defaultState());
+  assert(collideBlocksOnAxis(reader, 0, fromWest, tiny) == 0.25);
+  assert(collideBlocksOnAxis(reader, 0, fromEast, -tiny) == -0.25);
+  assert(reader.shapeLookupCount == 7); // full cubes skip shape lookup
+}
+
 void testReviewRegressionCollisionParityAndZeroCopy() {
   // P2-1 & P2-2: Reader returning const VoxelShape& (zero copy) + deleting Pos&&
   // must satisfy BlockCollisionReader AND compile inside visitBlockCollisionBoxes.
@@ -463,6 +485,7 @@ int main() {
   testGeometryPrimitives();
   testPureCollisionMath();
   testMiniWorldCollisionAndStepUp();
+  testSweptShapeTolerance();
   testReviewRegressionCollisionParityAndZeroCopy();
   std::cout << "standalone_collision_test passed\n";
   return 0;

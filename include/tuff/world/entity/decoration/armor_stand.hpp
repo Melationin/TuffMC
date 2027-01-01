@@ -87,6 +87,7 @@ public:
   bool interact(World &world, ServerPlayer &player) override;
   bool interactAt(World &world, ServerPlayer &player, Vec3 localHitPos,
                   bool offhand = false);
+  void kill(World &world) override;
   bool hurtServer(World &world, const DamageSource &source,
                   float amount) override;
   void travel(World &world, Vec3 input) override;

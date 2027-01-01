@@ -77,8 +77,8 @@ public:
   double targetDeltaZ() const noexcept { return targetDeltaZ_; }
 
 protected:
+  void afterHit(World &world, const Impact &hit) override;
   bool canHitEntity(const Entity &target) const;
-  void onHitBlock(World &world, const BlockHitResult &hit) override;
   void onHitEntity(World &world, const EntityHitResult &hit) override;
 
 private:

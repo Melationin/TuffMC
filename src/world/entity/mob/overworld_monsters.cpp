@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
 #include "world/entity/block_clip.hpp"
 #include "universal_anger_goal.hpp"
 #include "tuff/world/entity/mob/overworld_monsters.hpp"
@@ -13,6 +16,7 @@
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/level/world.hpp"
 #include "tuff/world/level/spawning/spawn_placement.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -56,6 +60,14 @@ bool randomTeleportEntity(Mob &mob, World &world, double xx, double yy,
   bool ok = false;
   Pos pos{static_cast<int>(std::floor(xx)), static_cast<int>(std::floor(yy)),
           static_cast<int>(std::floor(zz))};
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action teleport(world, &mob, TP_TELEPORT);
+  if (teleport) {
+    teleport.text = "enderman";
+    teleport.pos = pos;
+    teleport.destination = {xx, yy, zz};
+  }
+#endif
   if (world.isChunkLoaded(pos.x >> 4, pos.z >> 4)) {
     bool landed = false;
     while (!landed && pos.y > world.minY()) {
@@ -68,6 +80,15 @@ bool randomTeleportEntity(Mob &mob, World &world, double xx, double yy,
       }
     }
     if (landed) {
+#ifdef TUFF_PLUGIN_LOADER
+      // Authorize the descended target before even a temporary setPos.
+      if (teleport) {
+        teleport.pos = pos;
+        teleport.destination = {xx, y, zz};
+        if (!teleport.allow())
+          return false;
+      }
+#endif
       mob.setPos(xx, y, zz);
       if (world.noCollision(&mob, mob.boundingBox()) &&
           !world.containsAnyLiquid(mob.boundingBox())) {
@@ -77,6 +98,9 @@ bool randomTeleportEntity(Mob &mob, World &world, double xx, double yy,
   }
   if (!ok) {
     mob.setPos(prev);
+#ifdef TUFF_PLUGIN_LOADER
+    teleport.finish(false);
+#endif
     return false;
   }
   mob.resetFallDistance();
@@ -84,6 +108,9 @@ bool randomTeleportEntity(Mob &mob, World &world, double xx, double yy,
   world.synchronizeEntityAfterMove(mob, prev);
   world.gameEvent(GameEventId::Teleport, prev, GameEventContext::of(&mob));
   world.broadcastEntityEvent(mob, EntityEvent::Teleport);
+#ifdef TUFF_PLUGIN_LOADER
+  teleport.finish(true);
+#endif
   return true;
 }
 
@@ -838,6 +865,41 @@ bool Enderman::hurtServer(World &world, const DamageSource &source,
     teleport(world);
   }
   return result;
+}
+
+void Enderman::dropCustomDeathLoot(World &world, const DamageSource &source,
+                                   bool killedByPlayer) {
+  Monster::dropCustomDeathLoot(world, source, killedByPlayer);
+  const auto carried = getCarriedBlock();
+  if (!carried)
+    return;
+
+  // VanillaEnchantmentProviders.ENDERMAN_LOOT_DROP is Silk Touch I.
+  const auto tool = withItemEnchantment(itemStack("minecraft:diamond_axe", 1),
+                                        "minecraft:silk_touch", 1);
+  BlockDropsContext ctx;
+  ctx.tool = &tool;
+  ctx.breaker = this;
+  if (auto drops = carried->block().getDrops(world, blockPosition(), *carried,
+                                             ctx)) {
+    for (const auto &stack : *drops)
+      spawnAtLocation(world, stack);
+    return;
+  }
+
+  // The carried state has no block entity. World::evaluateBlockLoot would
+  // read the block entity at our feet and use the block center as origin.
+  if (const auto *table =
+          findBlockLootTable(carried->name(), world.lootTables())) {
+    LootParams params;
+    params.world = &world;
+    params.origin = position;
+    params.blockState = *carried;
+    params.tool = &tool;
+    params.thisEntity = this;
+    for (const auto &stack : table->getRandomItems(params))
+      spawnAtLocation(world, stack);
+  }
 }
 
 bool Enderman::isAllowedAdditionalSaveField(std::string_view name) const {

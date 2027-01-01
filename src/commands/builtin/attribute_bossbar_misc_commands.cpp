@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "commands/builtin/scoreboard_data_internal.hpp"
 #include "tuff/core/json.hpp"
 #include "tuff/commands/builtin_commands.hpp"
@@ -1546,12 +1547,10 @@ const ServerPlayer *findOnlinePlayerByName(const Context &ctx, const Source &src
   auto scan = [&](const World *w) -> const ServerPlayer * {
     if (!w)
       return nullptr;
-    for (const auto &ent : w->entities) {
-      if (ent && ent->isPlayer() && !ent->isRemoved()) {
-        const auto *sp = static_cast<const ServerPlayer *>(ent.get());
-        if (sp->username == name)
-          return sp;
-      }
+    for (Entity *ent : w->players()) {
+      const auto *sp = static_cast<const ServerPlayer *>(ent);
+      if (sp->username == name)
+        return sp;
     }
     return nullptr;
   };
@@ -1574,12 +1573,9 @@ findOnlinePlayerByUuid(const Context &ctx, const Source &src,
   auto scan = [&](const World *w) -> const ServerPlayer * {
     if (!w)
       return nullptr;
-    for (const auto &ent : w->entities) {
-      if (ent && ent->isPlayer() && !ent->isRemoved() && ent->uuid == words) {
-        return static_cast<const ServerPlayer *>(ent.get());
-      }
-    }
-    return nullptr;
+    auto ent = w->entitySectionManager().findByUuid(words);
+    return ent && ent->isPlayer() ? static_cast<const ServerPlayer *>(ent.get())
+                                  : nullptr;
   };
   if (const auto *hit = scan(resolveWorld(ctx, src)))
     return hit;
@@ -1697,11 +1693,7 @@ bool isUuidLiveInContext(const Context &ctx, const Source &src,
   auto hasInWorld = [&](const World *w) -> bool {
     if (!w)
       return false;
-    for (const auto &ent : w->entities) {
-      if (ent && !ent->isRemoved() && ent->uuid == uuid)
-        return true;
-    }
-    return false;
+    return w->entitySectionManager().findByUuid(uuid) != nullptr;
   };
   if (ctx.worlds) {
     for (const auto &lvl : ctx.worlds->levels()) {

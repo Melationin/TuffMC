@@ -1,3 +1,7 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
+#ifdef TUFF_CARPET
+#include "mods/carpet/gameplay.hpp"
+#endif
 #include "tuff/world/entity/mob/wither.hpp"
 #include "tuff/world/entity/ai/control/smooth_swimming_move_control.hpp"
 #include "tuff/world/entity/ai/goal/common_goals.hpp"
@@ -28,11 +32,7 @@ constexpr float kRadToDegF = 180.0f / std::numbers::pi_v<float>;
 Entity *findWorldEntityById(World &world, int entityId) {
   if (entityId <= 0)
     return nullptr;
-  for (const auto &e : world.entities) {
-    if (e && !e->isRemoved() && e->id == entityId)
-      return e.get();
-  }
-  return nullptr;
+  return world.entitySectionManager().findById(entityId).get();
 }
 
 class WitherFlyNodeEvaluator final : public WalkNodeEvaluator {
@@ -418,21 +418,17 @@ void WitherBoss::customServerAiStep(World &world) {
           static_cast<int>(std::floor(dimensions().width / 2.0f + 1.0f));
       const int height = static_cast<int>(std::floor(dimensions().height));
       const Pos bp = blockPosition();
-      for (int bx = bp.x - width; bx <= bp.x + width; ++bx) {
+      // BlockPos.betweenClosed advances X first, then Y, then Z.
+      for (int bz = bp.z - width; bz <= bp.z + width; ++bz) {
         for (int by = bp.y; by <= bp.y + height; ++by) {
-          for (int bz = bp.z - width; bz <= bp.z + width; ++bz) {
+          for (int bx = bp.x - width; bx <= bp.x + width; ++bx) {
             const Pos blockPos{bx, by, bz};
             if (!world.isLoaded(blockPos))
               continue;
             const BlockState state = world.getBlock(blockPos);
-            if (canDestroy(world, state)) {
-              BlockLootOptions opts;
-              opts.breaker = this;
-              world.dropBlockLoot(blockPos, state, opts);
-              if (world.removeBlock(blockPos, false)) {
-                destroyed = true;
-              }
-            }
+            if (canDestroy(world, state) &&
+                world.destroyBlock(blockPos, true, this))
+              destroyed = true;
           }
         }
       }
@@ -456,7 +452,12 @@ void WitherBoss::performRangedAttack(World &world, LivingEntity &target,
 
 void WitherBoss::performRangedAttack(World &world, int head,
                                      const LivingEntity &target) {
+#ifdef TUFF_CARPET
+  const bool dangerous = head == 0 &&
+      (world.random.nextFloat() / (carpet::moreBlueSkulls ? 100.0f : 1.0f) < 0.001f);
+#else
   const bool dangerous = (head == 0) && (world.random.nextFloat() < 0.001f);
+#endif
   performRangedAttack(world, head, target.position.x,
                       target.position.y + target.eyeHeight() * 0.5,
                       target.position.z, dangerous);
@@ -521,7 +522,7 @@ void WitherBoss::dropCustomDeathLoot(World &world, const DamageSource &source,
       world, Vec3{position.x, position.y + 0.5, position.z},
       itemStack(Items::NETHER_STAR, 1));
   star->pickupDelay = 10;
-  star->age = -32768; // ItemEntity.setExtendedLifetime()
+  star->age = -6000; // ItemEntity.setExtendedLifetime(), not unlimited lifetime.
   world.addEntity(std::move(star));
 }
 

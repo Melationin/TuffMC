@@ -5077,6 +5077,35 @@ void testRealItemEntityCrossRegionMigration(
             << std::endl;
 }
 
+void testFinalChestEventAtShutdown() {
+  auto store = std::make_shared<FakeStore>();
+  const ChunkTicketPos pos{0, 0};
+  store->setPayload(pos, makeChunkNbt(pos));
+  World world(-64, 320);
+  const Pos chest{4, 64, 6};
+  {
+    WorldChunkManager manager(world, store);
+    manager.setForced(pos, true);
+    require(waitManager(manager, [&] { return world.isChunkLoaded(0, 0); }),
+            "load final chest event fixture");
+    require(manager.setBlock(chest, Blocks::CHEST.defaultState()), "place chest");
+    world.blockEvent(chest, BlockRef(Blocks::CHEST), 1, 0);
+    require(world.blockEventCount() > 0, "lid event pending at shutdown");
+    const auto time = world.gameTime();
+    const auto result = manager.close();
+    require(result.complete && result.unsavedChunks.empty() &&
+                !world.isChunkLoaded(0, 0) && world.blockEventCount() == 0 &&
+                world.gameTime() == time, "close without advancing a synthetic tick");
+  }
+  World reloaded(-64, 320);
+  WorldChunkManager reader(reloaded, store);
+  reader.setForced(pos, true);
+  require(waitManager(reader, [&] { return reloaded.isChunkLoaded(0, 0); }) &&
+              reloaded.getBlock(chest).is(Blocks::CHEST),
+          "saved chest survives final transient event");
+  require(reader.close().complete, "close reopened chest fixture");
+}
+
 void testTransientBlockEventDoesNotBecomeStickyBlocker() {
   auto store = std::make_shared<FakeStore>();
   const ChunkTicketPos position{13, 0};
@@ -5357,7 +5386,41 @@ void testManagedLightDelayedNeighborCompletion() {
                    world.getBrightness({16, 20, 8}) == 14;
           }),
           "late-loaded dark neighbor receives cross-border block light 14");
-  require(manager.close().complete, "neighbor completion test closes cleanly");
+  // Force the light worker to finish any boundary relight between evictions.
+  // With light sources on both sides either eviction order can publish a
+  // changed revision for the survivor. Only the intact world's light belongs
+  // in the save, even if the worker runs faster than the shutdown loop.
+  require(manager.setBlock({16, 20, 1}, Blocks::REDSTONE_LAMP.defaultState()
+                                            .with("lit", "true")),
+          "place second boundary lamp before shutdown");
+  int unloads = 0;
+  world.observers().lightChunkLifecycleObserver = [&](int cx, int, bool loaded) {
+    if (!loaded) {
+      if (++unloads == 1) {
+        // Inject a late light-only revision without changing a world block.
+        // The real worker may otherwise finish after both chunks are gone.
+        const auto lamp = Blocks::REDSTONE_LAMP.defaultState().with("lit", "true");
+        require(world.lightService()->reportBlockCell(
+                    {(1 - cx) * 16 + 8, 20, 8, lamp.id()}) != 0,
+                "late light-only update queued for still-loaded neighbor");
+      }
+      require(world.lightService()->flushAndWait(std::chrono::seconds(2)),
+              "shutdown boundary relight completes");
+    }
+  };
+  const auto closed = manager.close();
+  world.observers().lightChunkLifecycleObserver = {};
+  require(closed.complete && closed.unsavedChunks.empty() && unloads == 2,
+          "neighbor completion test closes cleanly");
+  const auto west = store->latestPayload(origin);
+  require(west.has_value(), "west neighbor persisted on shutdown");
+  const auto decodedWest = decodeChunkNbt(*west);
+  const auto westSec = std::find_if(
+      decodedWest.sections.begin(), decodedWest.sections.end(),
+      [](const terrain::Section &s) { return s.y == 1; });
+  require(decodedWest.isLightOn && westSec != decodedWest.sections.end() &&
+              extractNibbleAt(westSec->blockLight, 15, 4, 1) == 14,
+          "west disk snapshot includes east lamp before teardown");
   auto savedEast = store->latestPayload(eastNeighbor);
   require(savedEast.has_value(), "east neighbor persisted on shutdown");
   const DecodedChunk decodedEast = decodeChunkNbt(*savedEast);
@@ -6475,18 +6538,6 @@ void testMobEntityStoreLifecycle() {
           error);
   entities->setPayload(position, entity_codec::encodeEntityChunk(entityRoot));
 
-  // 不受支持的实体必须继续被快照显式拒绝（不静默丢弃）。
-  {
-    World probe(-64, 320);
-    probe.loadChunk(position.x, position.z);
-    auto stand = std::make_shared<ArmorStand>(
-        probe, Vec3{baseX + 8.5, 2.0, baseZ + 8.5});
-    probe.addEntity(stand);
-    const auto rejected = probe.snapshotChunkItemEntities(position.x, position.z);
-    require(rejected.hasUnsupported,
-            "armor stand must still block managed entity persistence");
-  }
-
   World world(-64, 320);
   {
     WorldChunkManager manager(world, terrain, 2, 10, knownEmptyEntityData,
@@ -6593,6 +6644,76 @@ void testMobEntityStoreLifecycle() {
   std::cout << "mob_entity install=1 rng_unchanged=1 unload=1 save=1 "
                "reload=1 passenger=1"
             << std::endl;
+}
+
+void testNonMobEntityStoreLifecycle() {
+  auto terrain = std::make_shared<FakeStore>();
+  auto entities = std::make_shared<FakeEntityStore>();
+  const ChunkTicketPos pos{-121, 83};
+  terrain->setPayload(pos, makeChunkNbt(pos));
+  World world(-64, 320);
+  WorldChunkManager manager(world, terrain, 2, 10, knownEmptyEntityData,
+                            entities);
+  manager.setForced(pos, true);
+  require(waitManager(manager, [&] { return world.isChunkLoaded(pos.x, pos.z); }),
+          "non-mob fixture loads");
+
+  const Vec3 origin{pos.x * 16.0 + 4.5, 2.0, pos.z * 16.0 + 4.5};
+  auto arrow = std::make_shared<Arrow>();
+  arrow->setPos(origin);
+  arrow->deltaMovement = {0.125, -0.25, 0.5};
+  arrow->setCritArrow(true);
+  arrow->setPierceLevel(2);
+  auto boat = std::make_shared<Boat>(world, origin, "minecraft:spruce_boat",
+                                    "minecraft:spruce_boat");
+  auto stand = std::make_shared<ArmorStand>(world, origin);
+  stand->setSmall(true);
+  auto bolt = std::make_shared<LightningBolt>();
+  bolt->setPos(origin);
+  auto hook = std::make_shared<FishingHook>();
+  hook->setPos(origin);
+  world.addEntity(arrow);
+  world.addEntity(boat);
+  world.addEntity(stand);
+  world.addEntity(bolt);
+  world.addEntity(hook);
+  require(world.entities.size() == 5, "all five entities must be resident");
+  const auto arrowId = arrow->uuid;
+  const auto boatId = boat->uuid;
+  const auto standId = stand->uuid;
+
+  manager.setForced(pos, false);
+  require(waitManager(manager, [&] {
+            return !world.isChunkLoaded(pos.x, pos.z) && !manager.isManaged(pos);
+          }),
+          "projectile, boat, armor stand and noSave entities must allow unload");
+  require(world.entities.empty(), "unload must also remove transient entities");
+  const auto payload = entities->payload(pos);
+  require(payload.has_value(), "missing entity store write");
+  const auto saved = entity_codec::decodeEntityChunk(*payload);
+  require(saved.status == entity_codec::DecodeStatus::Ok &&
+              saved.records.size() == 3,
+          "only three persistent roots should be stored: " + saved.detail);
+
+  manager.setForced(pos, true);
+  require(waitManager(manager, [&] { return world.isChunkLoaded(pos.x, pos.z); }),
+          "saved non-mob chunk reloads");
+  require(world.entities.size() == 3, "noSave entities must not reload");
+  bool sawArrow = false, sawBoat = false, sawStand = false;
+  for (const auto &entity : world.entities) {
+    if (auto *a = dynamic_cast<Arrow *>(entity.get()))
+      sawArrow = a->uuid == arrowId && a->isCritArrow() &&
+                 a->pierceLevel() == 2 && (a->position - origin).lengthSqr() == 0 &&
+                 (a->deltaMovement - Vec3{0.125, -0.25, 0.5}).lengthSqr() == 0;
+    if (auto *b = dynamic_cast<Boat *>(entity.get()))
+      sawBoat = b->uuid == boatId && b->typeName() == "minecraft:spruce_boat";
+    if (auto *s = dynamic_cast<ArmorStand *>(entity.get()))
+      sawStand = s->uuid == standId && s->isSmall();
+  }
+  require(sawArrow, "arrow identity, position, motion or flags lost");
+  require(sawBoat, "boat identity or wood type lost");
+  require(sawStand, "standalone armor stand identity or flags lost");
+  require(manager.close().complete, "non-mob manager closes");
 }
 
 void testNoDemandUnloadSkipsHeldCooldownAndTickTimeLoop() {
@@ -7660,6 +7781,21 @@ void testSavedDirtyVersionAndFailureRetryWithoutLifecycleStatus() {
     require(finalStatus && finalStatus->dirtyVersion == 4 &&
                 finalStatus->savedDirtyVersion == 4,
             "controller dirtyVersion and savedDirtyVersion match 4/4");
+    // A forced save must report an actual worker error, including the
+    // non-fsync variant. A later command can retry the unchanged revision.
+    for (bool flush : {false, true}) {
+      require(manager.setBlock(p0, Blocks::GOLD_BLOCK.defaultState()),
+              "prepare failed command save");
+      terrain->failNextWrites(1);
+      std::string error;
+      manager.saveAllDirtyChunks(flush, &error, true);
+      require(error.find("chunk (") != std::string::npos && ps->isDirty(),
+              "forced save hid failure: " + error);
+      manager.saveAllDirtyChunks(flush, &error, true);
+      require(error.empty() && !ps->isDirty(), "forced save retry: " + error);
+      require(manager.setBlock(p0, Blocks::EMERALD_BLOCK.defaultState()),
+              "restore final block");
+    }
     require(manager.close().complete,
             "savedDirtyVersion test closes cleanly");
 
@@ -7724,6 +7860,7 @@ int main(int argc, char **argv) {
     testNoDemandUnloadSkipsHeldCooldownAndTickTimeLoop();
     testDynamicBlockerBacklogRefillsWithinBudget();
     testTransientBlockEventDoesNotBecomeStickyBlocker();
+    testFinalChestEventAtShutdown();
     testCloseDrainsPendingSnapshot();
     testCloseFailureAndLateReadReports();
     testManagedLightPlaceBreakAnvilRoundTripAndCleanReload();
@@ -7753,6 +7890,7 @@ int main(int argc, char **argv) {
     testLifecycleHistoryReclaimed();
     testTntAndItemShareEntityStoreLifecycle();
     testMobEntityStoreLifecycle();
+    testNonMobEntityStoreLifecycle();
     testFallingBlockEntityStoreLifecycle();
     testUnsupportedFallingBlockDoesNotOverwrite();
     testMinecartEntityStoreLifecycle();

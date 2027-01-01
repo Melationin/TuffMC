@@ -117,7 +117,7 @@ def check_leave_saves(server):
         world = Path(tmp) / "world"
         args = [str(server), "--no-console", "--ticketed-world", str(world),
                 "--seed", "42", "--no-worldgen", "--preserve-block-state-nbt",
-                "--ticks", "60",
+                "--ticks", "60", "--network-threads", "1",
                 "--spawn", "8.5,65,8.5", "--port", "0", "--view-distance", "2"]
         with subprocess.Popen(args, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True) as process:
@@ -125,6 +125,7 @@ def check_leave_saves(server):
                 for line in process.stdout:
                     match = re.search(r"LISTENING 127\.0\.0\.1:(\d+)", line)
                     if match:
+                        assert "io_threads=1" in line, line
                         port = int(match[1])
                         break
                 else:
@@ -155,7 +156,7 @@ def check_player_files(world, player_id):
 def run(server):
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     process = subprocess.Popen([str(server), "--port", "0", "--ticks", "160",
-                                "--command-permission-level", "4",
+                                "--command-permission-level", "4", "--network-threads", "3",
                                 "--debug-redstone-kit"],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, creationflags=flags)
@@ -163,6 +164,7 @@ def run(server):
         line = process.stdout.readline()
         match = re.search(r"LISTENING 127\.0\.0\.1:(\d+)", line)
         assert match, line + process.stderr.read() if process.poll() is not None else line
+        assert "io_threads=3" in line, line
         port = int(match[1])
         with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
             handshake(s, 1, port)
@@ -296,6 +298,15 @@ def run(server):
         c_b, _ = join_play(port, "AliveB")
         c_c, id_c = join_play(port, "DiscC")
         try:
+            # Send multiple decode batches before draining any connection.
+            # Staggered shutdown below also verifies a parked writer wakes again.
+            clients = [c_a, c_b, c_c]
+            for i, client in enumerate(clients):
+                client.sendall(b"".join(vint(9) + vint(38) + struct.pack(">q", i * 1000 + j)
+                                        for j in range(900)))
+            for i, client in enumerate(clients):
+                for j in range(900):
+                    assert until(client, 62) == struct.pack(">q", i * 1000 + j)
             c_a.close()
             c_c.close()
             # Wait for both detach callbacks before probing the survivor.
@@ -309,6 +320,13 @@ def run(server):
             else:
                 raise AssertionError("middle client did not receive the tick query reply")
             assert process.poll() is None, "server crashed on staggered disconnect"
+            # A compacted slot and its replacement must drain independently.
+            replacement, _ = join_play(port, "ReuseSlot")
+            with replacement:
+                send(c_b, 38, struct.pack(">q", -17))
+                send(replacement, 38, struct.pack(">q", 23))
+                assert until(replacement, 62) == struct.pack(">q", 23)
+                assert until(c_b, 62) == struct.pack(">q", -17)
         finally:
             for c in (c_a, c_b, c_c):
                 try:

@@ -12,6 +12,9 @@
 namespace tuff::fluid_sim {
 
 template <> struct FluidWorldTraits<World> {
+  static void spreadTo(World &, Pos, const BlockState &, Direction,
+                       const FluidState &, const Fluid &);
+
   static bool fastLava(const World &w) noexcept { return w.fastLava; }
 
   static bool waterSourceConversion(const World &w) noexcept {

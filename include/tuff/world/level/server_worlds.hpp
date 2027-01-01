@@ -129,7 +129,9 @@ public:
   // 对应 26.1 MinecraftServer.saveAllChunks(silent, flush, force)：
   // force=true（/save-all [flush]）忽略 /save-off 强制落盘所有维度脏区块；
   // force=false（周期自动保存）跳过已禁用自动保存维度的地形写盘，但始终保持 POI 与元数据刷写。
-  std::size_t saveAllChunks(bool flush, bool force);
+  // Forced saves wait for writes. Only flush also requests syncAll.
+  std::size_t saveAllChunks(bool flush, bool force,
+                            std::string *errorOut = nullptr);
   // 排空所有维度区块管理器的异步完成队列与光照发布队列，确保加载/光照结果及时生效。
   void pumpAll();
   // 关服存盘流程：关闭并刷盘所有维度区块管理器，随后保存全局元数据、世界时钟与加载票。

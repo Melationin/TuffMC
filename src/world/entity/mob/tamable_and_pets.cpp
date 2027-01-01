@@ -1,3 +1,7 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "universal_anger_goal.hpp"
 #include "tuff/world/entity/mob/overworld_monsters.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
@@ -424,15 +428,8 @@ std::shared_ptr<LivingEntity> TamableAnimal::getOwner(World &world) const {
   if (!ownerUuid_.has_value()) {
     return nullptr;
   }
-  for (const auto &entity : world.entities) {
-    if (!entity || entity->isRemoved() || !entity->isLiving()) {
-      continue;
-    }
-    if (entity->uuid == *ownerUuid_) {
-      return std::dynamic_pointer_cast<LivingEntity>(entity);
-    }
-  }
-  return nullptr;
+  return std::dynamic_pointer_cast<LivingEntity>(
+      world.entitySectionManager().findByUuid(*ownerUuid_));
 }
 
 bool TamableAnimal::isOwnedBy(const LivingEntity &entity) const {
@@ -490,9 +487,22 @@ bool TamableAnimal::maybeTeleportTo(World &world, int x, int y, int z) {
   if (!canTeleportTo(world, Pos{x, y, z})) {
     return false;
   }
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action teleport(world, this, TP_TELEPORT);
+  if (teleport) {
+    teleport.text = "follow_owner";
+    teleport.pos = {x, y, z};
+    teleport.destination = {x + 0.5, static_cast<double>(y), z + 0.5};
+    if (!teleport.allow())
+      return false;
+  }
+#endif
   snapToMob(*this, static_cast<double>(x) + 0.5, static_cast<double>(y),
             static_cast<double>(z) + 0.5, yaw);
   navigation().stop();
+#ifdef TUFF_PLUGIN_LOADER
+  teleport.finish(true);
+#endif
   return true;
 }
 
@@ -723,58 +733,14 @@ bool OwnerHurtTargetGoal::canUse(World &world) {
   if (!owner) {
     return false;
   }
-  const double range = getFollowDistance();
-  const Aabb searchBox = owner->boundingBox().inflate(range, 8.0, range);
-  const TargetingConditions cond = TargetingConditions::forCombat()
-                                       .ignoreLineOfSight()
-                                       .ignoreInvisibilityTesting();
-
-  std::shared_ptr<LivingEntity> bestTarget;
-  int bestTimestamp = -1;
-  for (Entity *e : world.entitiesIn(searchBox)) {
-    if (!e || e == &tameAnimal_ || e == owner.get() || e->isRemoved() ||
-        !e->isLiving() || !e->isAlive()) {
-      continue;
-    }
-    auto *living = static_cast<LivingEntity *>(e);
-    const auto hurtBy = living->lastHurtByMob();
-    if (!hurtBy || hurtBy.get() != owner.get()) {
-      continue;
-    }
-    const int ts = living->lastHurtByMobTimestamp();
-    if (living->id == lastTargetId_ && ts == timestamp_) {
-      continue;
-    }
-    if (!canAttack(world, living, cond) ||
-        !tameAnimal_.wantsToAttack(*living, *owner)) {
-      continue;
-    }
-    if (!bestTarget || ts > bestTimestamp) {
-      if (auto shared = std::dynamic_pointer_cast<LivingEntity>(
-              living->weak_from_this().lock())) {
-        bestTarget = std::move(shared);
-        bestTimestamp = ts;
-      }
-    }
-  }
-
-  if (!bestTarget) {
-    if (const auto *ownerMob = dynamic_cast<const Mob *>(owner.get())) {
-      if (auto ownerTarget = ownerMob->getTarget()) {
-        if (canAttack(world, ownerTarget.get(), cond) &&
-            tameAnimal_.wantsToAttack(*ownerTarget, *owner)) {
-          bestTarget = std::move(ownerTarget);
-          bestTimestamp = owner->tickCount;
-        }
-      }
-    }
-  }
-
-  if (!bestTarget) {
+  // OwnerHurtTargetGoal follows the owner's last attack, even if the target
+  // rejected the damage. Victim-side aggression memory has different rules.
+  const auto target = owner->lastHurtMob();
+  if (owner->lastHurtMobTimestamp() == timestamp_ ||
+      !canAttack(world, target.get(), TargetingConditions::forCombat()) ||
+      !tameAnimal_.wantsToAttack(*target, *owner))
     return false;
-  }
-  ownerLastHurt_ = bestTarget;
-  pendingTimestamp_ = bestTimestamp;
+  ownerLastHurt_ = target;
   return true;
 }
 
@@ -782,8 +748,8 @@ void OwnerHurtTargetGoal::start(World &world) {
   const auto target = ownerLastHurt_.lock();
   mob_.setTarget(target);
   targetMob_ = target;
-  timestamp_ = pendingTimestamp_;
-  lastTargetId_ = target ? target->id : 0;
+  if (const auto owner = tameAnimal_.getOwner(world))
+    timestamp_ = owner->lastHurtMobTimestamp();
   TargetGoal::start(world);
 }
 

@@ -214,7 +214,7 @@ backups = "../backups"
 worldgen = 0            # WorldGenScheduler 并行生成 worker 线程数
 light = 1               # 每维度 LightService 后台线程数
 chunk_io = 1            # 每维度区块异步写回 I/O 线程数
-network = 1             # 网络收发线程数
+network = 0             # 0 自动选择，1 到 64 固定网络 I/O 线程数
 
 [memory]
 # 分配器选项说明：编译期经 include/tuff/core/allocator.hpp 选定后端（默认 jemalloc）；
@@ -271,6 +271,8 @@ max_tick_time_ms = 0
 # 优雅关服每个等待阶段的超时上限（秒）
 timeout_s = 60
 ```
+
+网络线程数在启动时确定。新配置默认取逻辑处理器数除以 4 后向下取整，限制在 1 到 8 个线程。已有 `network = 1` 的配置会继续使用一个 I/O 线程，改为 `0` 后重启即可启用自动选择。也可通过环境变量 `TUFF_THREADS_NETWORK` 覆盖。启动日志的 `io_threads` 显示实际值。每条连接的收发协程固定在同一线程，多线程主要分担不同连接的压缩、加密和编解码工作。小包居多的服务器可尝试 1 到 2 个线程，减少唤醒开销。
 
 也可通过 `TUFF_STORAGE_PRESERVE_BLOCK_STATE_NBT=true` 启用上述扩展标签保留功能。该选项只影响从磁盘载入后重新打包的区段，无法恢复之前已丢失的数据。
 

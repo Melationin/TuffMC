@@ -9,6 +9,8 @@ class ExperienceOrb final : public Entity {
 public:
   static constexpr std::uint8_t kDataValueId = 8;
 
+  // EntityType construction (summon/load) skips award motion and unsticking.
+  explicit ExperienceOrb(Vec3 pos);
   ExperienceOrb(World &world, Vec3 pos, int xpValue);
   ExperienceOrb(World &world, Vec3 pos, Vec3 roughDirection, int xpValue);
   static int getExperienceValue(int maxValue) noexcept;
@@ -26,6 +28,7 @@ public:
   }
   void doWaterSplashEffect(World &) override {}
   bool hurt(World &world, DamageKind kind, float damage) override;
+  bool hurtServer(World &world, const DamageSource &source, float damage) override;
   void playerTouch(World &world, ServerPlayer &player) override;
   void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;

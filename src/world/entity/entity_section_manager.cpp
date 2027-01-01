@@ -1,5 +1,7 @@
 #include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/simulation/entity_tracking.hpp"
+#include "tuff/simulation/entity_queries.hpp"
+#include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/level/world_observers.hpp"
 
 #include "tuff/world/entity/entity_base.hpp"
@@ -22,18 +24,133 @@ inline bool computeSimplePushTarget(const Entity &entity, bool isActive,
 }
 } // namespace
 
+#if TUFF_OPT_ITEM_MERGE_INDEX
+// A section owns its index. Only slots are stored; the normal query still
+// checks activity and the current AABB, and the item checks components/owner.
+struct ItemMergeIndex {
+  static constexpr std::size_t threshold = 10;
+  struct Group {
+    EntitySectionBucket::BitPlane all;
+    EntitySectionBucket::BitPlane half;
+  };
+  phmap::flat_hash_map<const Item *, Group> groups;
+  std::vector<const Item *> keys;
+
+  void erase(std::size_t slot) noexcept {
+    if (slot >= keys.size() || !keys[slot])
+      return;
+    auto it = groups.find(keys[slot]);
+    it->second.all.setSparse(slot, false);
+    it->second.half.setSparse(slot, false);
+    if (it->second.all.empty())
+      groups.erase(it);
+    keys[slot] = nullptr;
+  }
+
+  void update(std::size_t slot, const ItemStack &stack) {
+    if (slot >= keys.size())
+      keys.resize(slot + 1);
+    const Item *key = stack.empty() ? nullptr : stack.item();
+    if (key != keys[slot]) {
+      erase(slot);
+      if (!key)
+        return;
+      keys[slot] = key;
+      groups[key].all.setSparse(slot, true);
+    }
+    if (key)
+      groups.at(key).half.setSparse(slot, stack.count <= stack.maxStackSize() / 2);
+  }
+
+  explicit ItemMergeIndex(const EntitySectionBucket &bucket) {
+    for (std::size_t w = 0; w < bucket.wordCount(); ++w) {
+      auto bits = bucket.item.wordAt(w);
+      while (bits) {
+        const auto slot = w * 64 + std::countr_zero(bits);
+        update(slot, static_cast<ItemEntity *>(bucket.entities[slot])->item);
+        bits &= bits - 1;
+      }
+    }
+  }
+
+  const EntitySectionBucket::BitPlane *candidates(const ItemStack &stack) const {
+    auto it = groups.find(stack.item());
+    if (it == groups.end())
+      return nullptr;
+    const int limit = stack.maxStackSize();
+    // For limits > 64 a partial transfer can shrink the source mid-scan,
+    // making a later, more-than-half-full neighbour eligible.
+    return limit <= 64 && stack.count >= (limit + 1) / 2
+               ? &it->second.half
+               : &it->second.all;
+  }
+};
+
+EntitySectionExtra<WorldEntitySpatialTraits>::EntitySectionExtra() = default;
+EntitySectionExtra<WorldEntitySpatialTraits>::~EntitySectionExtra() = default;
+
+void WorldEntitySpatialTraits::syncItem(ItemEntity &entity) {
+  auto *bucket = entity.sectionBucket_;
+  if (bucket && bucket->extra.itemMerges)
+    bucket->extra.itemMerges->update(entity.entitySectionIndex, entity.item);
+}
+#endif
+
+void EntitySectionManager::visitItemMergeCandidates(
+    ItemEntity &source, const Aabb &box,
+    bool (*visit)(ItemEntity &, ItemEntity &, World &)) {
+  storage_.forEachAccessibleNonEmptySectionMut(box, [&](EntitySectionBucket &bucket) {
+    if (bucket.item.empty())
+      return true;
+#if TUFF_OPT_ITEM_MERGE_INDEX
+    auto &index = bucket.extra.itemMerges;
+    if (!index && bucket.item.count > ItemMergeIndex::threshold)
+      index = std::make_unique<ItemMergeIndex>(bucket);
+    if (index) {
+      auto *plane = index->candidates(source.item);
+      if (!plane || plane->empty())
+        return true;
+    }
+    // A visitor can remove the last member of a group, or even release the
+    // index. Never retain a group pointer across a call to it.
+    const auto match = [&](std::size_t word) -> std::uint64_t {
+      if (!index)
+        return bucket.item.wordAt(word);
+      const auto *plane = index->candidates(source.item);
+      return plane ? plane->wordAt(word) : 0;
+    };
+#else
+    const auto match = [&](std::size_t word) { return bucket.item.wordAt(word); };
+#endif
+    auto candidate = [&](Entity &entity, const Aabb &) {
+      return &entity == &source || entity.isRemoved() ||
+             visit(source, static_cast<ItemEntity &>(entity), *world_);
+    };
+    return sim::query_detail::visitWords(bucket, box, match, candidate);
+  });
+}
+
 void WorldEntitySpatialTraits::bindSlot(
     Entity &entity, std::uint64_t sectionKey,
     EntitySectionBucketOf<Entity, WorldEntitySpatialTraits> *bucket,
-    std::uint32_t index) noexcept {
+    std::uint32_t index) {
   entity.entitySection = sectionKey;
   entity.entitySectionIndex = index;
   entity.sectionBucket_ = bucket;
+#if TUFF_OPT_ITEM_MERGE_INDEX
+  if (bucket->extra.itemMerges && bucket->item.test(index))
+    syncItem(static_cast<ItemEntity &>(entity));
+#endif
 }
 
 void WorldEntitySpatialTraits::updateSlotIndex(Entity &entity,
                                                std::uint32_t index) noexcept {
   entity.entitySectionIndex = index;
+#if TUFF_OPT_ITEM_MERGE_INDEX
+  // Compaction changes slot numbers. Rebuild lazily on the next query.
+  if (entity.sectionBucket_)
+    entity.sectionBucket_->extra.itemMerges.reset();
+#endif
 }
 
 void WorldEntitySpatialTraits::clearSlotIfMatches(
@@ -41,6 +158,15 @@ void WorldEntitySpatialTraits::clearSlotIfMatches(
     const EntitySectionBucketOf<Entity, WorldEntitySpatialTraits> *bucket)
     noexcept {
   if (entity.sectionBucket_ == bucket) {
+#if TUFF_OPT_ITEM_MERGE_INDEX
+    auto &index = entity.sectionBucket_->extra.itemMerges;
+    if (index && bucket->item.test(entity.entitySectionIndex)) {
+      if (bucket->item.count <= ItemMergeIndex::threshold + 1)
+        index.reset();
+      else
+        index->erase(entity.entitySectionIndex);
+    }
+#endif
     entity.sectionBucket_ = nullptr;
     entity.entitySectionIndex = Entity::kInvalidSectionIndex;
   }
@@ -151,11 +277,102 @@ void EntitySectionManager::clearChunkVisibility(int chunkX, int chunkZ) {
     syncChunkEntitiesTicking(chunkX, chunkZ, true, !wasAccessible);
 }
 
+bool EntitySectionManager::setUuid(
+    Entity &entity, const std::array<std::int32_t, 4> &uuid) {
+  if (entity.uuid == uuid)
+    return true;
+  if (auto *index = entity.levelCallback_) {
+    if (uuid == std::array<std::int32_t, 4>{} ||
+        !index->entitiesByUuid_.emplace(uuid, entity.weak_from_this()).second)
+      return false;
+    index->entitiesByUuid_.erase(entity.uuid);
+  }
+  entity.uuid = uuid;
+  return true;
+}
+
+void EntitySectionManager::notifyLeashChanged(const Entity &entity,
+                                              const Entity *holder) const {
+  if (world_ && world_->observers().entityLeashObserver)
+    world_->observers().entityLeashObserver(entity.id, holder ? holder->id : 0);
+}
+
+std::shared_ptr<Entity> EntitySectionManager::findById(int id) const {
+  const auto it = byId_.find(id);
+  if (it == byId_.end())
+    return {};
+  auto entity = it->second.entity.lock();
+  return entity && !entity->isRemoved() ? entity : nullptr;
+}
+
+std::shared_ptr<Entity> EntitySectionManager::findFirstByIdOrUuid(
+    int id, const std::array<std::int32_t, 4> &uuid) const {
+  auto first = id ? findById(id) : nullptr;
+  if (first && first->uuid == uuid)
+    return first;
+  auto other = findByUuid(uuid);
+  if (!other || other->isRemoved())
+    return first;
+  if (!first || byId_.at(other->id).order < byId_.at(first->id).order)
+    return other;
+  return first;
+}
+
+void EntitySectionManager::sortByRegistration(
+    std::vector<std::shared_ptr<Entity>> &entities) const {
+  const auto earlier = [this](const auto &a, const auto &b) {
+    return byId_.at(a->id).order < byId_.at(b->id).order;
+  };
+  // A single dense section is usually already in insertion order.
+  if (!std::is_sorted(entities.begin(), entities.end(), earlier))
+    std::sort(entities.begin(), entities.end(), earlier);
+}
+
+std::vector<std::shared_ptr<Entity>>
+EntitySectionManager::livingInBox(const Aabb &box) const {
+  std::vector<std::shared_ptr<Entity>> hits;
+  // The old AI scans included hidden sections. Use the column index without
+  // the accessibility filter, and account for large mobs (e.g. resized slimes).
+  const double r = maxLivingRadius_;
+  storage_.forEachSectionInChunkRange(
+      blockToSection(box.minX - r), blockToSection(box.maxX + r),
+      blockToSection(box.minZ - r), blockToSection(box.maxZ + r),
+      [&](const EntitySectionBucket &bucket) {
+        for (std::size_t i = 0; i < bucket.entities.size(); ++i) {
+          Entity *entity = bucket.entities[i];
+          if (!entity || !bucket.boxes[i].intersects(box) ||
+              !entity->isLiving() || entity->isRemoved())
+            continue;
+          if (auto owned = entity->weak_from_this().lock())
+            hits.push_back(std::move(owned));
+        }
+      });
+  sortByRegistration(hits);
+  return hits;
+}
+
+void EntitySectionManager::unindex(Entity &entity) {
+  byId_.erase(entity.id);
+  entitiesByUuid_.erase(entity.uuid);
+  if (entity.typeName() == "minecraft:ender_dragon")
+    std::erase(dragonIds_, entity.id);
+  else if (entity.typeName() == "minecraft:villager")
+    std::erase(villagerIds_, entity.id);
+}
+
 bool EntitySectionManager::registerEntity(Entity &entity) {
   if (entity.isRemoved())
     return false;
-  if (!entitiesByUuid_.emplace(entity.uuid, entity.weak_from_this()).second)
+  if (byId_.contains(entity.id) ||
+      !entitiesByUuid_.emplace(entity.uuid, entity.weak_from_this()).second)
     return false;
+  byId_.emplace(entity.id, IdEntry{entity.weak_from_this(), nextOrder_++});
+  if (entity.isLiving())
+    noteLivingWidth(entity.dimensions().width);
+  if (entity.typeName() == "minecraft:ender_dragon")
+    dragonIds_.push_back(entity.id);
+  else if (entity.typeName() == "minecraft:villager")
+    villagerIds_.push_back(entity.id);
   if (entity.sectionBucket_ != nullptr) {
     const std::uint64_t oldKey = entity.entitySection;
     storage_.removeFromBucket(entity, oldKey, entity.sectionBucket_);
@@ -272,7 +489,7 @@ void EntitySectionManager::onEntityRemove(Entity &entity) {
     }
   }
   tickList_.remove(entity.id);
-  entitiesByUuid_.erase(entity.uuid);
+  unindex(entity);
   pendingEntitySweep_ = true;
   if (world_ != nullptr) {
     if (world_->observers().managedEntityMutationObserver && !entity.isPlayer()) {
@@ -298,7 +515,7 @@ void EntitySectionManager::detachEntity(Entity &entity) {
     }
   }
   tickList_.remove(entity.id);
-  entitiesByUuid_.erase(entity.uuid);
+  unindex(entity);
 }
 
 void EntitySectionManager::updateEntity(Entity &entity) {

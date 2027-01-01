@@ -7,11 +7,19 @@
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/entity/living_entity.hpp"
 #include "tuff/world/entity/mob.hpp"
+#include "tuff/world/entity/mob/flying_and_witch.hpp"
+#include "tuff/world/entity/mob/happy_ghast.hpp"
+#include "tuff/world/entity/mob/monster.hpp"
+#include "tuff/world/entity/mob/overworld_monsters.hpp"
+#include "tuff/world/entity/mob/villager.hpp"
+#include "tuff/world/entity/mob/slime.hpp"
+#include "tuff/world/entity/mob/illagers.hpp"
 #include "tuff/world/entity/player.hpp"
 #include "tuff/world/entity/projectile/projectile.hpp"
 #include "tuff/world/entity/vehicles.hpp"
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/end_dragon_fight.hpp"
+#include "tuff/world/level/player_data_storage.hpp"
 #include "tuff/world/level/world_border.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
@@ -44,6 +52,62 @@ public:
   }
   void tick(World &world) override { (void)world; }
 };
+
+void testOrbFireDamageAndSpawn() {
+  World world;
+  world.loadChunk(0, 0);
+  world.setBlock({4, 64, 4}, defaultState("stone"), 0);
+  const Vec3 embedded{5.125, 64.25, 4.5};
+  const auto before = world.random.rawState();
+  ExperienceOrb orb(world, embedded, 7);
+  // The nearest free center is on the expanded face, not the search limit.
+  assert(orb.position.x == 5.25 && orb.position.y == embedded.y &&
+         orb.position.z == embedded.z && orb.xpValue == 7);
+  assert(world.noCollision(nullptr, orb.boundingBox()));
+
+  ExperienceOrb directed(world, {5.375, 64.25, 4.5}, {-1, 0, 0}, 3);
+  assert(directed.position.x == 5.25 && directed.deltaMovement.x <= 0);
+  ExperienceOrb tiny(world, {7.5, 64.25, 4.5}, {0.000005, 0, 0}, 1);
+  assert(tiny.position.x == 7.5 && tiny.deltaMovement.x >= 0);
+  ExperienceOrb trapped(world, {4.5, 64.25, 4.5}, 1);
+  assert(trapped.position.x == 4.5 && trapped.position.y == 64.25 &&
+         trapped.position.z == 4.5);
+  auto summoned = std::dynamic_pointer_cast<ExperienceOrb>(
+      createEntityById(world, "minecraft:experience_orb", embedded));
+  assert(summoned && summoned->position.x == embedded.x &&
+         summoned->xpValue == 0 && summoned->deltaMovement.lengthSqr() == 0);
+  assert(world.random.rawState() == before);
+
+  world.setBlock({8, 64, 4}, defaultState("stone_slab").with("type", "bottom"), 0);
+  ExperienceOrb slab(world, {8.5, 64.375, 4.5}, 1);
+  assert(slab.position.y == 64.5);
+  // Equal X/Z escapes. The first merged Z strip extends along X.
+  ExperienceOrb corner(world, {5.125, 64.25, 5.125}, 1);
+  assert(corner.position.x == 5.125 && corner.position.z == 5.25);
+
+  ExperienceOrb::award(world, embedded, 7);
+  const auto spawned = world.entitiesIn({4, 64, 4, 6, 65, 5});
+  assert(spawned.size() == 1);
+  auto *awarded = dynamic_cast<ExperienceOrb *>(spawned.at(0));
+  assert(awarded && awarded->position.x == 5.25 && awarded->xpValue == 7);
+
+  Entity &base = orb;
+  const bool burned = base.hurtServer(
+      world, DamageSource::fromKind(DamageKind::Lava), 4.0f);
+  assert(burned && orb.health == 1 && orb.hurtMarked && !orb.isRemoved());
+  const bool killed = base.hurt(world, DamageKind::OnFire, 1.0f);
+  assert(killed && orb.isRemoved() && orb.health == 0);
+  assert(!base.hurt(world, DamageKind::Fire, 1.0f));
+  trapped.setInvulnerable(true);
+  assert(!trapped.hurt(world, DamageKind::Fire, 1.0f));
+  assert(!trapped.hurtMarked && trapped.health == 5);
+  auto source = DamageSource::fromKind(DamageKind::Fire);
+  source.bypassesInvulnerability = true;
+  const bool bypassed = trapped.hurtServer(world, source, 0.25f);
+  assert(bypassed && trapped.health == 4 && trapped.hurtMarked);
+  const bool fire = slab.hurt(world, DamageKind::Fire, 0.5f);
+  assert(fire && slab.health == 4);
+}
 
 void testEntityTypeRegistry() {
   const auto &all = entityRegistry();
@@ -203,6 +267,70 @@ void testSweptInsideBlockEffects() {
   assert(probe->remainingFireTicks <= 0);
   assert(probe->isInPowderSnow);
   assert(probe->ticksFrozen() > 0);
+}
+
+void testPassengerVehicleAttachments() {
+  World world;
+  world.loadChunk(0, 0);
+  world.spawnMinecart({3.5, 64.0625, 4.5});
+  auto cart = world.entities.back();
+  auto bogged = std::make_shared<Bogged>();
+  bogged->setPos(cart->position);
+  world.addEntity(bogged);
+  assert(bogged->startRiding(*cart, true, false));
+  // EntityType.MINECART passengerAttachments + EntityType.BOGGED ridingOffset.
+  // Reposition twice to catch cumulative offsets and preserve float widening.
+  for (double scale : {1.0, 1.5}) {
+    bogged->attributes().setBaseValue(AttributeId::Scale, scale);
+    cart->positionRider(*bogged);
+    cart->positionRider(*bogged);
+    const double expected = cart->position.y + 0.1875f - double(0.7f) * scale;
+    assert(std::abs(bogged->position.y - expected) < 1e-12);
+    assert(bogged->position.x == cart->position.x);
+    assert(bogged->position.z == cart->position.z);
+  }
+
+  auto check = [&](const Entity &rider, double y) {
+    const Vec3 offset = rider.getVehicleAttachmentPoint(*cart);
+    assert(offset.x == 0.0 && offset.z == 0.0);
+    assert(std::abs(offset.y - y) < 1e-12);
+  };
+  check(StepProbeEntity("minecraft:villager"), 0.0);
+  check(StepProbeEntity("minecraft:allay"), -0.04f);
+  check(StepProbeEntity("minecraft:evoker"), 0.6f);
+  check(StepProbeEntity("minecraft:giant"), 3.75);
+  check(StepProbeEntity("minecraft:wither_skeleton"), 0.875);
+  StepProbeEntity avatar("minecraft:player");
+  check(avatar, 0.6);
+  avatar.setPose(Pose::Crouching);
+  check(avatar, 0.6);
+  avatar.setPose(Pose::Swimming);
+  check(avatar, 0.0);
+
+  Zombie zombie("minecraft:zombie");
+  zombie.setBaby(true);
+  check(zombie, 0.1875);
+  ZombieVillager villager;
+  villager.setBaby(true);
+  check(villager, 0.125);
+  Phantom phantom;
+  phantom.setPhantomSize(2);
+  check(phantom, 0.125 * (1.0f + 0.15f * 2));
+  HappyGhast ghast;
+  ghast.attributes().setBaseValue(AttributeId::Scale, 2.0);
+  check(ghast, -0.5);
+  ghast.setBaby(true);
+  check(ghast, -0.5 * 0.2375f);
+
+  Spider spider;
+  CaveSpider cave;
+  check(spider, 0.3125);
+  check(cave, 0.0);
+  assert(cave.getVehicleAttachmentPoint(avatar).y == 0.21875);
+  StepProbeEntity sameWidth("minecraft:spider");
+  assert(spider.getVehicleAttachmentPoint(sameWidth).y == 0.3125);
+  StepProbeEntity wide("minecraft:ghast");
+  assert(spider.getVehicleAttachmentPoint(wide).y == 0.0);
 }
 
 void testRidingAndVehicleTree() {
@@ -575,6 +703,84 @@ void testNonPushableFilteringAndSameTickDiscard() {
   assert(cart->deltaMovement.lengthSqr() == 0.0);
   cartStand->pushEntities(world);
   assert(cart->deltaMovement.lengthSqr() > 0.0);
+}
+
+void testIndexedEntityLookups() {
+  World world;
+  auto &index = world.entitySectionManager();
+  auto first = std::make_shared<LivingEntity>("minecraft:villager");
+  auto second = std::make_shared<LivingEntity>("minecraft:zombie");
+  first->setPos(16.1, 64, 0);
+  second->setPos(15.9, 64, 0);
+  assert(world.addEntityWithId(first, 90));
+  assert(world.addEntityWithId(second, 12));
+  assert(index.villagerIds() == std::vector<int>{90});
+  index.updateChunkVisibility(1, 0, EntitySectionVisibility::Hidden);
+  assert(!index.tickList().contains(90));
+  assert(index.findById(90) == first && index.findByUuid(first->uuid) == first);
+  const auto oldUuid = first->uuid;
+  assert(!EntitySectionManager::setUuid(*first, second->uuid));
+  assert(index.findByUuid(second->uuid) == second);
+  assert(first->uuid == oldUuid && index.findByUuid(oldUuid) == first);
+  assert(EntitySectionManager::setUuid(*first, {4, 3, 2, 1}));
+  assert(!index.findByUuid(oldUuid) && index.findByUuid(first->uuid) == first);
+  auto duplicate = std::make_shared<StepProbeEntity>();
+  assert(!world.addEntityWithId(duplicate, 90));
+  assert(index.findById(90) == first);
+  const Aabb box{15.8, 63, -1, 16.2, 66, 1};
+  const auto checkOrder = [&] {
+    const auto hits = index.livingInBox(box);
+    assert(hits.size() == 2 && hits[0] == first && hits[1] == second);
+  };
+  checkOrder();
+  first->setPos(-40, 64, 0);
+  assert(index.livingInBox(box).size() == 1);
+  first->setPos(16.1, 64, 0);
+  checkOrder();
+  assert(index.findFirstByIdOrUuid(12, first->uuid) == first);
+  assert(index.findFirstByIdOrUuid(90, second->uuid) == first);
+
+  // Stale numeric ID and reattached UUID must retain each caller's priority.
+  PrimedTnt tnt(world, {}, {});
+  tnt.setOwner(first.get());
+  EvokerFangs fangs;
+  fangs.setOwner(first.get());
+  assert(world.detachEntityForDimensionTransfer(first));
+  assert(!index.findById(90) && !index.findByUuid(first->uuid));
+  assert(index.villagerIds().empty());
+  assert(world.addEntityWithId(first, 55));
+  auto reused = std::make_shared<LivingEntity>("minecraft:zombie");
+  assert(world.addEntityWithId(reused, 90));
+  assert(tnt.getOwner(world) == first.get());
+  assert(fangs.getOwner(world) == reused.get());
+  reused->discard();
+  assert(fangs.getOwner(world) == first.get());
+  assert(!index.findById(90));
+  first->discard();
+  assert(!tnt.getOwner(world) && !fangs.getOwner(world));
+
+  auto slime = std::make_shared<Slime>();
+  slime->setPos(36.0, 64, 0);
+  assert(world.addEntity(slime));
+  assert(index.livingInBox(box).size() == 1);
+  slime->setSize(100, true);
+  assert(slime->boundingBox().intersects(box));
+  auto hits = index.livingInBox(box);
+  assert(hits.size() == 2 && hits.front() == second && hits.back() == slime);
+
+  // Session registers the player before loading its saved playerdata.
+  auto player = std::make_shared<ServerPlayer>(world, Vec3{0.5, 64, 0.5});
+  assert(world.addEntity(player));
+  const auto loginUuid = player->uuid;
+  ServerPlayer saved(world, Vec3{1.5, 64, 0.5});
+  saved.uuid = {10, 20, 30, 40};
+  PlayerDataStorage::decodePlayer(*player, PlayerDataStorage::encodePlayer(saved));
+  assert(index.findByUuid(saved.uuid) == player && !index.hasUuid(loginUuid));
+  const auto restored = saved.uuid;
+  saved.uuid = second->uuid;
+  PlayerDataStorage::decodePlayer(*player, PlayerDataStorage::encodePlayer(saved));
+  assert(player->uuid == restored && index.findByUuid(restored) == player);
+  assert(index.findByUuid(second->uuid) == second);
 }
 
 void testImmediateOnMoveAndOnRemoveLifecycle() {
@@ -1224,6 +1430,20 @@ void testHasBlockCollisionParity() {
   assertParity({8.2, 65.1, 2.2, 8.8, 65.4, 2.8}, true);
   assertParity({8.2, 65.5, 2.2, 8.8, 66.0, 2.8}, false);
 
+  // A non-full shape with sub-epsilon penetration is not a sweep candidate.
+  // Check both directions of the long-distance fallback and the shared sweep.
+  for (const double extra : {2e-8, 2e-7}) {
+    const double d = 0.25 + extra;
+    const Aabb west{3.2, 64.1, 2.1, 3.75, 64.4, 2.9};
+    const Aabb east{5.25, 64.1, 2.1, 5.8, 64.4, 2.9};
+    assertParity(west.expandTowards({d, 0, 0}), extra > 1e-7);
+    assertParity(east.expandTowards({-d, 0, 0}), extra > 1e-7);
+    const double expected = extra > 1e-7 ? 0.25 : d;
+    assert(world.collideBlocksOnAxis(0, west, d) == expected);
+    assert(world.collideBlocksOnAxis(0, east, -d) == -expected);
+    assertParity({1.1, 64.1, 2.1, 2.0 + extra, 64.4, 2.9}, true);
+  }
+
   // Moving piston: active shell expands +-1 on all axes.
   world.rawSetBlock({10, 64, 2},
                     defaultState("moving_piston").with("facing", "east"));
@@ -1647,6 +1867,48 @@ void testItemEntityVanilla261Parity() {
   assert(splashItem->position.y < 65.0);
   assert(splashItem->isInWater());
   assert(splashItem->wasTouchingWater);
+}
+
+void testItemOverlapAndWaterFireOrder() {
+  World world;
+  world.loadChunk(0, 0);
+  buildStoneFloor(world, 0, 0);
+  auto makeItem = [&](Vec3 pos) {
+    auto item = std::make_shared<ItemEntity>(
+        world, pos, itemStack("minecraft:stone", 1), Vec3{});
+    item->setNoGravity(true);
+    world.addEntity(item);
+    return item;
+  };
+  auto boat = std::make_shared<Boat>(world, Vec3{5.5, 64.0, 5.5});
+  boat->setNoGravity(true);
+  world.addEntity(boat);
+  auto inside = makeItem({5.5, 64.05, 5.5});
+  auto clear = makeItem({7.5, 64.05, 5.5});
+  world.worldBorder().setCenter(8.0, 8.0);
+  world.worldBorder().setSize(16.0);
+  auto edge = makeItem({0.05, 66.2, 4.5});
+  auto inner = makeItem({0.25, 66.2, 6.5});
+  world.tick();
+  assert(inside->noPhysics && inside->deltaMovement.lengthSqr() > 0.0);
+  assert(edge->noPhysics && edge->deltaMovement.lengthSqr() > 0.0);
+  assert(!clear->noPhysics && clear->deltaMovement.lengthSqr() == 0.0);
+  assert(!inner->noPhysics && inner->deltaMovement.lengthSqr() == 0.0);
+
+  auto burning = [&](int x, int fire, int health) {
+    world.setBlock({x, 64, 9}, defaultState("water"), 0);
+    auto item = makeItem({x + 0.5, 64.3, 9.5});
+    item->remainingFireTicks = fire;
+    item->health = health;
+    return item;
+  };
+  auto fatal = burning(3, 100, 1);
+  auto hit = burning(6, 100, 5);
+  auto safe = burning(9, 99, 1);
+  world.tick();
+  assert(fatal->isRemoved());
+  assert(hit->health == 4 && hit->remainingFireTicks <= 0);
+  assert(!safe->isRemoved() && safe->health == 1 && safe->remainingFireTicks <= 0);
 }
 
 void testPerTypeSectionIndexAndAvoidEntityGoal() {
@@ -3980,15 +4242,18 @@ void testDisplayMatrixTextAndAttackInteraction() {
 } // namespace
 
 int main() {
+  testOrbFireDamageAndSpawn();
   testEntityTypeRegistry();
   testSynchedEntityDataAndPose();
   testStepUpSupportAndEntityCollisions();
   testFluidInteraction();
   testSweptInsideBlockEffects();
   testRidingAndVehicleTree();
+  testPassengerVehicleAttachments();
   testEntitiesInPreservesSectionInsertionOrder();
   testEntitySectionBucketBoxOrderAndBitmaps();
   testNonPushableFilteringAndSameTickDiscard();
+  testIndexedEntityLookups();
   testImmediateOnMoveAndOnRemoveLifecycle();
   testEntityTickListCopyOnWriteAndOrder();
   testWorldMovePreservesEntityLifecycleCallbacks();
@@ -4004,6 +4269,7 @@ int main() {
   testSynchedEntityDataCachedMirrors();
   testNoCollisionSingleCellFastPathParity();
   testItemEntityVanilla261Parity();
+  testItemOverlapAndWaterFireOrder();
   testPerTypeSectionIndexAndAvoidEntityGoal();
   testVehicleNoGravityParity();
   testMinecartOccupiedAndContainerSlowdownParity();

@@ -1,3 +1,5 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
+#include "world/block/placement_directions.hpp"
 #include "tuff/world/entity/item/falling_block.hpp"
 #include "tuff/world/entity/mob/creaking.hpp"
 #include "tuff/world/entity/mob/golems.hpp"
@@ -132,12 +134,9 @@ bool CreakingHeartBlockEntity::isCreakingActive(const World &world) const {
 Creaking *CreakingHeartBlockEntity::liveProtector(World &world) {
   if (!creakingUuid)
     return nullptr;
-  for (const auto &entity : world.entities) {
-    if (!entity || entity->isRemoved() || entity->uuid != *creakingUuid)
-      continue;
-    if (auto *creaking = dynamic_cast<Creaking *>(entity.get()))
-      return creaking;
-  }
+  auto entity = world.entitySectionManager().findByUuid(*creakingUuid);
+  if (auto *creaking = dynamic_cast<Creaking *>(entity.get()))
+    return creaking;
   // `getCreakingProtector` 的宽限期：连续 30 刻找不到实体才清空绑定。
   if (ticksExisted >= kTicksGracePeriod) {
     creakingUuid.reset();
@@ -2209,7 +2208,7 @@ std::optional<BlockState>
 commandBlockGetStateForPlacement(World &, const Block &block,
                                  const BlockPlaceContext &ctx) {
   const Direction facing =
-      opposite(lookingDirections(ctx.playerYaw, ctx.playerPitch)[0]);
+      opposite(placementDirections(ctx)[0]);
   return block.defaultState().with("facing", directionName(facing));
 }
 

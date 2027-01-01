@@ -1,3 +1,7 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/production.hpp"
+#endif
+#include "network/inbound.hpp"
 #include "network/container_menu/menu_internal.hpp"
 #include "tuff/network/progression_sync.hpp"
 #include "tuff/network/session_progression.hpp"
@@ -67,7 +71,7 @@ bool isCraftingRecipeAllowed(const CraftingRecipeMatch &match,
 
 } // namespace
 
-void Session::updateCraftingOutput() {
+void MenuController::updateCraftingOutput() {
   if (openContainer_ && openContainer_->isCraftingMenu) {
     std::span<const ItemStack> grid(openContainer_->craftingSlots.data() + 1, 9);
     auto match = defaultRecipeRegistry().matchCrafting(3, 3, grid, world_);
@@ -83,11 +87,13 @@ void Session::updateCraftingOutput() {
   craftingOutput_ = match ? std::move(match->result) : ItemStack{};
 }
 
-void Session::sendPlayerInventoryContent() {
+void MenuController::sendPlayerInventoryContent() {
   syncHeldEquipment();
   if (phase_ != Phase::Play)
     return;
   updateCraftingOutput();
+  if (!client())
+    return;
   Writer out;
   out.varInt(0);
   out.varInt(invStateId_);
@@ -96,17 +102,17 @@ void Session::sendPlayerInventoryContent() {
   for (int i = 0; i < 4; ++i)
     stack(out, craftingGrid_[static_cast<std::size_t>(i)]);
   for (int i = 5; i <= 8; ++i)
-    stack(out, inventory_[39 - (i - 5)]);
+    stack(out, playerInventory()[39 - (i - 5)]);
   for (int i = 9; i <= 35; ++i)
-    stack(out, inventory_[i]);
+    stack(out, playerInventory()[i]);
   for (int i = 0; i <= 8; ++i)
-    stack(out, inventory_[i]);
-  stack(out, inventory_[40]);
+    stack(out, playerInventory()[i]);
+  stack(out, playerInventory()[40]);
   stack(out, carriedItem_);
   send("container_set_content", std::move(out));
 }
 
-void Session::closePlayerInventoryMenu() {
+void MenuController::closePlayerInventoryMenu() {
   if (!carriedItem_.empty()) {
     returnItemToInventory(std::move(carriedItem_));
     carriedItem_ = {};
@@ -120,17 +126,14 @@ void Session::closePlayerInventoryMenu() {
   craftingOutput_ = {};
   invQuickCraftMode_ = -1;
   invQuickCraftSlots_.clear();
-  syncHeldEquipment();
   sendPlayerInventoryContent();
 }
 
-void Session::handlePlaceRecipe(Reader &in) {
-  const PlaceRecipePacket pkt = decodePlaceRecipe(in);
-  if (!in.empty())
-    throw ProtocolError("trailing bytes in place_recipe");
+void Session::handlePlaceRecipe(const InboundPacket &in) {
+  const auto &pkt = in.get<PlaceRecipePacket>();
   if (!progression_ || !playerEntity_ || !world_ || phase_ != Phase::Play)
     return;
-  if (playerEntity_->isSpectator() || gameMode_ == 3)
+  if (playerEntity_->isSpectator() || playerMode() == 3)
     return;
 
   const bool isPlayerInv = !openContainer_.has_value();
@@ -170,7 +173,6 @@ void Session::handlePlaceRecipe(Reader &in) {
   syncingPlayerEquipment_ = false;
 
   if (outcome.mutated) {
-    inventory_ = playerEntity_->inventory;
     syncHeldEquipment();
     updateCraftingOutput();
     if (isPlayerInv) {
@@ -187,7 +189,7 @@ void Session::handlePlaceRecipe(Reader &in) {
   }
 }
 
-std::optional<ItemStack> Session::performOneCraft(MenuClickContext &ctx) {
+std::optional<ItemStack> MenuController::performOneCraft(MenuClickContext &ctx) {
   if (!ctx.isPlayerInv && !ctx.isCraftingMenu)
     return std::nullopt;
   std::span<ItemStack> grid =
@@ -201,6 +203,15 @@ std::optional<ItemStack> Session::performOneCraft(MenuClickContext &ctx) {
       !isCraftingRecipeAllowed(*match, world_, progression_)) {
     return std::nullopt;
   }
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Production craft;
+  const Pos pos = ctx.isCraftingMenu ? openContainer_->pos
+                                     : playerEntity_ ? playerEntity_->blockPosition() : Pos{};
+  if (world_ && !craft.allow(*world_, playerEntity_.get(), TP_CRAFT, pos,
+                             match->result.id(), match->recipeId, gridSize,
+                             match->result.count, match->result.count))
+    return std::nullopt;
+#endif
   if (world_ && match->result.is(Items::FILLED_MAP))
     applyMapPostProcessing(*world_, match->result);
   consumeCraftingIngredients(
@@ -209,10 +220,13 @@ std::optional<ItemStack> Session::performOneCraft(MenuClickContext &ctx) {
   if (ctx.isCraftingMenu)
     ctx.containerMutated = true;
   updateCraftingOutput();
+#ifdef TUFF_PLUGIN_LOADER
+  craft.finish(true);
+#endif
   return std::move(match->result);
 }
 
-void Session::handleCraftingPickupOutput(MenuClickContext &ctx, int buttonNum) {
+void MenuController::handleCraftingPickupOutput(MenuClickContext &ctx, int buttonNum) {
   const ItemStack preview = getMenuSlot(ctx, 0);
   const bool canHold =
       carriedItem_.empty() ||
@@ -229,23 +243,23 @@ void Session::handleCraftingPickupOutput(MenuClickContext &ctx, int buttonNum) {
   }
 }
 
-void Session::handleCraftingSwapOutput(MenuClickContext &ctx, int invIdx) {
-  if (!inventory_[invIdx].empty())
+void MenuController::handleCraftingSwapOutput(MenuClickContext &ctx, int invIdx) {
+  if (!playerInventory()[invIdx].empty())
     return;
   if (auto crafted = performOneCraft(ctx))
-    inventory_[invIdx] = std::move(*crafted);
+    playerInventory()[invIdx] = std::move(*crafted);
 }
 
-void Session::handleCraftingThrowOutput(MenuClickContext &ctx) {
-  if (!world_->isChunkLoaded(chunkCoord(position_.x),
-                             chunkCoord(position_.z))) {
+void MenuController::handleCraftingThrowOutput(MenuClickContext &ctx) {
+  if (!world_->isChunkLoaded(chunkCoord(playerPos().x),
+                             chunkCoord(playerPos().z))) {
     return;
   }
   auto crafted = performOneCraft(ctx);
   if (!crafted || crafted->empty())
     return;
   const ItemStack first = *crafted;
-  world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(*crafted));
+  dropFromHand(*crafted);
   // AbstractContainerMenu.java:531-541: Ctrl+Q (button 1) repeats while the
   // refreshed crafting output remains the same item/components.
   if (ctx.throwButtonNum != 1)
@@ -259,11 +273,11 @@ void Session::handleCraftingThrowOutput(MenuClickContext &ctx) {
     auto nextCrafted = performOneCraft(ctx);
     if (!nextCrafted || nextCrafted->empty())
       break;
-    world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(*nextCrafted));
+    dropFromHand(*nextCrafted);
   }
 }
 
-void Session::handlePlayerInvQuickMove(MenuClickContext &ctx, int slotNum,
+void MenuController::handlePlayerInvQuickMove(MenuClickContext &ctx, int slotNum,
                                        ItemStack &moving) {
   if (slotNum == 0) {
     std::optional<ItemStack> expected;
@@ -284,12 +298,12 @@ void Session::handlePlayerInvQuickMove(MenuClickContext &ctx, int slotNum,
         expected = preview;
       insertMenuRange(ctx, *crafted, 9, 45, /*reverse=*/true);
       if (!crafted->empty()) {
-        if (world_ && world_->isChunkLoaded(chunkCoord(position_.x),
-                                            chunkCoord(position_.z))) {
+        if (world_ && world_->isChunkLoaded(chunkCoord(playerPos().x),
+                                            chunkCoord(playerPos().z))) {
           if (playerEntity_)
             playerEntity_->drop(*world_, *crafted, false, false);
           else
-            world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, *crafted);
+            world_->spawnItemAt(playerPos() + Vec3{0, 1.3, 0}, *crafted);
         } else {
           unreturnedOverflowItems_.push_back(std::move(*crafted));
         }
@@ -326,7 +340,7 @@ void Session::handlePlayerInvQuickMove(MenuClickContext &ctx, int slotNum,
   setMenuSlot(ctx, slotNum, moving);
 }
 
-void Session::handleCraftingMenuQuickMove(MenuClickContext &ctx, int slotNum,
+void MenuController::handleCraftingMenuQuickMove(MenuClickContext &ctx, int slotNum,
                                           ItemStack &moving) {
   if (slotNum == 0) {
     std::optional<ItemStack> expected;
@@ -345,11 +359,18 @@ void Session::handleCraftingMenuQuickMove(MenuClickContext &ctx, int slotNum,
         break;
       }
       ItemStack crafted = preview;
+#ifdef TUFF_PLUGIN_LOADER
+      plugin::Production craft;
+      if (!craft.allow(*world_, playerEntity_.get(), TP_CRAFT, openContainer_->pos,
+                       crafted.id(), match->recipeId, 3, crafted.count, preview.count))
+        break;
+#endif
+      const int batch = crafted.count;
       if (crafted.is(Items::FILLED_MAP))
         applyMapPostProcessing(*world_, crafted);
       insertMenuRange(ctx, crafted, ctx.externalCount, ctx.totalSlots,
                       /*reverse=*/true);
-      if (crafted.count == preview.count)
+      if (crafted.count == batch)
         break;
       if (!expected)
         expected = preview;
@@ -362,8 +383,11 @@ void Session::handleCraftingMenuQuickMove(MenuClickContext &ctx, int slotNum,
         if (playerEntity_)
           playerEntity_->drop(*world_, crafted, false, false);
         else
-          world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, crafted);
+          world_->spawnItemAt(playerPos() + Vec3{0, 1.3, 0}, crafted);
       }
+#ifdef TUFF_PLUGIN_LOADER
+      craft.finish(true);
+#endif
     }
     return;
   }

@@ -1,7 +1,12 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
 #include "universal_anger_goal.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
 #include "tuff/world/entity/mob/wave2_animals.hpp"
-#include "tuff/world/entity/mob/wave2_animals.hpp"
+#include "tuff/world/loot/loot_context.hpp"
+#include "tuff/world/loot/loot_table.hpp"
+#include "tuff/world/loot/loot_table_registry.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/ai/goal/animal_goals.hpp"
 #include "tuff/world/entity/ai/goal/combat_goals.hpp"
@@ -10,6 +15,7 @@
 #include "tuff/world/entity/ai/util/random_pos.hpp"
 #include "tuff/world/entity/ai/navigation/water_bound_path_navigation.hpp"
 #include "tuff/world/entity/ai/control/smooth_swimming_move_control.hpp"
+#include "tuff/world/entity/entity_codec.hpp"
 #include "tuff/world/entity/entity_event.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
 #include "tuff/world/entity/mob_effects.hpp"
@@ -17,7 +23,9 @@
 #include "tuff/world/item/item.hpp"
 #include "tuff/world/item/item_use.hpp"
 #include "tuff/world/level/world.hpp"
+#include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/levelgen/structure.hpp"
+#include "tuff/world/levelgen/value_providers.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
 
 #include <algorithm>
@@ -153,6 +161,80 @@ private:
   Dolphin &dolphin_;
 };
 
+class DolphinPlayWithItemsGoal final : public Goal {
+public:
+  explicit DolphinPlayWithItemsGoal(Dolphin &dolphin) : dolphin_(dolphin) {
+    setFlags(Flag::Move);
+  }
+
+  bool canUse(World &world) override {
+    return cooldown_ <= dolphin_.tickCount &&
+           (firstItem(world) ||
+            !dolphin_.getItemBySlot(EquipmentSlot::MainHand).empty());
+  }
+
+  void start(World &world) override {
+    if (auto *item = firstItem(world)) {
+      dolphin_.navigation().moveTo(world, *item, 1.2f);
+      if (!dolphin_.isSilent())
+        world.playSound("minecraft:entity.dolphin.play", SoundSource::Neutral,
+                        dolphin_.position);
+    }
+    cooldown_ = 0;
+  }
+
+  void stop(World &world) override {
+    if (dropHeldItem(world))
+      cooldown_ = dolphin_.tickCount + dolphin_.getRandom().nextInt(100);
+  }
+
+  void tick(World &world) override {
+    auto *item = firstItem(world);
+    if (!dropHeldItem(world) && item)
+      dolphin_.navigation().moveTo(world, *item, 1.2f);
+  }
+
+private:
+  ItemEntity *firstItem(World &world) const {
+    for (auto *entity :
+         world.entitiesIn(dolphin_.boundingBox().inflate(8.0, 8.0, 8.0))) {
+      if (auto *item = dynamic_cast<ItemEntity *>(entity);
+          item && item->pickupDelay <= 0 && item->isAlive() && item->isInWater())
+        return item;
+    }
+    return nullptr;
+  }
+
+  bool dropHeldItem(World &world) {
+    const auto &stack = dolphin_.getItemBySlot(EquipmentSlot::MainHand);
+    if (stack.empty())
+      return false;
+    Vec3 pos = dolphin_.position;
+    pos.y = dolphin_.eyePosition().y - 0.3f;
+    auto thrown = std::make_shared<ItemEntity>(world, pos, stack);
+    thrown->pickupDelay = 40;
+    thrown->setThrower(&dolphin_);
+    using worldgen::worldgen_math::minecraftCos;
+    using worldgen::worldgen_math::minecraftSin;
+    constexpr float radians = static_cast<float>(std::numbers::pi / 180.0);
+    const float yaw = dolphin_.yaw * radians;
+    const float pitch = dolphin_.pitch * radians;
+    auto &random = dolphin_.getRandom();
+    const float dir = random.nextFloat() * static_cast<float>(2 * std::numbers::pi);
+    const float spread = 0.02f * random.nextFloat();
+    thrown->setDeltaMovement({
+        0.3f * -minecraftSin(yaw) * minecraftCos(pitch) + minecraftCos(dir) * spread,
+        0.3f * minecraftSin(pitch) * 1.5f,
+        0.3f * minecraftCos(yaw) * minecraftCos(pitch) + minecraftSin(dir) * spread});
+    world.addEntity(std::move(thrown));
+    dolphin_.setItemSlot(EquipmentSlot::MainHand, {});
+    return true;
+  }
+
+  Dolphin &dolphin_;
+  int cooldown_ = 0;
+};
+
 class DolphinSwimWithPlayerGoal final : public Goal {
 public:
   explicit DolphinSwimWithPlayerGoal(Dolphin &dolphin) : dolphin_(dolphin) {
@@ -219,6 +301,167 @@ public:
 private:
   Dolphin &dolphin_;
   std::weak_ptr<ServerPlayer> player_;
+};
+
+// Fox.FoxEatBerriesGoal and its MoveToBlockGoal base (26.1).
+class FoxEatBerriesGoal final : public Goal {
+public:
+  explicit FoxEatBerriesGoal(Fox &fox) : fox_(fox) {
+    setFlags(Flag::Move | Flag::Jump);
+  }
+
+  bool canUse(World &world) override {
+    if (fox_.isSleeping())
+      return false;
+    if (delay_ > 0) {
+      --delay_;
+      return false;
+    }
+    delay_ = reducedTickDelay(200 + fox_.getRandom().nextInt(200));
+    const Pos base = fox_.blockPosition();
+    // verticalSearchStart=0, verticalSearchRange=1, offset y-1.
+    for (int dy : {-1, 0, -2}) {
+      for (int r = 0; r < 12; ++r) {
+        for (int x = 0; x <= r; x = x > 0 ? -x : 1 - x) {
+          for (int z = x < r && x > -r ? r : 0; z <= r;
+               z = z > 0 ? -z : 1 - z) {
+            const Pos pos{base.x + x, base.y + dy, base.z + z};
+            if (fox_.isWithinHome(pos) && valid(world, pos)) {
+              target_ = pos;
+              return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  bool canContinueToUse(World &world) override {
+    return tries_ >= -maxStay_ && tries_ <= 1200 && valid(world, target_);
+  }
+
+  void start(World &world) override {
+    waited_ = 0;
+    fox_.setSitting(false);
+    move(world);
+    tries_ = 0;
+    auto &random = fox_.getRandom();
+    maxStay_ = random.nextInt(random.nextInt(1200) + 1200) + 1200;
+  }
+
+  bool requiresUpdateEveryTick() const override { return true; }
+
+  void tick(World &world) override {
+    // The subclass reads the previous super.tick() result before updating it.
+    if (reached_) {
+      if (waited_ < 40)
+        ++waited_;
+      else if (world.rules.mobGriefing && world.isLoaded(target_))
+        harvest(world, world.getBlock(target_));
+    } else if (fox_.getRandom().nextFloat() < 0.05f && !fox_.isSilent()) {
+      world.playSound("minecraft:entity.fox.sniff", SoundSource::Neutral,
+                      fox_.position, 1.0f, 1.0f);
+    }
+    const Vec3 center = blockCenter(target_.relative(Direction::Up));
+    reached_ = (center - fox_.position).lengthSqr() < 4.0;
+    if (reached_)
+      --tries_;
+    else if (++tries_ % 100 == 0)
+      move(world);
+  }
+
+private:
+  static bool valid(World &world, Pos pos) {
+    if (!world.isLoaded(pos))
+      return false;
+    const auto state = world.getBlock(pos);
+    return (state.is(Blocks::SWEET_BERRY_BUSH) &&
+            propertyValue(state, PropertyKind::Age, 0) >= 2) ||
+           state.getView("berries", "false") == "true";
+  }
+
+  void move(World &world) {
+    fox_.navigation().moveTo(world, target_.x + 0.5, target_.y + 1.0,
+                             target_.z + 0.5, 1.2);
+  }
+
+  // Block.popResource samples the spawn position before checking blockDrops.
+  void pop(World &world, const ItemStack &stack) {
+    if (world.rules.blockDrops) {
+      world.spawnItem(target_, stack);
+    } else {
+      for (int i = 0; i < 3; ++i)
+        (void)world.random.nextDouble(-0.25, 0.25);
+    }
+  }
+
+  void harvest(World &world, BlockState state) {
+    if (state.is(Blocks::SWEET_BERRY_BUSH)) {
+      int count = 1 + world.random.nextInt(2) +
+                  (propertyValue(state, PropertyKind::Age, 0) == 3 ? 1 : 0);
+      if (fox_.getItemBySlot(EquipmentSlot::MainHand).empty()) {
+        fox_.setItemSlot(EquipmentSlot::MainHand,
+                         ItemStack(Items::SWEET_BERRIES, 1));
+        --count;
+      }
+      if (count > 0)
+        pop(world, ItemStack(Items::SWEET_BERRIES, count));
+      if (!fox_.isSilent())
+        world.playSound("minecraft:block.sweet_berry_bush.pick_berries",
+                        SoundSource::Neutral, fox_.position, 1.0f, 1.0f);
+      world.setBlock(target_, state.with(PropertyKind::Age, 1), 2);
+      world.gameEvent(GameEventId::BlockChange, target_,
+                      GameEventContext::of(&fox_));
+    } else if (state.getView("berries", "false") == "true") {
+      // CaveVines.use needs INTERACTING_ENTITY and Block.popResource's rule.
+      if (const auto *table =
+              world.lootTables().find("minecraft:harvest/cave_vine")) {
+        LootParams params;
+        params.world = &world;
+        params.blockState = state;
+        params.interactingEntity = &fox_;
+        for (const auto &drop : table->getRandomItems(params))
+          pop(world, drop);
+      }
+      world.playSound("minecraft:block.cave_vines.pick_berries",
+                      SoundSource::Blocks, target_, 1.0f,
+                      0.8f + world.random.nextFloat() * (1.2f - 0.8f));
+      const auto harvested = state.with("berries", "false");
+      world.setBlock(target_, harvested, 2);
+      world.gameEvent(GameEventId::BlockChange, target_,
+                      GameEventContext::of(&fox_, harvested));
+    }
+  }
+
+  Fox &fox_;
+  Pos target_{};
+  int delay_ = 0, tries_ = 0, maxStay_ = 0, waited_ = 0;
+  bool reached_ = false;
+};
+
+bool pandaCanPerformAction(const Panda &panda, const World &world) {
+  return !panda.isOnBack() && !(panda.isWorried() && world.isThundering()) &&
+         panda.eatCounter() <= 0 && !panda.isRolling() && !panda.isSitting();
+}
+
+class PandaSneezeGoal final : public Goal {
+public:
+  explicit PandaSneezeGoal(Panda &panda) : panda_(panda) {}
+
+  bool canUse(World &world) override {
+    if (!panda_.isBaby() || !pandaCanPerformAction(panda_, world))
+      return false;
+    auto &random = panda_.getRandom();
+    return (panda_.isWeak() && random.nextInt(reducedTickDelay(500)) == 1) ||
+           random.nextInt(reducedTickDelay(6000)) == 1;
+  }
+
+  bool canContinueToUse(World &) override { return false; }
+  void start(World &) override { panda_.sneeze(true); }
+
+private:
+  Panda &panda_;
 };
 
 class PandaBreedGoal final : public BreedGoal {
@@ -536,6 +779,7 @@ void Dolphin::registerGoals() {
   goalSelector().addGoal(2, std::make_unique<DolphinSwimWithPlayerGoal>(*this));
   goalSelector().addGoal(4, std::make_unique<RandomLookAroundGoal>(*this));
   goalSelector().addGoal(5, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
+  goalSelector().addGoal(8, std::make_unique<DolphinPlayWithItemsGoal>(*this));
 }
 
 bool Dolphin::interact(World &world, ServerPlayer &player) {
@@ -559,18 +803,56 @@ bool Dolphin::interact(World &world, ServerPlayer &player) {
   return AgeableWaterCreature::interact(world, player);
 }
 
-void Dolphin::aiStep(World &world) {
-  AgeableWaterCreature::aiStep(world);
-  if (isNoAi())
+void Dolphin::pickUpItem(World &world, ItemEntity &entity) {
+  if (!getItemBySlot(EquipmentSlot::MainHand).empty() || !canHoldItem(entity.item))
     return;
-  if (isInWater() || world.isRainingAt(blockPosition())) {
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action pickup(world, this, TP_PICKUP);
+  if (pickup) {
+    pickup.pos = entity.blockPosition();
+    pickup.text = entity.item.id();
+    pickup.data = typeName();
+    pickup.value = entity.item.count;
+    if (!pickup.allow())
+      return;
+  }
+#endif
+  entity.notifyPickup(world, *this);
+  setItemSlot(EquipmentSlot::MainHand, entity.item);
+  setGuaranteedDrop(EquipmentSlot::MainHand);
+  if (world.observers().entityTakenObserver)
+    world.observers().entityTakenObserver(id, entity.id, entity.item.count);
+  entity.discard();
+#ifdef TUFF_PLUGIN_LOADER
+  pickup.finish(true);
+#endif
+}
+
+void Dolphin::tick(World &world) {
+  AgeableWaterCreature::tick(world);
+  if (isNoAi()) {
+    setAirSupply(maxAirSupply());
+    return;
+  }
+  if (isInWaterOrRain(world)) {
     setMoistnessLevel(kTotalMoistnessLevel);
-  } else {
-    const int nextMoistness = moistnessLevel() - 1;
-    setMoistnessLevel(nextMoistness);
-    if (nextMoistness <= 0) {
-      hurt(world, DamageKind::Drown, 1.0f);
-    }
+    return;
+  }
+
+  setMoistnessLevel(moistnessLevel() - 1);
+  if (moistnessLevel() <= 0)
+    hurtServer(world, DamageSource::fromKind(DamageKind::DryOut), 1.0f);
+
+  // Dolphin.tick applies the impulse after travel. The two horizontal draws
+  // are rounded as floats before being added to the current velocity.
+  if (onGround) {
+    auto &rng = getRandom();
+    const float dx = (rng.nextFloat() * 2.0f - 1.0f) * 0.2f;
+    const float dz = (rng.nextFloat() * 2.0f - 1.0f) * 0.2f;
+    addDeltaMovement(Vec3{dx, 0.5, dz});
+    yaw = rng.nextFloat() * 360.0f;
+    setOnGroundWithMovement(world, false, Vec3{});
+    ++motionRevision;
   }
 }
 
@@ -693,6 +975,7 @@ void Fox::clearTrusted() {
 void Fox::registerGoals() {
   goalSelector().addGoal(0, std::make_unique<FloatGoal>(*this));
   goalSelector().addGoal(3, std::make_unique<BreedGoal>(*this, 1.0));
+  goalSelector().addGoal(10, std::make_unique<FoxEatBerriesGoal>(*this));
   goalSelector().addGoal(
       11, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));
   goalSelector().addGoal(12, std::make_unique<LookAtPlayerGoal>(*this, 24.0f));
@@ -729,6 +1012,18 @@ void Fox::aiStep(World &world) {
         if (dropped.empty() || !dropped.item() || !dropped.item()->isFood())
           continue;
         if (distanceToSqr(*itemEnt) <= 4.0) {
+#ifdef TUFF_PLUGIN_LOADER
+          plugin::Action pickup(world, this, TP_PICKUP);
+          if (pickup) {
+            pickup.pos = itemEnt->blockPosition();
+            pickup.text = itemEnt->item.id();
+            pickup.data = typeName();
+            pickup.value = itemEnt->item.count;
+            if (!pickup.allow())
+              continue;
+          }
+#endif
+          itemEnt->notifyPickup(world, *this);
           ItemStack taken = dropped;
           taken.count = 1;
           setItemSlot(EquipmentSlot::MainHand, std::move(taken));
@@ -740,6 +1035,13 @@ void Fox::aiStep(World &world) {
           } else {
             itemEnt->discard();
           }
+#ifdef TUFF_PLUGIN_LOADER
+          if (pickup) {
+            pickup.flags = itemEnt->isRemoved() ? 0u : static_cast<uint32_t>(itemEnt->item.count);
+            pickup.value -= pickup.flags;
+            pickup.finish(pickup.value > 0);
+          }
+#endif
           break;
         }
         navigation().moveTo(world, itemEnt->position.x, itemEnt->position.y,
@@ -842,6 +1144,50 @@ void Parrot::setVariantId(int variantId) {
   entityData_.set(kDataVariantId, std::clamp(variantId, 0, 4));
 }
 
+namespace {
+// LandOnOwnersShoulderGoal has no control flags: it may run alongside FollowOwner.
+class LandOnOwnersShoulderGoal final : public Goal {
+public:
+  explicit LandOnOwnersShoulderGoal(Parrot &bird) : bird_(bird) {}
+
+  bool canUse(World &world) override {
+    const auto owner = std::dynamic_pointer_cast<ServerPlayer>(bird_.getOwner(world));
+    return owner && !owner->isSpectator() && !owner->flying &&
+           !owner->isInWater() && !owner->isInPowderSnow &&
+           !bird_.isOrderedToSit() && bird_.canSitOnShoulder();
+  }
+
+  bool isInterruptable() const override { return !landed_; }
+  void start(World &) override { landed_ = false; }
+  void tick(World &world) override {
+    if (landed_ || bird_.isInSittingPose() || bird_.isLeashed())
+      return;
+    const auto owner = std::dynamic_pointer_cast<ServerPlayer>(bird_.getOwner(world));
+    if (owner && bird_.boundingBox().intersects(owner->boundingBox()))
+      landed_ = bird_.setEntityOnShoulder(world, *owner);
+  }
+
+private:
+  Parrot &bird_;
+  bool landed_ = false;
+};
+} // namespace
+
+void Parrot::tick(World &world) {
+  // ShoulderRidingEntity.tick: independent of tickCount and not serialized.
+  ++rideCooldownCounter_;
+  TamableAnimal::tick(world);
+}
+
+bool Parrot::setEntityOnShoulder(World &world, ServerPlayer &player) {
+  std::string error;
+  auto tag = entity_codec::encodeEntityNbt(*this, error);
+  if (!error.empty() || !player.setEntityOnShoulder(world, std::move(tag)))
+    return false;
+  discard();
+  return true;
+}
+
 void Parrot::aiStep(World &world) {
   TamableAnimal::aiStep(world);
   flapSpeed = std::clamp(
@@ -858,6 +1204,7 @@ void Parrot::registerGoals() {
   goalSelector().addGoal(2, std::make_unique<SitWhenOrderedToGoal>(*this));
   goalSelector().addGoal(
       2, std::make_unique<FollowOwnerGoal>(*this, 1.0, 5.0f, 1.0f));
+  goalSelector().addGoal(3, std::make_unique<LandOnOwnersShoulderGoal>(*this));
 }
 
 bool Parrot::hurtServer(World &world, const DamageSource &source,
@@ -1526,23 +1873,45 @@ void Panda::registerGoals() {
   goalSelector().addGoal(
       4, std::make_unique<WaterAvoidingRandomStrollGoal>(*this, 1.0));
   goalSelector().addGoal(6, std::make_unique<LookAtPlayerGoal>(*this, 6.0f));
+  goalSelector().addGoal(8, std::make_unique<PandaSneezeGoal>(*this));
+}
+
+void Panda::tick(World &world) {
+  Animal::tick(world);
+  if (!isSneezing())
+    return;
+  setSneezeCounter(sneezeCounter() + 1);
+  if (sneezeCounter() > 20) {
+    sneeze(false);
+    if (!isSilent())
+      world.playSound("minecraft:entity.panda.sneeze", SoundSource::Neutral,
+                      position, 1.0f, 1.0f);
+    for (auto *entity : world.entitiesIn(boundingBox().inflate(10.0))) {
+      auto *adult = dynamic_cast<Panda *>(entity);
+      if (adult && !adult->isBaby() && adult->onGround && !adult->isInWater() &&
+          pandaCanPerformAction(*adult, world))
+        adult->jumpFromGround(world);
+    }
+    if (world.rules.mobDrops) {
+      if (const auto *table =
+              world.lootTables().find("minecraft:gameplay/panda_sneeze")) {
+        LootParams params;
+        params.world = &world;
+        params.origin = position;
+        params.thisEntity = this;
+        for (const auto &drop : table->getRandomItems(params))
+          spawnAtLocation(world, drop);
+      }
+    }
+  } else if (sneezeCounter() == 1 && !isSilent()) {
+    world.playSound("minecraft:entity.panda.pre_sneeze", SoundSource::Neutral,
+                    position, 1.0f, 1.0f);
+  }
 }
 
 void Panda::aiStep(World &world) {
   if (unhappyCounter() > 0)
     setUnhappyCounter(unhappyCounter() - 1);
-  if (isSneezing()) {
-    const int next = sneezeCounter() + 1;
-    setSneezeCounter(next);
-    if (next >= 20) {
-      sneeze(false);
-      world.playSound("minecraft:entity.panda.sneeze", SoundSource::Neutral,
-                      position, 1.0f, 1.0f);
-      if (world.random.nextInt(700) == 0 && world.rules.mobDrops) {
-        world.spawnItemAt(position, "minecraft:slime_ball", 1);
-      }
-    }
-  }
   if (isRolling()) {
     ++rollCounter_;
     if (rollCounter_ > 32) {

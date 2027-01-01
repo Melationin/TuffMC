@@ -889,8 +889,13 @@ void testFluidHeightFireAndFallDistance() {
   player->updateFluidInteraction(world);
   require(player->isInWater() && player->wasTouchingWater,
           "updateFluidInteraction updates water immersion state");
-  require(player->remainingFireTicks == 0 && !player->isOnFire(),
-          "water extinguishes fire on entity");
+  // Entity.updateFluidInteraction only samples water. The pending fire tick
+  // must survive until WaterFluid.entityInside applies EXTINGUISH.
+  require(player->remainingFireTicks == 100 && player->isOnFire(),
+          "fluid sampling alone preserves the pending burn");
+  player->applyEffectsFromBlocks(world, player->position, player->position);
+  require(player->remainingFireTicks <= 0 && !player->isOnFire(),
+          "water extinguishes fire during block effects");
   require(player->fallDistance == 0.0,
           "water resets entity fallDistance to 0.0");
   require(cap.countGameEvents(GameEventId::Splash) == 1,

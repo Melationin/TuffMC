@@ -1,4 +1,7 @@
 #pragma once
+#ifdef TUFF_CARPET
+#include "mods/carpet/gameplay.hpp"
+#endif
 // 独立流体流动与含水方块交互模板核心（零 World / Entity / LevelEvent / tuff_core 依赖）：
 // 精确复刻 MC Java 26.1 `FlowingFluid` / `WaterFluid` / `LavaFluid` / `LiquidBlock`
 // 与 `SimpleWaterloggedBlock` 的流动、寻坡、凝结与含水逻辑，供 `World` 与
@@ -19,6 +22,16 @@
 namespace tuff::fluid_sim {
 
 inline constexpr int kLevelEventLavaFizz = 1501;
+
+#ifdef TUFF_CARPET
+template <class W>
+inline bool formsDeepslate(const W &world, Pos pos) {
+  if constexpr (requires { world.dimensionId(); })
+    return carpet::renewableDeepslate && pos.y < 0 &&
+           world.dimensionId() == "minecraft:overworld";
+  return false;
+}
+#endif
 
 template <class W> struct FluidWorldTraits {
   static bool fastLava(const W &w) noexcept {
@@ -420,21 +433,27 @@ inline int sourceNeighborCount(W &world, const Fluid &self, Pos pos) {
 }
 
 template <class W>
-inline void spreadTo(W &world, Pos pos, const BlockState &state,
-                     Direction direction, const FluidState &target,
-                     const Fluid &self) {
+inline bool applySpreadTo(W &world, Pos pos, const BlockState &state,
+                          Direction direction, const FluidState &target,
+                          const Fluid &self) {
   if (direction == Direction::Down && fluidHasTag(self, FluidTag::Lava) &&
       fluidHasTag(fluidStateOf(world.getBlock(pos)).getType(),
                   FluidTag::Water)) {
-    if (isLiquidBlock(state))
-      world.setBlock(pos, Blocks::STONE.defaultState(), 3);
+    if (isLiquidBlock(state)) {
+#ifdef TUFF_CARPET
+      const Block &rock = formsDeepslate(world, pos) ? Blocks::DEEPSLATE : Blocks::STONE;
+#else
+      const Block &rock = Blocks::STONE;
+#endif
+      const bool changed = world.setBlock(pos, rock.defaultState(), 3);
+      FluidWorldTraits<W>::levelEvent(world, kLevelEventLavaFizz, pos, 0);
+      return changed;
+    }
     FluidWorldTraits<W>::levelEvent(world, kLevelEventLavaFizz, pos, 0);
-    return;
+    return false;
   }
-  if (state.block().isLiquidContainer()) {
-    placeLiquidT(world, pos, state, target);
-    return;
-  }
+  if (state.block().isLiquidContainer())
+    return placeLiquidT(world, pos, state, target);
   if (!state.isAir()) {
     if (self.isSame(Fluids::water())) {
       FluidWorldTraits<W>::dropBlockLoot(world, pos, state);
@@ -442,7 +461,18 @@ inline void spreadTo(W &world, Pos pos, const BlockState &state,
       FluidWorldTraits<W>::levelEvent(world, kLevelEventLavaFizz, pos, 0);
     }
   }
-  world.setBlock(pos, target.getType().createLegacyBlock(target), 3);
+  return world.setBlock(pos, target.getType().createLegacyBlock(target), 3);
+}
+
+template <class W>
+inline void spreadTo(W &world, Pos pos, const BlockState &state,
+                     Direction direction, const FluidState &target,
+                     const Fluid &self) {
+  if constexpr (requires { FluidWorldTraits<W>::spreadTo(
+                    world, pos, state, direction, target, self); })
+    FluidWorldTraits<W>::spreadTo(world, pos, state, direction, target, self);
+  else
+    applySpreadTo(world, pos, state, direction, target, self);
 }
 
 template <class W>
@@ -657,9 +687,12 @@ inline bool liquidShouldSpreadLiquidT(W &world, Pos pos,
     if (fluidHasTag(fluidStateOf(world.getBlock(neighborPos)).getType(),
                     FluidTag::Water)) {
       const FluidState current = fluidStateOf(world.getBlock(pos));
-      const BlockState convertTo = current.isSource()
-                                       ? Blocks::OBSIDIAN.defaultState()
-                                       : Blocks::COBBLESTONE.defaultState();
+      BlockState convertTo = current.isSource() ? Blocks::OBSIDIAN.defaultState()
+                                                : Blocks::COBBLESTONE.defaultState();
+#ifdef TUFF_CARPET
+      if (!current.isSource() && formsDeepslate(world, pos))
+        convertTo = Blocks::COBBLED_DEEPSLATE.defaultState();
+#endif
       world.setBlock(pos, convertTo, 3);
       FluidWorldTraits<W>::levelEvent(world, kLevelEventLavaFizz, pos, 0);
       return false;
@@ -673,6 +706,22 @@ inline bool liquidShouldSpreadLiquidT(W &world, Pos pos,
       return false;
     }
   }
+#ifdef TUFF_CARPET
+  // LiquidBlock_renewableBlackstoneMixin runs after water and basalt.
+  if (carpet::renewableBlackstone) {
+    bool converted = false;
+    for (Direction d : {Direction::Up, Direction::North, Direction::South,
+                        Direction::West, Direction::East}) {
+      if (world.getBlock(pos.relative(d)).is(Blocks::BLUE_ICE)) {
+        world.setBlock(pos, Blocks::BLACKSTONE.defaultState(), 3);
+        FluidWorldTraits<W>::levelEvent(world, kLevelEventLavaFizz, pos, 0);
+        converted = true;
+      }
+    }
+    if (converted)
+      return false;
+  }
+#endif
   return true;
 }
 

@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
 #include "tuff/world/level/spawning/natural_spawner.hpp"
 #include "tuff/world/level/world_diagnostics.hpp"
 #include "tuff/world/level/world_observers.hpp"
@@ -650,12 +653,12 @@ void createStateInto(SpawnState &state, World &world, int spawnableChunkCount,
     Entity *entity = entityPtr.get();
     if (!entity || entity->isRemoved())
       continue;
+    const MobCategory category = entity->type().category;
+    if (category == MobCategory::Misc)
+      continue;
     Mob *mob = dynamic_cast<Mob *>(entity);
     if (mob != nullptr &&
         (mob->isPersistenceRequired() || mob->requiresCustomPersistence()))
-      continue;
-    const MobCategory category = entity->type().category;
-    if (category == MobCategory::Misc)
       continue;
     const Pos pos = blockPositionOf(*entity);
     const int chunkX = pos.x >> 4;
@@ -951,12 +954,63 @@ void spawnCategoryForPosition(World &world, MobCategory category, int chunkX,
       // 原版传 level.getCurrentDifficultyAt(mob.blockPosition())；本仓库的
       // DifficultyInstance 只保留基础难度 * 0.75（见 engine_types.hpp），
       // 区域/局部难度与月相仍是 TODO(S-5)。
+#ifdef TUFF_PLUGIN_LOADER
+      // Unlike summon, decide before finalizeSpawn: zombies and spiders may
+      // already attach a mount or register a passenger during finalization.
+      plugin::Action spawn(world, nullptr, TP_SPAWN_BEFORE);
+      if (spawn) {
+        spawn.pos = mob->blockPosition();
+        spawn.text = mob->typeName();
+        spawn.data = "natural";
+        const std::array<double, 3> original{xx, static_cast<double>(yStart), zz};
+        spawn.destination = original;
+        spawn.mutableFields = TP_EDIT_DESTINATION;
+        if (!spawn.allow())
+          continue;
+        if (spawn.destination != original) {
+          const auto [dx, dy, dz] = spawn.destination;
+          if (!(dx >= -30000000 && dx < 30000000 && dz >= -30000000 &&
+                dz < 30000000 && dy >= world.minY() && dy < world.maxY()) ||
+              !world.worldBorder().isWithinBounds(dx, dz)) {
+            spawn.finish(false);
+            continue;
+          }
+          const Pos target{static_cast<int>(std::floor(dx)),
+                           static_cast<int>(std::floor(dy)),
+                           static_cast<int>(std::floor(dz))};
+          if (!world.isLoaded(target) ||
+              !state.canSpawn(*type, target, target.x >> 4, target.z >> 4)) {
+            spawn.finish(false);
+            continue;
+          }
+          mob->setPos(dx, dy, dz);
+          mob->oldPosition = mob->position;
+        }
+      }
+      const auto nextGroup = mob->finalizeSpawn(world, groupData,
+                                                EntitySpawnReason::Natural);
+      if (!world.addEntity(mob)) {
+        spawn.finish(false);
+        continue;
+      }
+      groupData = nextGroup;
+      ++clusterSize;
+      ++groupSize;
+      const Pos actual = mob->blockPosition();
+      state.afterSpawn(*mob, actual.x >> 4, actual.z >> 4);
+      if (spawn) {
+        spawn.pos = actual;
+        spawn.uuid = mob->uuid;
+        spawn.finish(true);
+      }
+#else
       groupData = mob->finalizeSpawn(world, groupData,
                                      EntitySpawnReason::Natural);
       ++clusterSize;
       ++groupSize;
       world.addEntity(mob);
       state.afterSpawn(*mob, chunkX, chunkZ);
+#endif
       // 对应 mob.getMaxSpawnClusterSize()：S-1 的 Mob 虚函数仍统一返回 4，
       // 逐品种覆写值（Ghast=1、马=6、鱼=8 等）由 S-2 的 spawnClusterSize 表提供。
       // TODO(S-5)：把 spawnClusterSize 并回 Mob 虚函数，避免两张表长期分叉。

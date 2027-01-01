@@ -1,5 +1,8 @@
 // 陆生植物、树苗、菌类、菌岩、覆雪地表、垂悬苍白苔藓与缠根泥土实现。
 
+#ifdef TUFF_CARPET
+#include "mods/carpet/gameplay.hpp"
+#endif
 #include "world/block/blocks/block_families_internal.hpp"
 #include "world/block/blocks/plant_world_traits.hpp"
 #include "tuff/core/shapes.hpp"
@@ -23,6 +26,9 @@
 
 namespace tuff {
 namespace detail {
+#ifdef TUFF_CARPET
+World *tryWorldFromRandomTickAccess(RandomTickAccess &access) noexcept;
+#endif
 std::optional<int> darkenedMaxLocalRawBrightness(const RandomTickAccess &access,
                                                  Pos pos);
 } // namespace detail
@@ -615,12 +621,37 @@ RandomTickResult mushroomRandomTick(RandomTickAccess &level, Pos pos,
   return RandomTickResult::Applied;
 }
 
+#ifdef TUFF_CARPET
+bool dryDesertSapling(World &world, Pos pos) {
+  const auto biome = world.getBiome(pos);
+  if (!world.hasBiomeTag(biome, "minecraft:has_structure/desert_pyramid")
+           .value_or(biome == "minecraft:desert"))
+    return false;
+  for (int z = -4; z <= 4; ++z)
+    for (int y = -4; y <= 1; ++y)
+      for (int x = -4; x <= 4; ++x) {
+        const auto fluid = fluidStateOf(world.getBlock({pos.x + x, pos.y + y, pos.z + z}));
+        if (fluidHasTag(fluid.getType(), FluidTag::Water))
+          return false;
+      }
+  world.setBlock(pos, Blocks::DEAD_BUSH.defaultState(), 3);
+  return true;
+}
+#endif
+
 RandomTickResult advanceTree(RandomTickAccess &level, Pos pos,
                              const BlockState &state, Random &random) {
   if (state.getView("stage") == "0") {
     level.setBlock(pos, state.with("stage", "1"), 260);
     return RandomTickResult::Applied;
   }
+#ifdef TUFF_CARPET
+  if (carpet::desertShrubs) {
+    if (auto *world = detail::tryWorldFromRandomTickAccess(level);
+        world && dryDesertSapling(*world, pos))
+      return RandomTickResult::Applied;
+  }
+#endif
   const auto generated = level.growSaplingTree(pos, state, random);
   return generated ? RandomTickResult::Applied : RandomTickResult::Unsupported;
 }
@@ -668,6 +699,10 @@ bool saplingBonemeal(World &world, Pos pos, const BlockState &state) {
   if (state.getView("stage") == "0") {
     world.setBlock(pos, state.with("stage", "1"), 260);
   } else {
+#ifdef TUFF_CARPET
+    if (carpet::desertShrubs && dryDesertSapling(world, pos))
+      return true;
+#endif
     (void)worldgen::growSaplingTreeInWorld(world, pos, state, world.random);
   }
   return true;
@@ -1094,8 +1129,20 @@ bool netherFungusBonemeal(World &world, Pos pos, const BlockState &state) {
 
   const BlockState stemState = isCrimson ? Blocks::CRIMSON_STEM.defaultState()
                                          : Blocks::WARPED_STEM.defaultState();
+#ifdef TUFF_CARPET
+  // HugeFungusFeatureMixin modifies placeStem only. Planted stems fill corners too.
+  const int stemRadius = carpet::thickFungusGrowth == "all" ||
+      (carpet::thickFungusGrowth == "random" && world.random.nextFloat() < 0.06f);
+  for (int dx = -stemRadius; dx <= stemRadius; ++dx) {
+    for (int dz = -stemRadius; dz <= stemRadius; ++dz) {
+      const Pos stemBase{pos.x + dx, pos.y, pos.z + dz};
+#endif
   for (int dy = 0; dy < totalHeight; ++dy) {
+#ifdef TUFF_CARPET
+    const Pos bp{stemBase.x, stemBase.y + dy, stemBase.z};
+#else
     const Pos bp{pos.x, pos.y + dy, pos.z};
+#endif
     if (!detail::isInsideWorldY(world, bp.y))
       continue;
     if (isFungusStemReplaceable(world, bp, true)) {
@@ -1109,6 +1156,11 @@ bool netherFungusBonemeal(World &world, Pos pos, const BlockState &state) {
       world.setBlock(bp, stemState, 3);
     }
   }
+
+#ifdef TUFF_CARPET
+    }
+  }
+#endif
 
   const BlockState hatState = isCrimson
                                   ? Blocks::NETHER_WART_BLOCK.defaultState()
@@ -1404,7 +1456,7 @@ std::optional<BlockState>
 multifaceGetStateForPlacementCtx(World &world, const Block &block,
                                  const BlockPlaceContext &ctx) {
   const BlockState oldState = world.getBlock(ctx.targetPos);
-  for (Direction dir : lookingDirections(ctx.playerYaw, ctx.playerPitch)) {
+  for (Direction dir : placementDirections(ctx)) {
     if (auto placed = multifaceGetStateForPlacement(block, oldState, world,
                                                     ctx.targetPos, dir)) {
       return placed;

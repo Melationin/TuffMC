@@ -1,3 +1,10 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
+#ifdef TUFF_CARPET
+#include "mods/carpet/events.hpp"
+#endif
+#ifdef TUFF_CARPET
+#include "mods/carpet/extra_rules.hpp"
+#endif
 #include "tuff/world/entity/item/primed_tnt.hpp"
 #include "world/entity/internal.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
@@ -8,13 +15,17 @@
 
 namespace tuff {
 
+static void applyPrimerMotion(PrimedTnt &tnt, Vec3 motion) {
+  tnt.setDeltaMovement(motion);
+}
+
 PrimedTnt::PrimedTnt(World &world, Vec3 pos) : Entity("minecraft:tnt") {
   blocksBuilding = true;
   entityData_.define(kDataFuseId, EntityDataSerializer::Int, fuse);
   entityData_.define(kDataBlockStateId, EntityDataSerializer::BlockState,
                      blockState);
   setPos(pos);
-  setDeltaMovement(initialTntMotion(world.random));
+  applyPrimerMotion(*this, initialTntMotion(world.random));
   oldPosition = position;
 }
 
@@ -47,18 +58,18 @@ void PrimedTnt::setOwner(const LivingEntity *owner) {
 LivingEntity *PrimedTnt::getOwner(World &world) const {
   if (ownerId_ == 0 && !ownerUuid_.has_value())
     return nullptr;
-  for (const auto &entity : world.entities) {
-    if (!entity || entity->isRemoved())
-      continue;
-    if ((ownerId_ != 0 && entity->id == ownerId_) ||
-        (ownerUuid_.has_value() && entity->uuid == *ownerUuid_)) {
-      return dynamic_cast<LivingEntity *>(entity.get());
-    }
-  }
-  return nullptr;
+  const auto &index = world.entitySectionManager();
+  // This lookup historically matched either key in world insertion order.
+  auto owner = ownerUuid_ ? index.findFirstByIdOrUuid(ownerId_, *ownerUuid_)
+                          : index.findById(ownerId_);
+  return dynamic_cast<LivingEntity *>(owner.get());
 }
 
 void PrimedTnt::tick(World &world) {
+#ifdef TUFF_CARPET
+  if (carpet::monitor::audience.tnt)
+    carpet::monitor::tntPrimed(*this);
+#endif
   struct WorldPrimedTntHooks {
     World &world;
     PrimedTnt &self;
@@ -68,13 +79,44 @@ void PrimedTnt::tick(World &world) {
     Vec3 &deltaMovement() { return self.deltaMovement; }
     void move(const Vec3 &movement) { self.move(world, movement); }
     void applyEffectsFromBlocks() { self.applyEffectsFromBlocks(world); }
-    bool isOnGround() const { return self.onGround; }
+    bool isOnGround() const {
+#ifdef TUFF_CARPET
+      // PrimedTntMixin checks immediately before the ground bounce.
+      if (self.onGround && carpet::mergeTNT && self.mergeReady &&
+          self.deltaMovement.lengthSqr() == 0) {
+        self.mergeReady = false;
+        for (Entity *e : world.entitiesIn(self.boundingBox())) {
+          auto *other = dynamic_cast<PrimedTnt *>(e);
+          if (!other || other == &self || other->isRemoved() || other->fuse != self.fuse ||
+              other->deltaMovement.lengthSqr() != 0 || other->position.x != self.position.x ||
+              other->position.y != self.position.y || other->position.z != self.position.z)
+            continue;
+          self.mergedTnt += other->mergedTnt;
+          other->discard();
+        }
+      }
+#endif
+      return self.onGround;
+    }
     // World::tickEntities owns both the normal moved notification and the
     // removal notification after tick(), including a same-tick cross-chunk
     // disappearance. Notifying here would update the ledger twice.
-    int decrementFuse() { return --self.fuse; }
+    int decrementFuse() {
+#ifdef TUFF_CARPET
+      if (self.deltaMovement.lengthSqr() != 0)
+        self.mergeReady = true;
+#endif
+      return --self.fuse;
+    }
     void discard() { self.discard(); }
     void explode() {
+#ifdef TUFF_CARPET
+      if (carpet::monitor::audience.tnt)
+        carpet::monitor::tntExploded(self, world.gameTime());
+      for (int i = 1; i < self.mergedTnt; ++i)
+        world.explode(&self, tntExplosionCenter(self.position, self.type().height),
+                      4.0f, false, nullptr, ExplosionInteraction::Tnt);
+#endif
       if (world.rules.tntExplodes) {
         // Matches PrimedTnt.USED_PORTAL_DAMAGE_CALCULATOR (PrimedTnt.java:41-53, 123-136).
         static constexpr ExplosionDamageCalculator kUsedPortalDamageCalculator{

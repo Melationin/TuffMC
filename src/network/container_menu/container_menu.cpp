@@ -1,4 +1,10 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#include "mods/plugin_loader/bridge/gui.hpp"
+#endif
+#include "network/inbound.hpp"
 #include "tuff/world/entity/mob/piglin.hpp"
+#include "tuff/world/entity/player_menu.hpp"
 #include "network/container_menu/menu_internal.hpp"
 #include "tuff/network/beacon_menu.hpp"
 #include "tuff/network/session_progression.hpp"
@@ -13,19 +19,18 @@
 
 namespace tuff::net {
 
-namespace {
-struct TrackedOpenContainerEntities {
-  std::weak_ptr<ContainerBlockEntity> first;
-  std::weak_ptr<ContainerBlockEntity> second;
-};
-std::mutex gOpenContainerEntitiesMutex;
-phmap::flat_hash_map<const Session *, TrackedOpenContainerEntities>
-    gOpenContainerEntities;
-} // namespace
-
-void Session::sendContainerContent() {
+void MenuController::sendContainerContent() {
+  if (!client())
+    return;
   if (!openContainer_ || phase_ != Phase::Play)
     return;
+  const auto writePlayerSlots = [this](Writer &out) {
+    const auto &items = playerInventory();
+    for (int i = 9; i <= 35; ++i)
+      stack(out, items[i]);
+    for (int i = 0; i <= 8; ++i)
+      stack(out, items[i]);
+  };
   if (openContainer_->isEnchantmentMenu) {
     Writer out;
     out.varInt(openContainer_->containerId);
@@ -33,10 +38,7 @@ void Session::sendContainerContent() {
     out.varInt(2 + 36);
     stack(out, openContainer_->transientSlots[0]);
     stack(out, openContainer_->transientSlots[1]);
-    for (int i = 9; i <= 35; ++i)
-      stack(out, inventory_[i]);
-    for (int i = 0; i <= 8; ++i)
-      stack(out, inventory_[i]);
+    writePlayerSlots(out);
     stack(out, carriedItem_);
     send("container_set_content", std::move(out));
     return;
@@ -48,10 +50,7 @@ void Session::sendContainerContent() {
     out.varInt(3 + 36);
     for (int i = 0; i < 3; ++i)
       stack(out, openContainer_->merchantSlots[static_cast<std::size_t>(i)]);
-    for (int i = 9; i <= 35; ++i)
-      stack(out, inventory_[i]);
-    for (int i = 0; i <= 8; ++i)
-      stack(out, inventory_[i]);
+    writePlayerSlots(out);
     stack(out, carriedItem_);
     send("container_set_content", std::move(out));
     return;
@@ -63,10 +62,7 @@ void Session::sendContainerContent() {
     out.varInt(10 + 36);
     for (int i = 0; i < 10; ++i)
       stack(out, openContainer_->craftingSlots[static_cast<std::size_t>(i)]);
-    for (int i = 9; i <= 35; ++i)
-      stack(out, inventory_[i]);
-    for (int i = 0; i <= 8; ++i)
-      stack(out, inventory_[i]);
+    writePlayerSlots(out);
     stack(out, carriedItem_);
     send("container_set_content", std::move(out));
     return;
@@ -77,10 +73,7 @@ void Session::sendContainerContent() {
     out.varInt(openContainer_->stateId);
     out.varInt(1 + 36);
     stack(out, openContainer_->stationSlots[0]);
-    for (int i = 9; i <= 35; ++i)
-      stack(out, inventory_[i]);
-    for (int i = 0; i <= 8; ++i)
-      stack(out, inventory_[i]);
+    writePlayerSlots(out);
     stack(out, carriedItem_);
     send("container_set_content", std::move(out));
     return;
@@ -93,17 +86,14 @@ void Session::sendContainerContent() {
     out.varInt(n + 36);
     for (int i = 0; i < n; ++i)
       stack(out, openContainer_->stationSlots[static_cast<std::size_t>(i)]);
-    for (int i = 9; i <= 35; ++i)
-      stack(out, inventory_[i]);
-    for (int i = 0; i <= 8; ++i)
-      stack(out, inventory_[i]);
+    writePlayerSlots(out);
     stack(out, carriedItem_);
     send("container_set_content", std::move(out));
     return;
   }
   ResolvedContainerView view =
       resolveContainerView(*world_, openContainer_->pos, false);
-  if (!view.valid() || view.size() != openContainer_->slotCount) {
+  if (!playerContainer_.matches(view) || view.size() != openContainer_->slotCount) {
     closeOpenContainer(true);
     return;
   }
@@ -115,10 +105,7 @@ void Session::sendContainerContent() {
     out.varInt(46);
     for (int i = 0; i < 9; ++i)
       stack(out, view.getItem(i));
-    for (int i = 9; i <= 35; ++i)
-      stack(out, inventory_[i]);
-    for (int i = 0; i <= 8; ++i)
-      stack(out, inventory_[i]);
+    writePlayerSlots(out);
     stack(out, computeCrafterPreview(view));
     stack(out, carriedItem_);
     send("container_set_content", std::move(out));
@@ -128,16 +115,13 @@ void Session::sendContainerContent() {
   out.varInt(n + 36);
   for (int i = 0; i < n; ++i)
     stack(out, view.getItem(i));
-  for (int i = 9; i <= 35; ++i)
-    stack(out, inventory_[i]);
-  for (int i = 0; i <= 8; ++i)
-    stack(out, inventory_[i]);
+  writePlayerSlots(out);
   stack(out, carriedItem_);
   send("container_set_content", std::move(out));
   openContainer_->lastSeenModCount = viewModSignature(view);
 }
 
-void Session::openContainerScreen(Pos pos, const BlockState &state) {
+void MenuController::openContainerScreen(Pos pos, const BlockState &state) {
   if (state.is(Blocks::ENCHANTING_TABLE)) {
     if (openContainer_)
       closeOpenContainer(false);
@@ -277,22 +261,12 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
   const BlockEntityTypeDesc &desc = blockEntityTypeDesc(beType);
   if (!desc.isContainer())
     return;
-  ensureContainerBlockEntity(*world_, pos, state);
-  ResolvedContainerView view =
-      resolveContainerView(*world_, pos, false, false);
+  auto view = actions().openContainer(pos, playerContainer_, [this] {
+    if (openContainer_)
+      closeOpenContainer(false);
+  });
   if (!view.valid())
     return;
-  if (playerEntity_ && playerEntity_->spectator &&
-      ((view.first && view.first->lootTable.has_value()) ||
-       (view.second && view.second->lootTable.has_value()))) {
-    return;
-  }
-  if (view.first)
-    view.first->unpackLootTable(*world_, playerEntity_.get());
-  if (view.second)
-    view.second->unpackLootTable(*world_, playerEntity_.get());
-  if (openContainer_)
-    closeOpenContainer(false);
 
   const int slotCount = view.size();
   const int menuId = desc.menuTypeId(slotCount);
@@ -310,22 +284,6 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
   if (beType == BlockEntityType::Crafter)
     opened.stationKind = StationMenuKind::Crafter;
   openContainer_ = std::move(opened);
-  {
-    std::lock_guard lock(gOpenContainerEntitiesMutex);
-    gOpenContainerEntities[this] =
-        TrackedOpenContainerEntities{view.first, view.second};
-  }
-
-  const double interactionRange =
-      playerEntity_ ? playerEntity_->attributes().getValue(
-                          AttributeId::BlockInteractionRange)
-                    : 4.5;
-  containerUpdateOpenCount(*world_, view, +1, playerEntity_.get(),
-                           interactionRange);
-  if (playerEntity_ && !playerEntity_->creative && !playerEntity_->spectator &&
-      isGuardedByPiglins(*world_, state)) {
-    PiglinAi::angerNearbyPiglins(*world_, *playerEntity_, true);
-  }
 
   Writer openOut;
   openOut.varInt(cid);
@@ -341,38 +299,39 @@ void Session::openContainerScreen(Pos pos, const BlockState &state) {
     sendCrafterMenuData(true);
 }
 
-ItemStack Session::returnItemToInventory(ItemStack stack) {
+ItemStack MenuController::returnItemToInventory(ItemStack stack) {
   if (stack.empty())
     return {};
+  auto &items = playerInventory();
   for (int i = 0; i <= 35 && !stack.empty(); ++i) {
-    if (!inventory_[i].empty() &&
-        inventory_[i].isSameItemSameComponents(stack) &&
-        inventory_[i].count < inventory_[i].maxStackSize()) {
+    if (!items[i].empty() &&
+        items[i].isSameItemSameComponents(stack) &&
+        items[i].count < items[i].maxStackSize()) {
       const int add = std::min(stack.count,
-                               inventory_[i].maxStackSize() - inventory_[i].count);
-      inventory_[i].count += add;
+                               items[i].maxStackSize() - items[i].count);
+      items[i].count += add;
       stack.count -= add;
     }
   }
   for (int i = 0; i <= 35 && !stack.empty(); ++i) {
-    if (inventory_[i].empty()) {
+    if (items[i].empty()) {
       const int take = std::min(stack.count, stack.maxStackSize());
       ItemStack placed = stack;
       placed.count = take;
-      inventory_[i] = std::move(placed);
+      items[i] = std::move(placed);
       stack.count -= take;
     }
   }
   if (stack.empty())
     return {};
   if (world_ &&
-      world_->isChunkLoaded(chunkCoord(position_.x),
-                            chunkCoord(position_.z))) {
+      world_->isChunkLoaded(chunkCoord(playerPos().x),
+                            chunkCoord(playerPos().z))) {
     if (playerEntity_) {
       if (playerEntity_->drop(*world_, stack, false, false) != nullptr)
         return {};
     } else {
-      world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(stack));
+      world_->spawnItemAt(playerPos() + Vec3{0, 1.3, 0}, std::move(stack));
       return {};
     }
   }
@@ -381,11 +340,10 @@ ItemStack Session::returnItemToInventory(ItemStack stack) {
   return stack;
 }
 
-void Session::closeOpenContainer(bool sendPacket) {
+void MenuController::closeOpenContainer(bool sendPacket) {
   if (!openContainer_)
     return;
   const int cid = openContainer_->containerId;
-  const Pos pos = openContainer_->pos;
   std::array<ItemStack, 2> returnedEnchantSlots;
   const bool wasEnchantmentMenu = openContainer_->isEnchantmentMenu;
   if (wasEnchantmentMenu)
@@ -420,28 +378,17 @@ void Session::closeOpenContainer(bool sendPacket) {
     }
   }
   openContainer_.reset();
-  TrackedOpenContainerEntities trackedEntities;
-  bool hasTrackedEntities = false;
-  {
-    std::lock_guard lock(gOpenContainerEntitiesMutex);
-    if (auto it = gOpenContainerEntities.find(this);
-        it != gOpenContainerEntities.end()) {
-      trackedEntities = std::move(it->second);
-      gOpenContainerEntities.erase(it);
-      hasTrackedEntities = true;
-    }
-  }
   bundleSelectedItems_.clear();
   const bool keepInv = world_ && world_->rules.keepInventory;
   auto returnOrDrop = [&](ItemStack &s, bool keepInPlaceIfUnreturned) {
     if (s.empty())
       return;
-    if (playerEntity_ && !playerEntity_->isAlive() && !keepInv) {
+    if (playerEntity_ && playerEntity_->isDeadOrDying() && !keepInv) {
       if (EnchantmentHelper::shouldVanishOnDeath(s)) {
         s = {};
       } else if (world_ &&
-                 world_->isChunkLoaded(chunkCoord(position_.x),
-                                       chunkCoord(position_.z)) &&
+                 world_->isChunkLoaded(chunkCoord(playerPos().x),
+                                       chunkCoord(playerPos().z)) &&
                  playerEntity_->drop(*world_, s, true, false) != nullptr) {
         s = {};
       } else if (!keepInPlaceIfUnreturned) {
@@ -478,19 +425,19 @@ void Session::closeOpenContainer(bool sendPacket) {
   // BeaconMenu.java:60-68: closing a Beacon menu always drops any unused
   // payment item at the player instead of returning it to inventory.
   if (wasBeaconMenu && !returnedBeaconPayment.empty()) {
-    if (playerEntity_ && !playerEntity_->isAlive() && !keepInv &&
+    if (playerEntity_ && playerEntity_->isDeadOrDying() && !keepInv &&
         EnchantmentHelper::shouldVanishOnDeath(returnedBeaconPayment)) {
       returnedBeaconPayment = {};
     } else if (world_ &&
-               world_->isChunkLoaded(chunkCoord(position_.x),
-                                     chunkCoord(position_.z))) {
+               world_->isChunkLoaded(chunkCoord(playerPos().x),
+                                     chunkCoord(playerPos().z))) {
       if (playerEntity_) {
         if (playerEntity_->drop(*world_, returnedBeaconPayment, false, false) ==
             nullptr) {
           unreturnedOverflowItems_.push_back(std::move(returnedBeaconPayment));
         }
       } else {
-        world_->spawnItemAt(position_ + Vec3{0, 1.3, 0},
+        world_->spawnItemAt(playerPos() + Vec3{0, 1.3, 0},
                             std::move(returnedBeaconPayment));
       }
       returnedBeaconPayment = {};
@@ -501,36 +448,28 @@ void Session::closeOpenContainer(bool sendPacket) {
   }
   if (!carriedItem_.empty())
     returnOrDrop(carriedItem_, true);
-  if (world_ && wasStationKind == StationMenuKind::None && !wasEnchantmentMenu &&
-      !wasMerchantMenu && !wasCraftingMenu && !wasBeaconMenu) {
-    Entity *closer = playerEntity_.get();
-    if (hasTrackedEntities) {
-      if (auto first = trackedEntities.first.lock())
-        containerUpdateOpenCount(*world_, *first, -1, closer);
-      if (auto second = trackedEntities.second.lock())
-        containerUpdateOpenCount(*world_, *second, -1, closer);
-    } else if (world_->isLoaded(pos)) {
-      const BlockState state = world_->getBlock(pos);
-      if (isContainerBlockEntityType(blockEntityTypeForBlock(state)))
-        containerUpdateOpenCount(*world_, pos, state, -1, closer);
-    }
-  }
+  if (world_ && playerContainer_.size)
+    playerContainer_.close(*world_, playerEntity_.get());
   if (sendPacket && phase_ == Phase::Play && !closed() &&
       !detachingFromWorld_) {
     Writer out;
     out.varInt(cid);
     send("container_close", std::move(out));
   }
-  // Sync player hotbar/main inventory after closing a container menu.
-  if (detachingFromWorld_ || closed()) {
-    syncHeldEquipment();
-  } else {
-    for (int i = 0; i <= 35; ++i)
-      setSlot(i, inventory_[i]);
+  syncHeldEquipment();
+  if (!client() || detachingFromWorld_ || phase_ != Phase::Play)
+    return;
+  // Closing a menu publishes the current slots. Re-setting them here would
+  // replay inventory callbacks for items already owned by the player.
+  for (int i = 0; i <= 35; ++i) {
+    Writer out;
+    out.varInt(i);
+    stack(out, playerInventory()[i]);
+    send("set_player_inventory", std::move(out));
   }
 }
 
-void Session::syncOpenContainer() {
+void MenuController::syncOpenContainer() {
   if (!openContainer_ || phase_ != Phase::Play)
     return;
   if (openContainer_->isBeaconMenu) {
@@ -627,7 +566,7 @@ void Session::syncOpenContainer() {
   }
   const ResolvedContainerView view =
       resolveContainerView(*world_, openContainer_->pos, false);
-  if (!view.valid() || view.size() != openContainer_->slotCount ||
+  if (!playerContainer_.matches(view) || view.size() != openContainer_->slotCount ||
       !isWithinBlockInteractionRange(view.first->pos, 4.0) ||
       (view.second && !isWithinBlockInteractionRange(view.second->pos, 4.0))) {
     closeOpenContainer(true);
@@ -646,10 +585,8 @@ void Session::syncOpenContainer() {
     sendCrafterMenuData(false);
 }
 
-void Session::containerClose(Reader &in) {
-  const int cid = in.varInt();
-  if (!in.empty())
-    throw ProtocolError("invalid container_close");
+void Session::containerClose(const InboundPacket &in) {
+  const int cid = in.get<int>();
   if (openContainer_ && cid == openContainer_->containerId) {
     closeOpenContainer(false);
   } else if (cid == 0 && !openContainer_) {
@@ -659,7 +596,7 @@ void Session::containerClose(Reader &in) {
   }
 }
 
-int Session::activeMenuSlotCount() const noexcept {
+int MenuController::activeMenuSlotCount() const noexcept {
   if (!openContainer_)
     return 46;
   if (openContainer_->stationKind == StationMenuKind::Crafter)
@@ -678,7 +615,7 @@ int Session::activeMenuSlotCount() const noexcept {
   return externalCount + 36;
 }
 
-ItemStack Session::activeMenuSlotItem(int slotId) const {
+ItemStack MenuController::activeMenuSlotItem(int slotId) const {
   const int totalSlots = activeMenuSlotCount();
   if (slotId < 0 || slotId >= totalSlots)
     return {};
@@ -709,7 +646,7 @@ ItemStack Session::activeMenuSlotItem(int slotId) const {
       if (!world_)
         return {};
       ctx.view = resolveContainerView(*world_, openContainer_->pos, false);
-      if (!ctx.view.valid() || ctx.view.size() != ctx.externalCount)
+      if (!playerContainer_.matches(ctx.view) || ctx.view.size() != ctx.externalCount)
         return {};
     }
   }
@@ -717,20 +654,20 @@ ItemStack Session::activeMenuSlotItem(int slotId) const {
   return getMenuSlot(ctx, slotId);
 }
 
-ItemStack Session::getMenuSlot(const MenuClickContext &ctx, int menuSlot) const {
+ItemStack MenuController::getMenuSlot(const MenuClickContext &ctx, int menuSlot) const {
   if (ctx.isPlayerInv) {
     if (menuSlot == 0)
       return craftingOutput_;
     if (menuSlot >= 1 && menuSlot <= 4)
       return craftingGrid_[static_cast<std::size_t>(menuSlot - 1)];
     if (menuSlot >= 5 && menuSlot <= 8)
-      return inventory_[39 - (menuSlot - 5)];
+      return playerInventory()[39 - (menuSlot - 5)];
     if (menuSlot >= 9 && menuSlot <= 35)
-      return inventory_[menuSlot];
+      return playerInventory()[menuSlot];
     if (menuSlot >= 36 && menuSlot <= 44)
-      return inventory_[menuSlot - 36];
+      return playerInventory()[menuSlot - 36];
     if (menuSlot == 45)
-      return inventory_[40];
+      return playerInventory()[40];
     return {};
   }
   if (menuSlot >= 0 && menuSlot < ctx.externalCount) {
@@ -749,13 +686,13 @@ ItemStack Session::getMenuSlot(const MenuClickContext &ctx, int menuSlot) const 
   if (ctx.stationKind == StationMenuKind::Crafter && menuSlot == 45)
     return computeCrafterPreview(ctx.view);
   if (menuSlot >= ctx.externalCount && menuSlot < ctx.externalCount + 27)
-    return inventory_[9 + (menuSlot - ctx.externalCount)];
+    return playerInventory()[9 + (menuSlot - ctx.externalCount)];
   if (menuSlot >= ctx.externalCount + 27 && menuSlot < ctx.externalCount + 36)
-    return inventory_[menuSlot - (ctx.externalCount + 27)];
+    return playerInventory()[menuSlot - (ctx.externalCount + 27)];
   return {};
 }
 
-void Session::setMenuSlot(MenuClickContext &ctx, int menuSlot,
+void MenuController::setMenuSlot(MenuClickContext &ctx, int menuSlot,
                           const ItemStack &val) {
   if (ctx.isPlayerInv) {
     if (menuSlot == 0)
@@ -763,13 +700,13 @@ void Session::setMenuSlot(MenuClickContext &ctx, int menuSlot,
     if (menuSlot >= 1 && menuSlot <= 4)
       craftingGrid_[static_cast<std::size_t>(menuSlot - 1)] = val;
     else if (menuSlot >= 5 && menuSlot <= 8)
-      inventory_[39 - (menuSlot - 5)] = val;
+      playerInventory()[39 - (menuSlot - 5)] = val;
     else if (menuSlot >= 9 && menuSlot <= 35)
-      inventory_[menuSlot] = val;
+      playerInventory()[menuSlot] = val;
     else if (menuSlot >= 36 && menuSlot <= 44)
-      inventory_[menuSlot - 36] = val;
+      playerInventory()[menuSlot - 36] = val;
     else if (menuSlot == 45)
-      inventory_[40] = val;
+      playerInventory()[40] = val;
     return;
   }
   if (ctx.stationKind == StationMenuKind::Crafter && menuSlot == 45)
@@ -801,14 +738,14 @@ void Session::setMenuSlot(MenuClickContext &ctx, int menuSlot,
     ctx.containerMutated = true;
   } else if (menuSlot >= ctx.externalCount &&
              menuSlot < ctx.externalCount + 27) {
-    inventory_[9 + (menuSlot - ctx.externalCount)] = val;
+    playerInventory()[9 + (menuSlot - ctx.externalCount)] = val;
   } else if (menuSlot >= ctx.externalCount + 27 &&
              menuSlot < ctx.externalCount + 36) {
-    inventory_[menuSlot - (ctx.externalCount + 27)] = val;
+    playerInventory()[menuSlot - (ctx.externalCount + 27)] = val;
   }
 }
 
-bool Session::canPlaceInMenuSlot(const MenuClickContext &ctx, int menuSlot,
+bool MenuController::canPlaceInMenuSlot(const MenuClickContext &ctx, int menuSlot,
                                  const ItemStack &st) const {
   if (st.empty())
     return true;
@@ -885,7 +822,7 @@ bool Session::canPlaceInMenuSlot(const MenuClickContext &ctx, int menuSlot,
   return true;
 }
 
-bool Session::canTakeFromMenuSlot(const MenuClickContext &ctx,
+bool MenuController::canTakeFromMenuSlot(const MenuClickContext &ctx,
                                   int menuSlot) const {
   if (ctx.isPlayerInv && menuSlot >= 5 && menuSlot <= 8 && !ctx.creativeMode) {
     if (EnchantmentHelper::hasBindingCurse(getMenuSlot(ctx, menuSlot)))
@@ -906,7 +843,7 @@ bool Session::canTakeFromMenuSlot(const MenuClickContext &ctx,
   return true;
 }
 
-int Session::menuSlotMaxStack(const MenuClickContext &ctx, int menuSlot,
+int MenuController::menuSlotMaxStack(const MenuClickContext &ctx, int menuSlot,
                               const ItemStack &st) const {
   if (ctx.isPlayerInv && menuSlot >= 5 && menuSlot <= 8)
     return 1;
@@ -930,55 +867,16 @@ int Session::menuSlotMaxStack(const MenuClickContext &ctx, int menuSlot,
   return st.maxStackSize();
 }
 
-void Session::insertMenuRange(MenuClickContext &ctx, ItemStack &moving,
+void MenuController::insertMenuRange(MenuClickContext &ctx, ItemStack &moving,
                               int startSlot, int endExclusive, bool reverse) {
-  auto mergeSlot = [&](int s) {
-    if (!canPlaceInMenuSlot(ctx, s, moving))
-      return;
-    ItemStack cur = getMenuSlot(ctx, s);
-    const int maxS = menuSlotMaxStack(ctx, s, cur);
-    if (!cur.empty() && cur.isSameItemSameComponents(moving) &&
-        cur.count < maxS) {
-      const int add = std::min(moving.count, maxS - cur.count);
-      if (add > 0) {
-        cur.count += add;
-        moving.count -= add;
-        if (moving.count <= 0)
-          moving = {};
-        setMenuSlot(ctx, s, cur);
-      }
-    }
-  };
-  auto fillSlot = [&](int s) {
-    if (!canPlaceInMenuSlot(ctx, s, moving))
-      return;
-    if (getMenuSlot(ctx, s).empty()) {
-      const int maxS = menuSlotMaxStack(ctx, s, moving);
-      if (moving.count <= maxS) {
-        setMenuSlot(ctx, s, moving);
-        moving = {};
-      } else {
-        ItemStack part = moving;
-        part.count = maxS;
-        moving.count -= maxS;
-        setMenuSlot(ctx, s, std::move(part));
-      }
-    }
-  };
-  if (!reverse) {
-    for (int s = startSlot; s < endExclusive && !moving.empty(); ++s)
-      mergeSlot(s);
-    for (int s = startSlot; s < endExclusive && !moving.empty(); ++s)
-      fillSlot(s);
-  } else {
-    for (int s = endExclusive - 1; s >= startSlot && !moving.empty(); --s)
-      mergeSlot(s);
-    for (int s = endExclusive - 1; s >= startSlot && !moving.empty(); --s)
-      fillSlot(s);
-  }
+  insertPlayerMenuRange(moving, startSlot, endExclusive, reverse,
+      [&](int s) { return getMenuSlot(ctx, s); },
+      [&](int s, const ItemStack &item) { setMenuSlot(ctx, s, item); },
+      [&](int s, const ItemStack &item) { return canPlaceInMenuSlot(ctx, s, item); },
+      [&](int s, const ItemStack &item) { return menuSlotMaxStack(ctx, s, item); });
 }
 
-int Session::spaceForMenuStackInRange(const MenuClickContext &ctx,
+int MenuController::spaceForMenuStackInRange(const MenuClickContext &ctx,
                                       const ItemStack &st, int startSlot,
                                       int endExclusive) const {
   if (st.empty())
@@ -997,7 +895,7 @@ int Session::spaceForMenuStackInRange(const MenuClickContext &ctx,
   return room;
 }
 
-void Session::handleMenuPickupClick(MenuClickContext &ctx, int slotNum,
+void MenuController::handleMenuPickupClick(MenuClickContext &ctx, int slotNum,
                                     int buttonNum) {
   if ((ctx.isPlayerInv || ctx.isCraftingMenu) && slotNum == 0 &&
       canTakeFromMenuSlot(ctx, 0)) {
@@ -1015,12 +913,12 @@ void Session::handleMenuPickupClick(MenuClickContext &ctx, int slotNum,
     return;
   }
   if (slotNum == -999 && !carriedItem_.empty() &&
-      world_->isChunkLoaded(chunkCoord(position_.x),
-                            chunkCoord(position_.z))) {
+      world_->isChunkLoaded(chunkCoord(playerPos().x),
+                            chunkCoord(playerPos().z))) {
     const int dropCount = (buttonNum == 0) ? carriedItem_.count : 1;
     ItemStack drop = carriedItem_;
     drop.count = dropCount;
-    world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
+    dropFromHand(drop);
     carriedItem_.count -= dropCount;
     if (carriedItem_.count <= 0)
       carriedItem_ = {};
@@ -1127,7 +1025,7 @@ void Session::handleMenuPickupClick(MenuClickContext &ctx, int slotNum,
   }
 }
 
-void Session::handleMenuQuickMoveClick(MenuClickContext &ctx, int slotNum) {
+void MenuController::handleMenuQuickMoveClick(MenuClickContext &ctx, int slotNum) {
   if (slotNum < 0 || slotNum >= ctx.totalSlots ||
       !canTakeFromMenuSlot(ctx, slotNum)) {
     return;
@@ -1181,17 +1079,14 @@ void Session::handleMenuQuickMoveClick(MenuClickContext &ctx, int slotNum) {
     setMenuSlot(ctx, slotNum, moving);
     return;
   }
-  // ChestMenu.java:75-86, ShulkerBoxMenu.java:46-49, DispenserMenu.java:51-54,
-  // HopperMenu.java:42-45: shift-clicking OUT searches player inventory in reverse.
-  if (slotNum < ctx.externalCount)
-    insertMenuRange(ctx, moving, ctx.externalCount, ctx.totalSlots,
-                    /*reverse=*/true);
-  else
-    insertMenuRange(ctx, moving, 0, ctx.externalCount, /*reverse=*/false);
-  setMenuSlot(ctx, slotNum, moving);
+  quickMoveStorageSlot(slotNum, ctx.externalCount,
+      [&](int s) { return getMenuSlot(ctx, s); },
+      [&](int s, const ItemStack &item) { setMenuSlot(ctx, s, item); },
+      [&](int s, const ItemStack &item) { return canPlaceInMenuSlot(ctx, s, item); },
+      [&](int s, const ItemStack &item) { return menuSlotMaxStack(ctx, s, item); });
 }
 
-void Session::handleMenuSwapClick(MenuClickContext &ctx, int slotNum,
+void MenuController::handleMenuSwapClick(MenuClickContext &ctx, int slotNum,
                                   int buttonNum) {
   if (slotNum < 0 || slotNum >= ctx.totalSlots) {
     return;
@@ -1228,12 +1123,12 @@ void Session::handleMenuSwapClick(MenuClickContext &ctx, int slotNum,
 
   // AbstractContainerMenu.java:478-514:
   ItemStack target = getMenuSlot(ctx, slotNum);
-  ItemStack source = inventory_[static_cast<std::size_t>(invIdx)];
+  ItemStack source = playerInventory()[static_cast<std::size_t>(invIdx)];
   if (source.empty() && target.empty())
     return;
   if (source.empty()) {
     if (canTakeFromMenuSlot(ctx, slotNum)) {
-      inventory_[static_cast<std::size_t>(invIdx)] = std::move(target);
+      playerInventory()[static_cast<std::size_t>(invIdx)] = std::move(target);
       setMenuSlot(ctx, slotNum, {});
     }
   } else if (target.empty()) {
@@ -1245,10 +1140,10 @@ void Session::handleMenuSwapClick(MenuClickContext &ctx, int slotNum,
         ItemStack split = source;
         split.count = maxS;
         source.count -= maxS;
-        inventory_[static_cast<std::size_t>(invIdx)] = std::move(source);
+        playerInventory()[static_cast<std::size_t>(invIdx)] = std::move(source);
         setMenuSlot(ctx, slotNum, std::move(split));
       } else {
-        inventory_[static_cast<std::size_t>(invIdx)] = {};
+        playerInventory()[static_cast<std::size_t>(invIdx)] = {};
         setMenuSlot(ctx, slotNum, std::move(source));
       }
     }
@@ -1261,19 +1156,19 @@ void Session::handleMenuSwapClick(MenuClickContext &ctx, int slotNum,
       ItemStack split = source;
       split.count = maxS;
       source.count -= maxS;
-      inventory_[static_cast<std::size_t>(invIdx)] = std::move(source);
+      playerInventory()[static_cast<std::size_t>(invIdx)] = std::move(source);
       setMenuSlot(ctx, slotNum, std::move(split));
       ItemStack rem = returnItemToInventory(std::move(target));
       if (!rem.empty())
         unreturnedOverflowItems_.push_back(std::move(rem));
     } else {
-      inventory_[static_cast<std::size_t>(invIdx)] = std::move(target);
+      playerInventory()[static_cast<std::size_t>(invIdx)] = std::move(target);
       setMenuSlot(ctx, slotNum, std::move(source));
     }
   }
 }
 
-void Session::handleMenuCloneClick(MenuClickContext &ctx, int slotNum) {
+void MenuController::handleMenuCloneClick(MenuClickContext &ctx, int slotNum) {
   if (!ctx.creativeMode || slotNum < 0 || slotNum >= ctx.totalSlots ||
       !carriedItem_.empty()) {
     return;
@@ -1286,7 +1181,7 @@ void Session::handleMenuCloneClick(MenuClickContext &ctx, int slotNum) {
   }
 }
 
-void Session::handleMenuThrowClick(MenuClickContext &ctx, int slotNum,
+void MenuController::handleMenuThrowClick(MenuClickContext &ctx, int slotNum,
                                    int buttonNum) {
   if (slotNum < 0 || slotNum >= ctx.totalSlots || !carriedItem_.empty() ||
       !canTakeFromMenuSlot(ctx, slotNum)) {
@@ -1307,18 +1202,18 @@ void Session::handleMenuThrowClick(MenuClickContext &ctx, int slotNum,
     return;
   }
   ItemStack s = getMenuSlot(ctx, slotNum);
-  if (!s.empty() && world_->isChunkLoaded(chunkCoord(position_.x),
-                                          chunkCoord(position_.z))) {
+  if (!s.empty() && world_->isChunkLoaded(chunkCoord(playerPos().x),
+                                          chunkCoord(playerPos().z))) {
     const int dropCount = (buttonNum == 1) ? s.count : 1;
     ItemStack drop = s;
     drop.count = dropCount;
-    world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(drop));
+    dropFromHand(drop);
     s.count -= dropCount;
     setMenuSlot(ctx, slotNum, s.count > 0 ? s : ItemStack{});
   }
 }
 
-void Session::handleMenuQuickCraftClick(MenuClickContext &ctx, int slotNum,
+void MenuController::handleMenuQuickCraftClick(MenuClickContext &ctx, int slotNum,
                                         int buttonNum) {
   auto resetQuickCraft = [&]() {
     *ctx.qcMode = -1;
@@ -1434,7 +1329,7 @@ void Session::handleMenuQuickCraftClick(MenuClickContext &ctx, int slotNum,
   }
 }
 
-void Session::handleMenuPickupAllClick(MenuClickContext &ctx, int slotNum,
+void MenuController::handleMenuPickupAllClick(MenuClickContext &ctx, int slotNum,
                                        int buttonNum) {
   if (carriedItem_.empty() || slotNum < 0 || slotNum >= ctx.totalSlots)
     return;
@@ -1478,24 +1373,56 @@ void Session::handleMenuPickupAllClick(MenuClickContext &ctx, int slotNum,
   }
 }
 
-void Session::containerClick(Reader &in) {
-  const int cid = in.varInt();
-  const int clientStateId = in.varInt();
-  const int slotNum = in.i16();
-  const int buttonNum = static_cast<int>(static_cast<std::int8_t>(in.u8()));
-  const int input = in.varInt();
-  const int changedCount = in.varInt();
-  if (changedCount < 0 || changedCount > 128)
-    throw ProtocolError("invalid container_click slot count");
-  std::vector<std::pair<int, HashedStack>> changedSlots;
-  changedSlots.reserve(static_cast<std::size_t>(changedCount));
-  for (int i = 0; i < changedCount; ++i) {
-    const int changedSlot = in.i16();
-    changedSlots.emplace_back(changedSlot, readHashedStack(in));
+void Session::containerClick(const InboundPacket &in) {
+#ifdef TUFF_PLUGIN_LOADER
+  const auto &click = in.get<MenuClick>();
+  if (plugin::guiHooks &&
+      plugin::guiHooks->click(*this, click.cid, click.clientStateId,
+                              click.slotNum, click.buttonNum, click.input))
+    return;
+  plugin::Action action(*world_, playerEntity_.get(), TP_MENU_CLICK);
+  if (action && click.cid == (openContainer_ ? openContainer_->containerId : 0)) {
+    action.pos = {click.cid, click.slotNum, click.buttonNum};
+    action.flags = click.input;
+    action.value = click.clientStateId;
+    if (!action.allow()) {
+      if (openContainer_) {
+        auto &m = *openContainer_;
+        m.quickCraftSlots.clear();
+        m.quickCraftEvent = 0;
+        m.quickCraftMode = -1;
+        m.stateId = (m.stateId + 1) & 0x7fff;
+        if (m.isVehicleInventoryMenu) sendVehicleInventoryContent();
+        else if (m.isEnderChestMenu || m.isLecternMenu) sendEnderOrLecternContent();
+        else sendContainerContent();
+      } else {
+        invQuickCraftMode_ = -1;
+        invQuickCraftEvent_ = 0;
+        invQuickCraftSlots_.clear();
+        invStateId_ = (invStateId_ + 1) & 0x7fff;
+        sendPlayerInventoryContent();
+      }
+      return;
+    }
+    applyClick(click);
+    action.finish(true); // Dispatched, including native no-op clicks.
+    return;
   }
-  const HashedStack clientCarried = readHashedStack(in);
-  if (!in.empty())
-    throw ProtocolError("trailing container_click data");
+#endif
+  applyClick(in.get<MenuClick>());
+}
+
+void MenuController::applyClick(const MenuClick &click) {
+  if (openContainer_ && openContainer_->isVehicleInventoryMenu)
+    clickVehicle(click);
+  else if (openContainer_ && (openContainer_->isEnderChestMenu || openContainer_->isLecternMenu))
+    clickEnderOrLectern(click);
+  else
+    clickContainer(click);
+}
+
+void MenuController::clickContainer(const MenuClick &click) {
+  const auto &[cid, clientStateId, slotNum, buttonNum, input, changedSlots, clientCarried] = click;
 
   const bool isPlayerInv = (cid == 0 && !openContainer_);
   if (!isPlayerInv && (!openContainer_ || cid != openContainer_->containerId))
@@ -1570,7 +1497,7 @@ void Session::containerClick(Reader &in) {
         return;
       }
       ctx.view = resolveContainerView(*world_, openContainer_->pos, false);
-      if (!ctx.view.valid() || ctx.view.size() != openContainer_->slotCount ||
+      if (!playerContainer_.matches(ctx.view) || ctx.view.size() != openContainer_->slotCount ||
           !isWithinBlockInteractionRange(ctx.view.first->pos, 4.0) ||
           (ctx.view.second &&
            !isWithinBlockInteractionRange(ctx.view.second->pos, 4.0))) {
@@ -1587,7 +1514,7 @@ void Session::containerClick(Reader &in) {
                               ? 46
                               : ctx.externalCount + 36);
   ctx.creativeMode =
-      playerEntity_ ? playerEntity_->creative : (gameMode_ == 1);
+      playerEntity_ ? playerEntity_->creative : (playerMode() == 1);
   ctx.qcMode =
       isPlayerInv ? &invQuickCraftMode_ : &openContainer_->quickCraftMode;
   ctx.qcEvent =
@@ -1672,7 +1599,7 @@ void Session::containerClick(Reader &in) {
     }
     if (brewedTriggered) {
       for (const Bytes &frame : progression_->flushDirtyFrames(
-               data_, world_ ? world_->rules.showAdvancementMessages : true)) {
+               client()->data_, world_ ? world_->rules.showAdvancementMessages : true)) {
         sendSyncedPacket(frame);
       }
     }
@@ -1698,16 +1625,18 @@ void Session::containerClick(Reader &in) {
     }
   }
 
+  if (!client())
+    return;
   const int expectedStateId = isPlayerInv ? invStateId_ : openContainer_->stateId;
   const bool hasClientHashes =
       !changedSlots.empty() || clientCarried.present;
   const bool sendFullResync =
       !hasClientHashes || clientStateId != expectedStateId ||
-      !hashedStackMatches(data_.registry, clientCarried, carriedItem_) ||
+      !hashedStackMatches(client()->data_.registry, clientCarried, carriedItem_) ||
       std::any_of(changedSlots.begin(), changedSlots.end(), [&](const auto &entry) {
         const auto &[slot, hashed] = entry;
         return slot < 0 || slot >= ctx.totalSlots ||
-               !hashedStackMatches(data_.registry, hashed, getMenuSlot(ctx, slot));
+               !hashedStackMatches(client()->data_.registry, hashed, getMenuSlot(ctx, slot));
       });
 
   if (isPlayerInv) {
@@ -1722,12 +1651,12 @@ void Session::containerClick(Reader &in) {
         for (int i = 0; i < 4; ++i)
           stack(out, craftingGrid_[static_cast<std::size_t>(i)]);
         for (int i = 5; i <= 8; ++i)
-          stack(out, inventory_[39 - (i - 5)]);
+          stack(out, playerInventory()[39 - (i - 5)]);
         for (int i = 9; i <= 35; ++i)
-          stack(out, inventory_[i]);
+          stack(out, playerInventory()[i]);
         for (int i = 0; i <= 8; ++i)
-          stack(out, inventory_[i]);
-        stack(out, inventory_[40]);
+          stack(out, playerInventory()[i]);
+        stack(out, playerInventory()[40]);
         stack(out, carriedItem_);
         send("container_set_content", std::move(out));
       }

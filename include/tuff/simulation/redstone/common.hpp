@@ -296,10 +296,27 @@ template <class W> struct RedstoneWorldTraits {
   }
 };
 
+// A host may veto a signal write before the follow-up sounds, notifications
+// and scheduled ticks. Preserve the existing unrestricted path for other hosts.
+template <class W>
+inline bool writeSignal(W &world, Pos pos, BlockState state, int flags,
+                        int *strength = nullptr) {
+  if constexpr (requires { RedstoneWorldTraits<W>::writeSignal(
+                    world, pos, state, flags, strength); })
+    return RedstoneWorldTraits<W>::writeSignal(world, pos, state, flags, strength);
+  world.setBlock(pos, state, flags);
+  return true;
+}
+
 template <class W>
 inline void dropAndRemoveBlock(W &world, Pos pos, const BlockState &state) {
-  RedstoneWorldTraits<W>::dropBlockLoot(world, pos, state);
-  world.removeBlock(pos, false);
+  if constexpr (requires { RedstoneWorldTraits<W>::dropAndRemove(
+                    world, pos, state); }) {
+    RedstoneWorldTraits<W>::dropAndRemove(world, pos, state);
+  } else {
+    RedstoneWorldTraits<W>::dropBlockLoot(world, pos, state);
+    world.removeBlock(pos, false);
+  }
 }
 
 } // namespace tuff::redstone_sim

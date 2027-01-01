@@ -825,6 +825,24 @@ void testExitVelocityRotationAndPitchPreservation() {
     assert(std::abs(tnt->deltaMovement.z - 0.75) < 1e-6);
     assert(std::abs(tnt->yaw - 30.0f) < 1e-4f);
     assert(std::abs(tnt->pitch - (-22.5f)) < 1e-4f);
+
+    // Two independent transfers, no ticking between them. The larger stack
+    // must absorb the arriving item immediately, even on a non-merge tick.
+    auto send = [&](int count, int delay, int age) {
+      auto item = std::make_shared<ItemEntity>(
+          ow, Vec3{7.5, 70.1, 8.5}, itemStack("minecraft:apple", count), Vec3{});
+      item->pickupDelay = delay;
+      item->age = age;
+      assert(ow.addEntity(item));
+      assert(teleportEntityThroughPortal(ow, item, {7, 70, 8}, findWorld));
+      return item;
+    };
+    auto first = send(10, 2, 300);
+    auto second = send(2, 40, 20);
+    assert(!first->isRemoved() && second->isRemoved());
+    assert(first->item.count == 12 && first->pickupDelay == 40 && first->age == 20);
+    auto overLimit = send(60, 0, 0);
+    assert(!overLimit->isRemoved() && first->item.count == 12);
   }
 
   // 2b. Perpendicular-axis portal (X -> Z): yaw += 90, velocity rotated by
@@ -892,6 +910,30 @@ void testExitVelocityRotationAndPitchPreservation() {
     assert(std::abs(villager->deltaMovement.z - 0.3) < 1e-6);
     assert(std::abs(villager->yaw - 135.0f) < 1e-4f);
     assert(std::abs(villager->pitch - (-10.0f)) < 1e-4f);
+
+    // A player remains in the source dimension. A later environmental kill
+    // must still award XP in the destination (LivingEntity.dropExperience).
+    auto player = std::make_shared<ServerPlayer>(ow, Vec3{5.5, 70, 8.5});
+    auto victim = createMob(ow, "minecraft:zombie");
+    assert(victim);
+    victim->setPos({7.5, 70.0, 8.5});
+    ow.addEntity(player);
+    ow.addEntity(victim);
+    assert(victim->hurtServer(ow, DamageSource::fromKind(
+        DamageKind::PlayerAttack, player.get(), player.get()), 2.0f));
+    victim->baseTick(ow);
+    assert(victim->lastHurtByPlayerMemoryTime() == 99);
+    assert(teleportEntityThroughPortal(ow, victim, {7, 70, 8}, findWorld));
+    assert(victim->lastWorldPtr() == &nether);
+    assert(victim->lastHurtByPlayer() == player);
+    assert(victim->lastHurtByPlayerMemoryTime() == 99);
+    assert(!victim->lastHurtByMob());
+    assert(victim->hurtServer(
+        nether, DamageSource::fromKind(DamageKind::GenericKill), 1000.0f));
+    assert(std::any_of(nether.entities.begin(), nether.entities.end(),
+                       [](const auto &e) {
+                         return e->typeName() == "minecraft:experience_orb";
+                       }));
   }
 }
 

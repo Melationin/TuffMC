@@ -50,6 +50,7 @@ public:
   static constexpr std::uint8_t kDataRotationId = 10;
 
   ItemFrame(Pos attachPos, Direction direction);
+  bool canSerialize() const override { return true; }
   void syncDataFields() override;
   void addAdditionalSaveData(nbt::Tag &compound) const override;
   void readAdditionalSaveData(const nbt::Tag &compound) override;
@@ -141,7 +142,7 @@ class LeashFenceKnotEntity final : public Entity {
 public:
   explicit LeashFenceKnotEntity(Pos attachPos = {});
 
-  bool canSerialize() const override { return true; }
+  bool canSerialize() const override { return false; }
   bool isPickable() const override { return true; }
   Pos attachPos() const noexcept { return attachPos_; }
   bool survives(World &world) const;

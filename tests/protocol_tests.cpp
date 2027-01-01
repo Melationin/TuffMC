@@ -1,4 +1,5 @@
 #include "tuff/world/entity/entity.hpp"
+#include "tuff/world/entity/decoration/armor_stand.hpp"
 #include "tuff/network/session.hpp"
 #include "tuff/world/block/entity/containers.hpp"
 #include "tuff/world/block/entity/piston.hpp"
@@ -214,6 +215,300 @@ void viewDistanceTen(const ProtocolData &data) {
   assert(radiusSeen);
   assert((chunks == std::set<std::pair<int, int>>{{0, 0}, {9, 0}, {10, 0}}));
 }
+// The same wire stream can be fragmented anywhere, including between the
+// compressed login acknowledgement and the configuration/play transition.
+void compactReplies(const ProtocolData &data) {
+  for (int value : {0, 127, 128, 16383, 16384, -1, INT32_MIN, INT32_MAX}) {
+    auto scalar = ScalarPayload::varInt(value);
+    Reader in(scalar.view());
+    assert(in.varInt() == value && in.empty());
+  }
+  World world;
+  world.loadChunk(0, 0);
+  ServerOptions options;
+  options.chunks = {{0, 0}};
+  Session session(world, data, options);
+  join(session, data);
+  drain(session);
+  for (auto value : {INT64_MIN, std::int64_t(-1), INT64_MAX}) {
+    Writer request;
+    request.i64(value);
+    session.receive(frame(data.packet("play", "serverbound", "ping_request"), request.data));
+    auto replies = session.takeOutputItems();
+    assert(replies.size() == 1);
+    auto reply = std::move(replies.front());
+    assert(reply.packetId == data.packet("play", "clientbound", "pong_response"));
+    assert(reply.bytes.empty() && !reply.sharedPayload && reply.scalar.view().size() == 8);
+    Reader in(reply.payload());
+    assert(in.i64() == value && in.empty());
+    Bytes encoded;
+    std::optional<crypto::Aes128Cfb8> cipher;
+    reply.compressionThreshold = 1;
+    appendEncodedOutPacket(encoded, reply, cipher);
+    assert(encoded == framePacket(reply.packetId, request.data, 1));
+  }
+}
+void pipelinedReceive(const ProtocolData &data) {
+  World world;
+  world.loadChunk(0, 0);
+  ServerOptions options;
+  options.chunks = {{0, 0}};
+  options.compressionThreshold = 16;
+  Session session(world, data, options);
+  Bytes bytes;
+  auto push = [&](Bytes packet) {
+    bytes.insert(bytes.end(), packet.begin(), packet.end());
+  };
+  Writer handshake;
+  handshake.varInt(775);
+  handshake.string("localhost");
+  handshake.i16(25565);
+  handshake.varInt(2);
+  push(frame(0, handshake.data));
+  Writer login;
+  login.string("Pipeline");
+  login.raw(Uuid{});
+  push(frame(0, login.data));
+  auto compressed = [&](int id, const Writer &out) {
+    Bytes body;
+    frameCompressedInto(body, id, out.data, 16);
+    push(std::move(body));
+  };
+  compressed(3, {});
+  Writer known;
+  known.varInt(0);
+  compressed(7, known);
+  compressed(3, {});
+  Writer tp;
+  tp.varInt(1);
+  compressed(0, tp);
+  // A complete unsolicited keep-alive must close the session, but only
+  // once the final fragment arrives.
+  Writer reply;
+  reply.i64(1234567);
+  compressed(data.packet("play", "serverbound", "keep_alive"), reply);
+  session.receive(std::span(bytes).first(1));
+  assert(session.phase() == Phase::Handshake);
+  session.receive(std::span(bytes).subspan(1, bytes.size() - 2));
+  assert(session.phase() == Phase::Play);
+  (void)session.takeOutput();
+  session.receive(std::span(bytes).last(1));
+  assert(session.closed());
+
+}
+
+void sharedTracking(const ProtocolData &data) {
+  struct CountingItem final : ItemEntity {
+    using ItemEntity::ItemEntity;
+    int syncs = 0;
+    void syncDataFields() override {
+      ++syncs;
+      ItemEntity::syncDataFields();
+    }
+  };
+  const auto run = [&](bool batch) {
+    World world;
+    ServerOptions options;
+    for (int x : {-2, 0, 1, 12}) {
+      world.loadChunk(x, 0);
+      options.chunks.emplace_back(x, 0);
+    }
+    std::vector<std::unique_ptr<Session>> sessions;
+    std::vector<Session *> viewers;
+    for (int center : {0, 0, 1, 12}) {
+      options.spawn.x = center * 16 + 8.5;
+      options.viewDistance = center == 1 ? 2 : 3;
+      ++options.playerId;
+      auto &session = sessions.emplace_back(std::make_unique<Session>(world, data, options));
+      join(*session, data);
+      drain(*session);
+      viewers.push_back(session.get());
+    }
+    std::vector<std::shared_ptr<CountingItem>> items;
+    for (int x : {12, -24, 17, 200}) {
+      auto item = std::make_shared<CountingItem>(world, Vec3{double(x), 66, 8},
+                                               itemStack("stone", 3), Vec3{});
+      item->uuid = {1, 2, 3, x};
+      item->yaw = 0; // ItemEntity randomizes spawn yaw, fix the input for byte comparison.
+      world.addEntity(item);
+      items.push_back(item);
+    }
+    std::vector<std::vector<Bytes>> sent;
+    auto broadcast = [&] {
+      for (auto &item : items)
+        item->syncs = 0;
+      if (batch)
+        Session::broadcastEntities(viewers);
+      else
+        for (auto *viewer : viewers)
+          viewer->broadcastEntities();
+      for (auto *viewer : viewers) {
+        assert(!viewer->closed());
+        sent.push_back(viewer->takeOutput());
+      }
+    };
+    broadcast();
+    assert(items[0]->syncs == (batch ? 1 : 3));
+    assert(items[1]->syncs == (batch ? 1 : 2));
+    assert(items[2]->syncs == (batch ? 1 : 3));
+    assert(items[3]->syncs == 1);
+    for (auto &packets : sent)
+      assert(!packets.empty());
+    items.front()->item = itemStack("stone", 2);
+    items.front()->setPos(12.25, 66, 8);
+    broadcast();
+    // Exercise late pairing, relative deltas, large teleports, position sync
+    // on ground changes, and the periodic forced position update.
+    viewers[1]->entityRemoved(items.front()->id);
+    broadcast();
+    for (int tick = 0; tick < 425; ++tick) {
+      auto &item = *items.front();
+      item.hurtMarked = true;
+      item.yaw = float(tick * 3);
+      item.pitch = float(tick % 45);
+      item.onGround = tick >= 10;
+      item.setPos(tick == 3 ? 2.0 : 12.0 + (tick % 9) / 16.0, 66, 8);
+      item.setDeltaMovement({0.01, 0.0, (tick % 7) * 0.02});
+      if (tick % 5 == 0)
+        item.item = itemStack("stone", 1 + tick % 3);
+      broadcast();
+    }
+    items.front()->discard();
+    broadcast();
+    assert(items.front()->syncs == 0);
+    return sent;
+  };
+  assert(run(false) == run(true));
+}
+
+void sharedTrackingBaselines(const ProtocolData &data) {
+  World world;
+  world.loadChunk(0, 0);
+  ServerOptions options;
+  options.chunks = {{0, 0}};
+  Session a(world, data, options);
+  ++options.playerId;
+  Session b(world, data, options);
+  Session *both[] = {&a, &b};
+  for (auto *viewer : both) {
+    join(*viewer, data);
+    drain(*viewer);
+  }
+  const auto &ids = data.playClientbound;
+  auto shared = [&](int required) {
+    auto first = a.takeOutputItems(), second = b.takeOutputItems();
+    assert(!first.empty() && first.size() == second.size());
+    bool found = false;
+    for (std::size_t i = 0; i < first.size(); ++i) {
+      auto &x = first[i];
+      auto &y = second[i];
+      assert(x.packetId == y.packetId);
+      assert(x.sharedPayload && x.sharedPayload == y.sharedPayload);
+      assert(outPacketCharge(x) >= sizeof(OutPacket) + x.payload().size());
+      if (x.packetId == required)
+        found = true;
+      // The network writer may frame the same body with different negotiated
+      // thresholds. Encoding either connection must leave the other intact.
+      Bytes plain, compressed;
+      std::optional<crypto::Aes128Cfb8> cipher;
+      y.compressionThreshold = 1;
+      appendEncodedOutPacket(plain, x, cipher);
+      appendEncodedOutPacket(compressed, y, cipher);
+      auto original = popFrame(plain);
+      auto decoded = popCompressedFrame(compressed, 1);
+      assert(original && original == decoded && plain.empty() && compressed.empty());
+    }
+    assert(found);
+    return first;
+  };
+  auto item = std::make_shared<ItemEntity>(world, Vec3{8, 66, 8},
+                                           itemStack("stone", 3), Vec3{});
+  item->yaw = 0;
+  world.addEntity(item);
+  Session::broadcastEntityAdded(*item, both);
+  shared(ids.addEntity);
+  item->setPos(8.25, 66, 8);
+  item->setDeltaMovement({0.2, 0, 0});
+  item->yaw = 90;
+  item->item = itemStack("stone", 2);
+  Session::broadcastEntities(both);
+  auto updates = shared(ids.moveEntityPosRot);
+  for (int expected : {ids.setEntityMotion, ids.setEntityData})
+    assert(std::any_of(updates.begin(), updates.end(),
+                       [&](const auto &p) { return p.packetId == expected; }));
+
+  // Advance only A. B must still receive the complete original displacement.
+  auto movement = [&](Session &viewer) {
+    auto packets = viewer.takeOutputItems();
+    for (auto &pkt : packets) {
+      if (pkt.packetId != ids.moveEntityPos)
+        continue;
+      Reader in(pkt.payload());
+      assert(in.varInt() == item->id);
+      return int(in.i16());
+    }
+    assert(false);
+    return 0;
+  };
+  item->setPos(8.5, 66, 8);
+  item->item = itemStack("stone", 1);
+  a.broadcastEntities();
+  assert(movement(a) == 1024);
+  assert(!b.hasPendingOutput());
+  item->setPos(8.75, 66, 8);
+  item->item = itemStack("stone", 4);
+  Session::broadcastEntities(both);
+  assert(movement(a) == 1024);
+  assert(movement(b) == 2048);
+
+  b.entityRemoved(item->id);
+  assert(drain(b) == std::vector<int>{ids.removeEntities});
+  item->setPos(9, 66, 8);
+  item->item = itemStack("stone", 5);
+  Session::broadcastEntities(both);
+  assert(movement(a) == 1024);
+  auto spawn = drain(b);
+  assert(std::count(spawn.begin(), spawn.end(), ids.addEntity) == 1);
+  assert(std::count(spawn.begin(), spawn.end(), ids.moveEntityPos) == 0);
+
+  item->discard();
+  Session::broadcastEntities(both);
+  for (auto *viewer : both)
+    assert(drain(*viewer) == std::vector<int>{ids.removeEntities});
+
+  world.spawnMinecart({8.5, 66, 8.5});
+  auto cart = world.entities.back();
+  Session::broadcastEntityAdded(*cart, both);
+  shared(ids.addEntity);
+  auto rider = std::make_shared<ArmorStand>(world, Vec3{8.5, 66, 8.5});
+  rider->setItemSlot(EquipmentSlot::MainHand, itemStack("apple", 1));
+  world.addEntity(rider);
+  assert(rider->startRiding(*cart, true, false));
+  Session::broadcastEntityAdded(*rider, both);
+  auto paired = shared(ids.setPassengers);
+  assert(std::any_of(paired.begin(), paired.end(),
+                     [&](const auto &p) { return p.packetId == ids.setEquipment; }));
+  rider->stopRiding();
+  rider->setItemSlot(EquipmentSlot::MainHand, {});
+  Session::broadcastEntities(both);
+  auto cleared = shared(ids.setEquipment);
+  bool emptyPassengers = false;
+  for (auto &pkt : cleared) {
+    Reader in(pkt.payload());
+    if (pkt.packetId == ids.setPassengers) {
+      assert(in.varInt() == cart->id && in.varInt() == 0 && in.empty());
+      emptyPassengers = true;
+    } else if (pkt.packetId == ids.setEquipment) {
+      assert(in.varInt() == rider->id && in.u8() == 0 && in.varInt() == 0 && in.empty());
+    }
+  }
+  assert(emptyPassengers);
+  Session::broadcastEntities(both);
+  for (auto *viewer : both)
+    for (int id : drain(*viewer))
+      assert(id != ids.setEquipment && id != ids.setPassengers);
+}
+
 void chunkViewAndTiming(const ProtocolData &data) {
   World world;
   ServerOptions options;
@@ -1984,6 +2279,10 @@ void batch1PlayerInteractionFixes(const ProtocolData &data) {
 int main(int argc, char **argv) {
   assert(argc == 2);
   ProtocolData data(argv[1]);
+  compactReplies(data);
+  pipelinedReceive(data);
+  sharedTracking(data);
+  sharedTrackingBaselines(data);
   customBlockTags(data);
   viewDistanceTen(data);
   chunkViewAndTiming(data);
@@ -2488,11 +2787,15 @@ int main(int argc, char **argv) {
       for (int dz = -2; dz <= 2 && shelves < 15; ++dz) {
         if (std::abs(dx) != 2 && std::abs(dz) != 2)
           continue;
+        // Keep the entrance free for the movement packet and later water test.
+        if (dx == 0 && dz == -2)
+          continue;
         ew.setBlock({tablePos.x + dx, 64, tablePos.z + dz},
                     defaultState("bookshelf"), 3);
         ++shelves;
       }
     }
+    assert(shelves == 15 && ew.getBlock({6, 64, 6}).isAir());
     ServerOptions eOpts;
     eOpts.chunks = {{0, 0}};
     eOpts.spawnPlayerEntity = true;
@@ -2679,10 +2982,14 @@ int main(int argc, char **argv) {
                     withItemEnchantment(itemStack("minecraft:diamond_helmet", 1),
                                         "minecraft:aqua_affinity", 1));
     sendMine(0, {7, 64, 6}, 32);
-    for (int t = 0; t < 10; ++t)
+    // The first STOP left a delayed break. The next game-mode tick uses
+    // the new helmet, before the neighbouring water can refill the hole.
+    ew.tick();
+    assert(ew.getBlock({7, 64, 6}).isAir());
+    for (int t = 1; t < 10; ++t)
       ew.tick();
     sendMine(2, {7, 64, 6}, 33);
-    assert(ew.getBlock({7, 64, 6}).isAir());
+    assert(ew.getBlock({7, 64, 6}).is(Blocks::WATER));
 
     // Player melee attack packet applies weapon damage, sharpness, knockback, and durability damage.
     auto victimPig = std::make_shared<Pig>();

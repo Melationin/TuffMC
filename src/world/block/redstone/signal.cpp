@@ -16,6 +16,28 @@ namespace tuff {
 namespace {
 const detail::GameplayBindingsAutoRegister kGameplayBindings;
 
+#ifdef TUFF_CARPET
+// Like the BarrierBlock singleton, all barriers supply the transient weak
+// signal during the write. Keep independent simulation threads isolated.
+thread_local bool poweringBarrier = false;
+
+void barrierTick(World &world, Pos pos, const BlockState &, Random &) {
+  const Pos above = pos.relative(Direction::Up);
+  const auto rail = world.getBlock(above);
+  if (!rail.is(Blocks::ACTIVATOR_RAIL) || poweredOf(rail))
+    return;
+
+  // Carpet checks the rule when scheduling, not when dispatching the tick.
+  struct RestorePower {
+    bool previous = poweringBarrier;
+    ~RestorePower() { poweringBarrier = previous; }
+  } restore;
+  poweringBarrier = true;
+  // 26.1 UPDATE_CLIENTS | UPDATE_NONE (2 | 260).
+  world.setBlock(above, rail.with(PropertyKind::Powered, std::uint8_t{1}), 262);
+}
+#endif
+
 // ---- shared signal helpers ----
 bool alwaysSignalSource(const World &, const BlockState &) { return true; }
 
@@ -107,6 +129,13 @@ void bindRedstoneBehaviours(Block &block) {
       redstone_sim::bindControl(block, block.mutableBehaviours(), s) ||
       redstone_sim::bindStateOutput(block, s)) {
     // The storage and sculk binders below still run after shared registration.
+#ifdef TUFF_CARPET
+  } else if (&block == &Blocks::BARRIER) {
+    block.mutableBehaviours().tick = &barrierTick;
+    s.getSignal = [](const World &, Pos, const BlockState &, Direction dir) {
+      return poweringBarrier && dir == Direction::Down ? 15 : 0;
+    };
+#endif
   } else if (&block == &Blocks::DETECTOR_RAIL) {
     rail_core::bindDetectorRailSignals(s);
     s.getAnalogOutputSignal = &detectorRailAnalogOutput;

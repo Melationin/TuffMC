@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
 #include "tuff/world/level/player_data_storage.hpp"
 #include "tuff/world/level/world_border.hpp"
 #include "tuff/world/scores/scoreboard.hpp"
@@ -383,9 +386,7 @@ void Shulker::setRawPeekAmount(int amount) {
 
 void Shulker::setPeekAmount(World &world, int amount) {
   const int clamped = std::clamp(amount, 0, 100);
-  if (clamped == getRawPeekAmount())
-    return;
-
+  // A teleport can leave peek at zero without the covered armor modifier.
   setRawPeekAmount(clamped);
   const bool closed = clamped == 0;
   if (!isSilent()) {
@@ -462,7 +463,7 @@ void Shulker::setPos(double x, double y, double z) {
   }
   const Pos newPos = blockPosition();
   if (tickCount != 0 && newPos != oldPos) {
-    setRawPeekAmount(0);
+    entityData_.set(kDataPeekId, std::int8_t{0});
   }
   lastAttachBlockPos_ = newPos;
   hasLastAttachBlockPos_ = true;
@@ -547,6 +548,17 @@ bool Shulker::teleportSomewhere(World &world) {
                          static_cast<double>(target.z + 1)};
       if (world.noCollision(this, unitBox.deflate(1.0e-6))) {
         if (const auto attachDir = findAttachableSurface(world, target)) {
+#ifdef TUFF_PLUGIN_LOADER
+          plugin::Action teleport(world, this, TP_TELEPORT);
+          if (teleport) {
+            teleport.text = "shulker";
+            teleport.pos = target;
+            teleport.destination = {target.x + 0.5, static_cast<double>(target.y),
+                                    target.z + 0.5};
+            if (!teleport.allow())
+              return false;
+          }
+#endif
           unRide();
           setAttachFace(*attachDir);
           const Vec3 prevPos = position;
@@ -554,16 +566,17 @@ bool Shulker::teleportSomewhere(World &world) {
             world.playSound("minecraft:entity.shulker.teleport",
                             SoundSource::Hostile, prevPos);
           }
-          Entity::setPos(static_cast<double>(target.x) + 0.5,
-                         static_cast<double>(target.y),
-                         static_cast<double>(target.z) + 0.5);
-          lastAttachBlockPos_ = blockPosition();
-          hasLastAttachBlockPos_ = true;
+          setPos(static_cast<double>(target.x) + 0.5,
+                 static_cast<double>(target.y),
+                 static_cast<double>(target.z) + 0.5);
           world.synchronizeEntityAfterMove(*this, prevPos);
           world.gameEvent(GameEventId::Teleport, current,
                           GameEventContext::of(this));
-          setRawPeekAmount(0);
+          entityData_.set(kDataPeekId, std::int8_t{0});
           setTarget(nullptr);
+#ifdef TUFF_PLUGIN_LOADER
+          teleport.finish(true);
+#endif
           return true;
         }
       }
@@ -630,7 +643,7 @@ void Shulker::tick(World &world) {
   const Pos currentBlockPos = blockPosition();
   if (hasLastAttachBlockPos_ && tickCount != 0 &&
       currentBlockPos != lastAttachBlockPos_) {
-    setRawPeekAmount(0);
+    entityData_.set(kDataPeekId, std::int8_t{0});
   }
   lastAttachBlockPos_ = currentBlockPos;
   hasLastAttachBlockPos_ = true;

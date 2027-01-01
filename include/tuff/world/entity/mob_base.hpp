@@ -462,7 +462,6 @@ public:
   bool isWithinHome(Vec3 pos) const noexcept;
 
   bool persistenceRequired = false;
-  int noActionTime = 0;
   // 对应 AgeableMob.age（负值 = 幼体）与 Slime.size。
   int age = 0;
   int size = 1;

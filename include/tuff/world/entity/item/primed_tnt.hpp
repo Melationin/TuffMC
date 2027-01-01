@@ -41,6 +41,10 @@ public:
   float explosionPower = 4.0f;
   BlockState blockState = defaultState("tnt");
   bool usedPortal = false;
+#ifdef TUFF_CARPET
+  int mergedTnt = 1;
+  bool mergeReady = false;
+#endif
 
 private:
   int ownerId_ = 0;

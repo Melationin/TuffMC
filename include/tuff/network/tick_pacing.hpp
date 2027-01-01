@@ -71,14 +71,9 @@ public:
       nextTick_ = now + targetInterval;
   }
 
-  int pollTimeoutMs(TimePoint now, bool sprinting,
-                    std::int64_t maxWaitMs = 5) const noexcept {
-    if (sprinting || now >= nextTick_)
-      return 0;
-    const auto remainingMs =
-        std::chrono::duration_cast<std::chrono::milliseconds>(nextTick_ - now)
-            .count();
-    return static_cast<int>(std::clamp<std::int64_t>(remainingMs, 0, maxWaitMs));
+  TimePoint wakeDeadline(TimePoint now, bool sprinting,
+                         TimePoint maintenance) const noexcept {
+    return sprinting ? now : std::min(nextTick_, maintenance);
   }
 
 private:

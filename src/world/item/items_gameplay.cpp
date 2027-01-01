@@ -1,3 +1,6 @@
+#ifdef TUFF_CARPET
+#include "mods/carpet/gameplay.hpp"
+#endif
 #include "tuff/world/item/item.hpp"
 #include "world/gameplay_bindings.hpp"
 #include "tuff/world/block/block_tags.hpp"
@@ -151,6 +154,20 @@ auto firstToolRuleValue(const nbt::Tag &tool, const BlockState &state,
 
 float itemDestroySpeed(const ItemStack &stack, const BlockState &state,
                        const WorldTagBundle *tags) {
+#ifdef TUFF_CARPET
+  // 26.1 Blocks.java SoundType.GLASS, including the legacy copy for tinted glass.
+  if (carpet::missingTools && stack.item() &&
+      (state.is(Blocks::GLASS) || state.is(Blocks::GLASS_PANE) ||
+       state.is(Blocks::TINTED_GLASS) || state.name().ends_with("_stained_glass") ||
+       state.name().ends_with("_stained_glass_pane") || state.is(Blocks::ICE) ||
+       state.is(Blocks::PACKED_ICE) || state.is(Blocks::FROSTED_ICE) ||
+       state.is(Blocks::BLUE_ICE) || state.is(Blocks::GLOWSTONE) ||
+       state.is(Blocks::SEA_LANTERN) || state.is(Blocks::REDSTONE_LAMP) ||
+       state.is(Blocks::END_PORTAL_FRAME) || state.is(Blocks::NETHER_PORTAL)) &&
+      (tags ? *tags : *vanillaTagBundle()).items
+          .contains("minecraft:pickaxes", stack.item()->index()).value_or(false))
+    return itemDestroySpeed(stack, Blocks::STONE.defaultState(), tags);
+#endif
   const auto tool = item_internal::resolveTool(stack);
   if (!tool.override)
     return tool.item ? tool.item->destroySpeed(state, tags) : 1.0f;

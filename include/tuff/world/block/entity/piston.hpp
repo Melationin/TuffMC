@@ -66,7 +66,11 @@ private:
   bool extending_;
   // 对应原版 `PistonStructureResolver.PUSH_LIMIT`（12 格上限）：每次插入待推方块前都会检查，
   // 用定长数组直接表达上限并避免解析热路径上的动态堆分配。
+#ifdef TUFF_CARPET
+  std::vector<Pos> push_;
+#else
   std::array<Pos, 12> push_;
+#endif
   std::size_t pushCount_ = 0;
   std::vector<Pos> destroy_;
 };

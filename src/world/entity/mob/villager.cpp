@@ -1,5 +1,11 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/item/enchantment.hpp"
+#ifdef TUFF_CARPET
+#include "mods/carpet/track.hpp"
+#endif
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/item/experience_orb.hpp"
 #include "tuff/world/entity/item/item_entity.hpp"
@@ -871,6 +877,9 @@ bool Villager::spawnGolemIfNeeded(World &world, std::int64_t gameTime,
 
   const Aabb searchBox = boundingBox().inflate(
       kGolemAgreeDistance, kGolemAgreeDistance, kGolemAgreeDistance);
+#ifdef TUFF_CARPET
+  carpet::trackGolemAttempt(world, *this);
+#endif
   std::vector<Villager *> nearbyVillagers;
   bool seenSelf = false;
   for (Entity *e : world.entitiesIn(searchBox)) {
@@ -950,6 +959,9 @@ bool Villager::spawnGolemIfNeeded(World &world, std::int64_t gameTime,
 }
 
 void Villager::tick(World &world) {
+#ifdef TUFF_CARPET
+  carpet::trackVillagerTick(world, *this);
+#endif
   lastWorld_ = &world;
   AbstractVillager::tick(world);
   const int unhappy = getUnhappyCounter();
@@ -980,13 +992,33 @@ void Villager::aiStep(World &world) {
     if (itemEnt->item.empty() || itemEnt->pickupDelay != 0)
       continue;
     if (wantsToPickUp(world, itemEnt->item)) {
+#ifdef TUFF_PLUGIN_LOADER
+      plugin::Action pickup(world, this, TP_PICKUP);
+      if (pickup) {
+        pickup.pos = itemEnt->blockPosition();
+        pickup.text = itemEnt->item.id();
+        pickup.data = typeName();
+        pickup.value = itemEnt->item.count;
+        if (!pickup.allow())
+          continue;
+      }
+#endif
       ItemStack leftover = addToInventory(itemEnt->item);
+      if (leftover.count < itemEnt->item.count)
+        itemEnt->notifyPickup(world, *this);
       if (leftover.empty()) {
         itemEnt->discard();
       } else {
         itemEnt->item = std::move(leftover);
         itemEnt->syncDataFields();
       }
+#ifdef TUFF_PLUGIN_LOADER
+      if (pickup) {
+        pickup.flags = itemEnt->isRemoved() ? 0u : static_cast<uint32_t>(itemEnt->item.count);
+        pickup.value -= pickup.flags;
+        pickup.finish(pickup.value > 0);
+      }
+#endif
     }
   }
   if (hungry() && countFoodPointsInInventory() > 0) {
@@ -1049,6 +1081,10 @@ void Villager::customServerAiStep(World &world) {
 }
 
 bool Villager::interact(World &world, ServerPlayer &player) {
+#ifdef TUFF_CARPET
+  if (carpet::trackVillagerInteraction(world, *this, player))
+    return false;
+#endif
   lastWorld_ = &world;
   if (!isAlive() || isTrading() || isSleeping())
     return false;
@@ -1317,6 +1353,10 @@ void Villager::readAdditionalSaveData(const nbt::Tag &compound) {
           .value_or(0) != 0;
 
   AbstractVillager::readAdditionalSaveData(compound);
+  // Villager.readAdditionalSaveData refreshes the brain after loading age and
+  // profession. The factory already registered the default (jobless) work
+  // package. Rebuild before the first brain tick, when a World is available.
+  brainNeedsRefresh_ = true;
 }
 
 // ===========================================================================

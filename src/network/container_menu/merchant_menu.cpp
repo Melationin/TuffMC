@@ -1,3 +1,7 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/production.hpp"
+#endif
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "network/container_menu/menu_internal.hpp"
 #include "tuff/world/entity/mob/villager.hpp"
 #include "tuff/world/entity/npc/merchant_offers.hpp"
@@ -7,18 +11,14 @@
 
 namespace tuff::net {
 
-AbstractVillager *Session::findOpenMerchant() const {
+AbstractVillager *MenuController::findOpenMerchant() const {
   if (!openContainer_ || !openContainer_->isMerchantMenu || !world_)
     return nullptr;
-  for (const auto &e : world_->entities) {
-    if (e && e->id == openContainer_->merchantEntityId && !e->isRemoved()) {
-      return dynamic_cast<AbstractVillager *>(e.get());
-    }
-  }
-  return nullptr;
+  auto entity = world_->entitySectionManager().findById(openContainer_->merchantEntityId);
+  return dynamic_cast<AbstractVillager *>(entity.get());
 }
 
-void Session::openMerchantScreen(AbstractVillager &merchant) {
+void MenuController::openMerchantScreen(AbstractVillager &merchant) {
   if (phase_ != Phase::Play || !world_)
     return;
   if (openContainer_)
@@ -47,7 +47,7 @@ void Session::openMerchantScreen(AbstractVillager &merchant) {
   sendContainerContent();
 }
 
-void Session::sendMerchantOffers(AbstractVillager &merchant) {
+void MenuController::sendMerchantOffers(AbstractVillager &merchant) {
   if (!openContainer_ || !openContainer_->isMerchantMenu ||
       phase_ != Phase::Play || !world_) {
     return;
@@ -59,8 +59,15 @@ void Session::sendMerchantOffers(AbstractVillager &merchant) {
   const bool showProgress = (villager != nullptr);
   const bool canRestock = merchant.canRestock();
 
+  if (!client()) {
+    openContainer_->lastMerchantOffersCount = offers.offers.size();
+    openContainer_->lastMerchantXp = xp;
+    openContainer_->lastMerchantLevel = level;
+    openContainer_->lastSeenModCount = merchant.offersRevision();
+    return;
+  }
   auto writeItemCost = [&](Writer &out, const ItemStack &cost) {
-    out.varInt(data_.registry.itemId(cost.item()));
+    out.varInt(client()->data_.registry.itemId(cost.item()));
     out.varInt(std::max(1, cost.count));
     writeExactComponents(out, cost);
   };
@@ -97,7 +104,7 @@ void Session::sendMerchantOffers(AbstractVillager &merchant) {
   openContainer_->lastSeenModCount = merchant.offersRevision();
 }
 
-void Session::updateMerchantSellItem() {
+void MenuController::updateMerchantSellItem() {
   if (!openContainer_ || !openContainer_->isMerchantMenu || !world_)
     return;
   AbstractVillager *merchant = findOpenMerchant();
@@ -155,7 +162,7 @@ void Session::updateMerchantSellItem() {
   }
 }
 
-void Session::selectTrade(int tradeIndex) {
+void MenuController::selectTrade(int tradeIndex) {
   if (!openContainer_ || !openContainer_->isMerchantMenu || !world_ ||
       phase_ != Phase::Play) {
     return;
@@ -168,6 +175,7 @@ void Session::selectTrade(int tradeIndex) {
   openContainer_->merchantSelectionHint = tradeIndex;
   const auto &offers = merchant->getOffers(*world_).offers;
   if (tradeIndex >= 0 && static_cast<std::size_t>(tradeIndex) < offers.size()) {
+    auto &items = playerInventory();
     auto moveBackToInv = [&](int paySlot) -> bool {
       ItemStack s =
           openContainer_->merchantSlots[static_cast<std::size_t>(paySlot)];
@@ -175,23 +183,23 @@ void Session::selectTrade(int tradeIndex) {
         return true;
       auto mergeRange = [&](int start, int end) {
         for (int i = start; i <= end && !s.empty(); ++i) {
-          if (!inventory_[i].empty() &&
-              inventory_[i].isSameItemSameComponents(s) &&
-              inventory_[i].count < inventory_[i].maxStackSize()) {
-            const int add = std::min(s.count, inventory_[i].maxStackSize() -
-                                                  inventory_[i].count);
-            inventory_[i].count += add;
+          if (!items[i].empty() &&
+              items[i].isSameItemSameComponents(s) &&
+              items[i].count < items[i].maxStackSize()) {
+            const int add =
+                std::min(s.count, items[i].maxStackSize() - items[i].count);
+            items[i].count += add;
             s.count -= add;
           }
         }
       };
       auto emptyRange = [&](int start, int end) {
         for (int i = start; i <= end && !s.empty(); ++i) {
-          if (inventory_[i].empty()) {
+          if (items[i].empty()) {
             const int take = std::min(s.count, s.maxStackSize());
             ItemStack placed = s;
             placed.count = take;
-            inventory_[i] = std::move(placed);
+            items[i] = std::move(placed);
             s.count -= take;
           }
         }
@@ -213,7 +221,7 @@ void Session::selectTrade(int tradeIndex) {
           return;
         auto pullRange = [&](int start, int end) {
           for (int i = start; i <= end; ++i) {
-            ItemStack &inv = inventory_[i];
+            ItemStack &inv = items[i];
             if (inv.empty() || !itemMatchesCost(cost, inv))
               continue;
             ItemStack &cur =
@@ -244,11 +252,12 @@ void Session::selectTrade(int tradeIndex) {
     }
   }
   updateMerchantSellItem();
+  syncHeldEquipment();
   ++openContainer_->stateId;
   sendContainerContent();
 }
 
-std::optional<ItemStack> Session::performOneMerchantTrade() {
+std::optional<ItemStack> MenuController::performOneMerchantTrade() {
   AbstractVillager *merchant = findOpenMerchant();
   if (!merchant || !openContainer_->activeMerchantOfferIdx)
     return std::nullopt;
@@ -261,14 +270,34 @@ std::optional<ItemStack> Session::performOneMerchantTrade() {
     return std::nullopt;
   ItemStack &s0 = openContainer_->merchantSlots[0];
   ItemStack &s1 = openContainer_->merchantSlots[1];
+#ifdef TUFF_PLUGIN_LOADER
+  const auto &out = offer.getResult();
+  const ItemStack &preview = openContainer_->merchantSlots[2];
+  if (out.empty() || !out.isSameItemSameComponents(preview) ||
+      out.count != preview.count ||
+      (!offer.satisfiedBy(s0, s1) && !offer.satisfiedBy(s1, s0)))
+    return std::nullopt;
+  int yield = out.count;
+  plugin::Production trade;
+  if (!trade.allow(*world_, playerEntity_.get(), TP_TRADE,
+                   merchant->blockPosition(), out.id(), std::to_string(merchant->id),
+                   static_cast<uint32_t>(idx), yield, out.count))
+    return std::nullopt;
+#endif
   if (!offer.take(s0, s1) && !offer.take(s1, s0))
     return std::nullopt;
-  ItemStack out = offer.assemble();
+  ItemStack result = offer.assemble();
+#ifdef TUFF_PLUGIN_LOADER
+  result.count = yield;
+#endif
   merchant->notifyTrade(*world_, offer, playerEntity_.get());
-  return out;
+#ifdef TUFF_PLUGIN_LOADER
+  trade.finish(true);
+#endif
+  return result;
 }
 
-void Session::handleMerchantPickupOutput(int buttonNum) {
+void MenuController::handleMerchantPickupOutput(int buttonNum) {
   const ItemStack &preview = openContainer_->merchantSlots[2];
   const bool canHold =
       carriedItem_.empty() ||
@@ -287,7 +316,7 @@ void Session::handleMerchantPickupOutput(int buttonNum) {
   }
 }
 
-void Session::handleMerchantQuickMove(MenuClickContext &ctx, int slotNum,
+void MenuController::handleMerchantQuickMove(MenuClickContext &ctx, int slotNum,
                                       ItemStack &moving) {
   if (slotNum == 2) {
     bool tradedAny = false;
@@ -326,24 +355,24 @@ void Session::handleMerchantQuickMove(MenuClickContext &ctx, int slotNum,
   setMenuSlot(ctx, slotNum, moving);
 }
 
-void Session::handleMerchantSwapOutput(int invIdx) {
-  if (!inventory_[invIdx].empty())
+void MenuController::handleMerchantSwapOutput(int invIdx) {
+  if (!playerInventory()[invIdx].empty())
     return;
   if (auto bought = performOneMerchantTrade()) {
-    inventory_[invIdx] = std::move(*bought);
+    playerInventory()[invIdx] = std::move(*bought);
     updateMerchantSellItem();
     if (AbstractVillager *merchant = findOpenMerchant())
       sendMerchantOffers(*merchant);
   }
 }
 
-void Session::handleMerchantThrowOutput() {
-  if (!world_->isChunkLoaded(chunkCoord(position_.x),
-                             chunkCoord(position_.z))) {
+void MenuController::handleMerchantThrowOutput() {
+  if (!world_->isChunkLoaded(chunkCoord(playerPos().x),
+                             chunkCoord(playerPos().z))) {
     return;
   }
   if (auto bought = performOneMerchantTrade()) {
-    world_->spawnItemAt(position_ + Vec3{0, 1.3, 0}, std::move(*bought));
+    dropFromHand(*bought);
     updateMerchantSellItem();
     if (AbstractVillager *merchant = findOpenMerchant())
       sendMerchantOffers(*merchant);

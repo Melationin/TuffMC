@@ -1,3 +1,6 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/action.hpp"
+#endif
 #include "world/level/internal.hpp"
 
 #include "tuff/core/shapes.hpp"
@@ -353,12 +356,32 @@ void World::advanceWeatherCycle() {
           rTime = sampleUniformInt(random, 12000, 180000);
         }
       }
+#ifdef TUFF_PLUGIN_LOADER
+      // A veto retains the target flag. Expired timers are sampled by the
+      // native cycle on the next tick. Forced clear keeps its timer semantics.
+      auto decide = [&](plugin::Action &a, bool old, bool &next) {
+        if (!a || old == next) return false;
+        a.value = next;
+        a.flags = weather_.clearWeatherTime > 0;
+        if (a.allow()) return true;
+        next = old;
+        return false;
+      };
+      plugin::Action thunder(*this, nullptr, TP_THUNDER);
+      plugin::Action rain(*this, nullptr, TP_RAIN_TOGGLE);
+      const bool thunderAccepted = decide(thunder, weather_.thundering, isThunderingFlag);
+      const bool rainAccepted = decide(rain, weather_.raining, isRainingFlag);
+#endif
       weather_.thunderTime = tTime;
       weather_.rainTime = rTime;
       weather_.clearWeatherTime = clearTime;
       weather_.thundering = isThunderingFlag;
       weather_.raining = isRainingFlag;
       syncSharedFromWeather();
+#ifdef TUFF_PLUGIN_LOADER
+      if (thunderAccepted) thunder.finish(true);
+      if (rainAccepted) rain.finish(true);
+#endif
     }
 
     weather_.oThunderLevel = weather_.thunderLevel;
@@ -370,6 +393,13 @@ void World::advanceWeatherCycle() {
     weather_.rainLevel = std::clamp(weather_.rainLevel, 0.0f, 1.0f);
   }
 
+#ifdef TUFF_PLUGIN_LOADER
+  if (wasRaining != isRaining()) {
+    plugin::Action change(*this, nullptr, TP_WEATHER);
+    change.value = isRaining();
+    change.finish(true);
+  }
+#endif
   if (observers().weatherEventObserver) {
     if (weather_.oRainLevel != weather_.rainLevel)
       observers().weatherEventObserver(7, weather_.rainLevel, true); // RAIN_LEVEL_CHANGE
@@ -585,6 +615,14 @@ void World::tickThunderAtChunk(int chunkX, int chunkZ) {
           static_cast<double>(localDifficulty.getEffectiveDifficulty()) *
               0.01 &&
       !onLightningRod;
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action strike(*this, nullptr, TP_LIGHTNING);
+  if (strike) {
+    strike.pos = pos;
+    strike.flags = unsigned(onLightningRod) | (unsigned(isTrap) << 1);
+    if (!strike.allow()) return;
+  }
+#endif
   if (isTrap) {
     auto horse = std::make_shared<SkeletonHorse>();
     horse->setTrap(true);
@@ -600,7 +638,15 @@ void World::tickThunderAtChunk(int chunkX, int chunkZ) {
                static_cast<double>(pos.z) + 0.5);
   bolt->oldPosition = bolt->position;
   bolt->setVisualOnly(isTrap);
+#ifdef TUFF_PLUGIN_LOADER
+  const auto added = addEntity(std::move(bolt));
+  if (strike) {
+    if (added) strike.uuid = added->uuid;
+    strike.finish(bool(added));
+  }
+#else
   addEntity(std::move(bolt));
+#endif
 }
 
 } // namespace tuff

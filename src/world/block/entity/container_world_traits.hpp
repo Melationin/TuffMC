@@ -1,4 +1,7 @@
 #pragma once
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/production.hpp"
+#endif
 // Thin World adapter traits specializing `tuff::sim::ContainerWorldTraits<World>`
 // so `World` and `FixedGridWorld` execute the exact same storage block kernels.
 #include "tuff/simulation/containers/crafter_core.hpp"
@@ -48,7 +51,11 @@ std::optional<ItemStack> tryHostCustomDispenseWorld(
     const ItemStack &stack);
 
 std::optional<sim::SimCraftingMatch>
+#ifdef TUFF_PLUGIN_LOADER
+matchCrafterRecipeWorld(World &, Pos, CrafterBlockEntity &, plugin::Production * = nullptr);
+#else
 matchCrafterRecipeWorld(World &world, Pos pos, CrafterBlockEntity &crafter);
+#endif
 std::optional<ItemStack>
 tryCrafterInsertExtraWorld(World &world, Pos targetPos,
                            const ItemStack &remaining);
@@ -61,6 +68,20 @@ matchFurnaceRecipeWorld(AbstractFurnaceBlockEntity &furnace,
 namespace tuff::sim {
 
 template <> struct ContainerWorldTraits<World> {
+#ifdef TUFF_PLUGIN_LOADER
+  struct Production : plugin::Production {
+    bool fuel(World &world, Pos pos, const ItemStack &fuel, const ItemStack &input,
+              int &duration) {
+      return allow(world, nullptr, TP_FUEL, pos, fuel.id(), input.id(), 0,
+                   duration, 32767);
+    }
+    bool smelt(World &world, Pos pos, ItemStack &result, std::string_view recipe,
+               int capacity) {
+      return allow(world, nullptr, TP_SMELT, pos, result.id(), recipe, 0,
+                   result.count, capacity);
+    }
+  };
+#endif
   static bool hasCatSittingOnChest(const World &world, Pos pos) {
     const Aabb box{static_cast<double>(pos.x), static_cast<double>(pos.y + 1),
                    static_cast<double>(pos.z), pos.x + 1.0, pos.y + 2.0,
@@ -179,6 +200,7 @@ template <> struct ContainerWorldTraits<World> {
   // HopperCore Traits
   // -------------------------------------------------------------------------
   using HopperHandle = HopperBlockEntity;
+  static bool ejectItems(World &world, Pos pos, HopperHandle &self);
   using ResolvedView = ResolvedContainerView;
 
   static ContainerKind containerKindOf(BlockEntityType type) noexcept {
@@ -660,6 +682,13 @@ template <> struct ContainerWorldTraits<World> {
     auto crafter = crafterEntityAt(world, pos);
     return crafter ? crafter->getRedstoneSignal() : 0;
   }
+#ifdef TUFF_PLUGIN_LOADER
+  static std::optional<SimCraftingMatch>
+  matchCraftingRecipe(World &world, Pos pos, CrafterHandle &crafter,
+                      plugin::Production &craft) {
+    return tuff::detail::matchCrafterRecipeWorld(world, pos, crafter, &craft);
+  }
+#endif
   static std::optional<SimCraftingMatch>
   matchCraftingRecipe(World &world, Pos pos, CrafterHandle &crafter) {
     return tuff::detail::matchCrafterRecipeWorld(world, pos, crafter);

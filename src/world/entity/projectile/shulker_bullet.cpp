@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/projectile/shulker_bullet.hpp"
 #include "tuff/core/shapes.hpp"
 #include "world/entity/entity_nbt_helpers.hpp"
@@ -101,15 +102,9 @@ Entity *ShulkerBullet::resolveFinalTarget(World &world) {
   if (!targetUuid_.has_value()) {
     return nullptr;
   }
-  for (const auto &entity : world.entities) {
-    if (!entity || entity->isRemoved())
-      continue;
-    if (entity->uuid == *targetUuid_) {
-      finalTarget_ = entity;
-      return entity.get();
-    }
-  }
-  return nullptr;
+  auto target = world.entitySectionManager().findByUuid(*targetUuid_);
+  finalTarget_ = target;
+  return target.get();
 }
 
 void ShulkerBullet::selectNextMoveDirection(World &world,
@@ -310,10 +305,8 @@ void ShulkerBullet::destroyBullet() { discard(); }
 
 void ShulkerBullet::onHitEntity(World &world, const EntityHitResult &hit) {
   Projectile::onHitEntity(world, hit);
-  if (!hit.entity || hit.entity->isRemoved()) {
-    destroyBullet();
+  if (!hit.entity || hit.entity->isRemoved())
     return;
-  }
   Entity *owner = getOwner(world);
   const DamageSource damageSource =
       DamageSource::fromKind(DamageKind::Projectile, owner, this);
@@ -327,13 +320,9 @@ void ShulkerBullet::onHitEntity(World &world, const EntityHitResult &hit) {
           owner != nullptr ? owner : this);
     }
   }
-  destroyBullet();
 }
 
-void ShulkerBullet::onHitBlock(World &world, const BlockHitResult &hit) {
-  Projectile::onHitBlock(world, hit);
-  destroyBullet();
-}
+void ShulkerBullet::afterHit(World &, const Impact &) { destroyBullet(); }
 
 bool ShulkerBullet::hurt(World &world, DamageKind kind, float damage) {
   (void)world;

@@ -1,7 +1,15 @@
+#ifdef TUFF_PLUGIN_LOADER
+#include "mods/plugin_loader/bridge/physics.hpp"
+#endif
+#ifdef TUFF_CARPET
+#include "mods/carpet/mechanisms.hpp"
+#endif
 #include "world/level/internal.hpp"
+#include "world/block/redstone/world_traits.hpp"
 #include "tuff/simulation/block_entity_lifecycle.hpp"
 #include "tuff/simulation/containers/hopper_core.hpp"
 #include "tuff/world/level/gameevent/game_event.hpp"
+#include "tuff/world/level/level_effects.hpp"
 #include "tuff/world/level/world_observers.hpp"
 #include "tuff/world/entity/mob_base.hpp"
 #include "tuff/world/entity/ai/navigation/path_navigation.hpp"
@@ -788,6 +796,16 @@ struct WorldBlockMutationHooks {
   void notifyBlockChanged(Pos p, const BlockState &state, int flags) const {
     if (world.observers().blockUpdateObserver)
       world.observers().blockUpdateObserver(p, state, flags);
+#ifdef TUFF_PLUGIN_LOADER
+    plugin::Action changed(world, nullptr, TP_BLOCK_CHANGE);
+    if (changed) {
+      changed.pos = p;
+      changed.text = state.name();
+      changed.data = previousState.name();
+      changed.flags = flags;
+      changed.finish(true);
+    }
+#endif
     world.notifyNavigationBlockChanged(p, previousState, state);
   }
 
@@ -811,10 +829,142 @@ struct WorldBlockMutationHooks {
 };
 static_assert(BlockMutationHooks<WorldBlockMutationHooks>);
 
-bool World::setBlock(Pos p, BlockState state, int flags, int limit) {
-  WorldBlockMutationHooks hooks{*this};
+#ifdef TUFF_PLUGIN_LOADER
+namespace {
+bool prepareSet(plugin::Action &a, Pos p, BlockState old, BlockState state,
+                int flags) {
+  a.pos = p;
+  a.text = state.name();
+  a.data = old.name();
+  a.flags = flags;
+  a.value = state.id();
+  if (!a.allow())
+    return false;
+  if (a.world.isLoaded(p) && a.world.getBlock(p) == old)
+    return true;
+  a.finish(false);
+  return false;
+}
+
+bool signalTransition(BlockState old, BlockState state, PropertyKind &kind,
+                      int &from, int &to) {
+  if (!old.sameBlock(state))
+    return false;
+  kind = PropertyKind::Power;
+  from = propertyValue(old, kind);
+  to = propertyValue(state, kind);
+  // Sculk phase changes and other compound transitions have independent
+  // scheduling and cannot safely be reduced to a power edit here.
+  if (from != to)
+    return old.with(kind, static_cast<uint8_t>(to)) == state;
+  if (state.is(Blocks::LEVER) || state.block().isButton() ||
+      state.block().isPressurePlate() || state.is(Blocks::REPEATER))
+    kind = PropertyKind::Powered;
+  else if (state.is(Blocks::REDSTONE_TORCH) ||
+           state.is(Blocks::REDSTONE_WALL_TORCH))
+    kind = PropertyKind::Lit;
+  else
+    return false;
+  from = propertyValue(old, kind) * 15;
+  to = propertyValue(state, kind) * 15;
+  return from != to && old.with(kind, static_cast<uint8_t>(to != 0)) == state;
+}
+// Keep native setBlock's result separate from listener rejection. Vanilla
+// signal callers also perform follow-up work on some no-op writes.
+bool setWithEvents(World &world, Pos p, BlockState state, int flags, int limit,
+                   bool &accepted, int *strength) {
+  WorldBlockMutationHooks hooks{world};
+  plugin::Action signal(world, nullptr, TP_REDSTONE);
+  plugin::Action set(world, nullptr, TP_BLOCK_SET);
+  const bool outer = !plugin::PhysicsCommit::active(world);
+  if ((signal || (outer && set)) && world.isLoaded(p)) {
+    const BlockState old = world.getBlock(p);
+    if (old == state) {
+      accepted = true;
+      return false;
+    }
+    PropertyKind kind{};
+    int from{}, to{};
+    const bool redstone = signal && signalTransition(old, state, kind, from, to);
+    if (redstone) {
+      signal.pos = p;
+      signal.text = state.name();
+      signal.flags = from;
+      signal.value = to;
+      signal.minValue = 0;
+      signal.maxValue = 15;
+      signal.mutableFields = TP_EDIT_VALUE;
+      if (!signal.allow())
+        return false;
+      const double n = signal.value;
+      if (!(n >= 0 && n <= 15) || n != std::trunc(n) ||
+          (kind != PropertyKind::Power && n != 0 && n != 15) ||
+          !world.isLoaded(p) || world.getBlock(p) != old) {
+        signal.finish(false);
+        return false;
+      }
+      state = state.with(kind, static_cast<uint8_t>(
+                                   kind == PropertyKind::Power ? n : n != 0));
+      if (old == state) {
+        signal.finish(false);
+        return false;
+      }
+    }
+    if (outer && set && !prepareSet(set, p, old, state, flags)) {
+      if (redstone)
+        signal.finish(false);
+      return false;
+    }
+    accepted = true;
+    if (strength && redstone)
+      *strength = static_cast<int>(signal.value);
+    plugin::PhysicsCommit commit(world);
+    const bool written = executeSetBlock(hooks, p, state, flags, limit);
+    if (outer && set)
+      set.finish(written);
+    if (redstone)
+      signal.finish(written);
+    return written;
+  }
+  accepted = true;
   return executeSetBlock(hooks, p, state, flags, limit);
 }
+} // namespace
+#endif
+
+bool World::setBlock(Pos p, BlockState state, int flags, int limit) {
+#ifdef TUFF_PLUGIN_LOADER
+  bool accepted = false;
+  return setWithEvents(*this, p, state, flags, limit, accepted, nullptr);
+#else
+  WorldBlockMutationHooks hooks{*this};
+  return executeSetBlock(hooks, p, state, flags, limit);
+#endif
+}
+
+void redstone_sim::RedstoneWorldTraits<World>::dropAndRemove(
+    World &world, Pos pos, const BlockState &state) {
+#ifdef TUFF_PLUGIN_LOADER
+  // Loss of support is a single forced removal, never a veto after loot.
+  plugin::PhysicsCommit commit(world);
+#endif
+  world.dropBlockLoot(pos, state);
+  world.removeBlock(pos, false);
+}
+
+bool redstone_sim::RedstoneWorldTraits<World>::writeSignal(
+    World &world, Pos p, BlockState state, int flags, int *strength) {
+#ifdef TUFF_PLUGIN_LOADER
+  bool accepted = false;
+  setWithEvents(world, p, state, flags, 512, accepted, strength);
+  return accepted;
+#else
+  (void)strength;
+  world.setBlock(p, state, flags);
+  return true;
+#endif
+}
+
 std::optional<BlockState> World::coralPlacementState(Pos pos,
                                                      const BlockState &selected,
                                                      Direction clickedFace) {
@@ -864,6 +1014,41 @@ bool World::removeBlock(Pos p, bool movedByPiston) {
   return setBlock(p, fluidState.getType().createLegacyBlock(fluidState),
                   3 | (movedByPiston ? 64 : 0));
 }
+
+bool World::destroyBlock(Pos p, bool dropResources, Entity *breaker,
+                         int updateLimit) {
+  // Level.destroyBlock captures both states before drops and neighbor updates.
+  const BlockState state = getBlock(p);
+  if (state.isAir())
+    return false;
+  const FluidState fluid = fluidStateOf(state);
+#ifdef TUFF_PLUGIN_LOADER
+  plugin::Action set(*this, breaker, TP_BLOCK_SET);
+  const bool notify = set && !plugin::PhysicsCommit::active(*this);
+  if (notify && !prepareSet(set, p, state, fluid.getType().createLegacyBlock(fluid),
+                            BlockUpdateFlags::kAll))
+    return false;
+  plugin::PhysicsCommit commit(*this);
+#endif
+  if (!state.is(Blocks::FIRE) && !state.is(Blocks::SOUL_FIRE))
+    levelEventBlockState(LevelEvents::PARTICLES_DESTROY_BLOCK, p, state);
+  if (dropResources) {
+    BlockLootOptions opts;
+    opts.breaker = breaker;
+    dropBlockLoot(p, state, opts);
+  }
+  const bool written = setBlock(p, fluid.getType().createLegacyBlock(fluid),
+                                BlockUpdateFlags::kAll, updateLimit);
+#ifdef TUFF_PLUGIN_LOADER
+  if (notify)
+    set.finish(written);
+#endif
+  if (!written)
+    return false;
+  gameEvent(GameEventId::BlockDestroy, p, GameEventContext::of(breaker, state));
+  return true;
+}
+
 BlockState World::updateFromNeighbourShapes(Pos p, const BlockState &input) {
   auto state = input;
   for (auto d : shapeOrder) {
@@ -879,6 +1064,17 @@ struct WorldUpdateOrDestroyHooks {
 
   void destroyBlockFromShape(Pos p, const BlockState &current, int flags,
                              int limit) const {
+#ifdef TUFF_PLUGIN_LOADER
+    plugin::Action set(world, nullptr, TP_BLOCK_SET);
+    const bool notify = set && !plugin::PhysicsCommit::active(world);
+    if (notify) {
+      const FluidState fluid = fluidStateOf(current);
+      if (!prepareSet(set, p, current, fluid.getType().createLegacyBlock(fluid),
+                      BlockUpdateFlags::kAll))
+        return;
+    }
+    plugin::PhysicsCommit commit(world);
+#endif
     if (!(flags & BlockUpdateFlags::kSuppressDrops)) {
       world.dropBlockLoot(p, current);
     }
@@ -887,8 +1083,14 @@ struct WorldUpdateOrDestroyHooks {
     // (Level.java:288,298): a waterlogged host that fails its shape update
     // leaves its water behind, and a broken liquid leaves the same fluid.
     const FluidState fluidState = fluidStateOf(current);
-    if (world.setBlock(p, fluidState.getType().createLegacyBlock(fluidState),
-                       BlockUpdateFlags::kAll, limit)) {
+    const bool written = world.setBlock(
+        p, fluidState.getType().createLegacyBlock(fluidState),
+        BlockUpdateFlags::kAll, limit);
+#ifdef TUFF_PLUGIN_LOADER
+    if (notify)
+      set.finish(written);
+#endif
+    if (written) {
       world.gameEvent(GameEventId::BlockDestroy, p,
                       GameEventContext::of(current));
     }
@@ -989,6 +1191,16 @@ void World::executeNeighbor(Pos p, const BlockState &state,
     log.push_back({"neighbor", p, source.str()});
   if (state.isAir())
     return;
+#ifdef TUFF_CARPET
+  // BarrierBlock_updateSuppressionBlockMixin does not filter the source.
+  if (state.is(Blocks::BARRIER) && carpet::updateSuppressionBlock >= 0) {
+    const auto rail = getBlock(p.relative(Direction::Up));
+    if (rail.is(Blocks::ACTIVATOR_RAIL) && !poweredOf(rail)) {
+      scheduleTick(p, Blocks::BARRIER, 1);
+      neighborUpdater_->setRemainingUpdates(carpet::updateSuppressionBlock);
+    }
+  }
+#endif
   state.block().neighborChanged(*this, p, state, source, movedByPiston);
 }
 int World::getDirectSignal(Pos p, Direction d) const {

@@ -1,3 +1,4 @@
+#include "tuff/world/entity/entity_section_manager.hpp"
 #include "tuff/world/entity/entity.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/entity/area_effect_cloud.hpp"
@@ -21,6 +22,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -170,7 +172,7 @@ void testSmallAndLargeFireballs() {
     world.addEntity(ghast);
 
     auto player = spawnPlayer(world, {0.5, 68.0, 0.5});
-    player->uuid = {1, 2, 3, 4};
+    N1_CHECK(EntitySectionManager::setUuid(*player, {1, 2, 3, 4}));
     // Player looking along +X (yaw = -90, pitch = 0 -> look = (+1, 0, 0)).
     player->yaw = -90.0f;
     player->pitch = 0.0f;
@@ -256,7 +258,7 @@ void testBlazeBehavior() {
     world.addEntity(blazeMob);
 
     auto player = spawnPlayer(world, {10.5, 64.0, 0.5});
-    player->uuid = {10, 11, 12, 13};
+    N1_CHECK(EntitySectionManager::setUuid(*player, {10, 11, 12, 13}));
 
     bool sawCharged = false;
     int smallFireballsSeen = 0;
@@ -342,7 +344,7 @@ void testGhastBehavior() {
   world.addEntity(ghastMob);
 
   auto player = spawnPlayer(world, {20.5, 72.0, 0.5});
-  player->uuid = {21, 22, 23, 24};
+  N1_CHECK(EntitySectionManager::setUuid(*player, {21, 22, 23, 24}));
 
   ghast->setTarget(player);
   const auto &goals = ghast->goalSelector().availableGoals();
@@ -481,7 +483,7 @@ void testZombifiedPiglinBehavior() {
   world.addEntity(zp2Mob);
 
   auto player = spawnPlayer(world, {2.5, 64.0, 0.5});
-  player->uuid = {31, 32, 33, 34};
+  N1_CHECK(EntitySectionManager::setUuid(*player, {31, 32, 33, 34}));
 
   // Neutral by default: tick 20 times without attacking player.
   const float hp0 = player->health();
@@ -514,7 +516,7 @@ void testZombifiedPiglinBehavior() {
   N1_CHECK(zp2->getTarget().get() == player.get());
 
   // NBT roundtrip preserves AngerTime & AngryAt.
-  zp1->uuid = generateEntityUuid();
+  N1_CHECK(EntitySectionManager::setUuid(*zp1, generateEntityUuid()));
   std::string err;
   const nbt::Tag tag = entity_codec::encodeEntityNbt(*zp1, err);
   N1_CHECK(err.empty() && tag.type() == 10);
@@ -747,7 +749,7 @@ void testHoglinBehavior() {
     N1_CHECK(hog->timeInOverworld() == 15);
 
     // Save/load roundtrip with IsImmuneToZombification, TimeInOverworld, CannotBeHunted.
-    hog->uuid = generateEntityUuid();
+    N1_CHECK(EntitySectionManager::setUuid(*hog, generateEntityUuid()));
     hog->setCannotBeHunted(true);
     std::string err;
     const nbt::Tag tag = entity_codec::encodeEntityNbt(*hog, err);
@@ -1013,16 +1015,38 @@ void testPiglinAngerAndLootRules() {
 
   world.rules.mobDrops = false;
   N1_CHECK(piglin->addToInventory(ItemStack(Items::GOLD_NUGGET, 3)).empty());
+  piglin->setItemSlot(EquipmentSlot::OffHand, ItemStack(Items::GOLD_INGOT, 1));
+  piglin->setGuaranteedDrop(EquipmentSlot::OffHand);
   piglin->die(world, DamageSource::fromKind(DamageKind::Generic));
   N1_CHECK(countItems(world, "minecraft:gold_nugget") == 0);
+  N1_CHECK(countItems(world, "minecraft:gold_ingot") == 0);
 
   auto droppingPiglin = std::make_shared<Piglin>();
   droppingPiglin->setPos({4.5, 64.0, 0.5});
   world.addEntity(droppingPiglin);
   N1_CHECK(droppingPiglin->addToInventory(ItemStack(Items::GOLD_NUGGET, 3)).empty());
   world.rules.mobDrops = true;
+  ItemComponentData curse;
+  curse.getOrEmplace<ComponentId::Enchantments>().emplace(
+      "minecraft:vanishing_curse", 1);
+  droppingPiglin->setItemSlot(
+      EquipmentSlot::OffHand,
+      withItemComponents(ItemStack(Items::GOLD_INGOT, 1), std::move(curse)));
+  droppingPiglin->setGuaranteedDrop(EquipmentSlot::OffHand);
   droppingPiglin->die(world, DamageSource::fromKind(DamageKind::Generic));
+  N1_CHECK(droppingPiglin->getItemBySlot(EquipmentSlot::OffHand).is(Items::GOLD_INGOT));
   N1_CHECK(countItems(world, "minecraft:gold_nugget") == 3);
+  N1_CHECK(countItems(world, "minecraft:gold_ingot") == 0);
+
+  auto trading = std::make_shared<Piglin>();
+  trading->setPos({5.5, 64.0, 0.5});
+  world.addEntity(trading);
+  nearest->setItemSlot(EquipmentSlot::MainHand, ItemStack(Items::GOLD_INGOT, 1));
+  N1_CHECK(trading->interact(world, *nearest));
+  N1_CHECK(trading->dropChance(EquipmentSlot::OffHand) == 2.0f);
+  N1_CHECK(!trading->persistenceRequired);
+  trading->die(world, DamageSource::fromKind(DamageKind::Generic));
+  N1_CHECK(countItems(world, "minecraft:gold_ingot") == 1);
 }
 
 void testZoglinRetainsNearbyTarget() {
@@ -1186,6 +1210,113 @@ void testDelayedZombifiedPiglinAlert() {
   for (int i = 80; i <= 120 && !ally->getTarget(); ++i)
     caller->customServerAiStep(world);
   N1_CHECK(ally->getTarget() == player);
+}
+
+void testEndermanCarriedBlockDeathLoot() {
+  World world;
+  world.rules.blockDrops = false; // Death loot is gated by mob drops instead.
+  auto kill = [&](std::optional<BlockState> carried, bool mobDrops) {
+    world.rules.mobDrops = mobDrops;
+    auto mob = std::make_shared<Enderman>();
+    mob->setPos({0.25, 64.0, 0.75});
+    mob->setCarriedBlock(carried);
+    world.addEntity(mob);
+    mob->die(world, DamageSource::fromKind(DamageKind::GenericKill));
+  };
+  kill(Blocks::SAND.defaultState(), false);
+  kill(std::nullopt, true);
+  N1_CHECK(countItems(world, "minecraft:sand") == 0);
+  kill(Blocks::SAND.defaultState(), true);
+  N1_CHECK(countItems(world, "minecraft:sand") == 1);
+  // A plain tool would give dirt. The carried block uses Silk Touch I.
+  kill(Blocks::GRASS_BLOCK.defaultState(), true);
+  N1_CHECK(countItems(world, "minecraft:grass_block") == 1);
+  N1_CHECK(countItems(world, "minecraft:dirt") == 0);
+}
+
+void testPiglinEquipmentDrops() {
+  {
+    World world;
+    Piglin piglin;
+    ItemComponentData curse;
+    curse.getOrEmplace<ComponentId::Enchantments>().emplace(
+        "minecraft:binding_curse", 1);
+    const auto bound = withItemComponents(ItemStack(Items::LEATHER_HELMET, 1),
+                                          std::move(curse));
+    const ItemStack iron(Items::IRON_HELMET, 1);
+    piglin.setItemSlot(EquipmentSlot::Head, bound);
+    N1_CHECK(!piglin.canReplaceCurrentItem(iron, bound, EquipmentSlot::Head));
+    N1_CHECK(!piglin.canReplaceCurrentItem(ItemStack(Items::GOLDEN_HELMET, 1),
+                                           bound, EquipmentSlot::Head));
+    // Mob.equipItemIfPossible still tries the empty main hand.
+    N1_CHECK(piglin.equipItemIfPossible(world, iron).is(Items::IRON_HELMET));
+    N1_CHECK(piglin.getItemBySlot(EquipmentSlot::MainHand).is(Items::IRON_HELMET));
+    N1_CHECK(piglin.equipItemIfPossible(world, iron).empty());
+    N1_CHECK(piglin.getItemBySlot(EquipmentSlot::Head).isSameItemSameComponents(bound));
+  }
+
+  // Empty slot, then an existing item with deterministic drop outcomes.
+  for (const auto oldChance : {std::optional<float>{}, std::optional{0.0f},
+                               std::optional{2.0f}}) {
+    World world;
+    world.rules.mobDrops = true;
+    world.rules.mobGriefing = true;
+    fillFloor(world, Blocks::STONE.defaultState(), -2, 2, 63, -2, 2);
+    auto piglin = std::make_shared<Piglin>();
+    piglin->setPos({0.5, 64.0, 0.5});
+    piglin->setCanPickUpLoot(true);
+    if (oldChance) {
+      piglin->setItemSlot(EquipmentSlot::Head, ItemStack(Items::LEATHER_HELMET, 1));
+      piglin->setDropChance(EquipmentSlot::Head, *oldChance);
+    }
+    world.addEntity(piglin);
+    N1_CHECK(!piglin->isPersistenceRequired());
+    auto helmet = std::make_shared<ItemEntity>(
+        world, piglin->position, ItemStack(Items::IRON_HELMET, 1));
+    helmet->pickupDelay = 0;
+    world.addEntity(helmet);
+    piglin->aiStep(world);
+    N1_CHECK(helmet->isRemoved());
+    N1_CHECK(piglin->getItemBySlot(EquipmentSlot::Head).is(Items::IRON_HELMET));
+    N1_CHECK(piglin->isPersistenceRequired());
+    N1_CHECK(piglin->dropChance(EquipmentSlot::Head) == 2.0f);
+    N1_CHECK(countItems(world, "minecraft:leather_helmet") ==
+             (oldChance == 2.0f ? 1 : 0));
+    piglin->die(world, DamageSource::fromKind(DamageKind::Generic));
+    N1_CHECK(countItems(world, "minecraft:iron_helmet") == 1);
+  }
+
+  World world;
+  auto piglin = std::make_shared<Piglin>();
+  piglin->setItemSlot(EquipmentSlot::Head, ItemStack(Items::IRON_HELMET, 1));
+  const ItemStack weaker(Items::LEATHER_HELMET, 1);
+  N1_CHECK(!piglin->equipItemIfPossible(world, weaker).empty());
+  N1_CHECK(piglin->getItemBySlot(EquipmentSlot::MainHand).is(Items::LEATHER_HELMET));
+  N1_CHECK(piglin->getItemBySlot(EquipmentSlot::Head).is(Items::IRON_HELMET));
+  N1_CHECK(piglin->dropChance(EquipmentSlot::MainHand) == 2.0f);
+  N1_CHECK(piglin->equipItemIfPossible(world, weaker).empty());
+
+  // Isolate Mob.equipItemIfPossible from AI and item-spawn random draws.
+  piglin->getRandom().setSeed(0);
+  world.random.setSeed(4096);
+  Random expectedMob = piglin->getRandom();
+  Random expectedWorld = world.random;
+  Random worldProbe = expectedWorld;
+  constexpr float chance = 0.5f;
+  N1_CHECK(expectedMob.nextFloat() - 0.1f >= chance);
+  N1_CHECK(worldProbe.nextFloat() - 0.1f < chance);
+  piglin->setItemSlot(EquipmentSlot::Head, weaker);
+  piglin->setDropChance(EquipmentSlot::Head, chance);
+  const ItemStack better(Items::IRON_HELMET, 1);
+  N1_CHECK(!piglin->equipItemIfPossible(world, better).empty());
+  N1_CHECK(countItems(world, "minecraft:leather_helmet") == 0);
+  N1_CHECK(piglin->getRandom().nextFloat() == expectedMob.nextFloat());
+  N1_CHECK(world.random.nextFloat() == expectedWorld.nextFloat());
+
+  piglin->setItemSlot(EquipmentSlot::Head, ItemStack{});
+  N1_CHECK(!piglin->equipItemIfPossible(world, better).empty());
+  N1_CHECK(piglin->getRandom().nextFloat() == expectedMob.nextFloat());
+  N1_CHECK(world.random.nextFloat() == expectedWorld.nextFloat());
 }
 
 void testEndermanCleanWaterDamage() {
@@ -1479,12 +1610,14 @@ void testHostileAuditRegressions() {
   testOffhandBowAndSlimeContact();
   testSpiderPackSharesInfiniteEffect();
   testPiglinAngerAndLootRules();
+  testPiglinEquipmentDrops();
   testZoglinRetainsNearbyTarget();
   testPiglinBarterAndNetherConversions();
   testWallShulkerAndDragonWings();
   testPillagerChargedProjectiles();
   testDelayedZombifiedPiglinAlert();
   testEndermanCleanWaterDamage();
+  testEndermanCarriedBlockDeathLoot();
   testWardenTargetingAngerAndSonicBoom();
 }
 

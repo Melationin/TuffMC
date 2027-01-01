@@ -736,7 +736,7 @@ void testWorldBorderScoreboardBossBarAndLeashObservers() {
   auto holder = std::make_shared<ServerPlayer>(world, Vec3{2.5, 64.0, 0.5});
   world.addEntity(pig);
   world.addEntity(holder);
-  world.tick(); // binds onLeashChanged wrapper to entityLeashObserver
+  // The live observer must work before the first world tick too.
   pig->setLeashedTo(*holder, true);
   pig->dropLeash(world, true, false);
   B6_CHECK(leashEvents.size() == 2);
