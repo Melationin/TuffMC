@@ -6,8 +6,8 @@ TUFF 的 Mod 是编译期 C++20 Mixin。你在头文件里声明要修改的方�
 
 | 仓库 | 用途 | 安装命令 |
 | --- | --- | --- |
-| [Tuff-MC/mods](https://github.com/Tuff-MC/mods) | Carpet、Servux、钻石块保护和规划器示例 | `git clone https://github.com/Tuff-MC/mods.git mods` |
-| [Tuff-MC/plugin-loader](https://github.com/Tuff-MC/plugin-loader) | 动态 C++ 插件加载器和 SDK | `git clone https://github.com/Tuff-MC/plugin-loader.git mods/plugin_loader` |
+| [Tuff-MC/Tuff-Mods](https://github.com/Tuff-MC/Tuff-Mods) | Carpet、Servux、钻石块保护和规划器示例 | `git clone https://github.com/Tuff-MC/Tuff-Mods.git mods` |
+| [Tuff-MC/Tuff-Plugin-Loader](https://github.com/Tuff-MC/Tuff-Plugin-Loader) | 动态 C++ 插件加载器和 SDK | `git clone https://github.com/Tuff-MC/Tuff-Plugin-Loader.git mods/plugin_loader` |
 
 两个仓库同时使用时，按表格顺序克隆。若已单独安装加载器，可将 mods 仓库克隆到旁边，复制其中需要的子目录到 `mods/`。主仓库忽略 `mods/`，请在各自仓库内提交改动。
 
@@ -15,7 +15,7 @@ TUFF 的 Mod 是编译期 C++20 Mixin。你在头文件里声明要修改的方�
 
 ## 1. 编译苹果示例
 
-以下命令在仓库根目录的 Bash 中执行。验证环境为 WSL2、Ubuntu 24.04 x86-64、GCC 13.3、Ninja、Python 3.12 和 Clang/LLVM 18.1.3。Python 需要 3.11 或更高版本。准备 TUFF 的 [常规构建依赖](https://github.com/Tuff-MC/plugin-loader/blob/main/docs/../README.md)和 [LLVM 开发库](mixin-plan.md#快速开始)。Mod 生成暂时只支持 Linux GCC、单配置 Ninja、关闭 Unity。请只编译可信的 Mod，处理器拥有与服务端相同的进程权限。
+以下命令在仓库根目录的 Bash 中执行。验证环境为 WSL2、Ubuntu 24.04 x86-64、GCC 13.3、Ninja、Python 3.12 和 Clang/LLVM 18.1.3。Python 需要 3.11 或更高版本。准备 TUFF 的 [常规构建依赖](https://github.com/Tuff-MC/Tuff-Plugin-Loader/blob/main/docs/../README.md)和 [LLVM 开发库](mixin-plan.md#快速开始)。Mod 生成暂时只支持 Linux GCC、单配置 Ninja、关闭 Unity。请只编译可信的 Mod，处理器拥有与服务端相同的进程权限。
 
 ```bash
 cmake -S . -B build-mods -G Ninja \
@@ -107,14 +107,14 @@ cmake --build build-mods --target tuff_server -j6
 
 | 需要的行为 | 选择 | 例子 |
 | --- | --- | --- |
-| 查看入口或某条完整语句前后的状态 | `TUFF_INJECT` 配 `head()`、`before(...)`、`after(...)` | [破坏方块观察](https://github.com/Tuff-MC/mods/blob/main/examples/break/hooks.hpp) |
-| 在一次 void 操作前后执行代码 | `TUFF_WRAP_OPERATION` 配 `invoke(...)`，末参 `auto&& next`，顶层调用一次 `next();` | [合并查询](https://github.com/Tuff-MC/mods/blob/main/examples/merge/merge.hpp) |
+| 查看入口或某条完整语句前后的状态 | `TUFF_INJECT` 配 `head()`、`before(...)`、`after(...)` | [破坏方块观察](https://github.com/Tuff-MC/Tuff-Mods/blob/main/examples/break/hooks.hpp) |
+| 在一次 void 操作前后执行代码 | `TUFF_WRAP_OPERATION` 配 `invoke(...)`，末参 `auto&& next`，顶层调用一次 `next();` | [合并查询](https://github.com/Tuff-MC/Tuff-Mods/blob/main/examples/merge/merge.hpp) |
 | 观察或改写标量返回值 | `TUFF_MODIFY_RETURN_VALUE` 配 `return_value()`，末参和返回类型均为原结果类型 | [挖矿送苹果](../tools/mixin/examples/apple/apple.hpp) |
-| 拒绝某次操作 | `TUFF_INJECT` 加 `cancellable()` | [保护钻石块](https://github.com/Tuff-MC/mods/blob/main/examples/protect_diamond/protect_diamond.hpp) |
+| 拒绝某次操作 | `TUFF_INJECT` 加 `cancellable()` | [保护钻石块](https://github.com/Tuff-MC/Tuff-Mods/blob/main/examples/protect_diamond/protect_diamond.hpp) |
 
 ## 4. 提前退出与多 Mod 组合
 
-在安装 [mods 仓库](https://github.com/Tuff-MC/mods) 后，把第 1 节的选择参数改为 `'-DTUFF_MIXIN_MODS=tools/mixin/examples/apple;mods/examples/protect_diamond'`，重新配置并编译。此时挖钻石块应保留方块且不发苹果。
+在安装 [mods 仓库](https://github.com/Tuff-MC/Tuff-Mods) 后，把第 1 节的选择参数改为 `'-DTUFF_MIXIN_MODS=tools/mixin/examples/apple;mods/examples/protect_diamond'`，重新配置并编译。此时挖钻石块应保留方块且不发苹果。
 
 保护示例的 [注入位置](../src/world/entity/player_game_mode.cpp#L524) 在权限和工具检查之后、掉落和世界写入之前。它请求客户端同步方块，再调用 `callback.cancel_with(false)`。调用取消方法会设置标记，处理器本身仍继续执行，需要时显式 `return;`。处理器返回后，生成代码立即从外围方法退出。void 方法的末参为 `mx::Callback&`，用 `cancel()`。标量返回方法用 `mx::CallbackReturn<T>&` 和 `cancel_with(value)`。不要保存回调引用。
 

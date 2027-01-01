@@ -4,7 +4,7 @@
 
 ## 1. 使用模型
 
-**Mod 就是一组在构建期加载的 Mixin，外加它们调用的 C++ 辅助实现。** 修改集合后重新编译受影响的目标。加载器只负责选择、校验、组合和生成代码。游戏内事件、插件发现和动态库管理属于可选的 [PluginLoader Mod](https://github.com/Tuff-MC/plugin-loader/blob/main/docs/dynamic-plugins.md)。
+**Mod 就是一组在构建期加载的 Mixin，外加它们调用的 C++ 辅助实现。** 修改集合后重新编译受影响的目标。加载器只负责选择、校验、组合和生成代码。游戏内事件、插件发现和动态库管理属于可选的 [PluginLoader Mod](https://github.com/Tuff-MC/Tuff-Plugin-Loader/blob/main/docs/dynamic-plugins.md)。
 
 插件作者写 C++，运行中的加载器装入插件。Mod 作者也写 C++，但可以直接定位 TUFF 内部源码。两个入口的版本约束和失败方式不同。这里不引入第二套插件 API，不解析 Fabric 字节码或 Java 注解。
 
@@ -170,4 +170,4 @@ before A → before B
 - 拓扑排序先满足依赖和显式 `before/after`，同级用稳定的 Mod ID 与注入 ID 排序。循环依赖报最短可定位的冲突链。不能用优先级强行消掉独占冲突。
 - 同一原始节点共用一个生成器。不同节点的嵌套改写，只有已实现父子组合规则时才能进入构建。首版拒绝一切未定义的重叠。
 - 如 A 包装查询、B 重定向查询，默认构建失败。诊断列出两个 ID、源码跨度、处理器位置、冲突原因和推荐写法。不得以警告后跳过某个 Mod 作为默认解决方案。
-- AST 能发现结构冲突，不能证明语义兼容。例如允许部分堆叠时即使两个注入位置互不重叠，也可能被区段索引过滤。参见[规则与优化](https://github.com/Tuff-MC/plugin-loader/blob/main/docs/plugins-and-mods-plan.md#34-规则与优化的联动)。
+- AST 能发现结构冲突，不能证明语义兼容。例如允许部分堆叠时即使两个注入位置互不重叠，也可能被区段索引过滤。参见[规则与优化](https://github.com/Tuff-MC/Tuff-Plugin-Loader/blob/main/docs/plugins-and-mods-plan.md#34-规则与优化的联动)。

@@ -13,7 +13,7 @@
 
 ### JSON v1
 
-下例同时编入主仓库的苹果示例和 [mods 仓库的钻石块保护](https://github.com/Tuff-MC/mods/tree/main/examples/protect_diamond)。
+下例同时编入主仓库的苹果示例和 [mods 仓库的钻石块保护](https://github.com/Tuff-MC/Tuff-Mods/tree/main/examples/protect_diamond)。
 
 ```json
 {

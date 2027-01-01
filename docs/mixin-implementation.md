@@ -1,6 +1,6 @@
 # TUFF Mixin 构建与 AST 变换计划
 
-[只读规划器](mixin-plan.md)已经支持清单和 C++ 声明解析、目标选择、注入排序及结构冲突检查。[单点变换与生产编译链初验](mixin-pilot.md)仍是独立实验。对应[语法草案](mixin-syntax.md)和[动态插件设计](https://github.com/Tuff-MC/plugin-loader/blob/main/docs/dynamic-plugins.md)。[可选源码生成器](mixin-plan.md#编译两个示例-mod)已接入 CMake，支持入口、语句观察、同步包装、标量返回修饰及提前退出。动态插件接口仍为设计。下列目标按依赖先后推进。
+[只读规划器](mixin-plan.md)已经支持清单和 C++ 声明解析、目标选择、注入排序及结构冲突检查。[单点变换与生产编译链初验](mixin-pilot.md)仍是独立实验。对应[语法草案](mixin-syntax.md)和[动态插件设计](https://github.com/Tuff-MC/Tuff-Plugin-Loader/blob/main/docs/dynamic-plugins.md)。[可选源码生成器](mixin-plan.md#编译两个示例-mod)已接入 CMake，支持入口、语句观察、同步包装、标量返回修饰及提前退出。动态插件接口仍为设计。下列目标按依赖先后推进。
 
 ## 1. 参考实现与取舍
 
