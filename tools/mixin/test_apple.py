@@ -218,7 +218,10 @@ def exercise(cmd, port, apple, expected, protect_diamond, carpet):
                 require(miner.action(14) not in (0, None), "bot bypassed diamond protection")
                 cmd("player Helper stop")
                 cmd("setblock 6 64 5 stone")
-                cmd("player Helper attack")
+                # Carpet retains the five-attempt creative hit delay across
+                # stop, even when another Mod cancels the first break.
+                for _ in range(6):
+                    cmd("player Helper attack")
                 require(miner.action(15) == 0, "bot failed to mine stone")
                 cmd("player Helper dropStack all")
                 cmd("player Helper kill")
